@@ -1,5 +1,6 @@
 # AI assistant / IDE runtime state
-.claude/
+.claude/*
+!.claude/settings.json
 .openclaw/
 
 # Python artifacts
