@@ -59,7 +59,7 @@ uv run pytest -q -m sdk_contract tests/
 - A behavior or structure change updates `architecture.md` and any affected
   guide in the same change.
 - Never commit secrets or local state: `.env*` (except `*.example`),
-  `.secrets/`, `.credentials/`, `logs/`, `.claude/`.
+  `.secrets/`, `.credentials/`, `logs/`, `.claude/` (except `.claude/settings.json`).
 
 ## Writing docs and comments
 
