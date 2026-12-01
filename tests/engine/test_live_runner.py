@@ -1623,8 +1623,12 @@ class TestLiveTrader:
         second_ts = first_ts + timedelta(hours=1)
         first = _make_ohlcv_at([first_ts])
         first["available_at"] = [pd.Timestamp("2025-01-01T10:00Z")]
-        second = _make_ohlcv_at([second_ts])
-        second["available_at"] = [pd.Timestamp("2025-01-01T03:00Z")]
+        second = _make_ohlcv_at([first_ts, second_ts])
+        # The source still holds the decided bar, which the sim reaches back to.
+        second["available_at"] = [
+            pd.Timestamp("2025-01-01T10:00Z"),
+            pd.Timestamp("2025-01-01T03:00Z"),
+        ]
         store = MemoryLiveStateStore()
         config = _test_cfg(warmup_periods=1)
 
@@ -2976,7 +2980,8 @@ class TestLiveTrader:
     @pytest.mark.parametrize(("mode", "expected_events"), [("sim", 3), ("live", 1)])
     def test_only_sim_replays_all_uncommitted_bars(self, mode, expected_events):
         now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
-        timestamps = [now - timedelta(hours=2), now - timedelta(hours=1), now]
+        # The decided bar, then three uncommitted ones.
+        timestamps = [now - timedelta(hours=offset) for offset in (3, 2, 1, 0)]
         frame = _make_ohlcv_at(timestamps)
         strategy = MagicMock(spec=Strategy)
         strategy.on_bar.return_value = []

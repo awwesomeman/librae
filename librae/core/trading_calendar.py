@@ -8,6 +8,7 @@ cannot do that for markets whose trading day begins on a prior calendar day.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, time, timedelta
 from functools import cache
@@ -794,6 +795,55 @@ def session_lookback_days(value: object, periods: int, calendar_id: str) -> int:
     first_session = calendar.sessions_window(last_session, -periods)[0].date()
     first_open = _session_segments(calendar_id, first_session)[0][0]
     return max(1, ceil((timestamp - first_open).total_seconds() / 86_400))
+
+
+def intraday_lookback_start(
+    value: object, periods: int, timeframe: str, calendar_id: str
+) -> pd.Timestamp:
+    """Start of the oldest of the latest ``periods`` intraday bars closed by ``value``.
+
+    An intraday-data API commonly takes a date range rather than a row count.
+    Counting bars back through the calendar's segments keeps weekends,
+    holidays and session breaks from shortening the history, as LEAN's
+    ``Time.GetStartTimeForTradeBars`` counts only intervals the exchange is
+    open (https://github.com/QuantConnect/Lean/blob/master/Common/Time.cs).
+    Bars start at each segment's open, the last one ending at its close.
+    """
+    from librae.core.utils import interval_to_timedelta
+
+    if isinstance(periods, bool) or not isinstance(periods, int) or periods <= 0:
+        raise ValueError("periods must be a positive integer")
+    interval = interval_to_timedelta(timeframe)
+    if interval >= timedelta(days=1):
+        raise ValueError(f"intraday_lookback_start counts intraday bars; got {timeframe!r}")
+    timestamp = _timestamp(value)
+    # A session opens no earlier than the day after the session before it
+    # (a TAIFEX night opens then), so none labelled past the first session
+    # after this date has opened yet.
+    newest = timestamp.date() + timedelta(days=1)
+    if calendar_id == ALWAYS_OPEN_CALENDAR:
+        # Every day holds at least one intraday bar.
+        labels: Iterable[date] = (newest - timedelta(days=n) for n in range(periods + 2))
+    else:
+        sessions = pd.DatetimeIndex(_exchange_calendar(calendar_id).sessions)
+        last = int(sessions.searchsorted(pd.Timestamp(newest)))
+        labels = (session.date() for session in sessions[: last + 1][::-1])
+    remaining = periods
+    for label in labels:
+        for segment_open, segment_close in reversed(_session_segments(calendar_id, label)):
+            if segment_open >= timestamp:
+                continue
+            if timestamp >= segment_close:
+                closed = ceil((segment_close - segment_open) / interval)
+            else:
+                closed = (timestamp - segment_open) // interval
+            if closed >= remaining:
+                return segment_open + (closed - remaining) * interval
+            remaining -= closed
+    raise ValueError(
+        f"{periods} {timeframe} bars before {timestamp.isoformat()} reach past "
+        f"the {calendar_id} calendar's first session"
+    )
 
 
 def require_resting_session_support(*, calendar_id: str | None, timeframe: str) -> None:

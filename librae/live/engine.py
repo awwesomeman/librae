@@ -1931,6 +1931,11 @@ class LiveTrader:
     # keeping the startup request burst explicit and bounded.
     WARMUP_MAX_FETCH_ATTEMPTS = 3
     WARMUP_MAX_FETCH_MULTIPLIER = 2 ** (WARMUP_MAX_FETCH_ATTEMPTS - 1)
+    # The most uncommitted bars a sim replays: the backlog an outage, or
+    # another symbol's warmup stall, leaves behind. It bounds the catch-up
+    # cycle and the history kept for it, so it counts bars, a week of minutes,
+    # rather than following warmup_periods.
+    SIM_REPLAY_MAX_BARS = 7 * 24 * 60
     # Once the largest request stops returning new history, repeating it every
     # poll re-walks the whole window (many pages on a paginated adapter) for
     # history that rarely changes. Doubling keeps the first re-probes prompt;
@@ -4212,10 +4217,7 @@ class LiveTrader:
             return cached
         if self._warmup_gap(symbol, cached) is not None:
             merged = cached
-            base_request = self._warmup_periods + 1
-            all_request_sizes = [
-                base_request * (2**attempt) for attempt in range(self.WARMUP_MAX_FETCH_ATTEMPTS)
-            ]
+            all_request_sizes = self._warmup_request_sizes(symbol)
             request_sizes = all_request_sizes
 
             def merge_fetched(
@@ -4273,10 +4275,9 @@ class LiveTrader:
                         # (rate limit, a page error) is not retried every poll.
                         interval = min(2 * interval, self.WARMUP_REPROBE_MAX_INTERVAL_POLLS)
                         self._warmup_exhausted[symbol] = (interval, interval)
-                        merged = merge_fetched(
-                            merged,
-                            self._fetch_history(symbol, all_request_sizes[-1]),
-                        )
+                        # The request that stopped finding older history.
+                        largest = self._warmup_requested_periods.get(symbol, all_request_sizes[-1])
+                        merged = merge_fetched(merged, self._fetch_history(symbol, largest))
                         if self._warmup_gap(symbol, merged) is None:
                             self._warmup_exhausted.pop(symbol)
                         elif self._found_older_history(before, merged):
@@ -4292,7 +4293,9 @@ class LiveTrader:
                     merged = merge_fetched(merged, self._fetch_history(symbol, requested_periods))
                     if self._warmup_gap(symbol, merged) is None:
                         break
-                    if requested_periods == all_request_sizes[-1] and not (
+                    # From 4x on, a request that found nothing older shows the
+                    # source has no more: a wider one would only repeat it.
+                    if attempt >= self.WARMUP_MAX_FETCH_ATTEMPTS and not (
                         self._found_older_history(before, merged)
                     ):
                         # Treat the plateau as an interval-1 re-probe, so the
@@ -4330,8 +4333,8 @@ class LiveTrader:
         self, symbol: str, head: object, *, stop_when_short: bool
     ) -> tuple[pd.DataFrame, bool]:
         """The newest completed bars, asked for in a widening request until
-        they reach back to ``head`` or the largest warmup request, which is
-        also the most a sim replays; and whether they reach it.
+        they reach back to ``head`` or ``_replay_reach``; and whether they
+        reach it.
 
         ``stop_when_short`` stops widening once the source answers with fewer
         bars than asked, past a dropped forming bar: a count-based source then
@@ -4339,7 +4342,7 @@ class LiveTrader:
         does not, because an IBKR intraday request spans whole days and only a
         wider one reaches past a market closure.
         """
-        largest = (self._warmup_periods + 1) * self.WARMUP_MAX_FETCH_MULTIPLIER
+        largest = self._replay_reach(symbol)
         # Some adapters count a dropped forming bar in the limit, so three rows
         # reach back to the head after one new bar.
         limit = 3
@@ -4361,24 +4364,22 @@ class LiveTrader:
         if merged is None or merged.empty:
             return merged
         watermark = self._last_bar_ts.get(symbol)
-        has_unprocessed_sim_rows = (
-            self._executor.simulation
-            and watermark is not None
-            and bool((pd.to_datetime(merged["ts"], utc=True) > watermark).any())
+        queued_rows = (
+            int((pd.to_datetime(merged["ts"], utc=True) > watermark).sum())
+            if self._executor.simulation and watermark is not None
+            else 0
         )
-        max_replay_rows = (self._warmup_periods + 1) * self.WARMUP_MAX_FETCH_MULTIPLIER
-        if has_unprocessed_sim_rows and len(merged) > max_replay_rows:
-            queued_rows = int((pd.to_datetime(merged["ts"], utc=True) > watermark).sum())
-            self._replay_backlog_exhausted[symbol] = (queued_rows, max_replay_rows)
+        if queued_rows > self.SIM_REPLAY_MAX_BARS:
+            self._replay_backlog_exhausted[symbol] = (queued_rows, self.SIM_REPLAY_MAX_BARS)
             logger.error(
-                "Shadow replay backlog exceeded for %s: queued=%d max_history=%d; "
+                "Shadow replay backlog exceeded for %s: queued=%d max_replay=%d; "
                 "fetching and strategy evaluation are disabled until restart/resynchronization",
                 symbol,
                 queued_rows,
-                max_replay_rows,
+                self.SIM_REPLAY_MAX_BARS,
             )
             return self._ohlcv_cache.get(symbol)
-        if not has_unprocessed_sim_rows:
+        if not queued_rows:
             merged = merged.iloc[-self._warmup_periods :]
         merged = merged.reset_index(drop=True)
         self._ohlcv_cache[symbol] = merged
@@ -4388,6 +4389,25 @@ class LiveTrader:
             version: at for version, at in received.items() if version[0] >= head
         }
         return merged
+
+    def _replay_reach(self, symbol: str) -> int:
+        """The most bars a fetch asks for: four warmup windows, and in a sim
+        with a watermark enough to reach back over its largest replay."""
+        largest = (self._warmup_periods + 1) * self.WARMUP_MAX_FETCH_MULTIPLIER
+        if self._executor.simulation and self._last_bar_ts.get(symbol) is not None:
+            largest = max(largest, self._warmup_periods + 1 + self.SIM_REPLAY_MAX_BARS)
+        return largest
+
+    def _warmup_request_sizes(self, symbol: str) -> list[int]:
+        """1x/2x/4x the warmup window, then doubling on up to ``_replay_reach``."""
+        sizes = [
+            (self._warmup_periods + 1) * 2**attempt
+            for attempt in range(self.WARMUP_MAX_FETCH_ATTEMPTS)
+        ]
+        reach = self._replay_reach(symbol)
+        while sizes[-1] < reach:
+            sizes.append(min(2 * sizes[-1], reach))
+        return sizes
 
     def _fetch_history(self, symbol: str, requested_periods: int) -> pd.DataFrame:
         """Fetch one completed history window through the configured warmup route."""
@@ -4830,7 +4850,10 @@ class LiveTrader:
             attempts = self._warmup_fetch_attempts.get(symbol, 0)
             missing_periods = self._warmup_missing_periods(symbol, frame)
             if backlog is not None:
-                summary = f"{symbol} replay queue exceeded its {backlog[1]}-period history bound"
+                summary = (
+                    f"{symbol} replay queue of {backlog[0]} periods exceeded its "
+                    f"{backlog[1]}-period bound"
+                )
             elif gap_reason == "warmup_replay_history_incomplete":
                 summary = (
                     f"{symbol} missing={missing_periods} periods before its next replay candidate "
@@ -4843,6 +4866,7 @@ class LiveTrader:
                     f"requested up to {requested_periods})"
                 )
             changed.append(summary)
+            max_attempts = len(self._warmup_request_sizes(symbol))
             logger.warning(
                 "Live warmup unavailable for %s: reason=%s missing=%d usable_total=%d "
                 "required=%d requested=%d attempts=%d/%d; strategy evaluation remains disabled",
@@ -4853,7 +4877,7 @@ class LiveTrader:
                 self._warmup_periods,
                 requested_periods,
                 attempts,
-                self.WARMUP_MAX_FETCH_ATTEMPTS,
+                max_attempts,
             )
             if self._on_runtime_event:
                 self._on_runtime_event(
@@ -4869,12 +4893,12 @@ class LiveTrader:
                             "missing_periods": missing_periods,
                             "requested_periods": requested_periods,
                             "attempts": attempts,
-                            "max_attempts": self.WARMUP_MAX_FETCH_ATTEMPTS,
+                            "max_attempts": max_attempts,
                             "terminal": exhausted or backlog is not None,
                             **(
                                 {
                                     "queued_replay_periods": backlog[0],
-                                    "max_history_periods": backlog[1],
+                                    "max_replay_periods": backlog[1],
                                 }
                                 if backlog is not None
                                 else {}
@@ -4911,7 +4935,7 @@ class LiveTrader:
         if not bool(candidate_positions.any()):
             return 0
         first_position = int(candidate_positions.to_numpy().argmax())
-        return max(0, self._warmup_periods - first_position - 1)
+        return max(0, self._replay_history_rows - first_position)
 
     def _warmup_gap(self, symbol: str, frame: pd.DataFrame | None) -> str | None:
         """Return why a symbol cannot safely evaluate its next runtime event."""
@@ -4927,9 +4951,16 @@ class LiveTrader:
         if not bool(candidate_positions.any()):
             return None
         first_position = int(candidate_positions.to_numpy().argmax())
-        if first_position < self._warmup_periods - 1:
+        if first_position < self._replay_history_rows:
             return "warmup_replay_history_incomplete"
         return None
+
+    @property
+    def _replay_history_rows(self) -> int:
+        """Bars a sim needs before its first uncommitted one: the warmup
+        window's, and at least one at or before the watermark, since a fetch
+        reaching no further back may have missed bars in between."""
+        return max(self._warmup_periods - 1, 1)
 
     def _trim_runtime_caches(self) -> None:
         """Return temporary simulation replay windows to configured retention."""

@@ -40,6 +40,7 @@ from librae.config.symbols import (
 )
 from librae.core.trading_calendar import (
     TAIFEX_INDEX_CALENDAR,
+    intraday_lookback_start,
     next_segment_open_after,
     period_close,
     period_start,
@@ -327,9 +328,10 @@ class ShioajiAdapter:
                 dates and daily bars of these trading days, with the minutes
                 fetched as far either side as those bars reach (a TAIFEX
                 daily bar opens the night before its trading day). If both
-                are omitted, fetches the most recent *limit* bars, daily
-                ones through such a window of their trading days, from the
-                future's tick subscription (see ``shioaji_stream``), since
+                are omitted, fetches the most recent *limit* bars, intraday
+                ones through the dates the trading calendar says hold them
+                and daily ones through such a window of their trading days,
+                from the future's tick subscription (see ``shioaji_stream``), since
                 Shioaji rules out polling kbars() during the session. That
                 path is verified for futures only: a dateless fetch of any
                 other contract raises ``ValueError``. A range longer than Shioaji's 30-day
@@ -389,8 +391,8 @@ class ShioajiAdapter:
         elif end:
             raise ValueError("a date window needs start; end alone has no first date")
         else:
-            # The stream's seed window: yesterday and today by stamp date.
-            first_query_day, last_query_day = today - timedelta(days=1), today
+            first_query_day = _dateless_first_intraday_day(limit, timeframe, resolved_calendar)
+            last_query_day = today
         if dateless:
             df, complete_through = self._bar_stream.minutes(
                 contract,
@@ -981,6 +983,26 @@ def _dateless_first_day(limit: int, calendar_id: str) -> str:
     sessions = min(limit + 1, _DATELESS_DAILY_LOOKBACK_DAYS)
     days = min(session_lookback_days(now, sessions, calendar_id), _DATELESS_DAILY_LOOKBACK_DAYS)
     return (now.date() - timedelta(days=days)).isoformat()
+
+
+def _dateless_first_intraday_day(limit: int, timeframe: str, calendar_id: str) -> date:
+    """First stamp date of the window a dateless intraday poll asks for.
+
+    Yesterday and today by stamp date, the dateless kbars() default (see
+    ``_dateless_first_day``), unless fewer than ``limit`` bars closed since:
+    then back to the date the trading calendar says holds them, as a warmup
+    after a weekend or a holiday needs. Never narrower, so a poll within the
+    day does not drop minutes from the stream that the next asks for again.
+    """
+    now = pd.Timestamp.now(tz=_TAIPEI)
+    yesterday = now.date() - timedelta(days=1)
+    if interval_to_timedelta(timeframe) >= timedelta(days=1):
+        return yesterday  # a period longer than a day is not counted in bars here
+    # One more for a closed bar the poll still holds back (drop_incomplete).
+    first_bar = intraday_lookback_start(now, limit + 1, timeframe, calendar_id)
+    # kbars() dates a minute by its end.
+    first_stamp_day = (first_bar + pd.Timedelta(minutes=1)).tz_convert(_TAIPEI).date()
+    return min(yesterday, first_stamp_day)
 
 
 def _kbar_frame(responses: Iterable[Mapping[str, list]], calendar_id: str) -> pd.DataFrame:

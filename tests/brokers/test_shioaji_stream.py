@@ -156,8 +156,11 @@ def adapter(session):
     return adapter
 
 
-def _poll(adapter, clock, at: str, timeframe: str = "1m", limit: int = 1000) -> pd.DataFrame:
-    """A live poll at ``at``, indexed by Taipei bar start for readability."""
+def _poll(adapter, clock, at: str, timeframe: str = "1m", limit: int = 200) -> pd.DataFrame:
+    """A live poll at ``at``, indexed by Taipei bar start for readability.
+
+    The default limit fits in yesterday and today, so the poll does not
+    widen the stream's seed window."""
     clock.at(at)
     bars = adapter.fetch_ohlcv(
         "TXFR1", timeframe, limit=limit, continuous_alias=True, drop_incomplete=True

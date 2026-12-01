@@ -13,12 +13,15 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
+from librae import OrderIntent, Strategy
 from librae.brokers.shioaji_adapter import _require_shioaji
 from librae.brokers.shioaji_time import shioaji_kbar_starts
 from librae.core.cost_model import CostModel
 from librae.core.market_data import MarketDataSubscription, normalize_bar_times
 from librae.core.readiness import next_expected_close
+from librae.core.run_config import AccountConfig, ExecutionPolicy
 from librae.core.trading_calendar import resample_session_ohlcv
+from librae.live.engine import LiveTrader
 from librae.live.executor import (
     BrokerUnavailableError,
     LiveExecutor,
@@ -26,6 +29,9 @@ from librae.live.executor import (
     OrderRequest,
     PositionRequest,
 )
+from librae.live.state import MemoryLiveStateStore
+
+from tests.conftest import make_test_cfg
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -838,6 +844,142 @@ class TestDatelessPoll:
         assert list(polled.index) == [_taipei("2026-11-02 11:45"), _taipei("2026-11-02 12:45")]
         assert kbars.call_args.kwargs["start"] == "2026-11-01"
         assert kbars.call_args.kwargs["end"] == "2026-11-02"
+
+
+class TestDatelessWarmupPoll:
+    """A warmup asks a dateless poll for more minutes than yesterday and today
+    hold after a weekend or a holiday; the window reaches back through the
+    trading calendar until it holds them."""
+
+    @staticmethod
+    def _poll(monkeypatch, now: str, limit: int) -> tuple[pd.DataFrame, list[tuple[str, str]]]:
+        at = _taipei(now)
+        monkeypatch.setattr(
+            pd.Timestamp, "now", classmethod(lambda _cls, tz=None: at.tz_convert(tz))
+        )
+        adapter = _make_adapter()
+        cut = (at - pd.Timedelta(minutes=1)).tz_convert("Asia/Taipei").strftime("%Y-%m-%d %H:%M")
+        adapter._api.kbars.side_effect = _kbars_by_date(
+            _raw_kbars(_trading_day_stamps(), through=cut)
+        )
+        adapter._resolve_contract = MagicMock(return_value=_rolling_contract())
+        with patch("librae.brokers.base.datetime") as clock:
+            clock.now.return_value = at.to_pydatetime()
+            bars = adapter.fetch_ohlcv(
+                "TXFR1", "1m", limit=limit, continuous_alias=True, drop_incomplete=True
+            )
+        queries = [(c.kwargs["start"], c.kwargs["end"]) for c in adapter._api.kbars.call_args_list]
+        return bars.set_index("ts"), queries
+
+    def test_a_monday_warmup_reaches_fridays_night(self, monkeypatch):
+        bars, queries = self._poll(monkeypatch, "2026-11-02 09:10:30", limit=721)
+
+        assert len(bars) == 721
+        assert bars.index[0] < _taipei("2026-10-31 05:00")
+        assert queries == [("2026-10-30", "2026-11-02")]
+
+    def test_a_warmup_after_a_holiday_reaches_the_day_before_it(self, monkeypatch):
+        bars, queries = self._poll(monkeypatch, "2026-10-27 08:50:30", limit=1000)
+
+        assert len(bars) == 1000
+        assert bars.index[0] < _taipei("2026-10-22 13:45")
+        assert queries == [("2026-10-22", "2026-10-27")]
+
+    def test_a_short_poll_keeps_yesterday_and_today(self, monkeypatch):
+        bars, queries = self._poll(monkeypatch, "2026-11-02 09:10:30", limit=3)
+
+        assert len(bars) == 3
+        assert queries == [("2026-11-01", "2026-11-02")]
+
+
+class _OpenWhenFlat(Strategy):
+    def on_bar(self, ctx):
+        if ctx.positions.get(ctx.symbol):
+            return []
+        return [OrderIntent(action="long", symbol=ctx.symbol, quantity=1.0)]
+
+
+class _CloseWhenHeld(Strategy):
+    def __init__(self) -> None:
+        self.decided: list[datetime] = []
+
+    def on_bar(self, ctx):
+        self.decided.append(ctx.ts)
+        if ctx.positions.get(ctx.symbol):
+            return [OrderIntent(action="close", symbol=ctx.symbol)]
+        return []
+
+
+class TestSimRestartAcrossAClosure:
+    """A sim that opened a position on a night session and restarts after
+    the market was closed replays from its watermark, so the strategy closes
+    the position on the first bar it missed."""
+
+    @pytest.mark.parametrize(
+        ("opened", "restarted"),
+        [
+            ("2026-10-31 04:00:30", "2026-11-02 09:10:30"),  # over a weekend
+            ("2026-10-23 04:00:30", "2026-10-27 09:10:30"),  # over 10-23 and 10-26
+        ],
+    )
+    @pytest.mark.parametrize("warmup", [1, 720])
+    def test_the_replay_closes_the_position(self, monkeypatch, opened, restarted, warmup):
+        now = [_taipei(opened)]
+        monkeypatch.setattr(
+            pd.Timestamp, "now", classmethod(lambda _cls, tz=None: now[0].tz_convert(tz))
+        )
+        dated = _kbars_by_date(_raw_kbars(_trading_day_stamps()))
+
+        def kbars(*, contract, start, end):
+            """Only minutes that have ended by now."""
+            answer = dated(contract=contract, start=start, end=end)
+            wall = now[0].tz_convert("Asia/Taipei").tz_localize(None).tz_localize(UTC).value
+            ended = [stamp <= wall for stamp in answer["ts"]]
+            return {
+                column: [v for v, keep in zip(values, ended, strict=True) if keep]
+                for column, values in answer.items()
+            }
+
+        def run(strategy: Strategy) -> LiveTrader:
+            adapter = _make_adapter()
+            adapter._api.kbars.side_effect = kbars
+            adapter._resolve_contract = MagicMock(return_value=_rolling_contract())
+            return LiveTrader(
+                strategy,
+                lambda history: history,
+                config=make_test_cfg(
+                    symbols=["TXFR1"],
+                    market="tw_futures",
+                    data_source="shioaji",
+                    timeframe="M1",
+                    account=AccountConfig(currency="TWD", initial_cash=10_000_000.0),
+                    execution=ExecutionPolicy(
+                        max_bar_volume_participation_rate=None, warmup_periods=warmup
+                    ),
+                ),
+                adapter=adapter,
+                state_store=store,
+                clock=lambda: now[0].to_pydatetime(),
+            )
+
+        store = MemoryLiveStateStore()
+        with patch("librae.brokers.base.datetime") as clock:
+            clock.now.side_effect = lambda tz=None: now[0].to_pydatetime()
+            before = run(_OpenWhenFlat())
+            before._poll_cycle()
+            now[0] += pd.Timedelta(minutes=2)
+            before._poll_cycle()
+            assert before._positions["TXFR1"].quantity == 1.0
+            watermark = before._last_bar_ts["TXFR1"]
+
+            now[0] = _taipei(restarted)
+            closing = _CloseWhenHeld()
+            after = run(closing)
+            after._poll_cycle()
+
+        assert closing.decided[0] == watermark + timedelta(minutes=1)
+        assert "TXFR1" not in after._positions
+        assert after._last_bar_ts["TXFR1"] > now[0] - pd.Timedelta(minutes=5)
 
 
 class TestDatelessPollRefusal:
