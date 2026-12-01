@@ -827,6 +827,10 @@ def intraday_lookback_start(
     else:
         sessions = pd.DatetimeIndex(_exchange_calendar(calendar_id).sessions)
         last = int(sessions.searchsorted(pd.Timestamp(newest)))
+        if last == len(sessions):
+            raise ValueError(
+                f"{timestamp.isoformat()} is past the {calendar_id} calendar's last session"
+            )
         labels = (session.date() for session in sessions[: last + 1][::-1])
     remaining = periods
     for label in labels:

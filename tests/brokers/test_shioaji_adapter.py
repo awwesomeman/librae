@@ -885,6 +885,12 @@ class TestDatelessWarmupPoll:
         assert bars.index[0] < _taipei("2026-10-22 13:45")
         assert queries == [("2026-10-22", "2026-10-27")]
 
+    def test_a_poll_reaching_past_a_month_stays_one_query(self, monkeypatch):
+        bars, queries = self._poll(monkeypatch, "2026-11-04 10:00:30", limit=50_000)
+
+        assert queries == [("2026-10-06", "2026-11-04")]
+        assert bars.index[0] == _taipei("2026-10-21 15:00")
+
     def test_a_short_poll_keeps_yesterday_and_today(self, monkeypatch):
         bars, queries = self._poll(monkeypatch, "2026-11-02 09:10:30", limit=3)
 
@@ -980,6 +986,62 @@ class TestSimRestartAcrossAClosure:
         assert closing.decided[0] == watermark + timedelta(minutes=1)
         assert "TXFR1" not in after._positions
         assert after._last_bar_ts["TXFR1"] > now[0] - pd.Timedelta(minutes=5)
+
+
+class _Hold(Strategy):
+    def on_bar(self, ctx):
+        return []
+
+
+class TestSimRestartQueryBudget:
+    """A sim restarted with a watermark older than the source reaches walks
+    its warmup requests up to its replay reach, then re-probes. Every
+    kbars() call counts against the stream's daily budget, and re-probes on
+    the day the book was seeded cost none."""
+
+    @pytest.mark.parametrize("timeframe", ["M1", "H1"])
+    def test_every_kbars_call_is_counted_and_reprobes_reuse_the_seed(self, monkeypatch, timeframe):
+        from librae.brokers.shioaji_stream import _DAILY_KBARS_BUDGET
+
+        now = [_taipei("2026-11-02 10:00:30")]
+        monkeypatch.setattr(
+            pd.Timestamp, "now", classmethod(lambda _cls, tz=None: now[0].tz_convert(tz))
+        )
+        adapter = _make_adapter()
+        adapter._api.kbars.side_effect = _kbars_by_date(_txfr1_kbars(through="2026-11-02 10:00"))
+        adapter._resolve_contract = MagicMock(return_value=_rolling_contract())
+        trader = LiveTrader(
+            _Hold(),
+            lambda history: history,
+            config=make_test_cfg(
+                symbols=["TXFR1"],
+                market="tw_futures",
+                data_source="shioaji",
+                timeframe=timeframe,
+                account=AccountConfig(currency="TWD", initial_cash=10_000_000.0),
+                execution=ExecutionPolicy(max_bar_volume_participation_rate=None),
+            ),
+            adapter=adapter,
+            clock=lambda: now[0].to_pydatetime(),
+        )
+        trader._last_bar_ts["TXFR1"] = (now[0] - pd.Timedelta(days=60)).to_pydatetime()
+        trader._last_cycle_ts = trader._last_bar_ts["TXFR1"]
+        stream = adapter._bar_stream
+
+        with patch("librae.brokers.base.datetime") as clock:
+            clock.now.side_effect = lambda tz=None: now[0].to_pydatetime()
+            trader._poll_cycle()
+            seeded = adapter._api.kbars.call_count
+            for _ in range(31):
+                now[0] += pd.Timedelta(minutes=1)
+                trader._poll_cycle()
+
+        assert "TXFR1" in trader._warmup_exhausted
+        assert adapter._api.kbars.call_count == stream._queries_today
+        assert seeded <= 5
+        # One refill settles the minutes before the subscription; re-probes
+        # read the book the seeds left.
+        assert adapter._api.kbars.call_count <= seeded + 1 < _DAILY_KBARS_BUDGET
 
 
 class TestDatelessPollRefusal:

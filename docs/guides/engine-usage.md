@@ -727,7 +727,8 @@ vendor's bar start avoids shifting shortened or session-ending bars to an
 invented duration. A Shioaji poll without dates is served from the tick
 subscription, seeded by `kbars()` from yesterday or, when the trading calendar
 says fewer bars than asked for closed since, from as far back as it says they
-reach. It is verified for futures only; a stock, index or option
+reach, within the 30 days one `kbars()` query spans; a longer warmup or replay
+needs a `warmup_fetcher`. It is verified for futures only; a stock, index or option
 symbol needs a date window, and a poll of one raises `ValueError` before any
 query, because `kbars()` is capped at 270 queries a session and cannot be
 polled. A live or sim run polls without dates, so `LiveTrader` refuses at
@@ -981,8 +982,8 @@ retained feature-history window and an all-symbol startup readiness condition.
 Initial responses are counted after timestamp de-duplication and source-declared
 `available_at` filtering. If fewer usable completed bars arrive, the engine
 retries the selected adapter or `warmup_fetcher` with bounded 1x/2x/4x history
-requests; a sim with a watermark keeps doubling until the history reaches back
-to it, up to its largest replay below. In sim the window must also reach at
+requests; a full window that does not reach back to a sim's watermark keeps
+doubling until it does, up to its largest replay below. In sim the window must also reach at
 least one bar at or before the watermark, so a warmup of one bar cannot skip
 the bars in between. It keeps strategy and feature evaluation disabled, leaves event
 watermarks unchanged, and emits an edge-triggered `warmup_incomplete` runtime

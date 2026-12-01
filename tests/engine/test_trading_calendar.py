@@ -167,6 +167,22 @@ def test_intraday_lookback_counts_only_closed_bars() -> None:
     ) == _taipei("2026-11-02 08:45")
 
 
+def test_intraday_lookback_counts_a_half_day_and_a_dst_change() -> None:
+    # 10 Monday minutes, then the last 90 of the 13:00 close after Thanksgiving.
+    assert intraday_lookback_start(
+        pd.Timestamp("2025-12-01T14:40:00Z"), 100, "1m", "XNYS"
+    ) == pd.Timestamp("2025-11-28T16:30:00Z")
+    # Friday closed 16:00 EDT, 20:00Z; Monday opened 09:30 EST, 14:30Z.
+    assert intraday_lookback_start(
+        pd.Timestamp("2025-11-03T14:35:00Z"), 10, "1m", "XNYS"
+    ) == pd.Timestamp("2025-10-31T19:55:00Z")
+
+
+def test_intraday_lookback_refuses_an_instant_past_the_calendar() -> None:
+    with pytest.raises(ValueError, match="last session"):
+        intraday_lookback_start(pd.Timestamp("2100-01-04T15:00:00Z"), 5, "1m", "XNYS")
+
+
 def test_intraday_lookback_refuses_a_daily_timeframe() -> None:
     with pytest.raises(ValueError, match="intraday"):
         intraday_lookback_start(_taipei("2026-11-02 13:50"), 5, "1d", TAIFEX_INDEX_CALENDAR)

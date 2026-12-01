@@ -1928,7 +1928,9 @@ class LiveTrader:
     # A broker may translate ``limit`` into a wall-clock duration, so the
     # first request can contain fewer usable observations across closed
     # sessions. 1x/2x/4x covers the common calendar/session-density gap while
-    # keeping the startup request burst explicit and bounded.
+    # keeping the startup request burst explicit and bounded. A full window
+    # that does not reach back to a sim's watermark doubles on, about log2 of
+    # its replay reach in all (see _warmup_request_sizes).
     WARMUP_MAX_FETCH_ATTEMPTS = 3
     WARMUP_MAX_FETCH_MULTIPLIER = 2 ** (WARMUP_MAX_FETCH_ATTEMPTS - 1)
     # The most uncommitted bars a sim replays: the backlog an outage, or
@@ -4215,9 +4217,10 @@ class LiveTrader:
         first_fill = cached is None or cached.empty
         if symbol in self._replay_backlog_exhausted:
             return cached
-        if self._warmup_gap(symbol, cached) is not None:
+        gap = self._warmup_gap(symbol, cached)
+        if gap is not None:
             merged = cached
-            all_request_sizes = self._warmup_request_sizes(symbol)
+            all_request_sizes = self._warmup_request_sizes(symbol, gap)
             request_sizes = all_request_sizes
 
             def merge_fetched(
@@ -4275,9 +4278,10 @@ class LiveTrader:
                         # (rate limit, a page error) is not retried every poll.
                         interval = min(2 * interval, self.WARMUP_REPROBE_MAX_INTERVAL_POLLS)
                         self._warmup_exhausted[symbol] = (interval, interval)
-                        # The request that stopped finding older history.
-                        largest = self._warmup_requested_periods.get(symbol, all_request_sizes[-1])
-                        merged = merge_fetched(merged, self._fetch_history(symbol, largest))
+                        merged = merge_fetched(
+                            merged,
+                            self._fetch_history(symbol, all_request_sizes[-1]),
+                        )
                         if self._warmup_gap(symbol, merged) is None:
                             self._warmup_exhausted.pop(symbol)
                         elif self._found_older_history(before, merged):
@@ -4285,17 +4289,27 @@ class LiveTrader:
                             # next poll.
                             self._warmup_exhausted[symbol] = (1, 1)
 
-                for requested_periods in request_sizes:
+                walking = request_sizes is all_request_sizes
+                index = 0
+                while index < len(request_sizes):
+                    requested_periods = request_sizes[index]
+                    index += 1
                     attempt = all_request_sizes.index(requested_periods) + 1
                     self._warmup_requested_periods[symbol] = requested_periods
                     self._warmup_fetch_attempts[symbol] = attempt
                     before = self._history_fingerprint(merged)
                     merged = merge_fetched(merged, self._fetch_history(symbol, requested_periods))
-                    if self._warmup_gap(symbol, merged) is None:
+                    gap = self._warmup_gap(symbol, merged)
+                    if gap is None:
                         break
-                    # From 4x on, a request that found nothing older shows the
-                    # source has no more: a wider one would only repeat it.
-                    if attempt >= self.WARMUP_MAX_FETCH_ATTEMPTS and not (
+                    if walking:
+                        # A full window that does not reach back to a sim's
+                        # watermark walks on past 4x.
+                        all_request_sizes = request_sizes = self._warmup_request_sizes(symbol, gap)
+                    # Only the largest request's plateau shows the source has
+                    # nothing older: one that spans whole days or a calendar
+                    # window may repeat a narrower one before it widens.
+                    if requested_periods == all_request_sizes[-1] and not (
                         self._found_older_history(before, merged)
                     ):
                         # Treat the plateau as an interval-1 re-probe, so the
@@ -4398,15 +4412,17 @@ class LiveTrader:
             largest = max(largest, self._warmup_periods + 1 + self.SIM_REPLAY_MAX_BARS)
         return largest
 
-    def _warmup_request_sizes(self, symbol: str) -> list[int]:
-        """1x/2x/4x the warmup window, then doubling on up to ``_replay_reach``."""
+    def _warmup_request_sizes(self, symbol: str, gap: str) -> list[int]:
+        """1x/2x/4x the warmup window and, for a full window that does not
+        reach back to a sim's watermark, doubling on up to ``_replay_reach``."""
         sizes = [
             (self._warmup_periods + 1) * 2**attempt
             for attempt in range(self.WARMUP_MAX_FETCH_ATTEMPTS)
         ]
-        reach = self._replay_reach(symbol)
-        while sizes[-1] < reach:
-            sizes.append(min(2 * sizes[-1], reach))
+        if gap == "warmup_replay_history_incomplete":
+            reach = self._replay_reach(symbol)
+            while sizes[-1] < reach:
+                sizes.append(min(2 * sizes[-1], reach))
         return sizes
 
     def _fetch_history(self, symbol: str, requested_periods: int) -> pd.DataFrame:
@@ -4866,7 +4882,7 @@ class LiveTrader:
                     f"requested up to {requested_periods})"
                 )
             changed.append(summary)
-            max_attempts = len(self._warmup_request_sizes(symbol))
+            max_attempts = len(self._warmup_request_sizes(symbol, gap_reason or ""))
             logger.warning(
                 "Live warmup unavailable for %s: reason=%s missing=%d usable_total=%d "
                 "required=%d requested=%d attempts=%d/%d; strategy evaluation remains disabled",

@@ -815,7 +815,10 @@ class TestWarmupFetcher:
         assert "BTCUSDT" in trader._warmup_exhausted
         trader._fetch_with_cache("BTCUSDT")
 
-        assert requests == [6, 12, 24, 3, 3, 24]
+        # A sim with a watermark walks on past 4x to its replay reach.
+        ladder = trader._warmup_request_sizes("BTCUSDT", "warmup_replay_history_incomplete")
+        assert ladder[:4] == [6, 12, 24, 48]
+        assert requests == [*ladder, 3, 3, ladder[-1]]
         assert trader._warmup_gap("BTCUSDT", trader._ohlcv_cache["BTCUSDT"]) is None
         assert "BTCUSDT" not in trader._warmup_exhausted
 
@@ -951,6 +954,38 @@ class TestWarmupFetcher:
 
         decided = [call.args[0].ts for call in strategy.on_bar.call_args_list]
         assert decided == list(history["ts"].iloc[10:50])
+
+    def test_a_sim_reaches_its_watermark_through_a_source_that_answers_by_days(self):
+        """IBKR turns a bar count into whole days: on a thin market a few
+        larger requests repeat one day's bars before one reaches past it."""
+        from librae.live.engine import LiveTrader
+
+        start = datetime(2025, 1, 1, tzinfo=UTC)
+        history = _bars([start + timedelta(hours=6 * offset) for offset in range(16)])
+        now = start + timedelta(hours=91)
+        strategy = MagicMock()
+        strategy.on_bar.return_value = []
+
+        def fetcher(_symbol: str, _timeframe: str, limit: int, **_kwargs):
+            days = -(-limit // 24)
+            return history.loc[history["ts"] >= now - timedelta(days=days)].reset_index(drop=True)
+
+        trader = LiveTrader(
+            strategy,
+            lambda frame: frame,
+            config=_test_cfg(
+                execution=ExecutionPolicy(max_bar_volume_participation_rate=None, warmup_periods=1)
+            ),
+            adapter=fetcher,
+            clock=lambda: now,
+        )
+        trader._last_bar_ts["BTCUSDT"] = history.loc[5, "ts"].to_pydatetime()
+        trader._last_cycle_ts = trader._last_bar_ts["BTCUSDT"]
+
+        trader._poll_cycle()
+
+        decided = [call.args[0].ts for call in strategy.on_bar.call_args_list]
+        assert decided == list(history["ts"].iloc[6:])
 
     def test_partial_warmup_progress_does_not_repeat_outward_alerts(self):
         from librae.live.engine import LiveTrader

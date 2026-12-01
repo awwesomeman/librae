@@ -989,10 +989,11 @@ def _dateless_first_intraday_day(limit: int, timeframe: str, calendar_id: str) -
     """First stamp date of the window a dateless intraday poll asks for.
 
     Yesterday and today by stamp date, the dateless kbars() default (see
-    ``_dateless_first_day``), unless fewer than ``limit`` bars closed since:
-    then back to the date the trading calendar says holds them, as a warmup
-    after a weekend or a holiday needs. Never narrower, so a poll within the
-    day does not drop minutes from the stream that the next asks for again.
+    ``_dateless_first_day``), or, when fewer than ``limit`` bars closed since,
+    back to the date the trading calendar says holds them, as a warmup after
+    a weekend or a holiday needs. At most the days one kbars() query spans,
+    since the stream counts a seed as one query against its budget; older
+    history is for a ``warmup_fetcher`` to serve.
     """
     now = pd.Timestamp.now(tz=_TAIPEI)
     yesterday = now.date() - timedelta(days=1)
@@ -1002,7 +1003,8 @@ def _dateless_first_intraday_day(limit: int, timeframe: str, calendar_id: str) -
     first_bar = intraday_lookback_start(now, limit + 1, timeframe, calendar_id)
     # kbars() dates a minute by its end.
     first_stamp_day = (first_bar + pd.Timedelta(minutes=1)).tz_convert(_TAIPEI).date()
-    return min(yesterday, first_stamp_day)
+    first_queryable = now.date() - timedelta(days=_MAX_KBAR_QUERY_DAYS - 1)
+    return max(min(yesterday, first_stamp_day), first_queryable)
 
 
 def _kbar_frame(responses: Iterable[Mapping[str, list]], calendar_id: str) -> pd.DataFrame:
