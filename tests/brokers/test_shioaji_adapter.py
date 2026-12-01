@@ -891,6 +891,43 @@ class TestDatelessWarmupPoll:
         assert queries == [("2026-10-06", "2026-11-04")]
         assert bars.index[0] == _taipei("2026-10-21 15:00")
 
+    def test_a_coarse_poll_past_the_calendar_stays_within_a_month(self, monkeypatch):
+        from datetime import date
+
+        from librae.brokers.shioaji_adapter import _dateless_first_intraday_day
+
+        at = _taipei("2026-11-04 10:00:30")
+        monkeypatch.setattr(
+            pd.Timestamp, "now", classmethod(lambda _cls, tz=None: at.tz_convert(tz))
+        )
+
+        assert _dateless_first_intraday_day(10_000_000, "1h", "XTAIFEX") == date(2026, 10, 6)
+
+    def test_the_next_days_refill_stays_one_query(self, monkeypatch):
+        """A book keeps a month-long seed through its day; the next day's
+        refill asks only for that day's window."""
+        now = [_taipei("2026-11-04 10:00:30")]
+        monkeypatch.setattr(
+            pd.Timestamp, "now", classmethod(lambda _cls, tz=None: now[0].tz_convert(tz))
+        )
+        adapter = _make_adapter()
+        # No tick arrives, so the minutes from the seed on wait for a refill.
+        adapter._api.kbars.side_effect = _kbars_by_date(
+            _raw_kbars(_trading_day_stamps(), through="2026-11-04 10:00")
+        )
+        adapter._resolve_contract = MagicMock(return_value=_rolling_contract())
+        with patch("librae.brokers.base.datetime") as clock:
+            clock.now.side_effect = lambda tz=None: now[0].to_pydatetime()
+            for at, limit in (("2026-11-04 10:00:30", 50_000), ("2026-11-05 09:00:30", 3)):
+                now[0] = _taipei(at)
+                adapter.fetch_ohlcv(
+                    "TXFR1", "1m", limit=limit, continuous_alias=True, drop_incomplete=True
+                )
+        queries = [(c.kwargs["start"], c.kwargs["end"]) for c in adapter._api.kbars.call_args_list]
+
+        assert queries == [("2026-10-06", "2026-11-04"), ("2026-11-04", "2026-11-05")]
+        assert adapter._bar_stream._queries_today == 1
+
     def test_a_short_poll_keeps_yesterday_and_today(self, monkeypatch):
         bars, queries = self._poll(monkeypatch, "2026-11-02 09:10:30", limit=3)
 

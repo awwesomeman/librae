@@ -28,7 +28,7 @@ import sys
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from math import isfinite
+from math import ceil, isfinite
 from numbers import Real
 from typing import Concatenate
 
@@ -999,11 +999,17 @@ def _dateless_first_intraday_day(limit: int, timeframe: str, calendar_id: str) -
     yesterday = now.date() - timedelta(days=1)
     if interval_to_timedelta(timeframe) >= timedelta(days=1):
         return yesterday  # a period longer than a day is not counted in bars here
-    # One more for a closed bar the poll still holds back (drop_incomplete).
-    first_bar = intraday_lookback_start(now, limit + 1, timeframe, calendar_id)
+    first_queryable = now.date() - timedelta(days=_MAX_KBAR_QUERY_DAYS - 1)
+    # One more for a closed bar the poll still holds back (drop_incomplete),
+    # and no more than a round-the-clock market fits in those days: more
+    # reach past them anyway, and counting them walks the calendar for years.
+    periods = min(
+        limit + 1,
+        ceil(timedelta(days=_MAX_KBAR_QUERY_DAYS) / interval_to_timedelta(timeframe)),
+    )
+    first_bar = intraday_lookback_start(now, periods, timeframe, calendar_id)
     # kbars() dates a minute by its end.
     first_stamp_day = (first_bar + pd.Timedelta(minutes=1)).tz_convert(_TAIPEI).date()
-    first_queryable = now.date() - timedelta(days=_MAX_KBAR_QUERY_DAYS - 1)
     return max(min(yesterday, first_stamp_day), first_queryable)
 
 
