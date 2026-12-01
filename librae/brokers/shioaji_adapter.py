@@ -1001,11 +1001,14 @@ def _dateless_first_intraday_day(limit: int, timeframe: str, calendar_id: str) -
         return yesterday  # a period longer than a day is not counted in bars here
     first_queryable = now.date() - timedelta(days=_MAX_KBAR_QUERY_DAYS - 1)
     # One more for a closed bar the poll still holds back (drop_incomplete),
-    # and no more than a round-the-clock market fits in those days: more
-    # reach past them anyway, and counting them walks the calendar for years.
+    # and no more than those days can hold: more reach past them anyway, and
+    # counting them walks the calendar for years. A segment's last bar may be
+    # short, so each segment can add one to what the open hours fill, and
+    # the TAIFEX and TWSE calendars open at most two segments a day.
+    window = timedelta(days=_MAX_KBAR_QUERY_DAYS)
     periods = min(
         limit + 1,
-        ceil(timedelta(days=_MAX_KBAR_QUERY_DAYS) / interval_to_timedelta(timeframe)),
+        ceil(window / interval_to_timedelta(timeframe)) + 2 * window.days + 1,
     )
     first_bar = intraday_lookback_start(now, periods, timeframe, calendar_id)
     # kbars() dates a minute by its end.

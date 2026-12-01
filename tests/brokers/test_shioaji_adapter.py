@@ -903,6 +903,21 @@ class TestDatelessWarmupPoll:
 
         assert _dateless_first_intraday_day(10_000_000, "1h", "XTAIFEX") == date(2026, 10, 6)
 
+    def test_a_twelve_hour_poll_counts_each_segments_short_bar(self, monkeypatch):
+        """A TAIFEX day holds three 12h bars, the night's second and the
+        day's one cut short by their closes, so a month holds more than 30
+        days over 12 hours."""
+        from datetime import date
+
+        from librae.brokers.shioaji_adapter import _dateless_first_intraday_day
+
+        at = _taipei("2026-03-31 10:00:30")
+        monkeypatch.setattr(
+            pd.Timestamp, "now", classmethod(lambda _cls, tz=None: at.tz_convert(tz))
+        )
+
+        assert _dateless_first_intraday_day(1_000_000, "12h", "XTAIFEX") == date(2026, 3, 2)
+
     def test_the_next_days_refill_stays_one_query(self, monkeypatch):
         """A book keeps a month-long seed through its day; the next day's
         refill asks only for that day's window."""

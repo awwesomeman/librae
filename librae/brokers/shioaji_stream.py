@@ -443,9 +443,9 @@ class ShioajiBarStream:
                 and (book.last_refill_ns is None or now >= book.last_refill_ns + _QUERY_SPACING_NS)
             )
             if seed or due:
-                # The book still reaches back to an earlier day's seed until
-                # frame() trims it below; a refill asks only for this window.
-                query_from = first_day if seed else max(book.first_day, first_day)
+                # Not book.first_day: an earlier day's seed still reaches
+                # back further until frame() trims it below.
+                query_from = first_day
                 self._spend_query(stream_code)
                 if seed:
                     book.seed_retry_ns = now + _QUERY_SPACING_NS
