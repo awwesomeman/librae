@@ -117,7 +117,9 @@ def test_strategy_sections_keep_account_data_and_charts_available(section, monke
     app = _strategy_app(section).run()
     assert not app.exception
     assert app.title
-    assert app.dataframe or app.get("plotly_chart")
+    # The Strategy Info expander holds tables on every section; count only the section's own.
+    info_tables = sum(len(e.dataframe) for e in app.expander if e.label == "Strategy Info")
+    assert len(app.dataframe) > info_tables or app.get("plotly_chart")
     if section == "Performance":
         assert app.metric[0].value == "113,200.00"
         app.selectbox(key="librae_account_id").select("USD-secondary").run()
