@@ -396,6 +396,51 @@ def test_run_info_rows_show_a_live_run_and_dash_what_is_missing() -> None:
     assert rows["Ended"] == "2026-03-01 12:00:00 UTC"
 
 
+def test_run_info_rows_keep_the_values_of_subscription_objects() -> None:
+    row = pd.Series(
+        {
+            "run_id": "r1",
+            "mode": "live",
+            "symbols": ["AAA"],
+            "timeframe": "H1",
+            "session_mode": "regular",
+            "data_source": "x",
+            "data_source_by_symbol": {},
+            "primary_subscriptions": [{"symbol": "AAA", "timeframe": "H1"}, {"symbol": "BBB"}],
+            "poll_seconds": 30,
+            "started_at": NOW,
+            "ended_at": NOW,
+        }
+    )
+
+    assert dict(queries.run_info_rows(row))["Primary Subscriptions"] == (
+        "symbol=AAA timeframe=H1, symbol=BBB"
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ([1, 2], [("value", "1, 2")]),
+        ("fast", [("value", "fast")]),
+        (0, [("value", "0")]),
+        (False, [("value", "False")]),
+        ([], []),
+        ("", []),
+    ],
+)
+def test_flatten_settings_shows_a_value_that_is_not_an_object(value, expected) -> None:
+    assert queries.flatten_settings(value) == expected
+
+
+def test_flatten_settings_keeps_the_content_of_a_nested_list_of_objects() -> None:
+    settings = {"legs": [{"symbol": "AAA", "weight": 0.5}, {"symbol": "BBB", "weight": 1.0}]}
+
+    assert queries.flatten_settings(settings) == [
+        ("legs", "symbol=AAA weight=0.5, symbol=BBB weight=1")
+    ]
+
+
 def test_flatten_settings_dots_nested_names_and_ignores_missing_objects() -> None:
     settings = {"lookback": 20, "bands": {"upper": 2.0, "tags": ["a", "b"]}, "empty": {}, "x": None}
 

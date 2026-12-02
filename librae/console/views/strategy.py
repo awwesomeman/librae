@@ -15,8 +15,17 @@ _SECTIONS = {
 }
 
 
+_ROW_PIXELS = 35
+_MAX_TABLE_PIXELS = 320
+
+
 def _table(rows: list[tuple[str, str]]) -> None:
-    st.table(pd.DataFrame(rows, columns=["Setting", "Value"]).set_index("Setting"))
+    """Long settings scroll inside the table instead of stretching the page."""
+    st.dataframe(
+        pd.DataFrame(rows, columns=["Setting", "Value"]),
+        hide_index=True,
+        height=min((len(rows) + 1) * _ROW_PIXELS + 3, _MAX_TABLE_PIXELS),
+    )
 
 
 def _run_info(run_id: str) -> None:

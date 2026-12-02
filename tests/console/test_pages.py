@@ -135,19 +135,33 @@ def test_strategy_info_is_collapsed_and_fits_sim_and_backtest_runs(monkeypatch) 
     assert not app.exception
     info = next(e for e in app.expander if e.label == "Strategy Info")
     assert not info.proto.expanded
-    tables = [t.value for t in info.table]
-    assert tables[0].loc["Mode", "Value"] == "sim"
-    assert tables[0].loc["Symbols", "Value"] == "BTCUSDT, ETHUSDT"
-    assert tables[0].loc["Ended", "Value"] == "\u2014"
-    assert tables[1].loc["bands.upper", "Value"] == "2"
+    tables = [t.value.set_index("Setting")["Value"] for t in info.dataframe]
+    assert tables[0]["Mode"] == "sim"
+    assert tables[0]["Symbols"] == "BTCUSDT, ETHUSDT"
+    assert tables[0]["Ended"] == "\u2014"
+    assert tables[1]["bands.upper"] == "2"
     assert len(tables) == 3  # settings, params, execution policy; empty risk policy is omitted
 
     app.selectbox(key=common.MODE_KEY).select("backtest").run()
     assert not app.exception
     info = next(e for e in app.expander if e.label == "Strategy Info")
-    assert info.table[0].value.loc["Mode", "Value"] == "backtest"
-    assert info.table[0].value.loc["Poll Seconds", "Value"] == "\u2014"
-    assert len(info.table) == 2
+    first = info.dataframe[0].value.set_index("Setting")["Value"]
+    assert first["Mode"] == "backtest"
+    assert first["Poll Seconds"] == "\u2014"
+    assert len(info.dataframe) == 2
+
+
+@pytest.mark.parametrize(("count", "height"), [(2, 108), (500, 320)])
+def test_strategy_info_tables_scroll_instead_of_growing_with_their_rows(
+    count, height, monkeypatch
+) -> None:
+    import streamlit as st
+    from librae.console.views import strategy
+
+    shown = {}
+    monkeypatch.setattr(st, "dataframe", lambda frame, **kwargs: shown.update(kwargs))
+    strategy._table([(f"key.{i}", "v") for i in range(count)])
+    assert shown == {"hide_index": True, "height": height}
 
 
 def test_strategy_and_mode_only_offer_their_own_runs(monkeypatch) -> None:

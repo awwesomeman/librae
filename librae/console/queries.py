@@ -270,8 +270,10 @@ def _text(value: object) -> str:
     """One cell of the run info; null and empty values read as a dash."""
     if value is None or (not isinstance(value, (dict, list, tuple, str)) and pd.isna(value)):
         return EMPTY
-    if isinstance(value, dict | list | tuple):
-        return ", ".join(_text(item) for item in value) if value else EMPTY
+    if isinstance(value, dict):
+        return " ".join(f"{key}={_text(item)}" for key, item in value.items()) or EMPTY
+    if isinstance(value, list | tuple):
+        return ", ".join(_text(item) for item in value) or EMPTY
     if isinstance(value, float) and value.is_integer():
         return f"{value:.0f}"
     if isinstance(value, pd.Timestamp | datetime):
@@ -302,9 +304,14 @@ def run_info_rows(row: pd.Series) -> list[tuple[str, str]]:
 
 
 def flatten_settings(settings: object, prefix: str = "") -> list[tuple[str, str]]:
-    """A nested settings object as dotted-name and text rows, in stored order."""
+    """Dotted-name and text rows of a stored settings value, in stored order.
+
+    Nested objects are flattened; any other value, a list of objects included, is one
+    row. A value that is not an object at the top is a single row named ``value``.
+    """
     if not isinstance(settings, dict):
-        return []
+        text = _text(settings)
+        return [] if text == EMPTY else [("value", text)]
     rows: list[tuple[str, str]] = []
     for key, value in settings.items():
         name = f"{prefix}{key}"

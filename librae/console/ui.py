@@ -31,7 +31,7 @@ def apply_style() -> None:
 
 def page_header(title: str, description: str = "", *, section: str | None = None) -> None:
     st.html(
-        '<div class="page-topline"><span>Console <span class="breadcrumb-slash">/</span> '
+        '<div class="page-topline"><span>Strategy Monitor <span class="breadcrumb-slash">/</span> '
         f"{escape(section or title)}</span><span>Read-only · UTC</span></div>"
     )
     st.title(title)
