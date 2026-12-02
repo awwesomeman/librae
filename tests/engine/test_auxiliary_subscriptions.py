@@ -491,14 +491,15 @@ class TestStalledAuxiliaryIsReported:
                 evaluated.append(1)
                 return []
 
-        def fetch(_symbol, timeframe, _limit, *, drop_incomplete=False):
+        def fetch(_symbol, timeframe, limit, *, drop_incomplete=False):
             del drop_incomplete
             if timeframe == "D1":
                 if warmed["done"]:
                     return failed_auxiliary_fetch()
                 # Current as of FRESH_CLOCK, so no alert can fire here.
                 return self._bars(3, "D", "2025-01-01T00:00Z")
-            return self._bars_ending(6, "h", clock["now"])
+            # As many as asked, so the sim replays the hours the clock skips.
+            return self._bars_ending(limit, "h", clock["now"])
 
         alerts: list[dict] = []
         runner = make_live_runner(

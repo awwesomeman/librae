@@ -108,6 +108,7 @@ from librae.core.strategy import (
 from librae.core.taifex import final_settlement_follows
 from librae.core.trading_calendar import (
     TAIFEX_INDEX_CALENDAR,
+    bucket_geometry_is_known,
     execution_session_label,
     period_start,
     session_label,
@@ -4324,14 +4325,26 @@ class LiveTrader:
             # Bars that closed while a poll failed, or that a source held back
             # and released together, sit between the head and the newest
             # bars; the cache would carry the hole unseen.
-            new_df, _ = self._fetch_back_to(
-                symbol,
-                None if cached is None or cached.empty else cached["ts"].iloc[-1],
-                stop_when_short=True,
-            )
+            head = None if cached is None or cached.empty else cached["ts"].iloc[-1]
+            replays = self._executor.simulation and self._last_bar_ts.get(symbol) is not None
+            if replays and head is not None:
+                # A sim replays every bar after its watermark, so it widens
+                # past a short answer too, until the answer reaches the bar
+                # the calendar expects after the head: across a market
+                # closure, a source answering in whole days or a calendar
+                # window starts there.
+                head = self._next_bar_start(symbol, head)
+            new_df, reaches_head = self._fetch_back_to(symbol, head, stop_when_short=not replays)
             if new_df.empty:
                 return cached
             validate_ohlcv_values(new_df, context=f"{symbol} runtime data")
+            if replays and not reaches_head:
+                # Within its replay reach the source holds nothing back to the
+                # head. Alone, the answer does not reach the watermark, so the
+                # symbol waits as for a warmup its source cannot fill and is
+                # re-probed as after a plateau of the largest request.
+                cached = None
+                self._warmup_exhausted[symbol] = (2, 2)
             merged = self._merge_runtime_rows(
                 symbol,
                 cached,
@@ -4352,9 +4365,10 @@ class LiveTrader:
 
         ``stop_when_short`` stops widening once the source answers with fewer
         bars than asked, past a dropped forming bar: a count-based source then
-        has nothing older. A poll runs every cycle, so it stops there; warmup
-        does not, because an IBKR intraday request spans whole days and only a
-        wider one reaches past a market closure.
+        has nothing older. A live poll runs every cycle, so it stops there;
+        warmup and a sim's poll do not, because an IBKR intraday request spans
+        whole days and only a wider one reaches past a market closure, and a
+        sim replays every bar it would skip.
         """
         largest = self._replay_reach(symbol)
         # Some adapters count a dropped forming bar in the limit, so three rows
@@ -4368,6 +4382,31 @@ class LiveTrader:
             if reaches_head or short or limit >= largest:
                 return recent, reaches_head
             limit = min(2 * limit, largest)
+
+    def _next_bar_start(self, symbol: str, ts: pd.Timestamp) -> pd.Timestamp:
+        """Start of the bar the calendar expects after the one starting at
+        ``ts``, or ``ts`` where it cannot say, such as in the extended hours a
+        regular-hours calendar does not describe."""
+        subscription = self._market_data_subscriptions[symbol]
+        if not bucket_geometry_is_known(
+            calendar_id=subscription.calendar_id, session_mode=subscription.session_mode
+        ):
+            return ts
+        try:
+            close = next_expected_close(
+                ts.to_pydatetime(),
+                timeframe=subscription.timeframe,
+                calendar_id=subscription.calendar_id,
+                session_mode=subscription.session_mode,
+            )
+            return period_start(
+                pd.Timestamp(close) - pd.Timedelta(1, unit="ns"),
+                subscription.timeframe,
+                subscription.calendar_id,
+                session_mode=subscription.session_mode,
+            )
+        except ValueError:  # outside the calendar
+            return ts
 
     def _store_runtime_cache(
         self,

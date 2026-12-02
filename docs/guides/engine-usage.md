@@ -994,10 +994,15 @@ repeat the largest request at doubling poll intervals, capped by
 history is retried on the next poll. After every symbol is ready, each poll
 asks for the newest few bars and widens the request until it reaches the
 newest cached one, so bars that closed while a poll failed, or that a source
-held back and released together, are not skipped. It stops early when the
+held back and released together, are not skipped. Live stops early when the
 source answers with fewer bars than asked, as a count-based source then has
-nothing older; an IBKR intraday request spans whole days instead, so a hole
-across a market closure can remain there. A custom
+nothing older; an IBKR intraday request spans whole days instead, so a hole can
+remain there and thin the feature window. A sim replays every bar, so it
+widens past a short answer too, until the answer reaches the bar the trading
+calendar expects after the cached one; a market closure therefore costs no
+wider request. When the source holds nothing back to it within the largest
+replay, the sim does not replay across the hole: it waits as for a warmup its
+source cannot fill (`warmup_backfill_exhausted`) and re-probes as above. A custom
 `warmup_fetcher` remains responsible for returning completed observations and
 for any DB-first/API gap-filling policy.
 
