@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pandas as pd
 import streamlit as st
 
 from librae.console import common, db, queries, ui
@@ -12,6 +13,38 @@ _SECTIONS = {
     "Positions": positions.render,
     "Runtime Events": events.render,
 }
+
+
+_ROW_PIXELS = 35
+_MAX_TABLE_PIXELS = 320
+
+
+def _table(rows: list[tuple[str, str]]) -> None:
+    """Long settings scroll inside the table instead of stretching the page."""
+    st.dataframe(
+        pd.DataFrame(rows, columns=["Setting", "Value"]),
+        hide_index=True,
+        height=min((len(rows) + 1) * _ROW_PIXELS + 3, _MAX_TABLE_PIXELS),
+    )
+
+
+def _run_info(run_id: str) -> None:
+    """The run's settings, collapsed so the page opens on its results."""
+    info = db.query(queries.RUN_INFO, (run_id,))
+    if info.empty:
+        return
+    row = info.iloc[0]
+    with st.expander("Strategy Info"):
+        _table(queries.run_info_rows(row))
+        for title, column in [
+            ("Params", "params"),
+            ("Execution Policy", "execution_policy"),
+            ("Risk Policy", "risk_policy"),
+        ]:
+            rows = queries.flatten_settings(row[column])
+            if rows:
+                st.caption(title)
+                _table(rows)
 
 
 def render() -> None:
@@ -26,6 +59,7 @@ def render() -> None:
         section="Strategy",
     )
     common.status_panel(run["run_id"], f"Run · {run['run_at']:%Y-%m-%d %H:%M:%S}")
+    _run_info(run["run_id"])
 
     signal_runs = db.query(queries.SIGNAL_RUNS, (queries.RECENT_RUNS,))
     if run["run_id"] in signal_runs["run_id"].values:

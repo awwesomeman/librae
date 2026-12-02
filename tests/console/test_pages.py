@@ -117,12 +117,53 @@ def test_strategy_sections_keep_account_data_and_charts_available(section, monke
     app = _strategy_app(section).run()
     assert not app.exception
     assert app.title
-    assert app.dataframe or app.get("plotly_chart")
+    # The Strategy Info expander holds tables on every section; count only the section's own.
+    info_tables = sum(len(e.dataframe) for e in app.expander if e.label == "Strategy Info")
+    assert len(app.dataframe) > info_tables or app.get("plotly_chart")
     if section == "Performance":
         assert app.metric[0].value == "113,200.00"
         app.selectbox(key="librae_account_id").select("USD-secondary").run()
         assert not app.exception
         assert app.metric[0].value == "25,000.00"
+
+
+def test_strategy_info_is_collapsed_and_fits_sim_and_backtest_runs(monkeypatch) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app().run()
+    assert not app.exception
+    info = next(e for e in app.expander if e.label == "Strategy Info")
+    assert not info.proto.expanded
+    tables = [t.value.set_index("Setting")["Value"] for t in info.dataframe]
+    assert tables[0]["Mode"] == "sim"
+    assert tables[0]["Symbols"] == "BTCUSDT, ETHUSDT"
+    assert tables[0]["Ended"] == "\u2014"
+    assert tables[1]["bands.upper"] == "2"
+    assert len(tables) == 3  # settings, params, execution policy; empty risk policy is omitted
+
+    app.selectbox(key=common.MODE_KEY).select("backtest").run()
+    assert not app.exception
+    info = next(e for e in app.expander if e.label == "Strategy Info")
+    first = info.dataframe[0].value.set_index("Setting")["Value"]
+    assert first["Mode"] == "backtest"
+    assert first["Poll Seconds"] == "\u2014"
+    assert len(info.dataframe) == 2
+
+
+@pytest.mark.parametrize(("count", "height"), [(2, 108), (500, 320)])
+def test_strategy_info_tables_scroll_instead_of_growing_with_their_rows(
+    count, height, monkeypatch
+) -> None:
+    import streamlit as st
+    from librae.console.views import strategy
+
+    shown = {}
+    monkeypatch.setattr(st, "dataframe", lambda frame, **kwargs: shown.update(kwargs))
+    strategy._table([(f"key.{i}", "v") for i in range(count)])
+    assert shown == {"hide_index": True, "height": height}
 
 
 def test_strategy_and_mode_only_offer_their_own_runs(monkeypatch) -> None:

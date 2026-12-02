@@ -10,13 +10,13 @@ from librae.console import common, ui
 from librae.console.db import DSN_ENV
 from librae.console.views import runs, signal, strategy
 
-st.set_page_config(page_title="Librae Console", layout="wide", initial_sidebar_state="expanded")
+st.set_page_config(page_title="Strategy Monitor", layout="wide", initial_sidebar_state="expanded")
 ui.apply_style()
 with st.sidebar:
     st.html(
         '<div class="brand"><div class="brand-mark">LB</div><div>'
         '<div class="brand-name">librae</div>'
-        '<div class="brand-caption">Strategy Console</div></div></div>'
+        '<div class="brand-caption">Strategy Monitor</div></div></div>'
     )
 
 if not os.environ.get(DSN_ENV):

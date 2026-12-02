@@ -109,6 +109,28 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
         row = runs.loc[runs.run_id == params[0]].iloc[0].to_dict()
         row.update(halted=params[0] == "run-carry", last_decision_bar=times[-1])
         return pd.DataFrame([row])
+    if sql == queries.RUN_INFO:
+        live = params[0] != "run-trend-backtest"
+        return pd.DataFrame(
+            [
+                {
+                    "run_id": params[0],
+                    "mode": "sim" if live else "backtest",
+                    "symbols": ["BTCUSDT", "ETHUSDT"],
+                    "timeframe": "H1",
+                    "session_mode": "extended",
+                    "data_source": "exchange",
+                    "data_source_by_symbol": {"ETHUSDT": "other"} if live else {},
+                    "primary_subscriptions": [],
+                    "poll_seconds": 30 if live else None,
+                    "started_at": current - pd.Timedelta(days=3),
+                    "ended_at": pd.NaT if live else current,
+                    "params": {"lookback": 20, "bands": {"upper": 2.0, "lower": -2.0}},
+                    "execution_policy": {"order_type": "market"} if live else None,
+                    "risk_policy": {},
+                }
+            ]
+        )
     if sql == queries.RUN_ACCOUNTS:
         if params[0] == "run-signals":
             return pd.DataFrame(columns=["account_id", "currency"])
