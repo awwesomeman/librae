@@ -143,6 +143,8 @@ def candles_with_markers(bars: pd.DataFrame, markers: pd.DataFrame) -> go.Figure
             name="Price",
             increasing_line_color="#4a8065",
             decreasing_line_color="#bc6262",
+            # Faded so the fill markers drawn over the candles stay readable.
+            opacity=0.45,
         )
     )
     for index, (label, group) in enumerate(markers.groupby("label", sort=True)):

@@ -24,6 +24,7 @@ def test_fill_markers_stand_apart_from_the_candles() -> None:
     candle_colors = {candle.increasing.line.color, candle.decreasing.line.color}
     markers = {trace.name: trace.marker for trace in fills}
 
+    assert candle.opacity < 1
     assert not candle_colors & {marker.color for marker in markers.values()}
     assert markers["Buy to open"].symbol == "triangle-up"
     assert markers["Buy to close"].symbol == "triangle-up-open"
