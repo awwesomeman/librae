@@ -108,6 +108,7 @@ from librae.core.strategy import (
 from librae.core.taifex import final_settlement_follows
 from librae.core.trading_calendar import (
     TAIFEX_INDEX_CALENDAR,
+    bucket_geometry_is_known,
     execution_session_label,
     period_start,
     session_label,
@@ -1202,6 +1203,9 @@ class LiveTrader:
         self._warmup_fetch_attempts: dict[str, int] = {}
         # Polls left until the next largest-request re-probe, and the interval.
         self._warmup_exhausted: dict[str, tuple[int, int]] = {}
+        # Sim symbols whose newest bars a poll could not bridge to the cache;
+        # re-probed on the intervals above.
+        self._replay_holes: set[str] = set()
         self._replay_backlog_exhausted: dict[str, tuple[int, int]] = {}
         self._reported_warmup_reasons: dict[str, str] = {}
         self._lease_acquired = False
@@ -4218,7 +4222,7 @@ class LiveTrader:
         if symbol in self._replay_backlog_exhausted:
             return cached
         gap = self._warmup_gap(symbol, cached)
-        if gap is not None:
+        if gap is not None and symbol not in self._replay_holes:
             merged = cached
             all_request_sizes = self._warmup_request_sizes(symbol, gap)
             request_sizes = all_request_sizes
@@ -4320,18 +4324,46 @@ class LiveTrader:
                 self._store_runtime_cache(symbol, merged)
                 raise
         else:
-            self._warmup_exhausted.pop(symbol, None)
+            if symbol in self._replay_holes:
+                polls_left, interval = self._warmup_exhausted.get(symbol, (1, 1))
+                if polls_left > 1:
+                    self._warmup_exhausted[symbol] = (polls_left - 1, interval)
+                    return cached
+                # Back off before probing, so a probe that fails is not
+                # retried every poll.
+                interval = min(2 * interval, self.WARMUP_REPROBE_MAX_INTERVAL_POLLS)
+                self._warmup_exhausted[symbol] = (interval, interval)
+            else:
+                self._warmup_exhausted.pop(symbol, None)
             # Bars that closed while a poll failed, or that a source held back
             # and released together, sit between the head and the newest
             # bars; the cache would carry the hole unseen.
-            new_df, _ = self._fetch_back_to(
-                symbol,
-                None if cached is None or cached.empty else cached["ts"].iloc[-1],
-                stop_when_short=True,
-            )
+            head = None if cached is None or cached.empty else cached["ts"].iloc[-1]
+            replays = self._executor.simulation and self._last_bar_ts.get(symbol) is not None
+            if replays and head is not None:
+                # A sim replays every bar after its watermark, so it widens
+                # past a short answer too, until the answer reaches the bar
+                # the calendar expects after the head: across a market
+                # closure, a source answering in whole days or a calendar
+                # window starts there.
+                head = self._next_bar_start(symbol, head)
+            new_df, reaches_head = self._fetch_back_to(symbol, head, stop_when_short=not replays)
             if new_df.empty:
                 return cached
             validate_ohlcv_values(new_df, context=f"{symbol} runtime data")
+            if replays and not reaches_head and len(new_df) <= self.SIM_REPLAY_MAX_BARS:
+                # Within its replay reach the source holds nothing back to the
+                # head. The cache keeps every bar it holds, and the symbol
+                # waits, as for a warmup its source cannot fill, until a
+                # re-probe bridges the hole. An answer past the replay bound
+                # is merged instead, so that bound stops the sim.
+                if symbol not in self._replay_holes:
+                    self._replay_holes.add(symbol)
+                    # As after a plateau of the largest warmup request.
+                    self._warmup_exhausted[symbol] = (2, 2)
+                return cached
+            self._replay_holes.discard(symbol)
+            self._warmup_exhausted.pop(symbol, None)
             merged = self._merge_runtime_rows(
                 symbol,
                 cached,
@@ -4352,9 +4384,10 @@ class LiveTrader:
 
         ``stop_when_short`` stops widening once the source answers with fewer
         bars than asked, past a dropped forming bar: a count-based source then
-        has nothing older. A poll runs every cycle, so it stops there; warmup
-        does not, because an IBKR intraday request spans whole days and only a
-        wider one reaches past a market closure.
+        has nothing older. A live poll runs every cycle, so it stops there;
+        warmup and a sim's poll do not, because an IBKR intraday request spans
+        whole days and only a wider one reaches past a market closure, and a
+        sim replays every bar it would skip.
         """
         largest = self._replay_reach(symbol)
         # Some adapters count a dropped forming bar in the limit, so three rows
@@ -4368,6 +4401,31 @@ class LiveTrader:
             if reaches_head or short or limit >= largest:
                 return recent, reaches_head
             limit = min(2 * limit, largest)
+
+    def _next_bar_start(self, symbol: str, ts: pd.Timestamp) -> pd.Timestamp:
+        """Start of the bar the calendar expects after the one starting at
+        ``ts``, or ``ts`` where it cannot say, such as in the extended hours a
+        regular-hours calendar does not describe."""
+        subscription = self._market_data_subscriptions[symbol]
+        if not bucket_geometry_is_known(
+            calendar_id=subscription.calendar_id, session_mode=subscription.session_mode
+        ):
+            return ts
+        try:
+            close = next_expected_close(
+                ts.to_pydatetime(),
+                timeframe=subscription.timeframe,
+                calendar_id=subscription.calendar_id,
+                session_mode=subscription.session_mode,
+            )
+            return period_start(
+                pd.Timestamp(close) - pd.Timedelta(1, unit="ns"),
+                subscription.timeframe,
+                subscription.calendar_id,
+                session_mode=subscription.session_mode,
+            )
+        except ValueError:  # outside the calendar
+            return ts
 
     def _store_runtime_cache(
         self,
@@ -4962,6 +5020,9 @@ class LiveTrader:
         watermark = self._last_bar_ts.get(symbol)
         if watermark is None:
             return None
+        if symbol in self._replay_holes:
+            # Its newest bars lie past a hole its source has not filled.
+            return "warmup_replay_history_incomplete"
         timestamps = pd.to_datetime(frame["ts"], utc=True)
         candidate_positions = timestamps > watermark
         if not bool(candidate_positions.any()):

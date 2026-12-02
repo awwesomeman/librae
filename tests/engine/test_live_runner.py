@@ -2890,7 +2890,8 @@ class TestLiveTrader:
                 [
                     _make_ohlcv_at([t0]),
                     _make_ohlcv_at([t0]),
-                    _make_ohlcv_at([t2]),
+                    # BBB has no t1 bar, so its source answers from t0 on.
+                    _make_ohlcv_at([t0, t2]),
                 ]
             ),
         }
@@ -3134,6 +3135,34 @@ class TestLiveTrader:
         assert list(frame["ts"]) == list(
             bars["ts"].iloc[visible["through"] - 5 : visible["through"]]
         )
+
+    def test_a_live_poll_keeps_an_answer_short_of_the_cache(self):
+        """Live evaluates only the newest bar, so bars a count-based source no
+        longer holds only thin the feature window: the poll stops widening at
+        the short answer and merges it."""
+        bars = _make_ohlcv_df(n=12)
+        held = {"from": 0, "through": 5}
+        asked: list[int] = []
+
+        def fetcher(_symbol, _timeframe, limit, **_kwargs):
+            asked.append(limit)
+            return bars.iloc[held["from"] : held["through"]].tail(limit).reset_index(drop=True)
+
+        runner = make_live_runner(
+            fetcher=fetcher,
+            config=_test_cfg(mode="live"),
+            order_adapter=_mock_order_adapter(),
+        )
+        runner._fetch_with_cache("BTCUSDT")
+        runner._last_bar_ts["BTCUSDT"] = bars["ts"].iloc[4].to_pydatetime()
+        held.update({"from": 8, "through": 10})
+        asked.clear()
+
+        frame = runner._fetch_with_cache("BTCUSDT")
+
+        assert asked == [3, 6]
+        assert list(frame["ts"]) == list(bars["ts"].iloc[[2, 3, 4, 8, 9]])
+        assert "BTCUSDT" not in runner._warmup_exhausted
 
     def test_periods_held_increments(self):
         """periods_held should increment each bar while position is open."""

@@ -899,7 +899,15 @@ class TestWarmupFetcher:
         assert not trader.warmup_ready
 
     @staticmethod
-    def _replaying_trader(warmup: int, latest: list[int], now: list[datetime]):
+    def _replaying_trader(
+        warmup: int,
+        latest: list[int],
+        now: list[datetime],
+        oldest: list[int] | None = None,
+        **trader_kwargs,
+    ):
+        """A sim over hourly bars whose count-based source holds those from
+        ``oldest`` (all by default) up to ``latest``."""
         from librae.live.engine import LiveTrader
 
         start = datetime(2025, 1, 1, tzinfo=UTC)
@@ -908,7 +916,8 @@ class TestWarmupFetcher:
         strategy.on_bar.return_value = []
 
         def fetcher(_symbol: str, _timeframe: str, limit: int, **_kwargs):
-            return history.iloc[max(0, latest[0] - limit) : latest[0]].reset_index(drop=True)
+            first = max(0 if oldest is None else oldest[0], latest[0] - limit)
+            return history.iloc[first : latest[0]].reset_index(drop=True)
 
         trader = LiveTrader(
             strategy,
@@ -921,6 +930,7 @@ class TestWarmupFetcher:
             ),
             adapter=fetcher,
             clock=lambda: now[0],
+            **trader_kwargs,
         )
         return trader, strategy, history
 
@@ -986,6 +996,289 @@ class TestWarmupFetcher:
 
         decided = [call.args[0].ts for call in strategy.on_bar.call_args_list]
         assert decided == list(history["ts"].iloc[6:])
+
+    def test_a_sim_waits_for_bars_its_source_no_longer_holds(self):
+        """A count-based source that answers short holds nothing older, so a
+        sim does not replay across the bars between its cache and that answer:
+        it waits as for a warmup its source cannot fill, and replays them once
+        the source serves them again."""
+        latest, oldest = [6], [0]
+        now = [datetime(2025, 1, 1, 6, tzinfo=UTC)]
+        events = []
+        trader, strategy, history = self._replaying_trader(
+            5, latest, now, oldest, on_runtime_event=events.append
+        )
+        trader._poll_cycle()
+        watermark = history["ts"].iloc[5]
+        assert trader._last_bar_ts["BTCUSDT"] == watermark
+
+        # Bars 6 and 7 close while the source drops everything before bar 8.
+        latest[0], oldest[0] = 10, 8
+        now[0] += timedelta(hours=4)
+        trader._poll_cycle()
+
+        decided = [call.args[0].ts for call in strategy.on_bar.call_args_list]
+        assert decided == [watermark]
+        assert trader._last_bar_ts["BTCUSDT"] == watermark
+        assert [event.detail["reason"] for event in events] == ["warmup_backfill_exhausted"]
+
+        oldest[0] = 0
+        trader._poll_cycle()
+        trader._poll_cycle()
+
+        decided = [call.args[0].ts for call in strategy.on_bar.call_args_list]
+        assert decided == list(history["ts"].iloc[5:10])
+
+    def test_a_sim_keeps_the_bars_it_holds_across_a_hole(self):
+        """Bars already cached stay, decided or not, so a source that later
+        serves only the bars from the hole on still lets the sim replay every
+        bar after its watermark."""
+        latest, oldest = [12], [10]
+        now = [datetime(2025, 1, 1, 12, tzinfo=UTC)]
+        events = []
+        trader, strategy, history = self._replaying_trader(
+            5, latest, now, oldest, on_runtime_event=events.append
+        )
+        # Bars 6 and 7 wait past the watermark, as a cohort hold leaves them.
+        trader._ohlcv_cache["BTCUSDT"] = history.iloc[1:8].reset_index(drop=True)
+        trader._last_bar_ts["BTCUSDT"] = history["ts"].iloc[5].to_pydatetime()
+        trader._last_cycle_ts = trader._last_bar_ts["BTCUSDT"]
+
+        # The source lost bars 8 and 9.
+        trader._poll_cycle()
+
+        strategy.on_bar.assert_not_called()
+        assert [event.detail["reason"] for event in events] == ["warmup_backfill_exhausted"]
+
+        oldest[0] = 8
+        trader._poll_cycle()
+        trader._poll_cycle()
+
+        decided = [call.args[0].ts for call in strategy.on_bar.call_args_list]
+        assert decided == list(history["ts"].iloc[6:12])
+
+    def test_a_sim_resumes_once_a_source_answering_by_days_fills_its_hole(self):
+        """What a source answering in whole days still holds after a hole is
+        less than a warmup window; the sim keeps its cache and replays the
+        hole once a re-probe reaches back to it, however many days that takes."""
+        from librae.live.engine import LiveTrader
+
+        start = datetime(2025, 1, 1, tzinfo=UTC)
+        history = _bars([start + timedelta(hours=offset) for offset in range(0, 151, 6)])
+        now = start + timedelta(hours=121)
+        oldest = [start + timedelta(hours=114)]
+        events = []
+        strategy = MagicMock()
+        strategy.on_bar.return_value = []
+
+        def fetcher(_symbol: str, _timeframe: str, limit: int, **_kwargs):
+            days = -(-limit // 24)
+            held = (history["ts"] >= oldest[0]) & (history["ts"] + timedelta(hours=1) <= now)
+            recent = history["ts"] >= now - timedelta(days=days)
+            return history.loc[held & recent].tail(limit).reset_index(drop=True)
+
+        trader = LiveTrader(
+            strategy,
+            lambda frame: frame,
+            config=_test_cfg(
+                execution=ExecutionPolicy(max_bar_volume_participation_rate=None, warmup_periods=5)
+            ),
+            adapter=fetcher,
+            on_runtime_event=events.append,
+            clock=lambda: now,
+        )
+        watermark = start + timedelta(hours=90)
+        trader._ohlcv_cache["BTCUSDT"] = (
+            history.loc[history["ts"] <= watermark].tail(5).reset_index(drop=True)
+        )
+        trader._last_bar_ts["BTCUSDT"] = watermark
+        trader._last_cycle_ts = watermark
+
+        trader._poll_cycle()
+
+        strategy.on_bar.assert_not_called()
+        assert [event.detail["reason"] for event in events] == ["warmup_backfill_exhausted"]
+
+        oldest[0] = start
+        trader._poll_cycle()
+        trader._poll_cycle()
+
+        decided = [call.args[0].ts for call in strategy.on_bar.call_args_list]
+        assert decided == [start + timedelta(hours=offset) for offset in range(96, 121, 6)]
+
+    def test_an_answer_past_the_replay_bound_stops_the_sim_as_a_backlog(self):
+        """An outage longer than the replay bound leaves more bars than a sim
+        replays, which a restart resolves; re-probing for the hole would not."""
+        latest = [6]
+        now = [datetime(2025, 1, 1, 6, tzinfo=UTC)]
+        events = []
+        trader, strategy, _ = self._replaying_trader(1, latest, now, on_runtime_event=events.append)
+        trader.SIM_REPLAY_MAX_BARS = 4
+        trader._poll_cycle()
+
+        latest[0] = 20
+        now[0] += timedelta(hours=14)
+        trader._poll_cycle()
+
+        assert trader._replay_backlog_exhausted["BTCUSDT"] == (8, 4)
+        assert "BTCUSDT" not in trader._replay_holes
+        assert [event.detail["reason"] for event in events] == ["warmup_replay_backlog_exhausted"]
+        strategy.on_bar.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("new_bars", "polled_at"),
+        [(range(96, 121, 6), 121), (range(150, 157, 6), 157)],
+        ids=["missed-bars", "days-without-trades"],
+    )
+    def test_a_sim_widens_an_answer_by_days_back_to_its_cache(self, new_bars, polled_at):
+        """IBKR turns a bar count into whole days, so a short request stops
+        short of the cached head after a day without a poll: across bars the
+        sim must replay, or across days that traded none though the calendar
+        expected some."""
+        from librae.live.engine import LiveTrader
+
+        start = datetime(2025, 1, 1, tzinfo=UTC)
+        offsets = [*range(0, 91, 6), *new_bars]
+        history = _bars([start + timedelta(hours=offset) for offset in offsets])
+        now = [start + timedelta(hours=91)]
+        events = []
+        strategy = MagicMock()
+        strategy.on_bar.return_value = []
+
+        def fetcher(_symbol: str, _timeframe: str, limit: int, **_kwargs):
+            days = -(-limit // 24)
+            closed = history["ts"] + timedelta(hours=1) <= now[0]
+            recent = history["ts"] >= now[0] - timedelta(days=days)
+            return history.loc[closed & recent].tail(limit).reset_index(drop=True)
+
+        trader = LiveTrader(
+            strategy,
+            lambda frame: frame,
+            config=_test_cfg(
+                execution=ExecutionPolicy(max_bar_volume_participation_rate=None, warmup_periods=2)
+            ),
+            adapter=fetcher,
+            on_runtime_event=events.append,
+            clock=lambda: now[0],
+        )
+        trader._poll_cycle()
+        assert trader._last_bar_ts["BTCUSDT"] == start + timedelta(hours=90)
+
+        now[0] = start + timedelta(hours=polled_at)
+        trader._poll_cycle()
+
+        decided = [call.args[0].ts for call in strategy.on_bar.call_args_list]
+        assert decided[1:] == [start + timedelta(hours=offset) for offset in new_bars]
+        assert events == []
+
+    @staticmethod
+    def _ibkr_stock_trader(fetch, now: list[datetime], session_mode: str, events: list):
+        """A sim of AAPL on XNYS with a warmup of two bars, through an IBKR
+        route that answers ``fetch(limit)``."""
+        from librae.live.engine import LiveTrader
+
+        class Adapter:
+            market_data_route = "ibkr"
+
+            def fetch_ohlcv(self, *_args, **kwargs):
+                return fetch(kwargs["limit"])
+
+        strategy = MagicMock()
+        strategy.on_bar.return_value = []
+        trader = LiveTrader(
+            strategy,
+            lambda frame: frame,
+            config=_test_cfg(
+                symbols=["AAPL"],
+                market="us_equity",
+                data_source="ibkr",
+                session_mode=session_mode,
+                account=AccountConfig(currency="USD", initial_cash=100_000.0),
+                instrument_overrides={
+                    "AAPL": {
+                        "data_adapter": "ibkr",
+                        "instrument_type": "spot",
+                        "currency": "USD",
+                        "security_type": "STK",
+                        "exchange": "SMART",
+                        "calendar_id": "XNYS",
+                    }
+                },
+                symbol_cost_overrides={"AAPL": {"multiplier": 1.0}},
+                execution=ExecutionPolicy(max_bar_volume_participation_rate=None, warmup_periods=2),
+            ),
+            adapter=Adapter(),
+            on_runtime_event=events.append,
+            clock=lambda: now[0],
+        )
+        return trader, strategy
+
+    def test_a_sim_replays_monday_from_an_answer_by_days_without_widening(self):
+        """Over a weekend IBKR's one-day answer holds Monday's bars alone, and
+        the calendar expects none before them, so the sim replays them."""
+
+        def session(day: int) -> list[datetime]:
+            # XNYS regular hours in hourly bars, 14:30-21:00 UTC in January.
+            first = datetime(2025, 1, day, 14, 30, tzinfo=UTC)
+            return [first + timedelta(hours=hour) for hour in range(7)]
+
+        history = _bars([*session(2), *session(3), *session(6)])
+        now = [datetime(2025, 1, 3, 21, 35, tzinfo=UTC)]
+        requests: list[int] = []
+        events = []
+
+        def fetch(limit: int) -> pd.DataFrame:
+            requests.append(limit)
+            days = -(-limit // 24)
+            closed = history["ts"] + timedelta(hours=1) <= now[0]
+            recent = history["ts"] >= now[0] - timedelta(days=days)
+            return history.loc[closed & recent].tail(limit).reset_index(drop=True)
+
+        trader, strategy = self._ibkr_stock_trader(fetch, now, "regular", events)
+        trader._poll_cycle()
+        assert trader._last_bar_ts["AAPL"] == session(3)[-1]
+
+        now[0] = datetime(2025, 1, 6, 15, 35, tzinfo=UTC)
+        requests.clear()
+        trader._poll_cycle()
+
+        decided = [call.args[0].ts for call in strategy.on_bar.call_args_list]
+        assert decided == [session(3)[-1], session(6)[0]]
+        assert requests == [3]
+        assert events == []
+
+    def test_a_sim_does_not_take_extended_hours_for_a_closure(self):
+        """A regular-hours calendar does not describe pre-market bars, so an
+        answer from the next regular one can skip some: the sim still waits
+        for its source to reach back to the cache."""
+        first = datetime(2025, 1, 6, 9, tzinfo=UTC)
+        history = _bars([first + timedelta(hours=hour) for hour in range(8)])
+        now = [datetime(2025, 1, 6, 15, 5, tzinfo=UTC)]
+        oldest = [first + timedelta(hours=5)]
+        events = []
+
+        def fetch(limit: int) -> pd.DataFrame:
+            held = (history["ts"] >= oldest[0]) & (history["ts"] + timedelta(hours=1) <= now[0])
+            return history.loc[held].tail(limit).reset_index(drop=True)
+
+        trader, strategy = self._ibkr_stock_trader(fetch, now, "extended", events)
+        watermark = first + timedelta(hours=3)
+        trader._ohlcv_cache["AAPL"] = history.iloc[2:4].reset_index(drop=True)
+        trader._last_bar_ts["AAPL"] = watermark
+        trader._last_cycle_ts = watermark
+
+        # The source lost the 13:00 bar and answers from 14:00.
+        trader._poll_cycle()
+
+        strategy.on_bar.assert_not_called()
+        assert [event.detail["reason"] for event in events] == ["warmup_backfill_exhausted"]
+
+        oldest[0] = first
+        trader._poll_cycle()
+        trader._poll_cycle()
+
+        decided = [call.args[0].ts for call in strategy.on_bar.call_args_list]
+        assert decided == [first + timedelta(hours=4), first + timedelta(hours=5)]
 
     def test_partial_warmup_progress_does_not_repeat_outward_alerts(self):
         from librae.live.engine import LiveTrader
