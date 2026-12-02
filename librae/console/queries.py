@@ -430,17 +430,17 @@ def margin_breakdown(snapshot: pd.DataFrame, equity: float | None) -> pd.DataFra
 
 
 def fill_markers(events: pd.DataFrame) -> pd.DataFrame:
-    """Fills as chart markers at their execution time and price, labelled by direction."""
-    return pd.DataFrame(
-        {
-            "ts": events["ts"],
-            "price": events["price"],
-            "label": [
-                f"{'Entry' if kind in ('open', 'add') else 'Exit'} {side}"
-                for kind, side in zip(events["event_type"], events["side"], strict=True)
-            ],
-        }
-    )
+    """Fills as chart markers at their execution time and price, labelled by the trade.
+
+    A fill that opens or adds to a long buys and one that reduces or closes it
+    sells; a short is the other way round.
+    """
+    labels = []
+    for kind, side in zip(events["event_type"], events["side"], strict=True):
+        opens = kind in ("open", "add")
+        buys = opens == (side == "long")
+        labels.append(f"{'Buy' if buys else 'Sell'} to {'open' if opens else 'close'}")
+    return pd.DataFrame({"ts": events["ts"], "price": events["price"], "label": labels})
 
 
 def signal_markers(signals: pd.DataFrame, bars: pd.DataFrame, label: str) -> pd.DataFrame:
