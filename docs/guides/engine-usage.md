@@ -1001,8 +1001,11 @@ remain there and thin the feature window. A sim replays every bar, so it
 widens past a short answer too, until the answer reaches the bar the trading
 calendar expects after the cached one; a market closure therefore costs no
 wider request. When the source holds nothing back to it within the largest
-replay, the sim does not replay across the hole: it waits as for a warmup its
-source cannot fill (`warmup_backfill_exhausted`) and re-probes as above. A custom
+replay, the sim keeps the bars it holds and does not replay across the hole:
+it waits as for a warmup its source cannot fill (`warmup_backfill_exhausted`),
+repeats the wider request at the doubling intervals above, and merges only an
+answer that bridges the hole. An answer longer than the replay bound below
+stops the sim as a backlog instead. A custom
 `warmup_fetcher` remains responsible for returning completed observations and
 for any DB-first/API gap-filling policy.
 
