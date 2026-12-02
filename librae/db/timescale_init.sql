@@ -6,6 +6,10 @@ BEGIN;
 
 CREATE EXTENSION IF NOT EXISTS timescaledb;
 
+-- Engine hypertables use 365-day chunks: a backtest writes years of history at once, and
+-- TimescaleDB's default 7-day chunks left a small database with hundreds of chunks that
+-- every query had to plan over. Changing it here only shapes a new database's chunks.
+
 -- Refuse to stamp an unversioned existing database as current.
 -- Every existence check here looks in current_schema() only, the schema that the
 -- unqualified CREATEs below write to and the one librae.db.schema checks.
@@ -222,7 +226,7 @@ CREATE TABLE IF NOT EXISTS equity_curve (
     exposed             BOOLEAN,
     strategy_name       TEXT NOT NULL
 );
-SELECT create_hypertable('equity_curve', 'ts', if_not_exists => TRUE);
+SELECT create_hypertable('equity_curve', 'ts', chunk_time_interval => INTERVAL '365 days', if_not_exists => TRUE);
 CREATE INDEX IF NOT EXISTS idx_equity_curve_run_id ON equity_curve(run_id, ts DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_equity_curve_unique
     ON equity_curve(run_id, account_id, ts);
@@ -288,7 +292,7 @@ CREATE TABLE IF NOT EXISTS position_events (
     CONSTRAINT chk_event_time_in_force CHECK (time_in_force IN ('day', 'gtc', 'ioc', 'fok')),
     CONSTRAINT chk_event_margin_mode CHECK (margin_mode IN ('unlevered', 'fixed', 'dynamic'))
 );
-SELECT create_hypertable('position_events', 'ts', if_not_exists => TRUE);
+SELECT create_hypertable('position_events', 'ts', chunk_time_interval => INTERVAL '365 days', if_not_exists => TRUE);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_position_events_pk ON position_events(event_id, ts);
 CREATE INDEX IF NOT EXISTS idx_position_events_run_id ON position_events(run_id, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_position_events_strategy ON position_events(strategy_name, mode, symbol, ts DESC);
@@ -316,7 +320,7 @@ CREATE TABLE IF NOT EXISTS financing_cash_flows (
     CONSTRAINT chk_financing_mark_price CHECK (mark_price > 0),
     CONSTRAINT chk_financing_multiplier CHECK (multiplier > 0)
 );
-SELECT create_hypertable('financing_cash_flows', 'ts', if_not_exists => TRUE);
+SELECT create_hypertable('financing_cash_flows', 'ts', chunk_time_interval => INTERVAL '365 days', if_not_exists => TRUE);
 -- kind belongs in the key: a funding settlement and a borrow accrual land on
 -- the same symbol at the same ts and must not overwrite each other.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_financing_cash_flows_unique
@@ -341,7 +345,7 @@ CREATE TABLE IF NOT EXISTS runtime_events (
             'state_recovered', 'decision_skipped', 'halted', 'halt_reset', 'group_failed'
         ))
 );
-SELECT create_hypertable('runtime_events', 'ts', if_not_exists => TRUE);
+SELECT create_hypertable('runtime_events', 'ts', chunk_time_interval => INTERVAL '365 days', if_not_exists => TRUE);
 -- COALESCE(symbol, '') so multiple NULL-symbol events (state_recovered,
 -- batch-level rebalance skips) still dedupe on retry — plain NULL columns
 -- never collide with each other under a standard unique index.
@@ -430,7 +434,7 @@ CREATE TABLE IF NOT EXISTS run_bars (
     CONSTRAINT chk_run_bars_session_mode CHECK (session_mode IN ('regular', 'extended', 'overnight')),
     CONSTRAINT chk_run_bars_available_at CHECK (available_at >= ts)
 );
-SELECT create_hypertable('run_bars', 'ts', if_not_exists => TRUE);
+SELECT create_hypertable('run_bars', 'ts', chunk_time_interval => INTERVAL '365 days', if_not_exists => TRUE);
 -- A run maps each symbol to exactly one subscription (primary_subscriptions),
 -- so the symbol stands for the whole identity within the run. The values are
 -- in the key because a source can revise a closed bar without moving its
@@ -461,7 +465,7 @@ CREATE TABLE IF NOT EXISTS signal_events (
     CONSTRAINT chk_signal_mode CHECK (mode IN ('backtest', 'sim', 'live')),
     CONSTRAINT chk_signal_type CHECK (signal_type IN ('entry', 'exit'))
 );
-SELECT create_hypertable('signal_events', 'ts', if_not_exists => TRUE);
+SELECT create_hypertable('signal_events', 'ts', chunk_time_interval => INTERVAL '365 days', if_not_exists => TRUE);
 -- run_id is part of the dedup key so re-writing one run's signals (e.g. a
 -- parameter-sweep re-run) can never collide with / silently overwrite
 -- another run's rows for the same (ts, strategy_name, symbol, ...).
