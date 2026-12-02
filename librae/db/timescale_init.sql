@@ -7,8 +7,8 @@ BEGIN;
 CREATE EXTENSION IF NOT EXISTS timescaledb;
 
 -- Engine hypertables use 365-day chunks: a backtest writes years of history at once, and
--- TimescaleDB's default 7-day chunks left a small database with hundreds of chunks that
--- every query had to plan over. Changing it here only shapes a new database's chunks.
+-- with 7-day chunks a small database holds hundreds of chunks that every query plans over.
+-- create_hypertable leaves an existing table's chunks as they are.
 
 -- Refuse to stamp an unversioned existing database as current.
 -- Every existence check here looks in current_schema() only, the schema that the
