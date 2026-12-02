@@ -725,7 +725,10 @@ intraday bars that start on its dates and daily bars of its trading days, with
 the minutes fetched as far either side as those bars reach. Keeping the
 vendor's bar start avoids shifting shortened or session-ending bars to an
 invented duration. A Shioaji poll without dates is served from the tick
-subscription, which is verified for futures only; a stock, index or option
+subscription, seeded by `kbars()` from yesterday or, when the trading calendar
+says fewer bars than asked for closed since, from as far back as it says they
+reach, within the 30 days one `kbars()` query spans; a longer warmup or replay
+needs a `warmup_fetcher`. It is verified for futures only; a stock, index or option
 symbol needs a date window, and a poll of one raises `ValueError` before any
 query, because `kbars()` is capped at 270 queries a session and cannot be
 polled. A live or sim run polls without dates, so `LiveTrader` refuses at
@@ -979,7 +982,10 @@ retained feature-history window and an all-symbol startup readiness condition.
 Initial responses are counted after timestamp de-duplication and source-declared
 `available_at` filtering. If fewer usable completed bars arrive, the engine
 retries the selected adapter or `warmup_fetcher` with bounded 1x/2x/4x history
-requests. It keeps strategy and feature evaluation disabled, leaves event
+requests; a full window that does not reach back to a sim's watermark keeps
+doubling until it does, up to its largest replay below. In sim the window must also reach at
+least one bar at or before the watermark, so a warmup of one bar cannot skip
+the bars in between. It keeps strategy and feature evaluation disabled, leaves event
 watermarks unchanged, and emits an edge-triggered `warmup_incomplete` runtime
 diagnostic if the window is still short. Once the largest request stops
 returning new history, later polls fetch only bars newer than the cache and
@@ -1914,10 +1920,11 @@ cycle.
 Live also does not replay an outage backlog into the market. If a fetch returns
 multiple bars newer than the durable watermark, only the latest completed bar
 is evaluated and the skipped count is alerted. Sim continues to replay every
-uncommitted bar while its cache, the decided window included, stays within
-four warmup windows (about three windows of backlog); an outage longer than
-that stops a sim's evaluation until restart, as `Shadow replay backlog
-exceeded` logs. The optional `clock` constructor dependency exists to make
+uncommitted bar, up to `LiveTrader.SIM_REPLAY_MAX_BARS` of them (a week of
+one-minute bars). The bound counts bars because it bounds the catch-up cycle,
+so a short warmup does not shrink it; a wall-clock span would refuse a tiny
+backlog that waited out a long market closure. A larger backlog stops a sim's
+evaluation until restart, as `Shadow replay backlog exceeded` logs. The optional `clock` constructor dependency exists to make
 time-based integrations deterministic; production defaults to UTC now.
 
 ## Sim monitoring

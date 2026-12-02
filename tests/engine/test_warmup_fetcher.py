@@ -815,7 +815,10 @@ class TestWarmupFetcher:
         assert "BTCUSDT" in trader._warmup_exhausted
         trader._fetch_with_cache("BTCUSDT")
 
-        assert requests == [6, 12, 24, 3, 3, 24]
+        # A sim with a watermark walks on past 4x to its replay reach.
+        ladder = trader._warmup_request_sizes("BTCUSDT", "warmup_replay_history_incomplete")
+        assert ladder[:4] == [6, 12, 24, 48]
+        assert requests == [*ladder, 3, 3, ladder[-1]]
         assert trader._warmup_gap("BTCUSDT", trader._ohlcv_cache["BTCUSDT"]) is None
         assert "BTCUSDT" not in trader._warmup_exhausted
 
@@ -867,6 +870,7 @@ class TestWarmupFetcher:
             on_heartbeat=heartbeat,
             clock=lambda: datetime(2025, 1, 2, tzinfo=UTC),
         )
+        trader.SIM_REPLAY_MAX_BARS = 6
         trader._ohlcv_cache["AAA"] = history.iloc[:2].copy()
         trader._last_bar_ts["AAA"] = history.loc[1, "ts"].to_pydatetime()
         trader._last_cycle_ts = trader._last_bar_ts["AAA"]
@@ -875,14 +879,13 @@ class TestWarmupFetcher:
             latest_period[0] = end
             trader._poll_cycle()
 
-        max_rows = (trader._warmup_periods + 1) * trader.WARMUP_MAX_FETCH_MULTIPLIER
         aaa_requests_before_terminal_poll = sum(symbol == "AAA" for symbol, _ in requests)
         heartbeat.reset_mock()
         trader._market_data_fetch_failures["AAA"] = 2
         trader._poll_cycle()
 
-        assert len(trader._ohlcv_cache["AAA"]) <= max_rows
-        assert "AAA" in trader._replay_backlog_exhausted
+        assert trader._replay_backlog_exhausted["AAA"] == (7, 6)
+        assert list(trader._ohlcv_cache["AAA"]["ts"]) == list(history["ts"].iloc[:8])
         assert sum(symbol == "AAA" for symbol, _ in requests) == aaa_requests_before_terminal_poll
         heartbeat.assert_not_called()
         assert trader._market_data_fetch_failures["AAA"] == 2
@@ -894,6 +897,95 @@ class TestWarmupFetcher:
         assert len(backlog_events) == 1
         assert backlog_events[0].detail["terminal"] is True
         assert not trader.warmup_ready
+
+    @staticmethod
+    def _replaying_trader(warmup: int, latest: list[int], now: list[datetime]):
+        from librae.live.engine import LiveTrader
+
+        start = datetime(2025, 1, 1, tzinfo=UTC)
+        history = _bars([start + timedelta(hours=offset) for offset in range(60)])
+        strategy = MagicMock()
+        strategy.on_bar.return_value = []
+
+        def fetcher(_symbol: str, _timeframe: str, limit: int, **_kwargs):
+            return history.iloc[max(0, latest[0] - limit) : latest[0]].reset_index(drop=True)
+
+        trader = LiveTrader(
+            strategy,
+            lambda frame: frame,
+            config=_test_cfg(
+                execution=ExecutionPolicy(
+                    max_bar_volume_participation_rate=None,
+                    warmup_periods=warmup,
+                )
+            ),
+            adapter=fetcher,
+            clock=lambda: now[0],
+        )
+        return trader, strategy, history
+
+    @pytest.mark.parametrize("warmup", [1, 5])
+    def test_a_sim_replays_a_gap_longer_than_four_warmup_windows(self, warmup):
+        """A source that holds bars back and releases them together leaves a
+        backlog the replay bound does not size by the warmup window."""
+        latest = [warmup + 1]
+        now = [datetime(2025, 1, 1, warmup + 1, tzinfo=UTC)]
+        trader, strategy, history = self._replaying_trader(warmup, latest, now)
+        trader._poll_cycle()
+        assert strategy.on_bar.call_count == 1
+
+        latest[0] = warmup + 1 + 40
+        now[0] += timedelta(hours=40)
+        trader._poll_cycle()
+
+        assert not trader._replay_backlog_exhausted
+        assert strategy.on_bar.call_count == 41
+        assert trader._last_bar_ts["BTCUSDT"] == history["ts"].iloc[latest[0] - 1]
+
+    @pytest.mark.parametrize("warmup", [1, 5])
+    def test_a_restarted_sim_replays_every_bar_since_its_watermark(self, warmup):
+        latest = [50]
+        now = [datetime(2025, 1, 3, 2, tzinfo=UTC)]
+        trader, strategy, history = self._replaying_trader(warmup, latest, now)
+        trader._last_bar_ts["BTCUSDT"] = history.loc[9, "ts"].to_pydatetime()
+        trader._last_cycle_ts = trader._last_bar_ts["BTCUSDT"]
+
+        trader._poll_cycle()
+
+        decided = [call.args[0].ts for call in strategy.on_bar.call_args_list]
+        assert decided == list(history["ts"].iloc[10:50])
+
+    def test_a_sim_reaches_its_watermark_through_a_source_that_answers_by_days(self):
+        """IBKR turns a bar count into whole days: on a thin market a few
+        larger requests repeat one day's bars before one reaches past it."""
+        from librae.live.engine import LiveTrader
+
+        start = datetime(2025, 1, 1, tzinfo=UTC)
+        history = _bars([start + timedelta(hours=6 * offset) for offset in range(16)])
+        now = start + timedelta(hours=91)
+        strategy = MagicMock()
+        strategy.on_bar.return_value = []
+
+        def fetcher(_symbol: str, _timeframe: str, limit: int, **_kwargs):
+            days = -(-limit // 24)
+            return history.loc[history["ts"] >= now - timedelta(days=days)].reset_index(drop=True)
+
+        trader = LiveTrader(
+            strategy,
+            lambda frame: frame,
+            config=_test_cfg(
+                execution=ExecutionPolicy(max_bar_volume_participation_rate=None, warmup_periods=1)
+            ),
+            adapter=fetcher,
+            clock=lambda: now,
+        )
+        trader._last_bar_ts["BTCUSDT"] = history.loc[5, "ts"].to_pydatetime()
+        trader._last_cycle_ts = trader._last_bar_ts["BTCUSDT"]
+
+        trader._poll_cycle()
+
+        decided = [call.args[0].ts for call in strategy.on_bar.call_args_list]
+        assert decided == list(history["ts"].iloc[6:])
 
     def test_partial_warmup_progress_does_not_repeat_outward_alerts(self):
         from librae.live.engine import LiveTrader

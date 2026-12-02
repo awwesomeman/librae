@@ -111,6 +111,7 @@ class _MinuteBook:
         self.stream_code = stream_code
         self.calendar_id = calendar_id
         self.first_day: date | None = None
+        self.seeded_on: date | None = None  # Taipei date of the last seed
         # Minute start (UTC ns) -> (open, high, low, close, volume). Every
         # minute before final_before is complete; later ones may change.
         self.history: dict[int, tuple[float, ...]] = {}
@@ -421,6 +422,12 @@ class ShioajiBarStream:
                 self._subscribe(contract, stream_code)
             now = _now_ns()
             book.end_segment(now)
+            today = pd.Timestamp(now, tz=UTC).tz_convert(_TAIPEI).date()
+            if book.seeded_on == today and book.first_day is not None:
+                # A book keeps what a seed fetched until the next day, so a
+                # narrower poll between two wider ones (a warmup re-probe
+                # after a poll of the newest bars) costs no second seed.
+                first_day = min(first_day, book.first_day)
             seed = book.final_before is None or book.first_day is None or first_day < book.first_day
             if seed and book.seed_retry_ns is not None and now < book.seed_retry_ns:
                 raise RuntimeError(
@@ -436,7 +443,9 @@ class ShioajiBarStream:
                 and (book.last_refill_ns is None or now >= book.last_refill_ns + _QUERY_SPACING_NS)
             )
             if seed or due:
-                query_from = first_day if seed else book.first_day
+                # Not book.first_day: an earlier day's seed still reaches
+                # back further until frame() trims it below.
+                query_from = first_day
                 self._spend_query(stream_code)
                 if seed:
                     book.seed_retry_ns = now + _QUERY_SPACING_NS
@@ -449,6 +458,7 @@ class ShioajiBarStream:
                 )
                 if seed and book.first_day == query_from:
                     book.seed_retry_ns = None
+                    book.seeded_on = today
                 book.skip_closed_market()
                 logger.info(
                     "Shioaji kbars() %s %s; %s",
