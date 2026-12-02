@@ -284,17 +284,22 @@ def test_oldest_first_restores_time_order() -> None:
     assert queries.oldest_first(newest_first)["ts"].tolist() == [1, 2, 3]
 
 
-def test_fill_markers_label_direction_and_side() -> None:
+def test_fill_markers_label_the_trade_from_event_and_side() -> None:
     events = pd.DataFrame(
         {
-            "ts": [NOW, NOW],
-            "price": [1.0, 2.0],
-            "event_type": ["add", "close"],
-            "side": ["long", "short"],
+            "ts": [NOW] * 4,
+            "price": [1.0, 2.0, 3.0, 4.0],
+            "event_type": ["open", "reduce", "add", "close"],
+            "side": ["long", "long", "short", "short"],
         }
     )
 
-    assert queries.fill_markers(events)["label"].tolist() == ["Entry long", "Exit short"]
+    assert queries.fill_markers(events)["label"].tolist() == [
+        "Buy to open",
+        "Sell to close",
+        "Sell to open",
+        "Buy to close",
+    ]
 
 
 def test_signal_markers_sit_on_the_latest_bar_at_or_before_the_signal() -> None:

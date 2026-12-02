@@ -99,11 +99,39 @@ def histogram(values: pd.Series, label: str) -> go.Figure:
     return _style(fig)
 
 
+# Marker colors stay clear of the green and red candles: blue buys, amber sells.
+_BUY_COLOR = "#1d5fd1"
+_SELL_COLOR = "#e08a00"
+_MARKER_OUTLINE = "#1f2937"
+# Fill labels from ``queries.fill_markers``: the shape points the way the trade
+# went, and a hollow marker closes what a filled one opened.
+_FILL_MARKERS = {
+    "Buy to open": ("triangle-up", _BUY_COLOR),
+    "Buy to close": ("triangle-up-open", _BUY_COLOR),
+    "Sell to open": ("triangle-down", _SELL_COLOR),
+    "Sell to close": ("triangle-down-open", _SELL_COLOR),
+}
+_OTHER_MARKERS = (
+    ("diamond", _BUY_COLOR),
+    ("x", _SELL_COLOR),
+    ("circle", "#7c3aed"),
+    ("square", _MARKER_OUTLINE),
+)
+
+
+def _marker(label: str, index: int) -> dict[str, object]:
+    symbol, color = _FILL_MARKERS.get(label, _OTHER_MARKERS[index % len(_OTHER_MARKERS)])
+    hollow = symbol.endswith("-open")
+    line = {"width": 2.5, "color": color} if hollow else {"width": 1, "color": _MARKER_OUTLINE}
+    return {"symbol": symbol, "size": 13, "color": color, "line": line}
+
+
 def candles_with_markers(bars: pd.DataFrame, markers: pd.DataFrame) -> go.Figure:
     """Candlesticks with one marker trace per ``markers["label"]``.
 
-    ``markers`` holds ``ts``, ``price`` and ``label``; each label gets its own
-    symbol, so entries and exits differ by shape as well as color.
+    ``markers`` holds ``ts``, ``price`` and ``label``. Fill labels get a fixed
+    shape and color (see ``_FILL_MARKERS``); any other label gets the next
+    shape and color in ``_OTHER_MARKERS``.
     """
     fig = go.Figure(
         go.Candlestick(
@@ -115,9 +143,10 @@ def candles_with_markers(bars: pd.DataFrame, markers: pd.DataFrame) -> go.Figure
             name="Price",
             increasing_line_color="#4a8065",
             decreasing_line_color="#bc6262",
+            # Faded so the fill markers drawn over the candles stay readable.
+            opacity=0.45,
         )
     )
-    shapes = ("triangle-up", "triangle-down", "circle", "x")
     for index, (label, group) in enumerate(markers.groupby("label", sort=True)):
         fig.add_trace(
             go.Scatter(
@@ -125,11 +154,7 @@ def candles_with_markers(bars: pd.DataFrame, markers: pd.DataFrame) -> go.Figure
                 y=group["price"],
                 mode="markers",
                 name=str(label),
-                marker={
-                    "symbol": shapes[index % len(shapes)],
-                    "size": 10,
-                    "line": {"width": 1, "color": "white"},
-                },
+                marker=_marker(str(label), index),
             )
         )
     fig.update_layout(
