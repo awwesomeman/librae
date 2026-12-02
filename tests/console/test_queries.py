@@ -354,3 +354,57 @@ def test_rolling_stats_and_edge_ratio() -> None:
     assert stats["rolling_mean_return"].tolist()[1:] == pytest.approx([-0.005, 0.005])
     assert stats["rolling_edge_ratio"].tolist()[1:] == pytest.approx([0.75, 4 / 3])
     assert queries.edge_ratio(outcomes) == pytest.approx(0.06 / 0.04)
+
+
+def test_run_info_rows_show_a_live_run_and_dash_what_is_missing() -> None:
+    live = pd.Series(
+        {
+            "run_id": "r1",
+            "mode": "sim",
+            "symbols": ["AAA", "BBB"],
+            "timeframe": "H1",
+            "session_mode": "regular",
+            "data_source": None,
+            "data_source_by_symbol": {"BBB": "other"},
+            "primary_subscriptions": [],
+            "poll_seconds": 30.0,
+            "started_at": NOW,
+            "ended_at": pd.NaT,
+        }
+    )
+
+    assert dict(queries.run_info_rows(live)) == {
+        "Mode": "sim",
+        "Symbols": "AAA, BBB",
+        "Timeframe": "H1",
+        "Session Mode": "regular",
+        "Data Source": queries.EMPTY,
+        "Data Source By Symbol": "BBB: other",
+        "Primary Subscriptions": queries.EMPTY,
+        "Poll Seconds": "30",
+        "Started": "2026-03-01 12:00:00 UTC",
+        "Ended": queries.EMPTY,
+        "Run ID": "r1",
+    }
+    backtest = live.copy()
+    backtest["data_source_by_symbol"] = {}
+    backtest["poll_seconds"] = None
+    backtest["ended_at"] = NOW
+    rows = dict(queries.run_info_rows(backtest))
+    assert "Data Source By Symbol" not in rows
+    assert rows["Poll Seconds"] == queries.EMPTY
+    assert rows["Ended"] == "2026-03-01 12:00:00 UTC"
+
+
+def test_flatten_settings_dots_nested_names_and_ignores_missing_objects() -> None:
+    settings = {"lookback": 20, "bands": {"upper": 2.0, "tags": ["a", "b"]}, "empty": {}, "x": None}
+
+    assert queries.flatten_settings(settings) == [
+        ("lookback", "20"),
+        ("bands.upper", "2"),
+        ("bands.tags", "a, b"),
+        ("empty", queries.EMPTY),
+        ("x", queries.EMPTY),
+    ]
+    assert queries.flatten_settings(None) == []
+    assert queries.flatten_settings({}) == []

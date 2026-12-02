@@ -57,6 +57,15 @@ RUN_STATE = """
     WHERE br.run_id = %s
 """
 
+# The configuration a run was started with, for the strategy page's info panel.
+RUN_INFO = """
+    SELECT run_id, mode, symbols, timeframe, session_mode, data_source,
+           data_source_by_symbol, primary_subscriptions, poll_seconds,
+           started_at, ended_at, params, execution_policy, risk_policy
+    FROM backtest_runs
+    WHERE run_id = %s
+"""
+
 # The latest equity snapshot of each recent run's accounts and the positions
 # open at that snapshot. Every account takes its own latest row, so one that
 # stopped writing still shows, with its older timestamp. The accounts of a run
@@ -252,6 +261,58 @@ RUNTIME_EVENTS = """
     ORDER BY ts DESC
     LIMIT %s
 """
+
+
+EMPTY = "\u2014"
+
+
+def _text(value: object) -> str:
+    """One cell of the run info; null and empty values read as a dash."""
+    if value is None or (not isinstance(value, (dict, list, tuple, str)) and pd.isna(value)):
+        return EMPTY
+    if isinstance(value, dict | list | tuple):
+        return ", ".join(_text(item) for item in value) if value else EMPTY
+    if isinstance(value, float) and value.is_integer():
+        return f"{value:.0f}"
+    if isinstance(value, pd.Timestamp | datetime):
+        return f"{value:%Y-%m-%d %H:%M:%S} UTC"
+    return str(value) if str(value) else EMPTY
+
+
+def run_info_rows(row: pd.Series) -> list[tuple[str, str]]:
+    """Label and text of a run's scalar settings; per-symbol sources only when set."""
+    rows = [
+        ("Mode", _text(row["mode"])),
+        ("Symbols", _text(row["symbols"])),
+        ("Timeframe", _text(row["timeframe"])),
+        ("Session Mode", _text(row["session_mode"])),
+        ("Data Source", _text(row["data_source"])),
+    ]
+    by_symbol = row["data_source_by_symbol"]
+    if isinstance(by_symbol, dict) and by_symbol:
+        rows.append(("Data Source By Symbol", _text([f"{k}: {v}" for k, v in by_symbol.items()])))
+    rows += [
+        ("Primary Subscriptions", _text(row["primary_subscriptions"])),
+        ("Poll Seconds", _text(row["poll_seconds"])),
+        ("Started", _text(row["started_at"])),
+        ("Ended", _text(row["ended_at"])),
+        ("Run ID", _text(row["run_id"])),
+    ]
+    return rows
+
+
+def flatten_settings(settings: object, prefix: str = "") -> list[tuple[str, str]]:
+    """A nested settings object as dotted-name and text rows, in stored order."""
+    if not isinstance(settings, dict):
+        return []
+    rows: list[tuple[str, str]] = []
+    for key, value in settings.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, dict) and value:
+            rows += flatten_settings(value, f"{name}.")
+        else:
+            rows.append((name, _text(value)))
+    return rows
 
 
 def oldest_first(frame: pd.DataFrame) -> pd.DataFrame:

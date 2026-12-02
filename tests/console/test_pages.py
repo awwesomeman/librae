@@ -125,6 +125,31 @@ def test_strategy_sections_keep_account_data_and_charts_available(section, monke
         assert app.metric[0].value == "25,000.00"
 
 
+def test_strategy_info_is_collapsed_and_fits_sim_and_backtest_runs(monkeypatch) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app().run()
+    assert not app.exception
+    info = next(e for e in app.expander if e.label == "Strategy Info")
+    assert not info.proto.expanded
+    tables = [t.value for t in info.table]
+    assert tables[0].loc["Mode", "Value"] == "sim"
+    assert tables[0].loc["Symbols", "Value"] == "BTCUSDT, ETHUSDT"
+    assert tables[0].loc["Ended", "Value"] == "\u2014"
+    assert tables[1].loc["bands.upper", "Value"] == "2"
+    assert len(tables) == 3  # settings, params, execution policy; empty risk policy is omitted
+
+    app.selectbox(key=common.MODE_KEY).select("backtest").run()
+    assert not app.exception
+    info = next(e for e in app.expander if e.label == "Strategy Info")
+    assert info.table[0].value.loc["Mode", "Value"] == "backtest"
+    assert info.table[0].value.loc["Poll Seconds", "Value"] == "\u2014"
+    assert len(info.table) == 2
+
+
 def test_strategy_and_mode_only_offer_their_own_runs(monkeypatch) -> None:
     from librae.console import common
 
