@@ -390,7 +390,7 @@ def test_run_options_list_live_then_sim_then_backtest_each_newest_first(monkeypa
 
     monkeypatch.setattr(db, "query", reorder)
     app = _strategy_app().run()
-    assert app.selectbox(key=common.RUN_KEY).value == "run-trend"
+    assert app.selectbox(key=common.RUN_KEY).value == "run-trend-live"
     assert [o.split(" · ")[1] for o in app.selectbox(key=common.RUN_KEY).options] == [
         "Live",
         "Sim",
@@ -528,6 +528,24 @@ def test_strategy_cards_run_live_then_sim_then_backtest_and_follow_deployments()
     assert card["return"] == pytest.approx(113200.0 / first - 1.0)
     signal_only = cards.set_index("strategy_name").loc["Signal Lab"]
     assert pd.isna(signal_only["return"]) and signal_only["accounts"] == 0
+
+
+def test_a_card_stands_for_the_live_run_even_when_a_sim_run_is_newer() -> None:
+    from tests.console.sample_data import query
+
+    runs = query(queries.RUNS)
+    older = runs[runs["run_id"] == "run-trend"].copy()
+    older["run_id"], older["mode"] = "run-trend-live", "live"
+    older[["run_at", "started_at"]] = older[["run_at", "started_at"]] - pd.Timedelta(days=20)
+    runs = pd.concat([runs, older]).sort_values("run_at", ascending=False).reset_index(drop=True)
+
+    cards = queries.strategy_cards(
+        runs, query(queries.ACCOUNT_OVERVIEW), pd.Timestamp.now(tz="UTC")
+    )
+
+    card = cards.set_index("strategy_name").loc["Momentum Trend"]
+    assert (card["run_id"], card["mode"]) == ("run-trend-live", "live")
+    assert cards["mode"].tolist() == sorted(cards["mode"], key=["live", "sim", "backtest"].index)
 
 
 def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monkeypatch) -> None:

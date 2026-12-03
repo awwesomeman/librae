@@ -651,9 +651,10 @@ _MODE_ORDER = {"live": 0, "sim": 1, "backtest": 2}
 def strategy_cards(runs: pd.DataFrame, overview: pd.DataFrame, now: datetime) -> pd.DataFrame:
     """One row per strategy name, describing the run its card stands for.
 
-    That run is the strategy's newest sim or live run, so a later backtest under
-    the same name does not hide a deployment; a strategy never deployed shows
-    its newest run. Cards run live, then sim, then backtest, each newest start
+    That run is chosen by mode, then recency: the strategy's newest live run if it
+    has one, else its newest sim run, else its newest backtest, so neither a later
+    sim run nor a later backtest hides a live deployment. This is also the order
+    of the run list. Cards run live, then sim, then backtest, each newest start
     first. ``runs`` is ``RUNS`` and ``overview`` is ``ACCOUNT_OVERVIEW``. The
     figures are the run's most recently updated account's, and ``return`` is its
     latest equity over its first equity point; ``accounts`` counts the accounts,
@@ -672,10 +673,9 @@ def strategy_cards(runs: pd.DataFrame, overview: pd.DataFrame, now: datetime) ->
     ]
     if runs.empty:
         return pd.DataFrame(columns=columns)
-    newest = runs.drop_duplicates("strategy_name").set_index("strategy_name")["run_id"]
-    deployed = runs[runs["mode"].isin(["sim", "live"])].drop_duplicates("strategy_name")
-    newest.update(deployed.set_index("strategy_name")["run_id"])
-    cards = runs.set_index("run_id").loc[newest.to_numpy(), ["strategy_name", "mode", "started_at"]]
+    rank = runs["mode"].map(_MODE_ORDER).fillna(len(_MODE_ORDER))
+    chosen = runs.iloc[rank.argsort(kind="stable")].drop_duplicates("strategy_name")
+    cards = chosen.set_index("run_id")[["strategy_name", "mode", "started_at"]]
     states = with_status(overview, now) if not overview.empty else overview
     by_run = states.groupby("run_id", sort=False)
     per_run = pd.DataFrame(
