@@ -31,7 +31,6 @@ RUN_KEY = "librae_run_id"
 _PENDING_RUN_KEY = "librae_pending_run_id"
 _PENDING_ACCOUNT_KEY = "librae_pending_account_id"
 ACCOUNT_KEY = "librae_account_id"
-MODE_KEY = "librae_mode"
 STRATEGY_KEY = "librae_strategy_name"
 SECTION_KEY = "librae_strategy_section"
 SIGNAL_NAME_KEY = "librae_signal_analysis"
@@ -59,7 +58,6 @@ def sidebar() -> None:
     # Detach context from widget cleanup when a page that does not show it runs.
     for key in (
         STRATEGY_KEY,
-        MODE_KEY,
         RUN_KEY,
         ACCOUNT_KEY,
         SECTION_KEY,
@@ -80,7 +78,6 @@ def sidebar() -> None:
 
 def _choose_strategy(name: str, run_id: str) -> None:
     st.session_state[STRATEGY_KEY] = name
-    st.session_state[MODE_KEY] = ALL_MODES
     st.session_state[RUN_KEY] = run_id
 
 
@@ -113,15 +110,12 @@ def _strategy_cards(cards: pd.DataFrame, chosen: str | None) -> None:
 def run_selectors(*, signal: bool = False) -> DeltaGenerator | None:
     """Choose a strategy, or a saved signal analysis, and one of its runs.
 
-    A strategy page gets back an empty container between the strategy cards and the
-    controls, for the run's title line: it needs the run the controls choose.
+    A strategy page offers the run alone, with the run's mode in its labels, and gets
+    back the empty container to the run list's left, for the run's title line: it needs
+    the run the list chooses.
     """
     sql = queries.SIGNAL_RUNS if signal else queries.RUNS
-    name_key, mode_key, run_key = (
-        (SIGNAL_NAME_KEY, SIGNAL_MODE_KEY, SIGNAL_RUN_KEY)
-        if signal
-        else (STRATEGY_KEY, MODE_KEY, RUN_KEY)
-    )
+    name_key, run_key = (SIGNAL_NAME_KEY, SIGNAL_RUN_KEY) if signal else (STRATEGY_KEY, RUN_KEY)
     runs = db.query(sql, (queries.RECENT_RUNS,))
     pending = st.session_state.pop(_PENDING_SIGNAL_KEY if signal else _PENDING_RUN_KEY, None)
     if pending is not None:
@@ -132,7 +126,8 @@ def run_selectors(*, signal: bool = False) -> DeltaGenerator | None:
             st.warning(
                 "The selected run is no longer in the recent run list. Showing the latest run."
             )
-        st.session_state[mode_key] = ALL_MODES
+        if signal:
+            st.session_state[SIGNAL_MODE_KEY] = ALL_MODES
         st.session_state[run_key] = pending
         if not signal:
             st.session_state[SECTION_KEY] = None
@@ -152,11 +147,16 @@ def run_selectors(*, signal: bool = False) -> DeltaGenerator | None:
         if strategies:
             _strategy_cards(cards, st.session_state[name_key])
             preferred = cards.set_index("strategy_name")["run_id"].get(st.session_state[name_key])
-    header = None if signal else st.container()
+    header = None
     with st.container(
-        horizontal=True, vertical_alignment="bottom", gap="medium", key="librae_run_controls"
+        horizontal=True,
+        vertical_alignment="bottom" if signal else "center",
+        gap="medium",
+        key="librae_run_controls",
     ):
-        if signal:
+        if not signal:
+            header = st.container(width="stretch", key="librae_strategy_head")
+        else:
             st.selectbox(
                 "Analysis",
                 strategies,
@@ -167,17 +167,27 @@ def run_selectors(*, signal: bool = False) -> DeltaGenerator | None:
                 width=260,
             )
         strategy = st.session_state[name_key]
-        strategy_runs = runs[runs["strategy_name"] == strategy]
-        modes = [ALL_MODES, *sorted(strategy_runs["mode"].dropna().unique())]
-        keep_valid(mode_key, modes)
-        mode = (
-            st.segmented_control("Mode", modes, key=mode_key, format_func=str.title, required=True)
-            or ALL_MODES
-        )
-        shown = strategy_runs if mode == ALL_MODES else strategy_runs[strategy_runs["mode"] == mode]
+        shown = runs[runs["strategy_name"] == strategy]
+        if signal:
+            modes = [ALL_MODES, *sorted(shown["mode"].dropna().unique())]
+            keep_valid(SIGNAL_MODE_KEY, modes)
+            mode = (
+                st.segmented_control(
+                    "Mode", modes, key=SIGNAL_MODE_KEY, format_func=str.title, required=True
+                )
+                or ALL_MODES
+            )
+            if mode != ALL_MODES:
+                shown = shown[shown["mode"] == mode]
+        else:
+            # Live first, then sim, then backtest, each newest first (the sort is stable).
+            order = {"live": 0, "sim": 1, "backtest": 2}
+            shown = shown.iloc[shown["mode"].map(order).fillna(len(order)).argsort(kind="stable")]
         run_ids = shown["run_id"].tolist()
+        with_timeframe = shown["timeframe"].nunique() > 1
         labels = {
             row.run_id: f"{tz.local(row.run_at):%Y-%m-%d %H:%M:%S} · {row.mode.title()}"
+            + (f" · {row.timeframe}" if with_timeframe else "")
             for row in shown.itertuples()
         }
         duplicate_labels = pd.Series(labels, dtype=str).duplicated(keep=False)
@@ -193,7 +203,8 @@ def run_selectors(*, signal: bool = False) -> DeltaGenerator | None:
             key=run_key,
             format_func=labels.get,
             placeholder="No runs recorded",
-            width=300,
+            label_visibility="visible" if signal else "collapsed",
+            width=300 if signal else 260,
         )
     return header
 
@@ -330,14 +341,11 @@ def _explain_status(row: pd.Series, status: str) -> str:
 
 @st.fragment(run_every=REFRESH_SECONDS)
 def title_line(run_id: str, name: str, mode: str, timeframe: str) -> None:
-    """Strategy name, mode and timeframe tags, status, and when the run last reported.
+    """Strategy name, timeframe tag and status, with when the run last reported below.
 
     The run id is the name's hover text. A backtest has no runtime, so it shows no status.
     """
-    tags = (
-        f'<span class="mode-badge mode-{escape(mode)}">{escape(mode.title())}</span>'
-        f'<span class="mode-badge">{escape(str(timeframe))}</span>'
-    )
+    tags = f'<span class="mode-badge">{escape(str(timeframe))}</span>'
     title = f'<h1 class="strategy-title">{ui.hint(name, f"Run ID: {run_id}")}</h1>'
     state = db.query(queries.RUN_STATE, (run_id,))
     if mode == "backtest" or state.empty:

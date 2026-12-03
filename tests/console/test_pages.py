@@ -174,7 +174,7 @@ def test_settings_are_the_last_section_grouped_and_without_an_account(monkeypatc
     assert groups["Params"]["bands.upper"] == "2"
     assert groups["Risk Policy"]["max_position_weight"] == "0.5"
 
-    app.segmented_control(key=common.MODE_KEY).set_value("backtest").run()
+    app.selectbox(key=common.RUN_KEY).select("run-trend-backtest").run()
     app.radio(key=common.SECTION_KEY).set_value("Settings").run()
     assert not app.exception
     groups = _settings(app)
@@ -199,7 +199,7 @@ def test_a_long_settings_group_shows_its_head_and_folds_the_rest(monkeypatch) ->
     assert "<input" not in run
 
 
-def test_strategy_and_mode_only_offer_their_own_runs(monkeypatch) -> None:
+def test_a_strategy_offers_only_its_own_runs_live_first(monkeypatch) -> None:
     from librae.console import common
 
     from tests.console.sample_data import query
@@ -207,14 +207,15 @@ def test_strategy_and_mode_only_offer_their_own_runs(monkeypatch) -> None:
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app().run()
     assert app.session_state[common.STRATEGY_KEY] == "Momentum Trend"
-    assert len(app.selectbox(key=common.RUN_KEY).options) == 2
-    app.segmented_control(key=common.MODE_KEY).set_value("backtest").run()
+    assert "Mode" not in [w.label for w in app.segmented_control]
+    run = app.selectbox(key=common.RUN_KEY)
+    assert len(run.options) == 2 and run.value == "run-trend"
+    assert [o.split(" · ")[1] for o in run.options] == ["Sim", "Backtest"]
+    run.select("run-trend-backtest").run()
     assert app.session_state[common.RUN_KEY] == "run-trend-backtest"
-    assert len(app.selectbox(key=common.RUN_KEY).options) == 1
     next(b for b in app.button if b.label == "Funding Carry").click().run()
     assert not app.exception
     assert _title(app) == "Funding Carry"
-    assert app.session_state[common.MODE_KEY] == common.ALL_MODES
     assert app.session_state[common.RUN_KEY] == "run-carry"
     assert len(app.selectbox(key=common.RUN_KEY).options) == 1
     assert "halted" in app.error[0].value
@@ -359,7 +360,6 @@ def test_run_request_replaces_an_unrelated_strategy_mode_and_account(monkeypatch
         "import streamlit as st\n"
         "from librae.console import common\n"
         "st.session_state[common.STRATEGY_KEY] = 'Momentum Trend'\n"
-        "st.session_state[common.MODE_KEY] = 'backtest'\n"
         "common.request_run('run-carry', 'USD-secondary')\n"
         "common.sidebar()\n"
         "common.run_selectors()\n"
@@ -370,6 +370,32 @@ def test_run_request_replaces_an_unrelated_strategy_mode_and_account(monkeypatch
     ).run()
     assert not app.exception
     assert [item.value for item in app.text] == ["Funding Carry", "run-carry", "USD-secondary"]
+
+
+def test_run_options_list_live_then_sim_then_backtest_each_newest_first(monkeypatch) -> None:
+    from librae.console import common, queries
+
+    from tests.console.sample_data import query
+
+    def reorder(sql, params=()):
+        frame = query(sql, params)
+        if sql == queries.RUNS:
+            trend = frame["strategy_name"] == "Momentum Trend"
+            extra = frame[trend & (frame["run_id"] == "run-trend")].copy()
+            extra["run_id"], extra["mode"] = "run-trend-live", "live"
+            extra["run_at"] -= pd.Timedelta(days=30)
+            frame = pd.concat([frame, extra], ignore_index=True)
+            frame = frame.sort_values("run_at", ascending=False, kind="stable")
+        return frame
+
+    monkeypatch.setattr(db, "query", reorder)
+    app = _strategy_app().run()
+    assert app.selectbox(key=common.RUN_KEY).value == "run-trend"
+    assert [o.split(" · ")[1] for o in app.selectbox(key=common.RUN_KEY).options] == [
+        "Live",
+        "Sim",
+        "Backtest",
+    ]
 
 
 def test_identical_run_labels_still_expose_distinct_ids(monkeypatch) -> None:
@@ -425,7 +451,7 @@ def test_title_line_carries_tags_status_and_the_last_report(monkeypatch) -> None
     assert "halted" in app.error[0].value
     text = " ".join(element.proto.body for element in app.get("html"))
     assert "90 seconds" in text and "Run ID: run-carry" in text
-    assert 'mode-live">Live<' in text and ">H1<" in text and "Halted" in text
+    assert ">H1<" in text and "Halted" in text and 'class="mode-badge mode-' not in text
     assert "Updated " in text and "Signals checked on the " in text and "Decision" not in text
     assert "This is not an order time; orders are in Positions and Runtime Events." in text
     assert not app.metric
@@ -442,7 +468,7 @@ def test_a_backtest_title_line_has_no_status_or_report_time(monkeypatch) -> None
     ).run()
     assert not app.exception
     text = " ".join(element.proto.body for element in app.get("html"))
-    assert "Backtest" in text and "run-state" not in text and "Updated" not in text
+    assert ">H1<" in text and "run-state" not in text and "Updated" not in text
     assert "Signals checked" not in text
 
 
@@ -590,7 +616,7 @@ def test_a_description_shows_as_written_and_is_left_out_when_missing(monkeypatch
     assert "&lt;b&gt;**not markup**&lt;/b&gt;" in bodies[at]
     assert any('class="kpis"' in b for b in bodies[at + 1 :])
 
-    app.segmented_control(key=common.MODE_KEY).set_value("backtest").run()
+    app.selectbox(key=common.RUN_KEY).select("run-trend-backtest").run()
     assert not any('class="description"' in e.proto.body for e in app.get("html"))
 
 
