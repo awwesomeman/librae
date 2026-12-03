@@ -190,14 +190,21 @@ such as a private-network address like a Tailscale IP, never a public one; see
 The launcher supplies the console's light theme and dark sidebar; explicit
 Streamlit theme environment variables or command-line options override those
 defaults. Run identity and full timestamps are available on hover or focus.
-All displayed times are UTC.
+Times display in `LIBRAE_CONSOLE_TIMEZONE` (an IANA name such as
+`Asia/Taipei`; default `UTC`), and the page names the zone. Stored times stay
+UTC.
 
 Use **Overview** for the recent run directory; clicking a strategy name opens
-**Strategy** with that run and account. Strategy groups Performance, Positions
-and Runtime Events; only the financial views use the account selection.
-The strategy cards atop Strategy show each strategy's mode, run state, equity
-and open positions; a card stands for the strategy's newest sim or live run,
-or its newest run if it was never deployed, and choosing it opens that run.
+**Strategy** with that run and account. A strategy run opens with its summary
+(return against the account's first equity point, then the stored drawdown and
+trade statistics), its rules and its settings, then groups Performance,
+Positions and Runtime Events; the summary and the financial views use the
+account selection.
+The strategy cards atop Strategy show each strategy's mode, run state (for a
+polling run), equity, return and open positions, live first, then sim, then
+backtest, each newest start first. A card stands for the strategy's newest sim
+or live run, or its newest run if it was never deployed, and choosing it opens
+that run.
 The mode and run selectors below the cards narrow to any other run. Lists
 cover the most recent runs, bounded by `queries.RECENT_RUNS`.
 

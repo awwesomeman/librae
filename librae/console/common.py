@@ -17,7 +17,7 @@ from typing import Literal
 import pandas as pd
 import streamlit as st
 
-from librae.console import charts, db, queries, ui
+from librae.console import charts, db, queries, tz, ui
 from librae.core.run_config import HEARTBEAT_STALE_AFTER_POLLS
 
 REFRESH_ENV = "LIBRAE_CONSOLE_REFRESH_SECONDS"
@@ -71,7 +71,7 @@ def sidebar() -> None:
     with st.sidebar:
         st.html(
             '<div class="sidebar-foot"><strong>Read-only monitoring</strong><br>'
-            f"Status refreshes every {REFRESH_SECONDS} s<br>Times shown in UTC<br>"
+            f"Status refreshes every {REFRESH_SECONDS} s<br>Times shown in {escape(tz.NAME)}<br>"
             'Charts by <a href="https://www.tradingview.com/" target="_blank" rel="noopener">'
             "TradingView Lightweight Charts\u2122</a></div>"
         )
@@ -120,16 +120,21 @@ def run_selectors(*, signal: bool = False) -> None:
         if not signal:
             st.session_state[SECTION_KEY] = None
             st.session_state[ACCOUNT_KEY] = st.session_state.pop(_PENDING_ACCOUNT_KEY, None)
-    # Most recently recorded strategy first, consistent with the initial run.
-    strategies = runs["strategy_name"].drop_duplicates().tolist()
-    keep_valid(name_key, strategies)
     preferred = None
-    if not signal and strategies:
+    if signal:
+        # Most recently recorded analysis first, consistent with the initial run.
+        strategies = runs["strategy_name"].drop_duplicates().tolist()
+        keep_valid(name_key, strategies)
+    else:
+        # The first card, a live strategy when there is one, opens by default.
         cards = queries.strategy_cards(
             runs, db.query(queries.ACCOUNT_OVERVIEW, (queries.RECENT_RUNS,)), now()
         )
-        _strategy_cards(cards, st.session_state[name_key])
-        preferred = cards.set_index("strategy_name")["run_id"].get(st.session_state[name_key])
+        strategies = cards["strategy_name"].tolist()
+        keep_valid(name_key, strategies)
+        if strategies:
+            _strategy_cards(cards, st.session_state[name_key])
+            preferred = cards.set_index("strategy_name")["run_id"].get(st.session_state[name_key])
     with st.container(
         horizontal=True, vertical_alignment="bottom", gap="medium", key="librae_run_controls"
     ):
@@ -154,7 +159,7 @@ def run_selectors(*, signal: bool = False) -> None:
         shown = strategy_runs if mode == ALL_MODES else strategy_runs[strategy_runs["mode"] == mode]
         run_ids = shown["run_id"].tolist()
         labels = {
-            row.run_id: f"{row.run_at:%Y-%m-%d %H:%M:%S} · {row.mode.title()}"
+            row.run_id: f"{tz.local(row.run_at):%Y-%m-%d %H:%M:%S} · {row.mode.title()}"
             for row in shown.itertuples()
         }
         duplicate_labels = pd.Series(labels, dtype=str).duplicated(keep=False)
@@ -267,9 +272,9 @@ def as_of(ts: object, *, behind: bool = False, what: str = "The newest data") ->
         '<div class="data-timestamp">'
         + ui.hint(
             f"Latest Data {queries.format_age(current - stamp)} ago",
-            f"Newest data timestamp: {stamp:%Y-%m-%d %H:%M:%S} UTC.",
+            f"Newest data timestamp: {tz.label(stamp)}.",
         )
-        + f"<span>Checked {current:%H:%M:%S} UTC</span></div>"
+        + f"<span>Checked {tz.label(current, '%H:%M:%S')}</span></div>"
     )
     if behind:
         st.warning(
@@ -317,7 +322,7 @@ def status_panel(run_id: str, label: str) -> None:
         else f"Heartbeat {queries.format_age(current - heartbeat)} ago"
     )
     decision_label = (
-        "No decision bar" if pd.isna(decision) else f"Decision {pd.Timestamp(decision):%m-%d %H:%M}"
+        "No decision bar" if pd.isna(decision) else f"Decision {tz.local(decision):%m-%d %H:%M}"
     )
     state_class = "halted" if halted else status.replace(" ", "-")
     st.html(
@@ -338,8 +343,8 @@ def status_panel(run_id: str, label: str) -> None:
         + ui.hint(
             heartbeat_label,
             explanation
-            + (f" Last received: {heartbeat}." if pd.notna(heartbeat) else "")
-            + f" Checked {current:%H:%M:%S} UTC.",
+            + (f" Last received: {tz.label(heartbeat)}." if pd.notna(heartbeat) else "")
+            + f" Checked {tz.label(current, '%H:%M:%S')}.",
         )
         + ui.hint(
             decision_label,
@@ -378,11 +383,7 @@ def refresh_toolbar(
         if has_data
         else "No Data Yet"
     )
-    timestamp = (
-        f"{what}: {pd.Timestamp(ts):%Y-%m-%d %H:%M:%S} UTC. "
-        if has_data
-        else f"{what}: not recorded. "
-    )
+    timestamp = f"{what}: {tz.label(ts)}. " if has_data else f"{what}: not recorded. "
     with st.container(
         horizontal=True,
         horizontal_alignment="distribute",
@@ -391,7 +392,7 @@ def refresh_toolbar(
     ):
         st.html(
             '<div class="data-timestamp">'
-            + ui.hint(freshness, timestamp + f"Snapshot checked {checked:%H:%M:%S} UTC.")
+            + ui.hint(freshness, timestamp + f"Snapshot checked {tz.label(checked, '%H:%M:%S')}.")
             + ui.hint(
                 "Auto Refresh",
                 f"Latest snapshot: every {REFRESH_SECONDS} seconds. "

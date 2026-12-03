@@ -17,6 +17,8 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit.components.v1 as components
 
+from librae.console import tz
+
 # The most of the newest points in view when a candle chart opens, or after
 # Latest (a narrow chart shows fewer); dragging left reaches every point loaded.
 RECENT_POINTS = 120
@@ -26,9 +28,9 @@ _component = components.declare_component("chart", path=str(Path(__file__).with_
 _EQUITY_COLOR = "#087f8c"
 _DRAWDOWN_COLOR = "#b17d42"
 _LINE_COLORS = ("#087f8c", "#b17d42", "#6988ab", "#8b7ca4")
-# Translucent candles keep the fill markers drawn over them readable.
-_UP_COLOR = "rgba(74, 128, 101, 0.55)"
-_DOWN_COLOR = "rgba(188, 98, 98, 0.55)"
+# Rising candles green and falling red, as trading screens draw them.
+_UP_COLOR = "#16a34a"
+_DOWN_COLOR = "#dc2626"
 # Marker colors stay clear of the green and red candles: blue buys, amber sells.
 _BUY_COLOR = "#1d5fd1"
 _SELL_COLOR = "#e08a00"
@@ -44,14 +46,29 @@ _OTHER_MARKERS = (("circle", "#7c3aed"), ("square", "#1f2937"))
 
 
 def _seconds(ts: pd.Series) -> pd.Series:
-    """Epoch seconds, the time unit the chart reads as UTC."""
-    return (pd.to_datetime(ts, utc=True) - pd.Timestamp(0, tz="UTC")) // pd.Timedelta(seconds=1)
+    """Wall-clock time in the display zone as epoch seconds.
+
+    The chart reads every time as UTC, so the zone's offset is applied here,
+    the conversion the library's documentation gives for other time zones.
+    """
+    wall = pd.to_datetime(ts, utc=True).dt.tz_convert(tz.NAME).dt.tz_localize(None)
+    return (wall - pd.Timestamp(0)) // pd.Timedelta(seconds=1)
+
+
+def _rising(times: pd.Series) -> pd.Series:
+    """Rows whose time is later than every earlier row's.
+
+    The chart needs strictly increasing times; the hour a clock repeats when
+    daylight saving ends is drawn once.
+    """
+    return times > times.cummax().shift(fill_value=np.iinfo("int64").min)
 
 
 def _points(ts: pd.Series, values: pd.Series, *, scale: float = 1.0) -> list[list[float]]:
     """``[time, value]`` pairs; missing values are left out, as JSON has no NaN."""
     frame = pd.DataFrame({"time": _seconds(ts), "value": values.astype(float) * scale})
     frame = frame[np.isfinite(frame["value"])]
+    frame = frame[_rising(frame["time"])]
     return [[int(t), float(v)] for t, v in zip(frame["time"], frame["value"], strict=True)]
 
 
@@ -70,6 +87,7 @@ def _spec(
         "series": series,
         "markers": markers or [],
         "pane_heights": pane_heights or [],
+        "timezone": tz.NAME,
     }
 
 
@@ -133,6 +151,7 @@ def candles_with_markers(bars: pd.DataFrame, markers: pd.DataFrame) -> dict:
     The chart opens on the newest ``RECENT_POINTS`` bars.
     """
     candles = bars.assign(time=_seconds(bars["ts"]))
+    candles = candles[_rising(candles["time"])]
     labels = sorted(markers["label"].astype(str).unique())
     shapes = {
         label: _FILL_MARKERS.get(label, _OTHER_MARKERS[index % len(_OTHER_MARKERS)])

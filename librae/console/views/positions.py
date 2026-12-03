@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import streamlit as st
 
-from librae.console import charts, common, db, queries, ui
+from librae.console import charts, common, db, queries, tz, ui
 
 _SNAPSHOT_COLUMNS = {
     "symbol": st.column_config.TextColumn("Symbol"),
@@ -26,31 +26,54 @@ _SNAPSHOT_COLUMNS = {
     "liquidation_buffer": st.column_config.NumberColumn(
         "Liquidation buffer", format="percent", help="Distance from mark to liquidation."
     ),
-    "entry_at": st.column_config.DatetimeColumn("Entered"),
+    "entry_at": st.column_config.DatetimeColumn(
+        "Entered", format=tz.TABLE_FORMAT, timezone=tz.NAME
+    ),
 }
 
+_TRADE_COLUMNS = {
+    "exit_at": st.column_config.DatetimeColumn("Exit", format=tz.TABLE_FORMAT, timezone=tz.NAME),
+    "symbol": st.column_config.TextColumn("Symbol"),
+    "side": st.column_config.TextColumn("Side"),
+    "net_pnl": st.column_config.NumberColumn(
+        "Net P&L", format="%+.2f", help="Financing and costs included."
+    ),
+    "net_return": st.column_config.NumberColumn(
+        "Return", format="percent", help="Net P&L over entry notional."
+    ),
+    "cumulative_pnl": st.column_config.NumberColumn(
+        "Cumulative P&L", format="%+.2f", help="Net P&L of this and every earlier trade shown."
+    ),
+    "entry_at": st.column_config.DatetimeColumn("Entry", format=tz.TABLE_FORMAT, timezone=tz.NAME),
+    "periods_held": st.column_config.NumberColumn("Bars held"),
+    "costs": st.column_config.NumberColumn(
+        "Costs", format="%.2f", help="Commission, slippage and tax, entry and exit."
+    ),
+}
+
+# The fill, its price and what it realized lead; bookkeeping columns follow.
 _EVENT_COLUMNS = {
-    "ts": st.column_config.DatetimeColumn("Time"),
+    "ts": st.column_config.DatetimeColumn("Time", format=tz.TABLE_FORMAT, timezone=tz.NAME),
     "symbol": st.column_config.TextColumn("Symbol"),
     "event_type": st.column_config.TextColumn("Event"),
     "side": st.column_config.TextColumn("Side"),
     "fill_quantity": st.column_config.NumberColumn("Quantity", format="%.4f"),
     "price": st.column_config.NumberColumn("Price", format="%.4f"),
-    "cash_flow": st.column_config.NumberColumn("Cash flow", format="%.2f"),
-    "realized_pnl": st.column_config.NumberColumn("P&L", format="%.2f"),
+    "realized_pnl": st.column_config.NumberColumn("P&L", format="%+.2f"),
     "net_return": st.column_config.NumberColumn(
         "Return %", format="%.2f", help="Net P&L over entry notional, in percent."
     ),
+    "reason": st.column_config.TextColumn("Reason"),
+    "remaining_quantity": st.column_config.NumberColumn("Position after", format="%.4f"),
+    "entry_price": st.column_config.NumberColumn("Avg entry", format="%.4f"),
+    "cash_flow": st.column_config.NumberColumn("Cash flow", format="%.2f"),
+    "cost": st.column_config.NumberColumn("Cost", format="%.2f"),
     "margin_roi": st.column_config.NumberColumn(
         "Margin return %", format="%.2f", help="Net P&L over the margin it used, in percent."
     ),
-    "entry_price": st.column_config.NumberColumn("Avg entry", format="%.4f"),
-    "remaining_quantity": st.column_config.NumberColumn("Position after", format="%.4f"),
-    "cost": st.column_config.NumberColumn("Cost", format="%.2f"),
     "margin_mode": st.column_config.TextColumn("Margin mode"),
     "group_id": st.column_config.TextColumn("Group"),
     "periods_held": st.column_config.NumberColumn("Periods"),
-    "reason": st.column_config.TextColumn("Reason"),
 }
 
 
@@ -91,6 +114,7 @@ def _fills(selected: common.Selection) -> None:
     ui.section_header("Price And Fills")
     run_id, account_id = selected.run["run_id"], selected.account_id
     events = common.history(queries.POSITION_EVENTS, (run_id, account_id))
+    financing = common.history(queries.FINANCING_CASH_FLOWS, (run_id, account_id))
 
     symbols = db.query(queries.BAR_SYMBOLS, (run_id,))["symbol"].tolist()
     if not symbols:
@@ -104,6 +128,19 @@ def _fills(selected: common.Selection) -> None:
         markers = markers[markers["ts"] >= bars["ts"].min()] if not bars.empty else markers
         charts.show(
             charts.candles_with_markers(bars, markers), key=f"fills_{run_id}_{account_id}_{symbol}"
+        )
+
+    ui.section_header("Closed Trades", "Newest first")
+    trades = queries.trade_list(events, financing)
+    if trades.empty:
+        st.info("No closed trades yet.")
+    else:
+        st.dataframe(
+            trades.assign(costs=trades["commission"] + trades["slippage"] + trades["tax"]).iloc[
+                ::-1
+            ][list(_TRADE_COLUMNS)],
+            column_config=_TRADE_COLUMNS,
+            hide_index=True,
         )
 
     ui.section_header("Position Events")

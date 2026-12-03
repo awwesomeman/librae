@@ -106,7 +106,7 @@
 
   function showReadout(time, values) {
     const parts = [];
-    if (time !== undefined) parts.push(`<span>${formatTime(time)} UTC</span>`);
+    if (time !== undefined) parts.push(`<span>${formatTime(time)} ${escape(current.timezone)}</span>`);
     current.series.forEach((series, index) => {
       const point = values[index];
       if (series.type === "candlestick") {

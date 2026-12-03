@@ -6,7 +6,7 @@ from html import escape
 
 import streamlit as st
 
-from librae.console import common, ui
+from librae.console import common, tz, ui
 from librae.console.views import signals
 
 
@@ -26,6 +26,6 @@ def render() -> None:
         + ui.hint(run["strategy_name"], f"Run ID: {run['run_id']}")
         + "</span>"
         + f"<span>{escape(str(run['mode']).title())} · {escape(str(run['timeframe']))}</span>"
-        + f"<span>Run · {run['run_at']:%Y-%m-%d %H:%M:%S} UTC</span></div>"
+        + f"<span>Run · {tz.label(run['run_at'])}</span></div>"
     )
     signals.render(selected)

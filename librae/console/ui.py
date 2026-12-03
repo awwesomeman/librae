@@ -8,6 +8,8 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from librae.console import tz
+
 THEME_DEFAULTS = {
     "STREAMLIT_THEME_BASE": "light",
     "STREAMLIT_THEME_PRIMARY_COLOR": "#087f8c",
@@ -33,7 +35,7 @@ def apply_style() -> None:
 def page_topline(section: str) -> None:
     st.html(
         '<div class="page-topline"><span>Strategy Monitor <span class="breadcrumb-slash">/</span> '
-        f"{escape(section)}</span><span>Read-only · UTC</span></div>"
+        f"{escape(section)}</span><span>Read-only · {escape(tz.NAME)}</span></div>"
     )
 
 
@@ -109,56 +111,67 @@ def margin_breakdown(rows: list[tuple[str, str, str]], currency: str | None) -> 
     )
 
 
-_STATE_LABELS = {
-    "running": "Running",
-    "stale": "Stale",
-    "halted": "Halted",
-    "not polling": "Not polling",
-}
+_STATE_LABELS = {"running": "Running", "stale": "Stale", "halted": "Halted"}
 
 
 def strategy_card(card: pd.Series, *, selected: bool) -> str:
-    """One strategy's name, mode, run state, equity and open positions.
+    """One strategy's name, mode, run state, equity, return and open positions.
 
-    ``card`` is one row of ``queries.strategy_cards``.
+    ``card`` is one row of ``queries.strategy_cards``. The state appears only
+    for a polling run; a backtest's mode already says it has none.
     """
     status = card["status"] if isinstance(card["status"], str) else "unknown"
-    state = "Backtest" if card["mode"] == "backtest" else _STATE_LABELS.get(status, "Unknown")
-    equity = (
-        f"{card['equity']:,.0f} {card['currency'] if pd.notna(card['currency']) else ''}".strip()
-        if pd.notna(card["equity"])
-        else "No equity yet"
-    )
+    state = _STATE_LABELS.get(status, "") if card["mode"] != "backtest" else ""
+    currency = card["currency"] if pd.notna(card["currency"]) else ""
+    if pd.notna(card["equity"]):
+        equity = f"{card['equity']:,.0f} {currency}".strip()
+        figures = f'<span class="card-equity">{escape(equity)}</span>'
+    else:
+        figures = '<span class="card-empty">No equity yet</span>'
+
+    if pd.notna(card["return"]):
+        sign = "up" if card["return"] >= 0 else "down"
+        figures += f'<span class="card-return {sign}">{card["return"]:+.2%}</span>'
     if pd.isna(card["open_positions"]):
         positions = ""
     elif card["open_positions"] == 0:
         positions = "Flat"
     else:
         positions = f"{int(card['open_positions'])} open"
-    more = (
-        f'<span class="card-more">+{int(card["accounts"]) - 1} account</span>'
-        if card["accounts"] > 1
-        else ""
-    )
+    if card["accounts"] > 1:
+        positions += f" · {int(card['accounts'])} accounts"
     return (
         f'<div class="strategy-card{" is-selected" if selected else ""}">'
         f'<div class="card-name"><span class="run-state state-{status.replace(" ", "-")}"></span>'
         f"<span>{escape(str(card['strategy_name']))}</span></div>"
         f'<div class="card-meta"><span class="mode-badge mode-{escape(str(card["mode"]))}">'
-        f"{escape(str(card['mode']).title())}</span><span>{escape(state)}</span></div>"
-        f'<div class="card-figures"><span class="card-equity">{escape(equity)}</span>'
-        f"<span>{escape(positions)}</span>{more}</div></div>"
+        f"{escape(str(card['mode']).title())}</span>"
+        + (f"<span>{state}</span>" if state else "")
+        + f'<span class="card-positions">{escape(positions)}</span></div>'
+        f'<div class="card-figures">{figures}</div></div>'
     )
 
 
-def strategy_rules(
-    rules: list[tuple[str, str]] | None, limits: list[str], params: list[tuple[str, str]]
-) -> None:
-    """The strategy's rules in words beside its engine limits and leading parameters."""
+def run_summary(items: list[tuple[str, str, str, str]]) -> None:
+    """The run's headline figures as one strip: label, value, sub-value and definition."""
+    st.html(
+        '<div class="kpis" aria-label="Run Summary">'
+        + "".join(
+            f'<div class="kpi{" " + tone if tone else ""}"><div class="kpi-label">'
+            + hint(label, explanation)
+            + f'</div><div class="kpi-value">{escape(value)}</div></div>'
+            for label, value, tone, explanation in items
+        )
+        + "</div>"
+    )
+
+
+def strategy_rules(rules: list[tuple[str, str]] | None) -> None:
+    """The strategy's rules in words, or a note that none are recorded."""
     if rules is None:
         body = (
-            '<p class="rules-missing">No rule description is recorded for this strategy. '
-            "Its parameters and engine limits are listed here and in Strategy Info.</p>"
+            '<p class="rules-missing">No rule description is recorded for this strategy; '
+            "its settings follow below.</p>"
         )
     else:
         body = "".join(
@@ -166,19 +179,41 @@ def strategy_rules(
             f'<span class="rule-text">{escape(text)}</span></div>'
             for label, text in rules
         )
-    groups = []
-    for title, chips in [
-        ("Engine Limits", limits),
-        ("Parameters", [f"{name} {value}" for name, value in params]),
-    ]:
-        if chips:
-            groups.append(
-                f'<div class="chip-group"><span class="chip-title">{title}</span>'
-                + "".join(f'<span class="chip">{escape(chip)}</span>' for chip in chips)
-                + "</div>"
-            )
     st.html(
-        '<section class="rules" aria-label="Strategy Rules">'
-        f'<div class="rules-list">{body}</div>'
-        f'<div class="rules-side">{"".join(groups)}</div></section>'
+        '<section class="rules" aria-label="Strategy Rules"><h3 class="panel-title">Strategy Rules</h3>'
+        f'<div class="rules-list">{body}</div></section>'
+    )
+
+
+# Rows a settings group shows before its Show All toggle.
+SETTINGS_SHOWN = 8
+
+
+def _settings_rows(rows: list[tuple[str, str]]) -> str:
+    return "".join(
+        f'<div class="kv"><span class="kv-key">{escape(key)}</span>'
+        f'<span class="kv-value">{escape(value)}</span></div>'
+        for key, value in rows
+    )
+
+
+def settings(groups: list[tuple[str, list[tuple[str, str]]]]) -> None:
+    """Every setting of the run, one card per group; a long group folds its tail."""
+    cards = []
+    for title, rows in groups:
+        rest = rows[SETTINGS_SHOWN:]
+        more = (
+            f'<details class="kv-more"><summary><span class="kv-open">Show all {len(rows)}</span>'
+            '<span class="kv-close">Show fewer</span></summary>'
+            f"{_settings_rows(rest)}</details>"
+            if rest
+            else ""
+        )
+        cards.append(
+            f'<div class="settings-card"><h4>{escape(title)}</h4>'
+            f"{_settings_rows(rows[:SETTINGS_SHOWN])}{more}</div>"
+        )
+    st.html(
+        '<section class="settings" aria-label="Settings"><h3 class="panel-title">Settings</h3>'
+        f'<div class="settings-grid">{"".join(cards)}</div></section>'
     )

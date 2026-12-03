@@ -5,7 +5,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from librae.console import common, db, queries, ui
+from librae.console import common, db, queries, tz, ui
 
 _SHOWN_KEY = "librae_runs_shown"
 _ACCOUNTS_KEY = "librae_runs_accounts_shown"
@@ -33,8 +33,12 @@ _COLUMNS = {
     "net_exposure": st.column_config.NumberColumn("Net Exposure", format="percent"),
     "concentration": st.column_config.NumberColumn("Concentration", format="percent"),
     "open_positions": st.column_config.NumberColumn("Open Positions"),
-    "last_equity_at": st.column_config.DatetimeColumn("Last Equity"),
-    "last_heartbeat_at": st.column_config.DatetimeColumn("Heartbeat"),
+    "last_equity_at": st.column_config.DatetimeColumn(
+        "Last Equity", format=tz.TABLE_FORMAT, timezone=tz.NAME
+    ),
+    "last_heartbeat_at": st.column_config.DatetimeColumn(
+        "Heartbeat", format=tz.TABLE_FORMAT, timezone=tz.NAME
+    ),
     "run_id": st.column_config.TextColumn("Run ID"),
 }
 

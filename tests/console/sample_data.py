@@ -34,7 +34,7 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
     bars = pd.DataFrame(
         {
             "ts": times,
-            "open": close - 60,
+            "open": np.r_[close[0] - 60, close[:-1]],
             "high": close + 150,
             "low": close - 150,
             "close": close,
@@ -49,6 +49,7 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
                 "mode": mode,
                 "timeframe": "H1",
                 "run_at": current.floor("D") - pd.Timedelta(days=days),
+                "started_at": current.floor("D") - pd.Timedelta(days=days),
                 "poll_seconds": poll,
                 "last_heartbeat_at": current - pd.Timedelta(seconds=age) if poll else pd.NaT,
             }
@@ -173,6 +174,7 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
                     "run-trend-backtest": 120000.0,
                 }
             ),
+            first_equity=100000.0,
             gross_exposure=0.65,
             net_exposure=0.2,
             concentration=0.35,
@@ -191,7 +193,14 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
         overview.loc[overview["run_id"] == "run-signals", "last_equity_at"] = pd.NaT
         overview.loc[
             overview["run_id"] == "run-signals",
-            ["equity", "gross_exposure", "net_exposure", "concentration", "open_positions"],
+            [
+                "equity",
+                "first_equity",
+                "gross_exposure",
+                "net_exposure",
+                "concentration",
+                "open_positions",
+            ],
         ] = np.nan
         return overview
     if sql == queries.LATEST_EQUITY:

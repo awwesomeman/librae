@@ -99,3 +99,41 @@ def test_the_chart_library_ships_pinned_with_its_license_and_no_network_load() -
     assert "Lightweight Charts™ v5.2.1" in (FRONTEND / library).read_text(encoding="utf-8")[:300]
     assert "TradingView" in (FRONTEND / "vendor" / "NOTICE").read_text(encoding="utf-8")
     assert "Apache License" in (FRONTEND / "vendor" / "LICENSE").read_text(encoding="utf-8")
+
+
+def test_candles_rise_green_and_fall_red_at_full_strength() -> None:
+    (candle,) = charts.candles_with_markers(
+        _bars(2), pd.DataFrame(columns=["ts", "price", "label"])
+    )["series"]
+
+    for color, channel in ((candle["up"], 1), (candle["down"], 0)):
+        assert re.fullmatch(r"#[0-9a-f]{6}", color)
+        rgb = [int(color[i : i + 2], 16) for i in (1, 3, 5)]
+        assert rgb[channel] == max(rgb) and rgb[channel] - sorted(rgb)[1] > 60
+
+
+def test_chart_times_read_as_wall_clock_in_the_configured_zone(monkeypatch) -> None:
+    from librae.console import tz
+
+    monkeypatch.setattr(tz, "NAME", "Asia/Taipei")
+    frame = pd.DataFrame({"ts": [NOW], "value": [1.0]})
+
+    spec = charts.lines(frame, {"value": "Value"})
+
+    eight_hours = 8 * 3600
+    assert spec["series"][0]["data"] == [[int(NOW.timestamp()) + eight_hours, 1.0]]
+    assert spec["timezone"] == "Asia/Taipei"
+
+
+def test_a_repeated_clock_hour_is_drawn_once(monkeypatch) -> None:
+    from librae.console import tz
+
+    monkeypatch.setattr(tz, "NAME", "America/New_York")
+    # Daylight saving ends 2026-11-01 at 06:00 UTC; 01:30 local happens twice.
+    times = pd.to_datetime(["2026-11-01 05:30", "2026-11-01 06:30", "2026-11-01 07:30"], utc=True)
+    frame = pd.DataFrame({"ts": times, "value": [1.0, 2.0, 3.0]})
+
+    data = charts.lines(frame, {"value": "Value"})["series"][0]["data"]
+
+    assert [value for _, value in data] == [1.0, 3.0]
+    assert data[0][0] < data[1][0]
