@@ -681,6 +681,46 @@ class TestWriteSignalEvent:
         mock_conn_ctx.assert_not_called()
 
 
+@patch("librae.db.timescale_writer.write_strategy_performance")
+@patch("librae.db.timescale_writer.write_run_metadata")
+@patch("librae.db.timescale_writer.psycopg2.extras.execute_values")
+@patch("librae.db.timescale_writer.get_conn")
+def test_a_backtest_stores_the_configs_description(
+    mock_conn_ctx, _exec_values, write_run, _performance
+) -> None:
+    from librae import Backtest, Context, OrderIntent, Strategy
+
+    class Hold(Strategy):
+        def on_bar(self, ctx: Context) -> list[OrderIntent]:
+            return []
+
+    config = _test_cfg(description="Holds nothing.")
+    timestamps = pd.date_range("2024-01-01", periods=4, freq="1h", tz="UTC")
+    frame = pd.DataFrame(
+        {
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.5,
+            "volume": 1_000.0,
+            "entry_signal": [1.0, 0.0, 0.0, 0.0],
+        },
+        index=pd.MultiIndex.from_arrays(
+            [["BTCUSDT"] * 4, timestamps], names=["symbol", "datetime"]
+        ),
+    )
+    backtest = Backtest(frame, Hold(), config=config)
+    backtest.run()
+    connection = MagicMock()
+    connection.__enter__ = MagicMock(return_value=connection)
+    connection.__exit__ = MagicMock(return_value=False)
+    mock_conn_ctx.return_value = connection
+
+    save_strategy_results(backtest.build_output(), frame, config)
+
+    assert write_run.call_args.kwargs["description"] == "Holds nothing."
+
+
 class TestPersistBacktest:
     """save_strategy_results extracts signals and writes to DB."""
 
@@ -985,6 +1025,48 @@ class TestSaveSignalResults:
         assert mock_cur.execute.call_count >= 1
         # Verify batch INSERT was called
         mock_exec_values.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("description", "with_config"),
+        [("Fades the open.", True), (None, True), (None, False)],
+    )
+    @patch("librae.db.timescale_writer.write_run_metadata")
+    @patch("librae.db.timescale_writer.psycopg2.extras.execute_values")
+    @patch("librae.db.timescale_writer.get_conn")
+    def test_run_metadata_takes_the_configs_description(
+        self, mock_conn_ctx, _exec_values, write_run, description, with_config
+    ) -> None:
+        mock_conn = MagicMock()
+        mock_conn.__enter__ = MagicMock(return_value=mock_conn)
+        mock_conn.__exit__ = MagicMock(return_value=False)
+        mock_conn_ctx.return_value = mock_conn
+        idx = pd.date_range("2024-01-01", periods=3, freq="1h", tz="UTC")
+        df = pd.DataFrame(
+            {
+                "open": 1.0,
+                "high": 1.0,
+                "low": 1.0,
+                "close": 1.0,
+                "volume": 100.0,
+                "entry_signal": [1.0, 0.0, 1.0],
+            },
+            index=idx,
+        )
+
+        save_signal_results(
+            df,
+            "BTCUSDT",
+            "H1",
+            "test_strategy",
+            "binance_spot",
+            run_id="run-A",
+            config=_test_cfg(description=description) if with_config else None,
+            primary_subscription=(
+                None if with_config else _subscription(data_source="binance_spot")
+            ),
+        )
+
+        assert write_run.call_args.kwargs["description"] == description
 
     @patch("librae.db.timescale_writer.require_current_schema")
     @patch("librae.db.timescale_writer.psycopg2.extras.execute_values")
@@ -1334,29 +1416,6 @@ class TestSignalInputs:
             ("entry", '{"zscore": -2.5}'),
             ("exit", '{"zscore": 2.1}'),
         }
-
-    @patch("librae.db.timescale_writer.write_strategy_performance")
-    @patch("librae.db.timescale_writer.write_run_metadata")
-    @patch("librae.db.timescale_writer.psycopg2.extras.execute_values")
-    @patch("librae.db.timescale_writer.get_conn")
-    def test_a_backtest_stores_the_configs_description(
-        self, mock_conn_ctx, _exec_values, write_run, _performance
-    ) -> None:
-        from librae import Backtest, Context, OrderIntent, Strategy
-
-        class Hold(Strategy):
-            def on_bar(self, ctx: Context) -> list[OrderIntent]:
-                return []
-
-        config = _test_cfg(description="Holds nothing.")
-        frame = self._featured([None] * 4)
-        backtest = Backtest(frame, Hold(), config=config)
-        backtest.run()
-        mock_conn_ctx.return_value = self._connection()
-
-        save_strategy_results(backtest.build_output(), frame, config)
-
-        assert write_run.call_args.kwargs["description"] == "Holds nothing."
 
     @patch("librae.db.timescale_writer.psycopg2.extras.execute_values")
     @patch("librae.db.timescale_writer.get_conn")

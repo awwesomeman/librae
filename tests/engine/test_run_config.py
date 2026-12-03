@@ -341,7 +341,7 @@ def test_initial_cash_must_be_positive_and_finite(initial_cash: float) -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["warmup_periods", "max_drawdown_rate", "poll_seconds", "timeframe"]
+    "name", ["warmup_periods", "max_drawdown_rate", "poll_seconds", "timeframe", "description"]
 )
 def test_a_run_setting_under_params_is_refused(name: str) -> None:
     with pytest.raises(ValueError, match=f"params \\['{name}'\\] name run settings"):
