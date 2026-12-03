@@ -2,30 +2,20 @@
 
 from __future__ import annotations
 
-from html import escape
-
-import streamlit as st
-
-from librae.console import common, tz, ui
+from librae.console import common, ui
 from librae.console.views import signals
 
 
 def render() -> None:
     ui.page_topline("Signal")
-    common.run_selectors(signal=True)
-    ui.page_title(
-        "Signal",
-        "Measure the price moves after a signal, independently of account performance and trading costs.",
-    )
+    header = common.run_selectors(signal=True)
     selected = common.signal_selection()
-    if selected is None:
+    if selected is None or header is None:
         return
     run = selected.run
-    st.html(
-        '<div class="run-context"><span class="run-name">'
-        + ui.hint(run["strategy_name"], f"Run ID: {run['run_id']}")
-        + "</span>"
-        + f"<span>{escape(str(run['mode']).title())} · {escape(str(run['timeframe']))}</span>"
-        + f"<span>Run · {tz.label(run['run_at'])}</span></div>"
+    with header:
+        common.title_line(run["run_id"], run["strategy_name"], run["mode"], run["timeframe"])
+    ui.page_description(
+        "Measure the price moves after a signal, independently of account performance and trading costs."
     )
     signals.render(selected)

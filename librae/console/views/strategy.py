@@ -35,7 +35,7 @@ def render() -> None:
     ui.page_topline("Strategy")
     header = common.run_selectors()
     selected = common.selection()
-    if selected is None:
+    if selected is None or header is None:
         return
     run = selected.run
     with header:

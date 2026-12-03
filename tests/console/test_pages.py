@@ -24,6 +24,7 @@ def _strategy_app(section: str = "Performance") -> AppTest:
         f"st.session_state.setdefault(common.SECTION_KEY, {section!r})\n"
         # Cards open a live strategy first; these tests start from the sim one.
         "st.session_state.setdefault(common.STRATEGY_KEY, 'Momentum Trend')\n"
+        "st.session_state.setdefault(common.MODE_KEY, 'sim')\n"
         "common.sidebar()\nstrategy.render()",
         default_timeout=30,
     )
@@ -174,7 +175,7 @@ def test_settings_are_the_last_section_grouped_and_without_an_account(monkeypatc
     assert groups["Params"]["bands.upper"] == "2"
     assert groups["Risk Policy"]["max_position_weight"] == "0.5"
 
-    app.selectbox(key=common.RUN_KEY).select("run-trend-backtest").run()
+    app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY).set_value("backtest").run()
     app.radio(key=common.SECTION_KEY).set_value("Settings").run()
     assert not app.exception
     groups = _settings(app)
@@ -199,26 +200,82 @@ def test_a_long_settings_group_shows_its_head_and_folds_the_rest(monkeypatch) ->
     assert "<input" not in run
 
 
-def test_a_strategy_offers_only_its_own_runs_live_first(monkeypatch) -> None:
+def test_the_mode_filter_scopes_cards_and_the_header_follows_it(monkeypatch) -> None:
     from librae.console import common
 
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app().run()
-    assert app.session_state[common.STRATEGY_KEY] == "Momentum Trend"
-    assert "Mode" not in [w.label for w in app.segmented_control]
-    run = app.selectbox(key=common.RUN_KEY)
-    assert len(run.options) == 2 and run.value == "run-trend"
-    assert [o.split(" · ")[1] for o in run.options] == ["Sim", "Backtest"]
-    run.select("run-trend-backtest").run()
-    assert app.session_state[common.RUN_KEY] == "run-trend-backtest"
-    next(b for b in app.button if b.label == "Funding Carry").click().run()
     assert not app.exception
-    assert _title(app) == "Funding Carry"
+    top = app.segmented_control(key=common.STRATEGY_FILTER_KEY)
+    assert [o.split()[0] for o in top.options] == ["Live", "Sim", "Backtest"]
+    assert top.options[:2] == ["Live 2", "Sim 4"]
+    assert top.value == "sim"
+    cards = [b.label for b in app.button if b.key and b.key.startswith("librae_cardpick_sim_")]
+    assert cards == ["Momentum Trend", "Opening Range", "Basis Spread", "Night Session"]
+    # The header offers this strategy's own modes, then its runs of the chosen one.
+    head = app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY)
+    assert head.options == ["Sim", "Backtest"] and head.value == "sim"
+    run = app.selectbox(key=common.RUN_KEY)
+    assert run.options == [run.options[0]] and run.value == "run-trend"
+
+    app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("live").run()
+    assert not app.exception
+    assert app.session_state[common.STRATEGY_KEY] == "Funding Carry"
     assert app.session_state[common.RUN_KEY] == "run-carry"
-    assert len(app.selectbox(key=common.RUN_KEY).options) == 1
+    assert _title(app) == "Funding Carry"
     assert "halted" in app.error[0].value
+
+
+def test_the_default_mode_is_live_when_there_is_any(monkeypatch) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = AppTest.from_string(
+        "from librae.console.views import strategy\nstrategy.render()", default_timeout=30
+    ).run()
+    assert app.segmented_control(key=common.STRATEGY_FILTER_KEY).value == "live"
+    assert _title(app) == "Funding Carry"
+
+    def sim_only(sql, params=()):
+        frame = query(sql, params)
+        if sql == queries.RUNS:
+            frame = frame[frame["mode"] != "live"]
+        return frame
+
+    monkeypatch.setattr(db, "query", sim_only)
+    app = AppTest.from_string(
+        "from librae.console.views import strategy\nstrategy.render()", default_timeout=30
+    ).run()
+    assert app.segmented_control(key=common.STRATEGY_FILTER_KEY).value == "sim"
+
+
+def test_the_header_mode_switches_the_list_filter_and_the_run(monkeypatch) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app().run()
+    app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY).set_value("backtest").run()
+    assert not app.exception
+    assert app.segmented_control(key=common.STRATEGY_FILTER_KEY).value == "backtest"
+    assert app.session_state[common.STRATEGY_KEY] == "Momentum Trend"
+    assert app.session_state[common.RUN_KEY] == "run-trend-backtest"
+    assert app.session_state[common.MODE_KEY] == "backtest"
+    cards = [b for b in app.button if b.key and b.key.startswith("librae_cardpick_backtest_")]
+    assert "Momentum Trend" in [b.label for b in cards]
+    # The filter keeps the strategy where it has runs in the new mode, else the first card.
+    app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("sim").run()
+    assert app.session_state[common.STRATEGY_KEY] == "Momentum Trend"
+    assert app.session_state[common.RUN_KEY] == "run-trend"
+    app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("live").run()
+    assert app.session_state[common.STRATEGY_KEY] == "Funding Carry"
+    # A strategy with one mode has no header mode control.
+    assert common.STRATEGY_HEAD_MODE_KEY not in [w.key for w in app.segmented_control]
 
 
 def test_switching_sections_preserves_run_and_account_scope(monkeypatch) -> None:
@@ -234,7 +291,7 @@ def test_switching_sections_preserves_run_and_account_scope(monkeypatch) -> None
 
     monkeypatch.setattr(db, "query", record)
     app = _strategy_app().run()
-    app.selectbox(key=common.RUN_KEY).select("run-trend-backtest").run()
+    app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY).set_value("backtest").run()
     app.segmented_control(key=common.ACCOUNT_KEY).set_value("USD-secondary").run()
     calls.clear()
     app.radio(key=common.SECTION_KEY).set_value("Runtime Events").run()
@@ -263,9 +320,12 @@ def test_signal_only_run_opens_analysis_without_an_account(monkeypatch) -> None:
         "common.sidebar()\nsignal.render()",
         default_timeout=30,
     ).run()
-    app.selectbox(key=common.SIGNAL_NAME_KEY).select("Signal Lab").run()
+    app.segmented_control(key=common.SIGNAL_FILTER_KEY).set_value("backtest").run()
+    next(b for b in app.button if b.label == "Signal Lab").click().run()
     assert not app.exception
-    assert app.title[0].value == "Signal"
+    assert _title(app) == "Signal Lab"
+    assert 'class="run-context"' not in " ".join(e.proto.body for e in app.get("html"))
+    assert common.SIGNAL_HEAD_MODE_KEY not in [w.key for w in app.segmented_control]
     assert app.session_state[common.SIGNAL_RUN_KEY] == "run-signals"
     assert app.get("component_instance")
     assert common.ACCOUNT_KEY not in [widget.key for widget in app.segmented_control]
@@ -288,16 +348,19 @@ def test_signal_analysis_keeps_its_own_selection_and_never_reads_accounts(monkey
         "from librae.console import common\n"
         "from librae.console.views import signal, strategy, runs\n"
         "st.session_state.setdefault(common.STRATEGY_KEY, 'Momentum Trend')\n"
+        "st.session_state.setdefault(common.MODE_KEY, 'sim')\n"
         "page = st.radio('Page', ['strategy', 'signal', 'overview'], key='test_page')\n"
         "common.sidebar()\n"
         "{'strategy': strategy, 'signal': signal, 'overview': runs}[page].render()",
         default_timeout=30,
     ).run()
-    app.selectbox(key=common.RUN_KEY).select("run-trend-backtest").run()
+    app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY).set_value("backtest").run()
     app.segmented_control(key=common.ACCOUNT_KEY).set_value("USD-secondary").run()
     calls.clear()
     app.radio(key="test_page").set_value("signal").run()
-    app.selectbox(key=common.SIGNAL_NAME_KEY).select("Signal Lab").run()
+    # The page keeps the mode and strategy chosen on the strategy page where it can.
+    assert app.segmented_control(key=common.SIGNAL_FILTER_KEY).value == "backtest"
+    next(b for b in app.button if b.label == "Signal Lab").click().run()
     assert not app.exception
     assert queries.RUN_ACCOUNTS not in calls
     assert queries.PERFORMANCE not in calls
@@ -306,10 +369,46 @@ def test_signal_analysis_keeps_its_own_selection_and_never_reads_accounts(monkey
     app.radio(key="test_page").set_value("overview").run()
     app.radio(key="test_page").set_value("strategy").run()
     assert not app.exception
-    assert app.selectbox(key=common.RUN_KEY).value == "run-trend-backtest"
-    assert app.segmented_control(key=common.ACCOUNT_KEY).value == "USD-secondary"
+    # The strategy picked on the signal page carries over, with its own run.
+    assert app.session_state[common.STRATEGY_KEY] == "Signal Lab"
+    assert app.selectbox(key=common.RUN_KEY).value == "run-signals"
     app.radio(key="test_page").set_value("signal").run()
-    assert app.selectbox(key=common.SIGNAL_NAME_KEY).value == "Signal Lab"
+    assert app.session_state[common.SIGNAL_NAME_KEY] == "Signal Lab"
+
+
+def test_a_deep_link_to_a_run_selects_its_mode_on_both_pages(monkeypatch) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    script = (
+        "import streamlit as st\n"
+        "from librae.console import common\n"
+        "from librae.console.views import {page}\n"
+        "st.session_state.setdefault(common.MODE_KEY, 'sim')\n"
+        "common.{request}('{run}')\n"
+        "common.sidebar()\n{page}.render()"
+    )
+    app = AppTest.from_string(
+        script.format(page="strategy", request="request_run", run="run-breakout"),
+        default_timeout=30,
+    ).run()
+    assert app.segmented_control(key=common.STRATEGY_FILTER_KEY).value == "live"
+    assert (
+        _title(app) == "Volatility Breakout" and app.session_state[common.RUN_KEY] == "run-breakout"
+    )
+    assert "Stale" in _html(app, 'class="strategy-head"')
+
+    app = AppTest.from_string(
+        script.format(page="signal", request="request_signal", run="run-carry"), default_timeout=30
+    ).run()
+    assert not app.exception
+    assert app.segmented_control(key=common.SIGNAL_FILTER_KEY).value == "live"
+    assert _title(app) == "Funding Carry"
+    assert app.session_state[common.SIGNAL_RUN_KEY] == "run-carry"
+    head = _html(app, 'class="strategy-head"')
+    assert ">H1<" in head and "Halted" in head and "Updated " in head
 
 
 def test_run_directory_keeps_signal_only_runs(monkeypatch) -> None:
@@ -372,30 +471,45 @@ def test_run_request_replaces_an_unrelated_strategy_mode_and_account(monkeypatch
     assert [item.value for item in app.text] == ["Funding Carry", "run-carry", "USD-secondary"]
 
 
-def test_run_options_list_live_then_sim_then_backtest_each_newest_first(monkeypatch) -> None:
+def test_run_options_list_one_mode_newest_first_and_each_mode_has_its_default(monkeypatch) -> None:
     from librae.console import common, queries
 
     from tests.console.sample_data import query
 
-    def reorder(sql, params=()):
+    def more_runs(sql, params=()):
         frame = query(sql, params)
         if sql == queries.RUNS:
-            trend = frame["strategy_name"] == "Momentum Trend"
-            extra = frame[trend & (frame["run_id"] == "run-trend")].copy()
-            extra["run_id"], extra["mode"] = "run-trend-live", "live"
-            extra["run_at"] -= pd.Timedelta(days=30)
-            frame = pd.concat([frame, extra], ignore_index=True)
+            base = frame[frame["run_id"] == "run-trend"]
+            extras = []
+            for run_id, mode, days in [
+                ("run-trend-live", "live", 30),
+                ("run-trend-sim-older", "sim", 40),
+            ]:
+                extra = base.copy()
+                extra["run_id"], extra["mode"] = run_id, mode
+                extra[["run_at", "started_at"]] -= pd.Timedelta(days=days)
+                extras.append(extra)
+            frame = pd.concat([frame, *extras], ignore_index=True)
             frame = frame.sort_values("run_at", ascending=False, kind="stable")
         return frame
 
-    monkeypatch.setattr(db, "query", reorder)
+    monkeypatch.setattr(db, "query", more_runs)
     app = _strategy_app().run()
-    assert app.selectbox(key=common.RUN_KEY).value == "run-trend-live"
-    assert [o.split(" · ")[1] for o in app.selectbox(key=common.RUN_KEY).options] == [
-        "Live",
-        "Sim",
-        "Backtest",
-    ]
+    assert app.selectbox(key=common.RUN_KEY).value == "run-trend"
+    assert (
+        app.selectbox(key=common.RUN_KEY)
+        .options[0]
+        .startswith(str(pd.Timestamp.now(tz="UTC").year))
+    )
+    assert [o for o in app.selectbox(key=common.RUN_KEY).options] == sorted(
+        app.selectbox(key=common.RUN_KEY).options, reverse=True
+    )
+    assert len(app.selectbox(key=common.RUN_KEY).options) == 2
+    head = app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY)
+    assert head.options == ["Live", "Sim", "Backtest"]
+    head.set_value("live").run()
+    assert app.session_state[common.RUN_KEY] == "run-trend-live"
+    assert len(app.selectbox(key=common.RUN_KEY).options) == 1
 
 
 def test_identical_run_labels_still_expose_distinct_ids(monkeypatch) -> None:
@@ -497,7 +611,7 @@ def test_launcher_applies_theme_without_overwriting_explicit_settings(monkeypatc
     assert launcher.os.environ["STREAMLIT_THEME_BACKGROUND_COLOR"] == "#f7f9fb"
 
 
-def test_strategy_cards_run_live_then_sim_then_backtest_and_follow_deployments() -> None:
+def test_cards_list_the_strategies_of_one_mode_with_each_ones_newest_run() -> None:
     from tests.console.sample_data import query
 
     runs = query(queries.RUNS)
@@ -506,31 +620,43 @@ def test_strategy_cards_run_live_then_sim_then_backtest_and_follow_deployments()
     runs = runs.sort_values("run_at", ascending=False).reset_index(drop=True)
     overview = query(queries.ACCOUNT_OVERVIEW)
 
-    cards = queries.strategy_cards(runs, overview, newest)
+    live = queries.strategy_cards(runs, overview, newest, "live")
+    sim = queries.strategy_cards(runs, overview, newest, "sim")
+    backtest = queries.strategy_cards(runs, overview, newest, "backtest")
 
-    assert cards["strategy_name"].tolist()[:7] == [
-        "Funding Carry",
-        "Volatility Breakout",
+    assert live["strategy_name"].tolist() == ["Funding Carry", "Volatility Breakout"]
+    assert sim["strategy_name"].tolist()[:4] == [
         "Momentum Trend",
         "Opening Range",
         "Basis Spread",
         "Night Session",
-        "Signal Lab",
     ]
-    assert cards["mode"].tolist() == sorted(cards["mode"], key=["live", "sim", "backtest"].index)
-    started = runs.set_index("run_id").loc[cards["run_id"], "started_at"].reset_index(drop=True)
-    for _, group in started.groupby(cards["mode"]):
-        assert group.is_monotonic_decreasing
-    card = cards.set_index("strategy_name").loc["Momentum Trend"]
+    assert set(backtest["mode"]) == {"backtest"} and "Funding Carry" not in set(
+        backtest["strategy_name"]
+    )
+    for cards in (live, sim, backtest):
+        started = runs.set_index("run_id").loc[cards["run_id"], "started_at"]
+        assert started.is_monotonic_decreasing
+    card = sim.set_index("strategy_name").loc["Momentum Trend"]
     assert (card["run_id"], card["mode"], card["status"]) == ("run-trend", "sim", "running")
     assert (card["equity"], card["open_positions"], card["accounts"]) == (113200.0, 2, 1)
     first = overview.set_index("run_id").loc["run-trend", "first_equity"]
     assert card["return"] == pytest.approx(113200.0 / first - 1.0)
-    signal_only = cards.set_index("strategy_name").loc["Signal Lab"]
+    # Momentum Trend's newer backtest is its backtest card, and the sim card is unmoved.
+    assert (
+        backtest.set_index("strategy_name").loc["Momentum Trend", "run_id"] == "run-trend-backtest"
+    )
+    signal_only = backtest.set_index("strategy_name").loc["Signal Lab"]
     assert pd.isna(signal_only["return"]) and signal_only["accounts"] == 0
+    assert queries.mode_counts(runs) == {
+        "live": 2,
+        "sim": len(sim),
+        "backtest": len(backtest),
+    }
+    assert queries.strategy_cards(runs.iloc[0:0], overview, newest, "live").empty
 
 
-def test_a_card_stands_for_the_live_run_even_when_a_sim_run_is_newer() -> None:
+def test_a_strategy_with_live_and_sim_runs_has_a_card_under_each_mode() -> None:
     from tests.console.sample_data import query
 
     runs = query(queries.RUNS)
@@ -538,14 +664,14 @@ def test_a_card_stands_for_the_live_run_even_when_a_sim_run_is_newer() -> None:
     older["run_id"], older["mode"] = "run-trend-live", "live"
     older[["run_at", "started_at"]] = older[["run_at", "started_at"]] - pd.Timedelta(days=20)
     runs = pd.concat([runs, older]).sort_values("run_at", ascending=False).reset_index(drop=True)
+    overview, now = query(queries.ACCOUNT_OVERVIEW), pd.Timestamp.now(tz="UTC")
 
-    cards = queries.strategy_cards(
-        runs, query(queries.ACCOUNT_OVERVIEW), pd.Timestamp.now(tz="UTC")
-    )
+    live = queries.strategy_cards(runs, overview, now, "live").set_index("strategy_name")
+    sim = queries.strategy_cards(runs, overview, now, "sim").set_index("strategy_name")
 
-    card = cards.set_index("strategy_name").loc["Momentum Trend"]
-    assert (card["run_id"], card["mode"]) == ("run-trend-live", "live")
-    assert cards["mode"].tolist() == sorted(cards["mode"], key=["live", "sim", "backtest"].index)
+    assert live.loc["Momentum Trend", "run_id"] == "run-trend-live"
+    assert sim.loc["Momentum Trend", "run_id"] == "run-trend"
+    assert queries.mode_counts(runs)["live"] == 3
 
 
 def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monkeypatch) -> None:
@@ -562,22 +688,33 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     ).run()
     assert not app.exception
     assert _title(app) == "Funding Carry"
-    cards = [e.proto.body for e in app.get("html") if 'class="strategy-card' in e.proto.body]
-    by_name = {
-        name: next(c for c in cards if name in c)
-        for name in ["Funding Carry", "Volatility Breakout", "Momentum Trend", "Mean Reversion"]
-    }
-    assert "is-selected" in by_name["Funding Carry"] and "Halted" in by_name["Funding Carry"]
-    assert "Stale" in by_name["Volatility Breakout"]
-    first = query(queries.ACCOUNT_OVERVIEW).set_index("run_id").loc["run-trend", "first_equity"]
-    assert "Running" in by_name["Momentum Trend"]
-    assert f"{113200.0 / first - 1.0:+.2%}" in by_name["Momentum Trend"]
-    assert by_name["Mean Reversion"].count("Backtest") == 1
 
+    def cards() -> dict[str, str]:
+        bodies = [e.proto.body for e in app.get("html") if 'class="strategy-card' in e.proto.body]
+        return {
+            re.search(r'card-name">.*?<span>([^<]*)</span></div>', b).group(1): b for b in bodies
+        }
+
+    live = cards()
+    assert list(live) == ["Funding Carry", "Volatility Breakout"]
+    assert "is-selected" in live["Funding Carry"] and "Halted" in live["Funding Carry"]
+    assert "Stale" in live["Volatility Breakout"]
     next(b for b in app.button if b.label == "Volatility Breakout").click().run()
     assert not app.exception
     assert _title(app) == "Volatility Breakout"
     assert app.session_state[common.RUN_KEY] == "run-breakout"
+
+    app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("sim").run()
+    sim = cards()
+    first = query(queries.ACCOUNT_OVERVIEW).set_index("run_id").loc["run-trend", "first_equity"]
+    assert "Running" in sim["Momentum Trend"]
+    assert f"{113200.0 / first - 1.0:+.2%}" in sim["Momentum Trend"]
+
+    app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("backtest").run()
+    backtest = cards()
+    assert backtest["Mean Reversion"].count("Backtest") == 1
+    assert "Running" not in backtest["Mean Reversion"]
+    assert "Momentum Trend" in backtest and "Funding Carry" not in backtest
 
 
 def test_results_strip_tops_performance_with_each_figure_once(monkeypatch) -> None:
@@ -634,7 +771,7 @@ def test_a_description_shows_as_written_and_is_left_out_when_missing(monkeypatch
     assert "&lt;b&gt;**not markup**&lt;/b&gt;" in bodies[at]
     assert any('class="kpis"' in b for b in bodies[at + 1 :])
 
-    app.selectbox(key=common.RUN_KEY).select("run-trend-backtest").run()
+    app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY).set_value("backtest").run()
     assert not any('class="description"' in e.proto.body for e in app.get("html"))
 
 
@@ -674,36 +811,41 @@ def test_times_show_in_the_configured_zone_and_name_it(monkeypatch) -> None:
 
 
 def test_cards_note_positions_only_where_they_are_monitored(monkeypatch) -> None:
+    from librae.console import common
+
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app().run()
-    cards = [e.proto.body for e in app.get("html") if 'class="strategy-card' in e.proto.body]
 
     def card(name: str) -> str:
-        return next(c for c in cards if f"<span>{name}</span>" in c)
+        bodies = [e.proto.body for e in app.get("html") if 'class="strategy-card' in e.proto.body]
+        return next(c for c in bodies if f"<span>{name}</span>" in c)
 
     assert "No position" in card("Opening Range") and "2 open" in card("Momentum Trend")
+    app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("backtest").run()
     assert "Flat" not in card("Mean Reversion") and " open" not in card("Mean Reversion")
 
 
-def test_every_strategy_has_one_card_in_its_mode_group(monkeypatch) -> None:
+def test_each_mode_shows_one_card_per_strategy_that_has_a_run_of_it(monkeypatch) -> None:
+    from librae.console import common
+
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app().run()
     assert not app.exception
-    picked = [b.label for b in app.button if b.key and b.key.startswith("librae_cardpick_")]
-    cards = queries.strategy_cards(
-        query(queries.RUNS), query(queries.ACCOUNT_OVERVIEW), pd.Timestamp.now(tz="UTC")
-    )
-    assert picked == cards["strategy_name"].tolist()
-    labels = [e.proto.body for e in app.get("html") if 'class="card-group-label"' in e.proto.body]
-    counts = cards["mode"].value_counts()
-    assert [label.split("<span>")[1].split("<")[0] for label in labels] == [
-        str(counts[mode]) for mode in ("live", "sim", "backtest")
-    ]
-    assert not [s for s in app.selectbox if s.label == "Other Backtests"]
+    runs, overview = query(queries.RUNS), query(queries.ACCOUNT_OVERVIEW)
+    for mode in ("sim", "live", "backtest"):
+        app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value(mode).run()
+        assert not app.exception
+        picked = [
+            b.label for b in app.button if b.key and b.key.startswith(f"librae_cardpick_{mode}_")
+        ]
+        expected = queries.strategy_cards(runs, overview, pd.Timestamp.now(tz="UTC"), mode)
+        assert picked == expected["strategy_name"].tolist()
+        assert 'class="card-group-label"' not in " ".join(e.proto.body for e in app.get("html"))
+        assert not [s for s in app.selectbox if s.label == "Other Backtests"]
 
 
 def test_bar_sessions_name_the_data_not_the_trading_hours(monkeypatch) -> None:

@@ -45,6 +45,10 @@ def page_title(title: str, description: str = "") -> None:
         st.html(f'<p class="page-description">{escape(description)}</p>')
 
 
+def page_description(text: str) -> None:
+    st.html(f'<p class="page-description">{escape(text)}</p>')
+
+
 def section_header(title: str, note: str = "") -> None:
     st.html(
         f'<div class="section-heading"><h2>{escape(title)}</h2><span>{escape(note)}</span></div>'

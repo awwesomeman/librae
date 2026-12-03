@@ -648,14 +648,24 @@ def signal_return(
 _MODE_ORDER = {"live": 0, "sim": 1, "backtest": 2}
 
 
-def strategy_cards(runs: pd.DataFrame, overview: pd.DataFrame, now: datetime) -> pd.DataFrame:
-    """One row per strategy name, describing the run its card stands for.
+def mode_counts(runs: pd.DataFrame) -> dict[str, int]:
+    """Strategies with at least one run of each mode, live, sim, then backtest.
 
-    That run is chosen by mode, then recency: the strategy's newest live run if it
-    has one, else its newest sim run, else its newest backtest, so neither a later
-    sim run nor a later backtest hides a live deployment. This is also the order
-    of the run list. Cards run live, then sim, then backtest, each newest start
-    first. ``runs`` is ``RUNS`` and ``overview`` is ``ACCOUNT_OVERVIEW``. The
+    A mode nobody ran is left out. A strategy with runs in two modes counts in both.
+    """
+    counts = runs.groupby("mode")["strategy_name"].nunique()
+    known = [mode for mode in _MODE_ORDER if counts.get(mode, 0) > 0]
+    return {mode: int(counts[mode]) for mode in known}
+
+
+def strategy_cards(
+    runs: pd.DataFrame, overview: pd.DataFrame, now: datetime, mode: str
+) -> pd.DataFrame:
+    """One row per strategy that has a run of ``mode``, describing its newest one.
+
+    The card stands for that run, which is also the run list's default, so a strategy
+    with live and sim runs has a card under each mode. Cards run newest start first.
+    ``runs`` is ``RUNS`` (newest first) and ``overview`` is ``ACCOUNT_OVERVIEW``. The
     figures are the run's most recently updated account's, and ``return`` is its
     latest equity over its first equity point; ``accounts`` counts the accounts,
     as balances in different accounts are never added up.
@@ -671,10 +681,9 @@ def strategy_cards(runs: pd.DataFrame, overview: pd.DataFrame, now: datetime) ->
         "open_positions",
         "accounts",
     ]
-    if runs.empty:
+    chosen = runs[runs["mode"] == mode].drop_duplicates("strategy_name")
+    if chosen.empty:
         return pd.DataFrame(columns=columns)
-    rank = runs["mode"].map(_MODE_ORDER).fillna(len(_MODE_ORDER))
-    chosen = runs.iloc[rank.argsort(kind="stable")].drop_duplicates("strategy_name")
     cards = chosen.set_index("run_id")[["strategy_name", "mode", "started_at"]]
     states = with_status(overview, now) if not overview.empty else overview
     by_run = states.groupby("run_id", sort=False)
@@ -691,10 +700,7 @@ def strategy_cards(runs: pd.DataFrame, overview: pd.DataFrame, now: datetime) ->
     out = cards.join(per_run).rename_axis("run_id").reset_index()
     out["return"] = out["equity"] / out["first_equity"].where(out["first_equity"] > 0) - 1.0
     out["accounts"] = out["accounts"].fillna(0).astype(int)
-    out["mode_order"] = out["mode"].map(_MODE_ORDER).fillna(len(_MODE_ORDER))
-    out = out.sort_values(
-        ["mode_order", "started_at"], ascending=[True, False], na_position="last", kind="stable"
-    )
+    out = out.sort_values("started_at", ascending=False, na_position="last", kind="stable")
     return out[columns].reset_index(drop=True)
 
 

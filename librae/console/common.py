@@ -34,10 +34,15 @@ ACCOUNT_KEY = "librae_account_id"
 STRATEGY_KEY = "librae_strategy_name"
 SECTION_KEY = "librae_strategy_section"
 SIGNAL_NAME_KEY = "librae_signal_analysis"
-SIGNAL_MODE_KEY = "librae_signal_mode"
+# The chosen mode is shared by the strategy and signal pages, and by each page's list
+# filter and run header; every control has its own key, as the modes each can offer differ.
+MODE_KEY = "librae_mode"
+STRATEGY_FILTER_KEY = "librae_mode_strategy"
+SIGNAL_FILTER_KEY = "librae_mode_signal"
+STRATEGY_HEAD_MODE_KEY = "librae_head_mode_strategy"
+SIGNAL_HEAD_MODE_KEY = "librae_head_mode_signal"
 SIGNAL_RUN_KEY = "librae_signal_run_id"
 _PENDING_SIGNAL_KEY = "librae_pending_signal_run_id"
-ALL_MODES = "all"
 
 
 @dataclass(frozen=True)
@@ -62,7 +67,11 @@ def sidebar() -> None:
         ACCOUNT_KEY,
         SECTION_KEY,
         SIGNAL_NAME_KEY,
-        SIGNAL_MODE_KEY,
+        MODE_KEY,
+        STRATEGY_FILTER_KEY,
+        SIGNAL_FILTER_KEY,
+        STRATEGY_HEAD_MODE_KEY,
+        SIGNAL_HEAD_MODE_KEY,
         SIGNAL_RUN_KEY,
     ):
         if key in st.session_state:
@@ -76,136 +85,141 @@ def sidebar() -> None:
         )
 
 
-def _choose_strategy(name: str, run_id: str) -> None:
-    st.session_state[STRATEGY_KEY] = name
-    st.session_state[RUN_KEY] = run_id
+def _remember(name: str | None = None, mode: str | None = None) -> None:
+    """Keep the chosen strategy and mode for both pages, which share them."""
+    if name is not None:
+        st.session_state[STRATEGY_KEY] = name
+        st.session_state[SIGNAL_NAME_KEY] = name
+    if mode is not None:
+        st.session_state[MODE_KEY] = mode
 
 
-def _strategy_cards(cards: pd.DataFrame, chosen: str | None) -> None:
-    """Every strategy as one card in a sideways-scrolling row, grouped by mode.
+def _choose_strategy(name: str, run_id: str, run_key: str) -> None:
+    _remember(name)
+    st.session_state[run_key] = run_id
+
+
+def _choose_mode(widget_key: str) -> None:
+    _remember(mode=st.session_state[widget_key])
+
+
+def _strategy_cards(cards: pd.DataFrame, chosen: str | None, run_key: str) -> None:
+    """The strategies of the chosen mode as one card each in a sideways-scrolling row.
 
     A card opens the run it describes.
     """
-    with st.container(horizontal=True, gap="medium", key="librae_strategy_cards"):
-        for mode, group in cards.groupby("mode", sort=False):
-            with st.container(key=f"librae_cardgroup_{mode}", gap=None, width="content"):
-                st.html(
-                    f'<div class="card-group-label">{escape(str(mode).title())} '
-                    f"<span>{len(group)}</span></div>"
+    with st.container(horizontal=True, gap="small", key="librae_strategy_cards"):
+        for index, card in cards.iterrows():
+            with st.container(key=f"librae_cardbox_{card['mode']}_{index}", width="content"):
+                st.html(ui.strategy_card(card, selected=card["strategy_name"] == chosen))
+                st.button(
+                    str(card["strategy_name"]),
+                    key=f"librae_cardpick_{card['mode']}_{index}",
+                    on_click=_choose_strategy,
+                    args=(card["strategy_name"], card["run_id"], run_key),
                 )
-                with st.container(horizontal=True, gap="small", key=f"librae_cardrow_{mode}"):
-                    for index, card in group.iterrows():
-                        with st.container(key=f"librae_cardbox_{index}", width="content"):
-                            st.html(
-                                ui.strategy_card(card, selected=card["strategy_name"] == chosen)
-                            )
-                            st.button(
-                                str(card["strategy_name"]),
-                                key=f"librae_cardpick_{index}",
-                                on_click=_choose_strategy,
-                                args=(card["strategy_name"], card["run_id"]),
-                            )
 
 
 def run_selectors(*, signal: bool = False) -> DeltaGenerator | None:
-    """Choose a strategy, or a saved signal analysis, and one of its runs.
+    """The mode, the strategies of that mode as cards, and the chosen strategy's run.
 
-    A strategy page offers the run alone, with the run's mode in its labels, and gets
-    back the empty container to the run list's left, for the run's title line: it needs
-    the run the list chooses.
+    The strategy page and the signal page (whose runs are those with signals) share
+    this. The filter above the cards lists each mode that has runs, with its strategy
+    count, and the cards show only the chosen mode. The header repeats the mode for the
+    chosen strategy alone, beside its run list; both change the one shared mode.
+    Returns the empty container to the left of those, for the run's title line: it
+    needs the run the list chooses. Returns None when there is no run to choose.
     """
-    sql = queries.SIGNAL_RUNS if signal else queries.RUNS
     name_key, run_key = (SIGNAL_NAME_KEY, SIGNAL_RUN_KEY) if signal else (STRATEGY_KEY, RUN_KEY)
-    runs = db.query(sql, (queries.RECENT_RUNS,))
+    runs = db.query(queries.SIGNAL_RUNS if signal else queries.RUNS, (queries.RECENT_RUNS,))
     pending = st.session_state.pop(_PENDING_SIGNAL_KEY if signal else _PENDING_RUN_KEY, None)
     if pending is not None:
         match = runs[runs["run_id"] == pending]
         if not match.empty:
-            st.session_state[name_key] = match.iloc[0]["strategy_name"]
+            _remember(match.iloc[0]["strategy_name"], match.iloc[0]["mode"])
         else:
             st.warning(
                 "The selected run is no longer in the recent run list. Showing the latest run."
             )
-        if signal:
-            st.session_state[SIGNAL_MODE_KEY] = ALL_MODES
         st.session_state[run_key] = pending
         if not signal:
             st.session_state[SECTION_KEY] = None
             st.session_state[ACCOUNT_KEY] = st.session_state.pop(_PENDING_ACCOUNT_KEY, None)
-    preferred = None
-    if signal:
-        # Most recently recorded analysis first, consistent with the initial run.
-        strategies = runs["strategy_name"].drop_duplicates().tolist()
-        keep_valid(name_key, strategies)
-    else:
-        # The first card, a live strategy when there is one, opens by default.
-        cards = queries.strategy_cards(
-            runs, db.query(queries.ACCOUNT_OVERVIEW, (queries.RECENT_RUNS,)), now()
-        )
-        strategies = cards["strategy_name"].tolist()
-        keep_valid(name_key, strategies)
-        if strategies:
-            _strategy_cards(cards, st.session_state[name_key])
-            preferred = cards.set_index("strategy_name")["run_id"].get(st.session_state[name_key])
-    header = None
+    counts = queries.mode_counts(runs)
+    if not counts:
+        return None
+    modes = list(counts)
+    widget = SIGNAL_FILTER_KEY if signal else STRATEGY_FILTER_KEY
+    # The shared choice applies where this page offers it; otherwise the page shows its
+    # first mode and leaves the choice for the page that does.
+    chosen_mode = st.session_state.get(MODE_KEY)
+    st.session_state[widget] = chosen_mode if chosen_mode in modes else modes[0]
+    mode = st.segmented_control(
+        "Mode",
+        modes,
+        key=widget,
+        format_func=lambda value: f"{value.title()} {counts[value]}",
+        required=True,
+        label_visibility="collapsed",
+        on_change=_choose_mode,
+        args=(widget,),
+    )
+    cards = queries.strategy_cards(
+        runs, db.query(queries.ACCOUNT_OVERVIEW, (queries.RECENT_RUNS,)), now(), mode
+    )
+    keep_valid(name_key, cards["strategy_name"].tolist())
+    strategy = st.session_state[name_key]
+    _strategy_cards(cards, strategy, run_key)
+    preferred = cards.set_index("strategy_name")["run_id"].get(strategy)
+    shown = runs[(runs["strategy_name"] == strategy) & (runs["mode"] == mode)]
+    run_ids = shown["run_id"].tolist()
+    with_timeframe = shown["timeframe"].nunique() > 1
+    labels = {
+        row.run_id: f"{tz.local(row.run_at):%Y-%m-%d %H:%M:%S}"
+        + (f" · {row.timeframe}" if with_timeframe else "")
+        for row in shown.itertuples()
+    }
+    duplicate_labels = pd.Series(labels, dtype=str).duplicated(keep=False)
+    for run_id in duplicate_labels[duplicate_labels].index:
+        labels[run_id] += f" · {run_id}"
+    if st.session_state.get(run_key) not in run_ids:
+        st.session_state[run_key] = preferred if preferred in run_ids else next(iter(run_ids), None)
+    strategy_modes = [
+        m for m in modes if m in set(runs.loc[runs["strategy_name"] == strategy, "mode"])
+    ]
+    head_widget = SIGNAL_HEAD_MODE_KEY if signal else STRATEGY_HEAD_MODE_KEY
     with st.container(
-        horizontal=True,
-        vertical_alignment="bottom" if signal else "center",
-        gap="medium",
-        key="librae_run_controls",
+        horizontal=True, vertical_alignment="center", gap="small", key="librae_run_controls"
     ):
-        if not signal:
-            header = st.container(width="stretch", key="librae_strategy_head")
-        else:
-            st.selectbox(
-                "Analysis",
-                strategies,
-                key=name_key,
-                placeholder="No signals recorded",
-                help=f"Saved names in the latest {queries.RECENT_RUNS} runs with signals. "
-                "Includes standalone analyses and signals from strategy runs.",
-                width=260,
-            )
-        strategy = st.session_state[name_key]
-        shown = runs[runs["strategy_name"] == strategy]
-        if signal:
-            modes = [ALL_MODES, *sorted(shown["mode"].dropna().unique())]
-            keep_valid(SIGNAL_MODE_KEY, modes)
-            mode = (
+        header = st.container(width="stretch", key="librae_strategy_head")
+        with st.container(
+            horizontal=True,
+            vertical_alignment="center",
+            gap="small",
+            width="content",
+            key="librae_run_pick",
+        ):
+            if len(strategy_modes) > 1:
+                st.session_state[head_widget] = mode
                 st.segmented_control(
-                    "Mode", modes, key=SIGNAL_MODE_KEY, format_func=str.title, required=True
+                    "Run mode",
+                    strategy_modes,
+                    key=head_widget,
+                    format_func=str.title,
+                    required=True,
+                    label_visibility="collapsed",
+                    on_change=_choose_mode,
+                    args=(head_widget,),
                 )
-                or ALL_MODES
+            st.selectbox(
+                "Run",
+                run_ids,
+                key=run_key,
+                format_func=labels.get,
+                placeholder="No runs recorded",
+                label_visibility="collapsed",
+                width=240,
             )
-            if mode != ALL_MODES:
-                shown = shown[shown["mode"] == mode]
-        else:
-            # Live first, then sim, then backtest, each newest first (the sort is stable).
-            order = {"live": 0, "sim": 1, "backtest": 2}
-            shown = shown.iloc[shown["mode"].map(order).fillna(len(order)).argsort(kind="stable")]
-        run_ids = shown["run_id"].tolist()
-        with_timeframe = shown["timeframe"].nunique() > 1
-        labels = {
-            row.run_id: f"{tz.local(row.run_at):%Y-%m-%d %H:%M:%S} · {row.mode.title()}"
-            + (f" · {row.timeframe}" if with_timeframe else "")
-            for row in shown.itertuples()
-        }
-        duplicate_labels = pd.Series(labels, dtype=str).duplicated(keep=False)
-        for run_id in duplicate_labels[duplicate_labels].index:
-            labels[run_id] += f" · {run_id}"
-        if st.session_state.get(run_key) not in run_ids:
-            st.session_state[run_key] = (
-                preferred if preferred in run_ids else next(iter(run_ids), None)
-            )
-        st.selectbox(
-            "Run",
-            run_ids,
-            key=run_key,
-            format_func=labels.get,
-            placeholder="No runs recorded",
-            label_visibility="visible" if signal else "collapsed",
-            width=300 if signal else 260,
-        )
     return header
 
 
