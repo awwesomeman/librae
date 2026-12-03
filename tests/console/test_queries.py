@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 import pytest
 from librae.console import queries
@@ -459,3 +460,22 @@ def test_flatten_settings_dots_nested_names_and_ignores_missing_objects() -> Non
     ]
     assert queries.flatten_settings(None) == []
     assert queries.flatten_settings({}) == []
+
+
+def test_period_risk_matches_what_the_stored_summary_computes() -> None:
+    from librae.core.metrics import compute_all
+
+    ts = pd.date_range("2026-01-01", periods=40, freq="h", tz="UTC")
+    values = 100.0 * np.cumprod(1.0 + 0.004 * np.sin(np.arange(40) / 3.0) + 0.001)
+    curve = pd.DataFrame({"ts": ts, "equity": values})
+    trades = pd.DataFrame(
+        columns=["net_pnl", "commission", "slippage", "tax", "entry_notional", "net_return"]
+    )
+
+    stored = compute_all(list(values), list(ts), trades, total_periods=len(values))
+    risk = queries.period_risk(curve)
+
+    assert risk["period_sharpe"] == pytest.approx(stored.period_sharpe)
+    assert risk["period_sortino"] == pytest.approx(stored.period_sortino)
+    assert all(np.isnan(v) for v in queries.period_risk(curve.iloc[:1]).values())
+    assert all(np.isnan(v) for v in queries.period_risk(curve.assign(equity=0.0)).values())

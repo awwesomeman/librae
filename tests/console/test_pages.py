@@ -731,25 +731,45 @@ def test_results_strip_tops_performance_with_each_figure_once(monkeypatch) -> No
     strip = next(b for b in bodies if 'class="kpis"' in b)
     assert not any("results-grid" in b for b in bodies)
     assert app.radio(key=common.SECTION_KEY).value == "Performance"
-    groups = {
-        group.find("./div[@class='kpi-group-title']").text: [
-            kpi.find(".//button").text
-            for kpi in group.iter("div")
-            if (kpi.get("class") or "").split()[:1] == ["kpi"]
-        ]
-        for group in fromstring(strip).iter("div")
-        if group.get("class") == "kpi-group"
-    }
-    assert list(groups.values()) == [
-        ["Total Return", "Net P&L (USD)", "Max Equity Drawdown"],
-        ["Trades", "Win Rate", "Profit Factor", "Period Sharpe", "Period Sortino", "Max Drawdown"],
+    assert "kpi-group" not in strip and "kpi-group-title" not in strip
+    labels = [
+        kpi.find(".//button").text
+        for kpi in fromstring(strip).iter("div")
+        if (kpi.get("class") or "").split()[:1] == ["kpi"]
     ]
-    labels = [label for labels in groups.values() for label in labels]
+    assert labels == [
+        "Total Return",
+        "Net P&L (USD)",
+        "Max Drawdown",
+        "Period Sharpe",
+        "Period Sortino",
+        "Trades",
+        "Win Rate",
+        "Profit Factor",
+    ]
     assert len(labels) == len(set(labels))
     assert not [m for m in app.metric if m.label in labels]
 
     app.radio(key=common.SECTION_KEY).set_value("Positions").run()
     assert not any('class="kpis"' in e.proto.body for e in app.get("html"))
+
+
+def test_toolbars_name_the_bar_their_data_is_as_of_rather_than_an_age(monkeypatch) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app().run()
+    toolbar = _html(app, "data-timestamp")
+    assert "Equity as of the " in toolbar and " bar" in toolbar and "Latest Data" not in toolbar
+    assert (
+        "Start time of the newest bar stored for this run; bars are written when they close."
+        in toolbar
+    )
+    assert "Auto Refresh" in toolbar and "min ago" not in toolbar.split("detail-tooltip")[0]
+    app.radio(key=common.SECTION_KEY).set_value("Positions").run()
+    assert "Positions as of the " in _html(app, "data-timestamp")
 
 
 def test_a_description_shows_as_written_and_is_left_out_when_missing(monkeypatch) -> None:

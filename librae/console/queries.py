@@ -18,6 +18,7 @@ from librae.core.metrics import (
     closed_trades,
     compute_performance_series,
     compute_signal_outcomes,
+    summarize_performance,
 )
 from librae.core.run_config import HEARTBEAT_STALE_AFTER_POLLS
 from librae.core.utils import interval_to_timedelta
@@ -469,6 +470,26 @@ def with_drawdown(equity: pd.DataFrame) -> pd.DataFrame:
     out["drawdown"] = drawdown
     out["drawdown_amount"] = values - values / (1.0 + drawdown)
     return out
+
+
+def period_risk(curve: pd.DataFrame) -> dict[str, float]:
+    """Period Sharpe and Sortino of an account's equity curve, as the stored summary computes them.
+
+    ``curve`` is the equity rows as loaded, in time order. The figures come from
+    ``summarize_performance``, which ``compute_all`` calls when it writes
+    ``strategy_performance``, over the same period returns, so they match it up to
+    the rows loaded. Equity that is missing or not positive, or fewer than two rows,
+    leaves NaN.
+    """
+    nan = {"period_sharpe": float("nan"), "period_sortino": float("nan")}
+    values = curve["equity"].astype(float).to_numpy()
+    if len(values) < 2 or not np.isfinite(values).all() or (values <= 0).any():
+        return nan
+    returns = pd.DataFrame(
+        {"equity": values[1:] / values[:-1] - 1.0}, index=pd.DatetimeIndex(curve["ts"].iloc[1:])
+    )
+    summary = summarize_performance(returns, metrics=("period_sharpe", "period_sortino"))
+    return {name: float(summary.loc[name, "equity"]) for name in nan}
 
 
 def equity_result(curve: pd.DataFrame, first_equity: float | None) -> dict[str, float]:

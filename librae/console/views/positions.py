@@ -98,7 +98,7 @@ def _open_positions(run_id: str, account_id: str, mode: str) -> None:
     common.refresh_toolbar(
         marked.max() if not marked.empty else latest["ts"].max(),
         "positions",
-        what="Latest position mark or equity point",
+        what="Positions",
     )
     ui.section_header("Open Positions", "Marked to the latest stored bar")
     if snapshot.empty:

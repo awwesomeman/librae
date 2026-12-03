@@ -452,11 +452,16 @@ def refresh_toolbar(
     checked = now()
     has_data = ts is not None and pd.notna(ts)
     freshness = (
-        f"Latest Data {queries.format_age(checked - pd.Timestamp(ts))} ago"
+        f"{what} as of the {tz.local(pd.Timestamp(ts)):%m-%d %H:%M} bar"
         if has_data
         else "No Data Yet"
     )
-    timestamp = f"{what}: {tz.label(ts)}. " if has_data else f"{what}: not recorded. "
+    timestamp = (
+        "Start time of the newest bar stored for this run; bars are written when they "
+        f"close. {what} as of the bar starting {tz.label(ts)}. "
+        if has_data
+        else f"{what}: not recorded. "
+    )
     with st.container(
         horizontal=True,
         horizontal_alignment="distribute",

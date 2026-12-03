@@ -71,10 +71,7 @@ h3 { font-size: 1.05rem !important; font-weight: 600 !important; }
 .kv-toggle:focus-visible ~ .kv-label { outline: 2px solid #087f8c; outline-offset: 2px; border-radius: 3px; }
 .kv-close, .kv-toggle:checked ~ .kv-label .kv-open { display: none; }
 .kv-toggle:checked ~ .kv-label .kv-close { display: inline; }
-.kpis { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 6fr); margin: 0 0 10px; border: 1px solid var(--console-line); border-radius: 8px; background: #fff; }
-.kpi-group { min-width: 0; padding: 8px 0 10px; }
-.kpi-group + .kpi-group { border-left: 1px solid var(--console-line); }
-.kpi-group-title { padding: 0 14px 2px; color: #8496a1; font-size: 10.5px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; }
+.kpis { margin: 0 0 10px; padding: 10px 0; border: 1px solid var(--console-line); border-radius: 8px; background: #fff; }
 .kpi-row { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
 .kpi { min-width: 0; padding: 4px 14px 0; }
 .kpi-label { color: var(--console-muted); font-size: 11px; }
@@ -146,15 +143,15 @@ h3 { font-size: 1.05rem !important; font-weight: 600 !important; }
 [data-testid="stAlert"] { border-radius: 8px; }
 @media (min-width: 1100px) { [data-testid="stSidebar"] { min-width: 250px !important; max-width: 250px !important; } }
 @media (max-width: 1100px) {
-  .kpis { grid-template-columns: 1fr; }
-  .kpi-group + .kpi-group { border-left: 0; border-top: 1px solid var(--console-line); }
+  .kpi-row { grid-auto-flow: row; grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: 10px; }
   [data-testid="stMainBlockContainer"] { padding-left: 1.7rem; padding-right: 1.7rem; }
     }
 @media (max-width: 640px) {
   .st-key-librae_strategy_section [role="radiogroup"] { flex-wrap: nowrap; gap: 0 18px; overflow-x: auto; }
   .st-key-librae_strategy_section [role="radiogroup"] > * { flex: 0 0 auto; }
   [data-testid="stMainBlockContainer"] { padding: 2.5rem 1rem 2rem; }
-    .kpi-row { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 8px; }
+  .kpi { padding: 4px 10px 0; }
+  .kpi-value { font-size: 15px; }
   .settings-grid { grid-template-columns: 1fr; }
     [class*="st-key-librae_cardbox_"] { width: 188px; }
   .st-key-librae_run_controls > * { flex: 1 1 100%; width: 100% !important; }

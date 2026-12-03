@@ -62,7 +62,7 @@ def _body(selected: common.Selection) -> None:
 def _snapshot(run_id: str, signal_type: str, symbol: str, direction: str, price_col: str) -> None:
     summary = db.query(queries.SIGNAL_SUMMARY, (run_id, signal_type, symbol, queries.HISTORY_ROWS))
     if summary.empty or not summary.iloc[0]["signal_count"]:
-        common.refresh_toolbar(None, "signal", what="Latest stored price")
+        common.refresh_toolbar(None, "signal", what="Price")
         st.info("No signals recorded for this selection.")
         return
     last = summary.iloc[0]
@@ -72,7 +72,7 @@ def _snapshot(run_id: str, signal_type: str, symbol: str, direction: str, price_
     common.refresh_toolbar(
         mark["ts"].max() if not mark.empty else None,
         "signal",
-        what="Latest stored price",
+        what="Price",
     )
     ui.section_header("Latest Signals")
     value = None

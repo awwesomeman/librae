@@ -134,23 +134,17 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
     )
 
 
-def run_summary(groups: list[tuple[str, list[tuple[str, str, str, str]]]]) -> None:
-    """Headline figures in titled groups; each figure is label, value, tone and definition."""
+def run_summary(items: list[tuple[str, str, str, str]]) -> None:
+    """Headline figures in one row; each is a label, value, tone and definition."""
     st.html(
-        '<div class="kpis" aria-label="Run Summary">'
+        '<div class="kpis" aria-label="Run Summary"><div class="kpi-row">'
         + "".join(
-            f'<div class="kpi-group"><div class="kpi-group-title">{escape(title)}</div>'
-            '<div class="kpi-row">'
-            + "".join(
-                f'<div class="kpi{" " + tone if tone else ""}"><div class="kpi-label">'
-                + hint(label, explanation)
-                + f'</div><div class="kpi-value">{escape(value)}</div></div>'
-                for label, value, tone, explanation in items
-            )
-            + "</div></div>"
-            for title, items in groups
+            f'<div class="kpi{" " + tone if tone else ""}"><div class="kpi-label">'
+            + hint(label, explanation)
+            + f'</div><div class="kpi-value">{escape(value)}</div></div>'
+            for label, value, tone, explanation in items
         )
-        + "</div>"
+        + "</div></div>"
     )
 
 

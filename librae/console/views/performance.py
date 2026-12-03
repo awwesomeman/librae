@@ -7,23 +7,21 @@ import streamlit as st
 
 from librae.console import charts, common, db, queries, ui
 
-_RECOMPUTED = (
-    "From the run's stored performance summary, as of its last recompute (a sim or live "
-    "run recomputes on a reduce, close or funding event; a backtest once, when saved). "
-    "Computed from the equity curve up to then, so open positions count as marked at "
-    "that time."
-)
 _TOTAL_RETURN = (
     "The latest equity point against the account's first one, open positions as marked; "
     "the amount is their difference, net P&L."
 )
-_MAX_EQUITY_DRAWDOWN = (
-    "Largest fall from a previous equity peak over the equity rows loaded "
-    f"(the latest {queries.HISTORY_ROWS:,} at most), with open positions as marked. "
+_LOADED = f"over the equity rows loaded (the latest {queries.HISTORY_ROWS:,} at most)"
+_MAX_DRAWDOWN = (
+    f"Largest fall from a previous equity peak {_LOADED}, with open positions as marked. "
     "The worst percentage and amount can occur at different times."
 )
+_PERIOD_RISK = (
+    "Computed {_LOADED} as the stored summary computes it, so it moves with every bar. "
+    "Period figures are not annualized."
+).replace("{_LOADED}", _LOADED)
 _CLOSED_TRADES = (
-    "From closed trades only, as of the summary's last recompute; legs sharing a "
+    "From closed trades only, so the stored summary is current; legs sharing a "
     "group_id and entry time count as one trade."
 )
 
@@ -56,11 +54,11 @@ def _tone(value: float) -> str:
 
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
 def _summary(run_id: str, account_id: str, currency: str | None) -> None:
-    """The account's results in one strip, each figure once.
+    """The account's results in one row, each figure once and current.
 
-    Return, net P&L and drawdown come from the equity curve, refreshed with the
-    charts; the rest exist only in the stored summary, so they sit apart under
-    the time they describe.
+    Return, net P&L, drawdown, Sharpe and Sortino come from the equity curve, refreshed
+    with the charts; trade counts and rates only change when a trade closes, which is
+    when the stored summary is rewritten, so they are read from it.
     """
     equity = queries.oldest_first(
         db.query(queries.EQUITY, (run_id, account_id, queries.HISTORY_ROWS))
@@ -68,65 +66,44 @@ def _summary(run_id: str, account_id: str, currency: str | None) -> None:
     result = queries.equity_result(
         queries.with_drawdown(equity), common.first_equity(run_id, account_id)
     )
+    risk = queries.period_risk(equity)
     stored = db.query(queries.PERFORMANCE, (run_id, account_id))
     kpi = stored.iloc[0] if not stored.empty else pd.Series(dtype=object)
     ui.run_summary(
         [
             (
-                "Equity curve",
-                [
-                    (
-                        "Total Return",
-                        _fmt(result["total_return"], "+.2%"),
-                        _tone(result["total_return"]),
-                        _TOTAL_RETURN,
-                    ),
-                    (
-                        f"Net P&L ({currency})" if currency else "Net P&L",
-                        _fmt(result["net_pnl"], "+,.0f"),
-                        _tone(result["net_pnl"]),
-                        _TOTAL_RETURN,
-                    ),
-                    (
-                        "Max Equity Drawdown",
-                        _fmt(result["max_drawdown"], ".2%"),
-                        "",
-                        _MAX_EQUITY_DRAWDOWN,
-                    ),
-                ],
+                "Total Return",
+                _fmt(result["total_return"], "+.2%"),
+                _tone(result["total_return"]),
+                _TOTAL_RETURN,
             ),
             (
-                "Stored summary, at its last recompute",
-                [
-                    ("Trades", _fmt(kpi.get("trades"), "d"), "", _CLOSED_TRADES),
-                    ("Win Rate", _fmt(kpi.get("win_rate"), ".1%"), "", _CLOSED_TRADES),
-                    (
-                        "Profit Factor",
-                        _fmt(kpi.get("profit_factor"), ".2f"),
-                        "",
-                        "Gross profits over gross losses of closed trades. " + _CLOSED_TRADES,
-                    ),
-                    (
-                        "Period Sharpe",
-                        _fmt(kpi.get("period_sharpe"), ".2f"),
-                        "",
-                        "Sharpe of the equity curve's period returns; not annualized. "
-                        + _RECOMPUTED,
-                    ),
-                    (
-                        "Period Sortino",
-                        _fmt(kpi.get("period_sortino"), ".2f"),
-                        "",
-                        "Sortino of the equity curve's period returns; measures downside "
-                        "variability. Not annualized. " + _RECOMPUTED,
-                    ),
-                    (
-                        "Max Drawdown",
-                        _fmt(kpi.get("max_drawdown"), ".2%"),
-                        "",
-                        "Largest equity drawdown as the summary last computed it. " + _RECOMPUTED,
-                    ),
-                ],
+                f"Net P&L ({currency})" if currency else "Net P&L",
+                _fmt(result["net_pnl"], "+,.0f"),
+                _tone(result["net_pnl"]),
+                _TOTAL_RETURN,
+            ),
+            ("Max Drawdown", _fmt(result["max_drawdown"], ".2%"), "", _MAX_DRAWDOWN),
+            (
+                "Period Sharpe",
+                _fmt(risk["period_sharpe"], ".2f"),
+                "",
+                "Sharpe of the equity curve's period returns. " + _PERIOD_RISK,
+            ),
+            (
+                "Period Sortino",
+                _fmt(risk["period_sortino"], ".2f"),
+                "",
+                "Sortino of the equity curve's period returns; measures downside variability. "
+                + _PERIOD_RISK,
+            ),
+            ("Trades", _fmt(kpi.get("trades"), "d"), "", _CLOSED_TRADES),
+            ("Win Rate", _fmt(kpi.get("win_rate"), ".1%"), "", _CLOSED_TRADES),
+            (
+                "Profit Factor",
+                _fmt(kpi.get("profit_factor"), ".2f"),
+                "",
+                "Gross profits over gross losses of closed trades. " + _CLOSED_TRADES,
             ),
         ]
     )
@@ -151,7 +128,7 @@ def _account_now(
     denominator = latest_equity if latest_equity and latest_equity > 0 else float("nan")
     unit = f" {currency}" if currency else ""
     latest_ts = latest["ts"].iloc[0] if not latest.empty else None
-    common.refresh_toolbar(latest_ts, "performance", what="Newest equity point")
+    common.refresh_toolbar(latest_ts, "performance", what="Equity")
     if poll_seconds is not None and queries.is_behind(
         latest_ts, timeframe, poll_seconds, common.now()
     ):
