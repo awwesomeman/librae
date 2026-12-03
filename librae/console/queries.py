@@ -289,6 +289,12 @@ def _text(value: object) -> str:
     return str(value) if str(value) else EMPTY
 
 
+def _interval(seconds: object) -> str:
+    """A polling interval as ``every 30s``; a run that does not poll reads as a dash."""
+    text = _text(seconds)
+    return text if text == EMPTY else f"every {text}s"
+
+
 # A run's session_mode says which of a venue's sessions its bars cover.
 _BAR_SESSIONS = {
     "extended": "All sessions",
@@ -299,6 +305,10 @@ _BAR_SESSIONS = {
 RUN_INFO_HINTS = {
     "Bar Sessions": "The sessions the run's bar data covers, not when the strategy "
     "trades; the strategy description says when it enters and exits.",
+    "Check Interval": "The engine fetches market data at this interval; after "
+    f"{HEARTBEAT_STALE_AFTER_POLLS} missed updates ({HEARTBEAT_STALE_AFTER_POLLS}\u00d7 the "
+    "interval) the run is marked Stale. Set by runtime.poll_seconds in the run config "
+    "(--poll-seconds on the command line).",
 }
 
 
@@ -316,7 +326,7 @@ def run_info_rows(row: pd.Series) -> list[tuple[str, str]]:
         rows.append(("Data Source By Symbol", _text([f"{k}: {v}" for k, v in by_symbol.items()])))
     rows += [
         ("Primary Subscriptions", _text(row["primary_subscriptions"])),
-        ("Poll Seconds", _text(row["poll_seconds"])),
+        ("Check Interval", _interval(row["poll_seconds"])),
         ("Started", _text(row["started_at"])),
         ("Ended", _text(row["ended_at"])),
         ("Run ID", _text(row["run_id"])),

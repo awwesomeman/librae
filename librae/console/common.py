@@ -298,7 +298,7 @@ def as_of(ts: object, *, behind: bool = False, what: str = "The newest data") ->
 
 @st.fragment(run_every=REFRESH_SECONDS)
 def status_panel(run_id: str, label: str) -> None:
-    """Heartbeat, halt flag and last decision of one run."""
+    """Last update, halt flag and last decision of one run."""
     state = db.query(queries.RUN_STATE, (run_id,))
     if state.empty:
         return
@@ -310,28 +310,35 @@ def status_panel(run_id: str, label: str) -> None:
         f"<span>{escape(str(row['mode']).title())} · {escape(str(row['timeframe']))}</span>"
     )
     if row["mode"] == "backtest":
-        st.html(f'<div class="run-context">{identity}<span>No runtime heartbeat</span></div>')
+        st.html(f'<div class="run-context">{identity}<span>No updates yet</span></div>')
         return
     halted = None if pd.isna(row["halted"]) else bool(row["halted"])
     poll = row["poll_seconds"]
+    valid_poll = pd.notna(poll) and poll > 0
     limit = (
         f"{float(poll) * HEARTBEAT_STALE_AFTER_POLLS:g} seconds"
-        if pd.notna(poll) and poll > 0
+        if valid_poll
         else "an unavailable threshold"
     )
+    cadence = (
+        f" The engine fetches market data every {float(poll):g} seconds; after "
+        f"{HEARTBEAT_STALE_AFTER_POLLS} missed updates ({limit}) the run is marked Stale."
+        if valid_poll
+        else ""
+    )
     explanation = {
-        "running": f"Heartbeat received within {limit} ({HEARTBEAT_STALE_AFTER_POLLS} poll cycles).",
-        "stale": f"No heartbeat for more than {limit} ({HEARTBEAT_STALE_AFTER_POLLS} poll cycles).",
-        "not polling": "No heartbeat or valid polling interval is recorded for this run.",
+        "running": f"Updated within {limit}.{cadence}",
+        "stale": f"No update for more than {limit}.{cadence}",
+        "not polling": "No update or valid check interval is recorded for this run.",
     }[status]
     if halted is False:
         explanation += " The checkpoint is not halted."
     heartbeat = row["last_heartbeat_at"]
     decision = row["last_decision_bar"]
     heartbeat_label = (
-        "No heartbeat"
+        "No updates yet"
         if pd.isna(heartbeat)
-        else f"Heartbeat {queries.format_age(current - heartbeat)} ago"
+        else f"Updated {queries.format_age(current - heartbeat)} ago"
     )
     decision_label = (
         "No decision bar" if pd.isna(decision) else f"Decision {tz.local(decision):%m-%d %H:%M}"
@@ -355,7 +362,7 @@ def status_panel(run_id: str, label: str) -> None:
         + ui.hint(
             heartbeat_label,
             explanation
-            + (f" Last received: {tz.label(heartbeat)}." if pd.notna(heartbeat) else "")
+            + (f" Last updated: {tz.label(heartbeat)}." if pd.notna(heartbeat) else "")
             + f" Checked {tz.label(current, '%H:%M:%S')}.",
         )
         + ui.hint(

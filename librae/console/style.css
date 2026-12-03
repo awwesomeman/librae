@@ -61,17 +61,19 @@ h3 { font-size: 1.05rem !important; font-weight: 600 !important; }
 .description p { margin: 0; color: var(--console-ink); font-size: 13px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .settings { margin: 0 0 6px; }
 .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); align-items: start; gap: 10px; }
-.settings-card { padding: 10px 14px 8px; border: 1px solid var(--console-line); border-radius: 8px; background: #fff; }
+.settings-card { position: relative; padding: 10px 14px 8px; border: 1px solid var(--console-line); border-radius: 8px; background: #fff; }
 .settings-card h4 { margin: 0 0 4px; padding: 0; color: var(--console-muted); font-size: 11px; font-weight: 650; letter-spacing: .05em; text-transform: uppercase; }
 .kv { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; border-top: 1px solid #f0f3f5; font-size: 12px; line-height: 1.45; }
 .settings-card h4 + .kv { border-top: 0; }
 .kv-key { color: #526571; overflow-wrap: anywhere; }
 .kv-value { color: var(--console-ink); font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.kv-more summary { list-style: none; padding: 6px 0 2px; color: #087f8c; font-size: 12px; font-weight: 600; cursor: pointer; }
-.kv-more summary::-webkit-details-marker { display: none; }
-.kv-more summary:focus-visible { outline: 2px solid #087f8c; outline-offset: 2px; border-radius: 3px; }
-.kv-more .kv-close, .kv-more[open] .kv-open { display: none; }
-.kv-more[open] .kv-close { display: inline; }
+.kv-toggle { position: absolute; width: 1px; height: 1px; margin: 0; opacity: 0; pointer-events: none; }
+.kv-more { display: none; }
+.kv-toggle:checked + .kv-more { display: block; }
+.kv-label { display: block; padding: 6px 0 2px; color: #087f8c; font-size: 12px; font-weight: 600; cursor: pointer; }
+.kv-toggle:focus-visible ~ .kv-label { outline: 2px solid #087f8c; outline-offset: 2px; border-radius: 3px; }
+.kv-close, .kv-toggle:checked ~ .kv-label .kv-open { display: none; }
+.kv-toggle:checked ~ .kv-label .kv-close { display: inline; }
 .kpis { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 6fr); margin: 0 0 10px; border: 1px solid var(--console-line); border-radius: 8px; background: #fff; }
 .kpi-group { min-width: 0; padding: 8px 0 10px; }
 .kpi-group + .kpi-group { border-left: 1px solid var(--console-line); }

@@ -387,7 +387,7 @@ def test_run_info_rows_show_a_live_run_and_dash_what_is_missing() -> None:
         "Data Source": queries.EMPTY,
         "Data Source By Symbol": "BBB: other",
         "Primary Subscriptions": queries.EMPTY,
-        "Poll Seconds": "30",
+        "Check Interval": "every 30s",
         "Started": "2026-03-01 12:00:00 UTC",
         "Ended": queries.EMPTY,
         "Run ID": "r1",
@@ -398,7 +398,7 @@ def test_run_info_rows_show_a_live_run_and_dash_what_is_missing() -> None:
     backtest["ended_at"] = NOW
     rows = dict(queries.run_info_rows(backtest))
     assert "Data Source By Symbol" not in rows
-    assert rows["Poll Seconds"] == queries.EMPTY
+    assert rows["Check Interval"] == queries.EMPTY
     assert rows["Ended"] == "2026-03-01 12:00:00 UTC"
 
 

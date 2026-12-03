@@ -173,7 +173,7 @@ def test_settings_are_the_last_section_grouped_and_without_an_account(monkeypatc
     assert not app.exception
     groups = _settings(app)
     assert list(groups) == ["Run", "Params"]
-    assert groups["Run"]["Poll Seconds"] == "\u2014"
+    assert groups["Run"]["Check Interval"] == "\u2014"
 
 
 def test_a_long_settings_group_shows_its_head_and_folds_the_rest(monkeypatch) -> None:
@@ -185,10 +185,12 @@ def test_a_long_settings_group_shows_its_head_and_folds_the_rest(monkeypatch) ->
     ui.settings([("Params", [(f"key.{i}", "v") for i in range(20)]), ("Run", [("Mode", "sim")])])
 
     params, run = shown[0].split('<div class="settings-card">')[1:]
-    head, folded = params.split("<details", 1)
+    head, rest = params.split('<input type="checkbox"', 1)
+    folded, toggle = rest.split('<label class="kv-label"', 1)
     assert head.count('class="kv"') == ui.SETTINGS_SHOWN
-    assert folded.count('class="kv"') == 20 - ui.SETTINGS_SHOWN and "Show all 20" in folded
-    assert "<details" not in run
+    assert folded.count('class="kv"') == 20 - ui.SETTINGS_SHOWN
+    assert "Show all 20" in toggle and "Show fewer" in toggle and 'class="kv"' not in toggle
+    assert "<input" not in run
 
 
 def test_strategy_and_mode_only_offer_their_own_runs(monkeypatch) -> None:

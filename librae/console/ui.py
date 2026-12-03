@@ -180,12 +180,16 @@ def settings(
     """
     hints = hints or {}
     cards = []
-    for title, rows in groups:
+    for index, (title, rows) in enumerate(groups):
         rest = rows[SETTINGS_SHOWN:]
+        # A checkbox before the tail, its label after it: the toggle stays last
+        # whether the tail is shown or not, and it works without script.
         more = (
-            f'<details class="kv-more"><summary><span class="kv-open">Show all {len(rows)}</span>'
-            '<span class="kv-close">Show fewer</span></summary>'
-            f"{_settings_rows(rest, hints)}</details>"
+            f'<input type="checkbox" class="kv-toggle" id="kv-more-{index}" />'
+            f'<div class="kv-more">{_settings_rows(rest, hints)}</div>'
+            f'<label class="kv-label" for="kv-more-{index}">'
+            f'<span class="kv-open">Show all {len(rows)}</span>'
+            '<span class="kv-close">Show fewer</span></label>'
             if rest
             else ""
         )
