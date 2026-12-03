@@ -96,12 +96,13 @@ def _fills(selected: common.Selection) -> None:
     if not symbols:
         st.info(f"This run stored no bars. {common.missing_bars(selected.run['mode'])}")
     else:
-        symbol = st.selectbox("Symbol", symbols, key="librae_positions_symbol")
-        bars = common.recent(common.history(queries.RUN_BARS, (run_id, symbol)))
+        with st.container(horizontal=True, vertical_alignment="bottom"):
+            symbol = st.selectbox("Symbol", symbols, key="librae_positions_symbol", width=240)
+            bars = common.recent(common.history(queries.RUN_BARS, (run_id, symbol)))
         fills = events[events["symbol"] == symbol] if not events.empty else events
         markers = queries.fill_markers(fills)
         markers = markers[markers["ts"] >= bars["ts"].min()] if not bars.empty else markers
-        st.plotly_chart(
+        charts.show(
             charts.candles_with_markers(bars, markers), key=f"fills_{run_id}_{account_id}_{symbol}"
         )
 

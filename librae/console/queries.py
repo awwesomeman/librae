@@ -580,3 +580,82 @@ def signal_return(
         return None
     sign = 1.0 if direction == "long" else -1.0
     return sign * (float(latest_close) - float(reference)) / float(reference)
+
+
+def strategy_cards(runs: pd.DataFrame, overview: pd.DataFrame, now: datetime) -> pd.DataFrame:
+    """One row per strategy name in ``runs`` order, describing the run its card stands for.
+
+    That run is the strategy's newest sim or live run, so a later backtest under
+    the same name does not hide a deployment; a strategy never deployed shows
+    its newest run. ``runs`` is ``RUNS`` and ``overview`` is ``ACCOUNT_OVERVIEW``.
+    Equity is the run's most recently updated account; ``accounts`` counts
+    them, as balances in different accounts are never added up.
+    """
+    columns = [
+        "strategy_name",
+        "run_id",
+        "mode",
+        "status",
+        "equity",
+        "currency",
+        "open_positions",
+        "accounts",
+    ]
+    if runs.empty:
+        return pd.DataFrame(columns=columns)
+    newest = runs.drop_duplicates("strategy_name").set_index("strategy_name")["run_id"]
+    deployed = runs[runs["mode"].isin(["sim", "live"])].drop_duplicates("strategy_name")
+    newest.update(deployed.set_index("strategy_name")["run_id"])
+    cards = runs.set_index("run_id").loc[newest.to_numpy(), ["strategy_name", "mode"]]
+    states = with_status(overview, now) if not overview.empty else overview
+    per_run = pd.DataFrame(
+        {
+            "status": states.groupby("run_id", sort=False)["status"].first(),
+            "equity": states.groupby("run_id", sort=False)["equity"].first(),
+            "currency": states.groupby("run_id", sort=False)["currency"].first(),
+            "open_positions": states.groupby("run_id", sort=False)["open_positions"].sum(
+                min_count=1
+            ),
+            "accounts": states.groupby("run_id", sort=False)["account_id"].nunique(),
+        }
+    )
+    out = cards.join(per_run).rename_axis("run_id").reset_index()
+    out["accounts"] = out["accounts"].fillna(0).astype(int)
+    return out[columns]
+
+
+_RULES = (
+    ("entry", "Entry"),
+    ("exit", "Exit"),
+    ("stop_loss", "Stop Loss"),
+    ("take_profit", "Take Profit"),
+    ("sizing", "Position Size"),
+)
+
+
+def rule_rows(rules: object) -> list[tuple[str, str]] | None:
+    """Label and text of a strategy's rules in a fixed order; None when none are recorded."""
+    if not isinstance(rules, dict) or not rules:
+        return None
+    return [(label, str(rules.get(key) or "Not described")) for key, label in _RULES]
+
+
+_LIMITS = (
+    ("max_position_weight", "Position ≤ {:.0%} of equity"),
+    ("max_gross_exposure", "Gross exposure ≤ {:.0%}"),
+    ("max_net_exposure", "Net exposure ≤ {:.0%}"),
+    ("max_drawdown_rate", "Halts at {:.0%} drawdown"),
+    ("max_order_notional", "Order ≤ {:,.0f}"),
+    ("max_limit_price_deviation_rate", "Limit price within {:.1%} of mark"),
+)
+
+
+def risk_limits(risk_policy: object) -> list[str]:
+    """The engine limits a run's risk policy enables, in words; disabled ones are left out."""
+    if not isinstance(risk_policy, dict):
+        return []
+    return [
+        text.format(float(risk_policy[key]))
+        for key, text in _LIMITS
+        if risk_policy.get(key) is not None
+    ]

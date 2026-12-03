@@ -1,165 +1,201 @@
-"""Plotly figures for the console pages."""
+"""Console charts.
+
+Time series draw with TradingView Lightweight Charts, vendored under
+``frontend/vendor`` and served by Streamlit's component server, so a page
+never loads chart code from the network. The functions here build the JSON
+spec ``frontend/chart.js`` draws; ``show`` mounts it. The price axis fits the
+visible range, so a reader who pans to any period sees it at full height.
+Distributions stay on Plotly.
+"""
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
+import streamlit.components.v1 as components
 
-_MARGIN = {"l": 48, "r": 24, "t": 48, "b": 40}
+# The most of the newest points in view when a candle chart opens, or after
+# Latest (a narrow chart shows fewer); dragging left reaches every point loaded.
+RECENT_POINTS = 120
+
+_component = components.declare_component("chart", path=str(Path(__file__).with_name("frontend")))
+
+_EQUITY_COLOR = "#087f8c"
+_DRAWDOWN_COLOR = "#b17d42"
+_LINE_COLORS = ("#087f8c", "#b17d42", "#6988ab", "#8b7ca4")
+# Translucent candles keep the fill markers drawn over them readable.
+_UP_COLOR = "rgba(74, 128, 101, 0.55)"
+_DOWN_COLOR = "rgba(188, 98, 98, 0.55)"
+# Marker colors stay clear of the green and red candles: blue buys, amber sells.
+_BUY_COLOR = "#1d5fd1"
+_SELL_COLOR = "#e08a00"
+# Fill labels from ``queries.fill_markers``: an arrow opens and points the way
+# the trade went; a dot closes.
+_FILL_MARKERS = {
+    "Buy to open": ("arrowUp", _BUY_COLOR),
+    "Buy to close": ("circle", _BUY_COLOR),
+    "Sell to open": ("arrowDown", _SELL_COLOR),
+    "Sell to close": ("circle", _SELL_COLOR),
+}
+_OTHER_MARKERS = (("circle", "#7c3aed"), ("square", "#1f2937"))
 
 
-def _style(fig: go.Figure) -> go.Figure:
-    """Keep chart typography and colors consistent with the surrounding console."""
+def _seconds(ts: pd.Series) -> pd.Series:
+    """Epoch seconds, the time unit the chart reads as UTC."""
+    return (pd.to_datetime(ts, utc=True) - pd.Timestamp(0, tz="UTC")) // pd.Timedelta(seconds=1)
+
+
+def _points(ts: pd.Series, values: pd.Series, *, scale: float = 1.0) -> list[list[float]]:
+    """``[time, value]`` pairs; missing values are left out, as JSON has no NaN."""
+    frame = pd.DataFrame({"time": _seconds(ts), "value": values.astype(float) * scale})
+    frame = frame[np.isfinite(frame["value"])]
+    return [[int(t), float(v)] for t, v in zip(frame["time"], frame["value"], strict=True)]
+
+
+def _spec(
+    series: list[dict],
+    *,
+    height: int,
+    fit_all: bool,
+    markers: list[dict] | None = None,
+    pane_heights: list[int | None] | None = None,
+) -> dict:
+    return {
+        "height": height,
+        "recent": RECENT_POINTS,
+        "fit_all": fit_all,
+        "series": series,
+        "markers": markers or [],
+        "pane_heights": pane_heights or [],
+    }
+
+
+def show(spec: dict, *, key: str) -> None:
+    _component(spec=spec, key=key, default=None)
+
+
+def equity_and_drawdown(equity: pd.DataFrame) -> dict:
+    """Equity above, drawdown below in its own pane; opens on the whole curve."""
+    return _spec(
+        [
+            {
+                "type": "line",
+                "name": "Equity",
+                "pane": 0,
+                "color": _EQUITY_COLOR,
+                "data": _points(equity["ts"], equity["equity"]),
+            },
+            {
+                "type": "area",
+                "name": "Drawdown",
+                "pane": 1,
+                "color": _DRAWDOWN_COLOR,
+                "fill": "rgba(177, 125, 66, 0.16)",
+                "invert": True,
+                "percent": True,
+                "data": _points(equity["ts"], equity["drawdown"], scale=100.0),
+            },
+        ],
+        height=380,
+        fit_all=True,
+        pane_heights=[None, 96],
+    )
+
+
+def lines(frame: pd.DataFrame, columns: dict[str, str], *, percent: bool = False) -> dict:
+    """One line per ``{column: label}`` against ``frame["ts"]``; opens on the whole range."""
+    return _spec(
+        [
+            {
+                "type": "line",
+                "name": label,
+                "pane": 0,
+                "color": _LINE_COLORS[index % len(_LINE_COLORS)],
+                "percent": percent,
+                "data": _points(frame["ts"], frame[column], scale=100.0 if percent else 1.0),
+            }
+            for index, (column, label) in enumerate(columns.items())
+        ],
+        height=260,
+        fit_all=True,
+    )
+
+
+def candles_with_markers(bars: pd.DataFrame, markers: pd.DataFrame) -> dict:
+    """Candlesticks with ``markers`` (``ts``, ``price``, ``label``) at their own prices.
+
+    A marker sits on the bar whose period holds its time; one before the first
+    bar is left out. Fill labels get a fixed shape and color (see
+    ``_FILL_MARKERS``); any other label takes the next of ``_OTHER_MARKERS``.
+    The chart opens on the newest ``RECENT_POINTS`` bars.
+    """
+    candles = bars.assign(time=_seconds(bars["ts"]))
+    labels = sorted(markers["label"].astype(str).unique())
+    shapes = {
+        label: _FILL_MARKERS.get(label, _OTHER_MARKERS[index % len(_OTHER_MARKERS)])
+        for index, label in enumerate(labels)
+    }
+    placed = []
+    if not candles.empty and not markers.empty:
+        located = pd.merge_asof(
+            markers.assign(time=_seconds(markers["ts"])).sort_values("time"),
+            candles[["time"]].assign(bar_time=candles["time"]),
+            on="time",
+            direction="backward",
+        ).dropna(subset=["bar_time", "price"])
+        for row in located.itertuples():
+            shape, color = shapes[str(row.label)]
+            placed.append(
+                {
+                    "time": int(row.bar_time),
+                    "price": float(row.price),
+                    "shape": shape,
+                    "color": color,
+                    "label": str(row.label),
+                }
+            )
+    return _spec(
+        [
+            {
+                "type": "candlestick",
+                "name": "Price",
+                "pane": 0,
+                "up": _UP_COLOR,
+                "down": _DOWN_COLOR,
+                "data": [
+                    [int(t), float(o), float(h), float(lo), float(c)]
+                    for t, o, h, lo, c in zip(
+                        candles["time"],
+                        candles["open"],
+                        candles["high"],
+                        candles["low"],
+                        candles["close"],
+                        strict=True,
+                    )
+                ],
+            }
+        ],
+        height=420,
+        fit_all=False,
+        markers=placed,
+    )
+
+
+def histogram(values: pd.Series, label: str) -> go.Figure:
+    fig = go.Figure(go.Histogram(x=values, name=label, nbinsx=40, marker_color=_EQUITY_COLOR))
     fig.update_layout(
+        height=260,
+        margin={"l": 48, "r": 24, "t": 24, "b": 40},
+        bargap=0.05,
         template="plotly_white",
         paper_bgcolor="#ffffff",
         plot_bgcolor="#ffffff",
         font={"family": "Segoe UI, Arial, sans-serif", "size": 12, "color": "#526571"},
-        colorway=["#087f8c", "#b17d42", "#6988ab", "#8b7ca4"],
-        uirevision="keep-view",
-        legend={
-            "orientation": "h",
-            "xref": "container",
-            "x": 0.04,
-            "xanchor": "left",
-            "yref": "container",
-            "y": 0.99,
-            "yanchor": "top",
-            "font_size": 11,
-        },
         hoverlabel={"bgcolor": "#ffffff", "font_color": "#172b35", "bordercolor": "#dbe4e9"},
     )
-    fig.update_xaxes(
-        gridcolor="#edf1f4", zerolinecolor="#e3e9ed", title_font_size=12, automargin=True
-    )
-    fig.update_yaxes(
-        gridcolor="#edf1f4", zerolinecolor="#e3e9ed", title_font_size=12, automargin=True
-    )
+    fig.update_xaxes(title_text=label, tickformat="~%", gridcolor="#edf1f4", automargin=True)
+    fig.update_yaxes(gridcolor="#edf1f4", automargin=True)
     return fig
-
-
-def equity_and_drawdown(equity: pd.DataFrame) -> go.Figure:
-    """Equity on top, drawdown below on its own axis, sharing the time axis."""
-    fig = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        row_heights=[0.7, 0.3],
-        vertical_spacing=0.14,
-        subplot_titles=("Equity", "Drawdown"),
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=equity["ts"], y=equity["equity"], name="Equity", line={"width": 2, "color": "#087f8c"}
-        ),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=equity["ts"],
-            y=equity["drawdown"],
-            name="Drawdown",
-            fill="tozeroy",
-            line={"width": 1, "color": "#b17d42"},
-            fillcolor="rgba(177,125,66,0.12)",
-        ),
-        row=2,
-        col=1,
-    )
-    fig.update_yaxes(tickformat="~%", nticks=3, row=2, col=1)
-    fig.update_annotations(font_size=12, x=0, xanchor="left")
-    fig.update_layout(
-        height=340, showlegend=False, margin={**_MARGIN, "t": 30}, hovermode="x unified"
-    )
-    return _style(fig)
-
-
-def lines(frame: pd.DataFrame, columns: dict[str, str], *, percent: bool = False) -> go.Figure:
-    """One line per ``{column: label}`` against ``frame["ts"]``."""
-    fig = go.Figure()
-    for column, label in columns.items():
-        fig.add_trace(go.Scatter(x=frame["ts"], y=frame[column], name=label, line={"width": 2}))
-    fig.update_layout(
-        height=220,
-        margin=_MARGIN,
-        hovermode="x unified",
-        showlegend=len(columns) > 1,
-    )
-    if percent:
-        fig.update_yaxes(tickformat="~%")
-    return _style(fig)
-
-
-def histogram(values: pd.Series, label: str) -> go.Figure:
-    fig = go.Figure(go.Histogram(x=values, name=label, nbinsx=40))
-    fig.update_layout(height=220, margin=_MARGIN, bargap=0.05)
-    fig.update_xaxes(title_text=label, tickformat="~%")
-    return _style(fig)
-
-
-# Marker colors stay clear of the green and red candles: blue buys, amber sells.
-_BUY_COLOR = "#1d5fd1"
-_SELL_COLOR = "#e08a00"
-_MARKER_OUTLINE = "#1f2937"
-# Fill labels from ``queries.fill_markers``: the shape points the way the trade
-# went, and a hollow marker closes what a filled one opened.
-_FILL_MARKERS = {
-    "Buy to open": ("triangle-up", _BUY_COLOR),
-    "Buy to close": ("triangle-up-open", _BUY_COLOR),
-    "Sell to open": ("triangle-down", _SELL_COLOR),
-    "Sell to close": ("triangle-down-open", _SELL_COLOR),
-}
-_OTHER_MARKERS = (
-    ("diamond", _BUY_COLOR),
-    ("x", _SELL_COLOR),
-    ("circle", "#7c3aed"),
-    ("square", _MARKER_OUTLINE),
-)
-
-
-def _marker(label: str, index: int) -> dict[str, object]:
-    symbol, color = _FILL_MARKERS.get(label, _OTHER_MARKERS[index % len(_OTHER_MARKERS)])
-    hollow = symbol.endswith("-open")
-    line = {"width": 2.5, "color": color} if hollow else {"width": 1, "color": _MARKER_OUTLINE}
-    return {"symbol": symbol, "size": 13, "color": color, "line": line}
-
-
-def candles_with_markers(bars: pd.DataFrame, markers: pd.DataFrame) -> go.Figure:
-    """Candlesticks with one marker trace per ``markers["label"]``.
-
-    ``markers`` holds ``ts``, ``price`` and ``label``. Fill labels get a fixed
-    shape and color (see ``_FILL_MARKERS``); any other label gets the next
-    shape and color in ``_OTHER_MARKERS``.
-    """
-    fig = go.Figure(
-        go.Candlestick(
-            x=bars["ts"],
-            open=bars["open"],
-            high=bars["high"],
-            low=bars["low"],
-            close=bars["close"],
-            name="Price",
-            increasing_line_color="#4a8065",
-            decreasing_line_color="#bc6262",
-            # Faded so the fill markers drawn over the candles stay readable.
-            opacity=0.45,
-        )
-    )
-    for index, (label, group) in enumerate(markers.groupby("label", sort=True)):
-        fig.add_trace(
-            go.Scatter(
-                x=group["ts"],
-                y=group["price"],
-                mode="markers",
-                name=str(label),
-                marker=_marker(str(label), index),
-            )
-        )
-    fig.update_layout(
-        height=340,
-        margin={**_MARGIN, "t": 80 if len(fig.data) > 3 else 48},
-        xaxis_rangeslider_visible=False,
-    )
-    return _style(fig)

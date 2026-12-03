@@ -1,7 +1,8 @@
 """Run selection, the run status panel, and helpers shared by the pages.
 
-The selectors render in the entry point's sidebar, which Streamlit keeps
-across page switches; pages read the choice back from ``st.session_state``.
+Each page renders its own selectors at its top, where a phone shows them
+without opening the sidebar; the choice lives in ``st.session_state``, which
+``sidebar`` keeps across page switches.
 Status panels are fragments that rerun every ``REFRESH_SECONDS`` on their
 own, so a refresh re-reads the status and leaves the rest of the page alone.
 """
@@ -16,7 +17,7 @@ from typing import Literal
 import pandas as pd
 import streamlit as st
 
-from librae.console import db, queries, ui
+from librae.console import charts, db, queries, ui
 from librae.core.run_config import HEARTBEAT_STALE_AFTER_POLLS
 
 REFRESH_ENV = "LIBRAE_CONSOLE_REFRESH_SECONDS"
@@ -52,9 +53,9 @@ def keep_valid(key: str, options: list[str]) -> None:
         st.session_state[key] = options[0] if options else None
 
 
-def sidebar(*, page: Literal["overview", "strategy", "signal"] = "strategy") -> None:
-    """Choose a strategy and one of its runs; keep the context across pages."""
-    # Detach context from widget cleanup when Overview or a run-wide section hides it.
+def sidebar() -> None:
+    """Keep the run context across pages and footnote the sidebar."""
+    # Detach context from widget cleanup when a page that does not show it runs.
     for key in (
         STRATEGY_KEY,
         MODE_KEY,
@@ -67,16 +68,37 @@ def sidebar(*, page: Literal["overview", "strategy", "signal"] = "strategy") -> 
     ):
         if key in st.session_state:
             st.session_state[key] = st.session_state[key]
-    if page in ("strategy", "signal"):
-        _run_selectors(signal=page == "signal")
     with st.sidebar:
         st.html(
             '<div class="sidebar-foot"><strong>Read-only monitoring</strong><br>'
-            f"Status refreshes every {REFRESH_SECONDS} s<br>Times shown in UTC</div>"
+            f"Status refreshes every {REFRESH_SECONDS} s<br>Times shown in UTC<br>"
+            'Charts by <a href="https://www.tradingview.com/" target="_blank" rel="noopener">'
+            "TradingView Lightweight Charts\u2122</a></div>"
         )
 
 
-def _run_selectors(*, signal: bool = False) -> None:
+def _choose_strategy(name: str, run_id: str) -> None:
+    st.session_state[STRATEGY_KEY] = name
+    st.session_state[MODE_KEY] = ALL_MODES
+    st.session_state[RUN_KEY] = run_id
+
+
+def _strategy_cards(cards: pd.DataFrame, chosen: str | None) -> None:
+    """Every strategy as a card; choosing one opens the run its card describes."""
+    with st.container(horizontal=True, gap="small", key="librae_strategy_cards"):
+        for index, card in cards.iterrows():
+            with st.container(key=f"librae_cardbox_{index}", width="content"):
+                st.html(ui.strategy_card(card, selected=card["strategy_name"] == chosen))
+                st.button(
+                    str(card["strategy_name"]),
+                    key=f"librae_cardpick_{index}",
+                    on_click=_choose_strategy,
+                    args=(card["strategy_name"], card["run_id"]),
+                )
+
+
+def run_selectors(*, signal: bool = False) -> None:
+    """Choose a strategy, or a saved signal analysis, and one of its runs."""
     sql = queries.SIGNAL_RUNS if signal else queries.RUNS
     name_key, mode_key, run_key = (
         (SIGNAL_NAME_KEY, SIGNAL_MODE_KEY, SIGNAL_RUN_KEY)
@@ -98,30 +120,37 @@ def _run_selectors(*, signal: bool = False) -> None:
         if not signal:
             st.session_state[SECTION_KEY] = None
             st.session_state[ACCOUNT_KEY] = st.session_state.pop(_PENDING_ACCOUNT_KEY, None)
-    with st.sidebar:
-        st.html(
-            f'<div class="sidebar-section">{"Signal" if signal else "Strategy"} Selection</div>'
+    # Most recently recorded strategy first, consistent with the initial run.
+    strategies = runs["strategy_name"].drop_duplicates().tolist()
+    keep_valid(name_key, strategies)
+    preferred = None
+    if not signal and strategies:
+        cards = queries.strategy_cards(
+            runs, db.query(queries.ACCOUNT_OVERVIEW, (queries.RECENT_RUNS,)), now()
         )
-        # Most recently recorded strategy first, consistent with the initial run.
-        strategies = runs["strategy_name"].drop_duplicates().tolist()
-        keep_valid(name_key, strategies)
-        strategy = st.selectbox(
-            "Analysis" if signal else "Strategy",
-            strategies,
-            key=name_key,
-            placeholder="No signals recorded" if signal else "No strategies recorded",
-            help=(
-                f"Saved names in the latest {queries.RECENT_RUNS} runs with signals. "
-                "Includes standalone analyses and signals from strategy runs."
-                if signal
-                else f"Strategies in the latest {queries.RECENT_RUNS} recorded runs. "
-                "The name groups runs; results always belong to one Run ID."
-            ),
-        )
+        _strategy_cards(cards, st.session_state[name_key])
+        preferred = cards.set_index("strategy_name")["run_id"].get(st.session_state[name_key])
+    with st.container(
+        horizontal=True, vertical_alignment="bottom", gap="medium", key="librae_run_controls"
+    ):
+        if signal:
+            st.selectbox(
+                "Analysis",
+                strategies,
+                key=name_key,
+                placeholder="No signals recorded",
+                help=f"Saved names in the latest {queries.RECENT_RUNS} runs with signals. "
+                "Includes standalone analyses and signals from strategy runs.",
+                width=260,
+            )
+        strategy = st.session_state[name_key]
         strategy_runs = runs[runs["strategy_name"] == strategy]
         modes = [ALL_MODES, *sorted(strategy_runs["mode"].dropna().unique())]
         keep_valid(mode_key, modes)
-        mode = st.selectbox("Mode", modes, key=mode_key, format_func=str.title) or ALL_MODES
+        mode = (
+            st.segmented_control("Mode", modes, key=mode_key, format_func=str.title, required=True)
+            or ALL_MODES
+        )
         shown = strategy_runs if mode == ALL_MODES else strategy_runs[strategy_runs["mode"] == mode]
         run_ids = shown["run_id"].tolist()
         labels = {
@@ -131,9 +160,17 @@ def _run_selectors(*, signal: bool = False) -> None:
         duplicate_labels = pd.Series(labels, dtype=str).duplicated(keep=False)
         for run_id in duplicate_labels[duplicate_labels].index:
             labels[run_id] += f" · {run_id}"
-        keep_valid(run_key, run_ids)
+        if st.session_state.get(run_key) not in run_ids:
+            st.session_state[run_key] = (
+                preferred if preferred in run_ids else next(iter(run_ids), None)
+            )
         st.selectbox(
-            "Run", run_ids, key=run_key, format_func=labels.get, placeholder="No runs recorded"
+            "Run",
+            run_ids,
+            key=run_key,
+            format_func=labels.get,
+            placeholder="No runs recorded",
+            width=300,
         )
 
 
@@ -202,11 +239,12 @@ def account_selector(selected: Selection) -> Selection:
     if accounts.empty:
         return selected
     labels = {row.account_id: f"{row.account_id} · {row.currency}" for row in accounts.itertuples()}
-    account_id = st.selectbox(
+    account_id = st.segmented_control(
         "Account",
         accounts["account_id"].tolist(),
         key=ACCOUNT_KEY,
         format_func=labels.get,
+        required=True,
         disabled=len(accounts) == 1,
         help="Performance and positions for this account only; balances are never combined.",
     )
@@ -382,10 +420,16 @@ def history(sql: str, params: tuple) -> pd.DataFrame:
 
 
 def recent(bars: pd.DataFrame) -> pd.DataFrame:
-    """The last bars, as many as the reader asks for; a full run can be too many to draw."""
+    """The last bars, as many as the reader asks for; a full run can be too many to send."""
     if len(bars) <= 50:
         return bars
     count = st.number_input(
-        "Bars Shown", min_value=50, max_value=len(bars), value=min(1000, len(bars)), step=50
+        "Bars Loaded",
+        min_value=50,
+        max_value=len(bars),
+        value=min(1000, len(bars)),
+        step=50,
+        help=f"The chart opens on the latest {charts.RECENT_POINTS}; drag it to reach the rest.",
+        width=200,
     )
     return bars.tail(int(count))

@@ -195,8 +195,17 @@ All displayed times are UTC.
 Use **Overview** for the recent run directory; clicking a strategy name opens
 **Strategy** with that run and account. Strategy groups Performance, Positions
 and Runtime Events; only the financial views use the account selection.
-Choose a strategy name, mode and run from the sidebar. Lists cover the most
-recent runs, bounded by `queries.RECENT_RUNS`.
+The strategy cards atop Strategy show each strategy's mode, run state, equity
+and open positions; a card stands for the strategy's newest sim or live run,
+or its newest run if it was never deployed, and choosing it opens that run.
+The mode and run selectors below the cards narrow to any other run. Lists
+cover the most recent runs, bounded by `queries.RECENT_RUNS`.
+
+Time-series charts use TradingView Lightweight Charts, bundled in the package
+with its license and notice, so the browser loads no chart code from the
+network. A candle chart opens on its newest bars and an equity curve on the
+whole run; dragging pans, the price axis fits the visible range, and
+**Latest** returns to the newest bars.
 
 **Signal** selects from runs with recorded signals, independently of the
 Strategy selection and without an account. **View Signals** in Strategy opens

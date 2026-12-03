@@ -6,6 +6,25 @@ import numpy as np
 import pandas as pd
 from librae.console import queries
 
+# Rule descriptions have no stored source yet; these stand in for one in the preview.
+RULES = {
+    "run-trend": {
+        "entry": "Long when the close breaks above the 20-bar upper band (2 sigma) "
+        "while the 50-bar trend is rising.",
+        "exit": "Close when the close falls back below the 20-bar mean.",
+        "stop_loss": "1.5 x ATR(14) below the entry price, placed with the entry.",
+        "take_profit": "None; the trend exit takes profit.",
+        "sizing": "Risk 0.5% of equity per trade, at most 50% of equity in one position.",
+    },
+    "run-carry": {
+        "entry": "Short the perpetual and buy spot when the 8-hour funding rate is above "
+        "0.01% for three settlements.",
+        "exit": "Unwind both legs when funding turns negative or the basis inverts.",
+        "stop_loss": "Unwind if the basis moves 1% against the position.",
+        "sizing": "Equal notional legs, 40% of equity.",
+    },
+}
+
 
 def query(sql: str, params: tuple = ()) -> pd.DataFrame:
     current = pd.Timestamp.now(tz="UTC").floor("min")
@@ -127,7 +146,10 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
                     "ended_at": pd.NaT if live else current,
                     "params": {"lookback": 20, "bands": {"upper": 2.0, "lower": -2.0}},
                     "execution_policy": {"order_type": "market"} if live else None,
-                    "risk_policy": {},
+                    "risk_policy": {"max_position_weight": 0.5, "max_drawdown_rate": 0.2}
+                    if live
+                    else {},
+                    "rules": RULES.get(params[0]),
                 }
             ]
         )

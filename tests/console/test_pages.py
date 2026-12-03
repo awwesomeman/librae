@@ -59,7 +59,7 @@ def test_a_page_over_an_empty_database_says_what_is_missing(page, monkeypatch) -
         f"""
 from librae.console import common
 from librae.console.views import {page}
-common.sidebar(page={("overview" if page == "runs" else page)!r})
+common.sidebar()
 {page}.render()
 """
     )
@@ -119,10 +119,10 @@ def test_strategy_sections_keep_account_data_and_charts_available(section, monke
     assert app.title
     # The Strategy Info expander holds tables on every section; count only the section's own.
     info_tables = sum(len(e.dataframe) for e in app.expander if e.label == "Strategy Info")
-    assert len(app.dataframe) > info_tables or app.get("plotly_chart")
+    assert len(app.dataframe) > info_tables or app.get("component_instance")
     if section == "Performance":
         assert app.metric[0].value == "113,200.00"
-        app.selectbox(key="librae_account_id").select("USD-secondary").run()
+        app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
         assert not app.exception
         assert app.metric[0].value == "25,000.00"
 
@@ -142,9 +142,9 @@ def test_strategy_info_is_collapsed_and_fits_sim_and_backtest_runs(monkeypatch) 
     assert tables[0]["Symbols"] == "BTCUSDT, ETHUSDT"
     assert tables[0]["Ended"] == "\u2014"
     assert tables[1]["bands.upper"] == "2"
-    assert len(tables) == 3  # settings, params, execution policy; empty risk policy is omitted
+    assert len(tables) == 4  # settings, params, execution policy, risk policy
 
-    app.selectbox(key=common.MODE_KEY).select("backtest").run()
+    app.segmented_control(key=common.MODE_KEY).set_value("backtest").run()
     assert not app.exception
     info = next(e for e in app.expander if e.label == "Strategy Info")
     first = info.dataframe[0].value.set_index("Setting")["Value"]
@@ -175,10 +175,10 @@ def test_strategy_and_mode_only_offer_their_own_runs(monkeypatch) -> None:
     app = _strategy_app().run()
     assert app.session_state[common.STRATEGY_KEY] == "Momentum Trend"
     assert len(app.selectbox(key=common.RUN_KEY).options) == 2
-    app.selectbox(key=common.MODE_KEY).select("backtest").run()
+    app.segmented_control(key=common.MODE_KEY).set_value("backtest").run()
     assert app.session_state[common.RUN_KEY] == "run-trend-backtest"
     assert len(app.selectbox(key=common.RUN_KEY).options) == 1
-    app.selectbox(key=common.STRATEGY_KEY).select("Funding Carry").run()
+    next(b for b in app.button if b.label == "Funding Carry").click().run()
     assert not app.exception
     assert app.title[0].value == "Funding Carry"
     assert app.session_state[common.MODE_KEY] == common.ALL_MODES
@@ -201,11 +201,11 @@ def test_switching_sections_preserves_run_and_account_scope(monkeypatch) -> None
     monkeypatch.setattr(db, "query", record)
     app = _strategy_app().run()
     app.selectbox(key=common.RUN_KEY).select("run-trend-backtest").run()
-    app.selectbox(key=common.ACCOUNT_KEY).select("USD-secondary").run()
+    app.segmented_control(key=common.ACCOUNT_KEY).set_value("USD-secondary").run()
     calls.clear()
     app.radio(key=common.SECTION_KEY).set_value("Runtime Events").run()
     assert not app.exception
-    assert common.ACCOUNT_KEY not in [widget.key for widget in app.selectbox]
+    assert common.ACCOUNT_KEY not in [widget.key for widget in app.segmented_control]
     assert app.session_state[common.RUN_KEY] == "run-trend-backtest"
     assert not any(
         sql in (queries.PERFORMANCE, queries.EQUITY, queries.OPEN_POSITIONS) for sql, _ in calls
@@ -213,7 +213,7 @@ def test_switching_sections_preserves_run_and_account_scope(monkeypatch) -> None
     assert (queries.RUNTIME_EVENTS, ("run-trend-backtest", queries.RECENT_EVENTS)) in calls
     app.radio(key=common.SECTION_KEY).set_value("Positions").run()
     assert not app.exception
-    assert app.selectbox(key=common.ACCOUNT_KEY).value == "USD-secondary"
+    assert app.segmented_control(key=common.ACCOUNT_KEY).value == "USD-secondary"
     assert (queries.OPEN_POSITIONS, ("run-trend-backtest", "USD-secondary")) in calls
 
 
@@ -226,15 +226,15 @@ def test_signal_only_run_opens_analysis_without_an_account(monkeypatch) -> None:
     app = AppTest.from_string(
         "from librae.console import common\n"
         "from librae.console.views import signal\n"
-        "common.sidebar(page='signal')\nsignal.render()",
+        "common.sidebar()\nsignal.render()",
         default_timeout=30,
     ).run()
     app.selectbox(key=common.SIGNAL_NAME_KEY).select("Signal Lab").run()
     assert not app.exception
     assert app.title[0].value == "Signal"
     assert app.session_state[common.SIGNAL_RUN_KEY] == "run-signals"
-    assert app.get("plotly_chart")
-    assert common.ACCOUNT_KEY not in [widget.key for widget in app.selectbox]
+    assert app.get("component_instance")
+    assert common.ACCOUNT_KEY not in [widget.key for widget in app.segmented_control]
 
 
 def test_signal_analysis_keeps_its_own_selection_and_never_reads_accounts(monkeypatch) -> None:
@@ -254,12 +254,12 @@ def test_signal_analysis_keeps_its_own_selection_and_never_reads_accounts(monkey
         "from librae.console import common\n"
         "from librae.console.views import signal, strategy, runs\n"
         "page = st.radio('Page', ['strategy', 'signal', 'overview'], key='test_page')\n"
-        "common.sidebar(page=page)\n"
+        "common.sidebar()\n"
         "{'strategy': strategy, 'signal': signal, 'overview': runs}[page].render()",
         default_timeout=30,
     ).run()
     app.selectbox(key=common.RUN_KEY).select("run-trend-backtest").run()
-    app.selectbox(key=common.ACCOUNT_KEY).select("USD-secondary").run()
+    app.segmented_control(key=common.ACCOUNT_KEY).set_value("USD-secondary").run()
     calls.clear()
     app.radio(key="test_page").set_value("signal").run()
     app.selectbox(key=common.SIGNAL_NAME_KEY).select("Signal Lab").run()
@@ -272,7 +272,7 @@ def test_signal_analysis_keeps_its_own_selection_and_never_reads_accounts(monkey
     app.radio(key="test_page").set_value("strategy").run()
     assert not app.exception
     assert app.selectbox(key=common.RUN_KEY).value == "run-trend-backtest"
-    assert app.selectbox(key=common.ACCOUNT_KEY).value == "USD-secondary"
+    assert app.segmented_control(key=common.ACCOUNT_KEY).value == "USD-secondary"
     app.radio(key="test_page").set_value("signal").run()
     assert app.selectbox(key=common.SIGNAL_NAME_KEY).value == "Signal Lab"
 
@@ -327,6 +327,7 @@ def test_run_request_replaces_an_unrelated_strategy_mode_and_account(monkeypatch
         "st.session_state[common.MODE_KEY] = 'backtest'\n"
         "common.request_run('run-carry', 'USD-secondary')\n"
         "common.sidebar()\n"
+        "common.run_selectors()\n"
         "selected = common.account_selector(common.selection())\n"
         "st.text(selected.run['strategy_name'])\n"
         "st.text(selected.run['run_id'])\n"
@@ -367,13 +368,13 @@ def test_requesting_signal_analysis_sets_its_run_without_an_account(monkeypatch)
         "from librae.console import common\n"
         "from librae.console.views import signal\n"
         "common.request_signal('run-signals')\n"
-        "common.sidebar(page='signal')\nsignal.render()",
+        "common.sidebar()\nsignal.render()",
         default_timeout=30,
     ).run()
     app.run()
     assert not app.exception
     assert app.selectbox(key=common.SIGNAL_RUN_KEY).value == "run-signals"
-    assert common.ACCOUNT_KEY not in [widget.key for widget in app.selectbox]
+    assert common.ACCOUNT_KEY not in [widget.key for widget in app.segmented_control]
 
 
 def test_compact_status_keeps_halt_warning_and_actual_heartbeat_limit(monkeypatch) -> None:
@@ -414,3 +415,72 @@ def test_launcher_applies_theme_without_overwriting_explicit_settings(monkeypatc
     assert result.value.code == 0
     assert launcher.os.environ["STREAMLIT_THEME_PRIMARY_COLOR"] == "#123456"
     assert launcher.os.environ["STREAMLIT_THEME_BACKGROUND_COLOR"] == "#f7f9fb"
+
+
+def test_a_strategy_card_follows_its_deployment_over_a_newer_backtest() -> None:
+    from tests.console.sample_data import query
+
+    runs = query(queries.RUNS)
+    runs.loc[runs["run_id"] == "run-trend-backtest", "run_at"] = pd.Timestamp.now(tz="UTC")
+    runs = runs.sort_values("run_at", ascending=False).reset_index(drop=True)
+    overview = query(queries.ACCOUNT_OVERVIEW)
+
+    cards = queries.strategy_cards(runs, overview, pd.Timestamp.now(tz="UTC"))
+
+    card = cards.set_index("strategy_name").loc["Momentum Trend"]
+    assert cards["strategy_name"].iloc[0] == "Momentum Trend"
+    assert (card["run_id"], card["mode"], card["status"]) == ("run-trend", "sim", "running")
+    assert (card["equity"], card["open_positions"], card["accounts"]) == (113200.0, 2, 1)
+    signal_only = cards.set_index("strategy_name").loc["Signal Lab"]
+    assert pd.isna(signal_only["equity"]) and signal_only["accounts"] == 0
+
+
+def test_strategy_cards_show_each_state_and_open_the_run_they_describe(monkeypatch) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app().run()
+    cards = " ".join(e.proto.body for e in app.get("html") if "strategy-card" in e.proto.body)
+    assert "is-selected" in cards and "Halted" in cards and "Stale" in cards
+    assert "113,200 USD" in cards and "2 open" in cards
+
+    next(b for b in app.button if b.label == "Volatility Breakout").click().run()
+    assert not app.exception
+    assert app.title[0].value == "Volatility Breakout"
+    assert app.session_state[common.RUN_KEY] == "run-breakout"
+
+
+def test_strategy_rules_lead_the_page_with_limits_and_parameters(monkeypatch) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app().run()
+    rules = next(e.proto.body for e in app.get("html") if 'class="rules"' in e.proto.body)
+    assert "Stop Loss" in rules and "1.5 x ATR(14)" in rules
+    assert "Position \u2264 50% of equity" in rules and "Halts at 20% drawdown" in rules
+    assert "lookback 20" in rules
+
+    app.segmented_control(key=common.MODE_KEY).set_value("backtest").run()
+    rules = next(e.proto.body for e in app.get("html") if 'class="rules"' in e.proto.body)
+    assert "No rule description" in rules and "Engine Limits" not in rules
+
+
+def test_rule_rows_keep_a_fixed_order_and_name_what_is_missing() -> None:
+    rows = queries.rule_rows({"exit": "On the mean", "entry": "On a breakout"})
+
+    assert [label for label, _ in rows] == [
+        "Entry",
+        "Exit",
+        "Stop Loss",
+        "Take Profit",
+        "Position Size",
+    ]
+    assert rows[0][1] == "On a breakout" and rows[2][1] == "Not described"
+    assert queries.rule_rows(None) is None and queries.rule_rows({}) is None
+    assert queries.risk_limits({"max_order_notional": 50000, "max_net_exposure": None}) == [
+        "Order \u2264 50,000"
+    ]

@@ -17,6 +17,8 @@ _SECTIONS = {
 
 _ROW_PIXELS = 35
 _MAX_TABLE_PIXELS = 320
+# Parameters shown beside the rules; Strategy Info lists every one.
+_LEADING_PARAMS = 6
 
 
 def _table(rows: list[tuple[str, str]]) -> None:
@@ -28,12 +30,18 @@ def _table(rows: list[tuple[str, str]]) -> None:
     )
 
 
-def _run_info(run_id: str) -> None:
-    """The run's settings, collapsed so the page opens on its results."""
+def _info(run_id: str) -> None:
+    """The strategy's rules up front; every setting, collapsed, so the page opens on results."""
     info = db.query(queries.RUN_INFO, (run_id,))
     if info.empty:
         return
     row = info.iloc[0]
+    ui.strategy_rules(
+        # No stored field holds the rules yet; only the preview's sample data has one.
+        queries.rule_rows(row.get("rules")),
+        queries.risk_limits(row["risk_policy"]),
+        queries.flatten_settings(row["params"])[:_LEADING_PARAMS],
+    )
     with st.expander("Strategy Info"):
         _table(queries.run_info_rows(row))
         for title, column in [
@@ -48,18 +56,15 @@ def _run_info(run_id: str) -> None:
 
 
 def render() -> None:
+    ui.page_topline("Strategy")
+    common.run_selectors()
     selected = common.selection()
     if selected is None:
-        ui.page_header("Strategy")
         return
     run = selected.run
-    ui.page_header(
-        run["strategy_name"],
-        "Review performance, positions and runtime events for one strategy run.",
-        section="Strategy",
-    )
+    ui.page_title(run["strategy_name"])
     common.status_panel(run["run_id"], f"Run · {run['run_at']:%Y-%m-%d %H:%M:%S}")
-    _run_info(run["run_id"])
+    _info(run["run_id"])
 
     signal_runs = db.query(queries.SIGNAL_RUNS, (queries.RECENT_RUNS,))
     if run["run_id"] in signal_runs["run_id"].values:

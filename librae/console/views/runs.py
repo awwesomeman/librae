@@ -40,7 +40,8 @@ _COLUMNS = {
 
 
 def render() -> None:
-    ui.page_header(
+    ui.page_topline("Overview")
+    ui.page_title(
         "Overview",
         "Monitor strategy runs and accounts. Open a strategy to inspect its performance and activity.",
     )

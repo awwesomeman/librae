@@ -181,7 +181,7 @@ def _account_charts(
         st.info("No equity points for this account.")
         return
     ui.section_header("Account Equity")
-    st.plotly_chart(
+    charts.show(
         charts.equity_and_drawdown(equity),
         key=f"equity_{run_id}_{account_id}",
     )
@@ -194,7 +194,7 @@ def _account_charts(
     left, right = st.columns(2)
     with left:
         st.subheader("Exposure")
-        st.plotly_chart(
+        charts.show(
             charts.lines(
                 equity,
                 {"gross_exposure": "Gross", "net_exposure": "Net", "concentration": "Largest"},

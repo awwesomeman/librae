@@ -78,7 +78,7 @@ def test_drawdown_comes_from_the_loaded_equity_and_the_summary_is_labelled_as_st
     assert rows["Period Sortino"] == "2.31"
     assert rows["Win Rate"] == "58.6%"
     assert rows["Profit Factor"] == "1.72"
-    app.selectbox(key="librae_account_id").select("USD-secondary").run()
+    app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
     assert calls[-1] == ("run-trend", "USD-secondary")
 
 
@@ -129,7 +129,7 @@ def test_manual_history_refresh_keeps_selection_and_clears_query_cache(monkeypat
     monkeypatch.setattr(db, "query", read)
     monkeypatch.setattr(db, "clear_query_cache", lambda: cleared.append(True))
     app = _strategy_app().run()
-    app.selectbox(key="librae_account_id").select("USD-secondary").run()
+    app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
     calls.clear()
     app.button(key="librae_performance_refresh").click().run()
     assert not app.exception
@@ -137,5 +137,5 @@ def test_manual_history_refresh_keeps_selection_and_clears_query_cache(monkeypat
     assert queries.LATEST_EQUITY in calls
     assert queries.PERFORMANCE in calls
     assert queries.EQUITY in calls
-    assert app.selectbox(key="librae_account_id").value == "USD-secondary"
+    assert app.segmented_control(key="librae_account_id").value == "USD-secondary"
     assert app.metric[0].value == "25,000.00"

@@ -11,7 +11,9 @@ from librae.console.views import signals
 
 
 def render() -> None:
-    ui.page_header(
+    ui.page_topline("Signal")
+    common.run_selectors(signal=True)
+    ui.page_title(
         "Signal",
         "Measure the price moves after a signal, independently of account performance and trading costs.",
     )

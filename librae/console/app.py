@@ -10,7 +10,7 @@ from librae.console import common, ui
 from librae.console.db import DSN_ENV
 from librae.console.views import runs, signal, strategy
 
-st.set_page_config(page_title="Strategy Monitor", layout="wide", initial_sidebar_state="expanded")
+st.set_page_config(page_title="Strategy Monitor", layout="wide", initial_sidebar_state="auto")
 ui.apply_style()
 with st.sidebar:
     st.html(
@@ -50,16 +50,11 @@ with st.sidebar:
         strict=True,
     ):
         st.page_link(item, icon=f":material/{icon}:")
-open_run = common.run_requested()
-open_signal = common.signal_requested()
-if open_run or (page.url_path == "strategy" and not open_signal):
-    common.sidebar(page="strategy")
-elif open_signal or page.url_path == "signal":
-    common.sidebar(page="signal")
-else:
-    common.sidebar(page="overview")
-if open_run:
+common.sidebar()
+# A request parks its run until the target page's selectors apply it, so
+# switch only from another page.
+if common.run_requested() and page.url_path != "strategy":
     st.switch_page(pages[1])
-if open_signal:
+if common.signal_requested() and page.url_path != "signal":
     st.switch_page(pages[2])
 page.run()

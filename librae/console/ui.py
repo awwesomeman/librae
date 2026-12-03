@@ -5,6 +5,7 @@ from __future__ import annotations
 from html import escape
 from pathlib import Path
 
+import pandas as pd
 import streamlit as st
 
 THEME_DEFAULTS = {
@@ -29,11 +30,14 @@ def apply_style() -> None:
     st.html(Path(__file__).with_name("style.css"))
 
 
-def page_header(title: str, description: str = "", *, section: str | None = None) -> None:
+def page_topline(section: str) -> None:
     st.html(
         '<div class="page-topline"><span>Strategy Monitor <span class="breadcrumb-slash">/</span> '
-        f"{escape(section or title)}</span><span>Read-only · UTC</span></div>"
+        f"{escape(section)}</span><span>Read-only · UTC</span></div>"
     )
+
+
+def page_title(title: str, description: str = "") -> None:
     st.title(title)
     if description:
         st.html(f'<p class="page-description">{escape(description)}</p>')
@@ -102,4 +106,79 @@ def margin_breakdown(rows: list[tuple[str, str, str]], currency: str | None) -> 
         '<th scope="col">Of Equity</th></tr></thead>'
         f"<tbody>{body}</tbody></table></div></div>",
         width="content",
+    )
+
+
+_STATE_LABELS = {
+    "running": "Running",
+    "stale": "Stale",
+    "halted": "Halted",
+    "not polling": "Not polling",
+}
+
+
+def strategy_card(card: pd.Series, *, selected: bool) -> str:
+    """One strategy's name, mode, run state, equity and open positions.
+
+    ``card`` is one row of ``queries.strategy_cards``.
+    """
+    status = card["status"] if isinstance(card["status"], str) else "unknown"
+    state = "Backtest" if card["mode"] == "backtest" else _STATE_LABELS.get(status, "Unknown")
+    equity = (
+        f"{card['equity']:,.0f} {card['currency'] if pd.notna(card['currency']) else ''}".strip()
+        if pd.notna(card["equity"])
+        else "No equity yet"
+    )
+    if pd.isna(card["open_positions"]):
+        positions = ""
+    elif card["open_positions"] == 0:
+        positions = "Flat"
+    else:
+        positions = f"{int(card['open_positions'])} open"
+    more = (
+        f'<span class="card-more">+{int(card["accounts"]) - 1} account</span>'
+        if card["accounts"] > 1
+        else ""
+    )
+    return (
+        f'<div class="strategy-card{" is-selected" if selected else ""}">'
+        f'<div class="card-name"><span class="run-state state-{status.replace(" ", "-")}"></span>'
+        f"<span>{escape(str(card['strategy_name']))}</span></div>"
+        f'<div class="card-meta"><span class="mode-badge mode-{escape(str(card["mode"]))}">'
+        f"{escape(str(card['mode']).title())}</span><span>{escape(state)}</span></div>"
+        f'<div class="card-figures"><span class="card-equity">{escape(equity)}</span>'
+        f"<span>{escape(positions)}</span>{more}</div></div>"
+    )
+
+
+def strategy_rules(
+    rules: list[tuple[str, str]] | None, limits: list[str], params: list[tuple[str, str]]
+) -> None:
+    """The strategy's rules in words beside its engine limits and leading parameters."""
+    if rules is None:
+        body = (
+            '<p class="rules-missing">No rule description is recorded for this strategy. '
+            "Its parameters and engine limits are listed here and in Strategy Info.</p>"
+        )
+    else:
+        body = "".join(
+            f'<div class="rule"><span class="rule-label">{escape(label)}</span>'
+            f'<span class="rule-text">{escape(text)}</span></div>'
+            for label, text in rules
+        )
+    groups = []
+    for title, chips in [
+        ("Engine Limits", limits),
+        ("Parameters", [f"{name} {value}" for name, value in params]),
+    ]:
+        if chips:
+            groups.append(
+                f'<div class="chip-group"><span class="chip-title">{title}</span>'
+                + "".join(f'<span class="chip">{escape(chip)}</span>' for chip in chips)
+                + "</div>"
+            )
+    st.html(
+        '<section class="rules" aria-label="Strategy Rules">'
+        f'<div class="rules-list">{body}</div>'
+        f'<div class="rules-side">{"".join(groups)}</div></section>'
     )
