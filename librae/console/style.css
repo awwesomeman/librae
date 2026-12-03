@@ -32,9 +32,6 @@ h3 { font-size: 1.05rem !important; font-weight: 600 !important; }
 [class*="st-key-librae_cardrow_"] { flex-wrap: nowrap; }
 .card-group-label { color: #8496a1; font-size: 10.5px; font-weight: 650; letter-spacing: .05em; text-transform: uppercase; }
 .card-group-label span { margin-left: 4px; color: #a9b8c0; }
-.more-card { box-sizing: border-box; width: 132px; min-height: 97px; align-content: center; border-style: dashed; }
-.more-count { color: #087f8c; font-size: 15px; font-weight: 650; }
-[class*="st-key-librae_cardbox_"]:has(.more-card) { width: auto; }
 /* Edge fades say the row scrolls on, where the browser can tie them to the scroll position:
    each fade is a mask layer one fade wider than the row, slid into view as the row scrolls. */
 @keyframes librae-card-fade { from { mask-position: -56px 0, -56px 0; } to { mask-position: 0 0, 0 0; } }

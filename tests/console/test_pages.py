@@ -616,30 +616,22 @@ def test_cards_note_positions_only_where_they_are_monitored(monkeypatch) -> None
     assert "Flat" not in card("Mean Reversion") and " open" not in card("Mean Reversion")
 
 
-def test_backtest_cards_stop_at_five_and_the_rest_open_from_a_list(monkeypatch) -> None:
-    from librae.console import common
-
+def test_every_strategy_has_one_card_in_its_mode_group(monkeypatch) -> None:
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app().run()
-    backtests = [b.label for b in app.button if b.key and b.key.startswith("librae_cardpick_")]
+    assert not app.exception
+    picked = [b.label for b in app.button if b.key and b.key.startswith("librae_cardpick_")]
     cards = queries.strategy_cards(
         query(queries.RUNS), query(queries.ACCOUNT_OVERVIEW), pd.Timestamp.now(tz="UTC")
     )
-    names = cards.loc[cards["mode"] == "backtest", "strategy_name"].tolist()
-    hidden = names[common.BACKTEST_CARDS :]
-    assert hidden and not set(hidden) & set(backtests)
-    assert f"{len(hidden)} more backtests" in backtests
-    assert not [s for s in app.selectbox if s.label == "Other Backtests"]
-
-    app.button(key="librae_cardpick_more").click().run()
-    other = next(s for s in app.selectbox if s.label == "Other Backtests")
-    assert other.options == hidden
-    other.select(hidden[-1]).run()
-    assert not app.exception
-    assert app.title[0].value == hidden[-1]
-    assert hidden[-1] in [b.label for b in app.button]
+    assert picked == cards["strategy_name"].tolist()
+    labels = [e.proto.body for e in app.get("html") if 'class="card-group-label"' in e.proto.body]
+    counts = cards["mode"].value_counts()
+    assert [label.split("<span>")[1].split("<")[0] for label in labels] == [
+        str(counts[mode]) for mode in ("live", "sim", "backtest")
+    ]
     assert not [s for s in app.selectbox if s.label == "Other Backtests"]
 
 

@@ -83,39 +83,17 @@ def _choose_strategy(name: str, run_id: str) -> None:
     st.session_state[RUN_KEY] = run_id
 
 
-_MORE_KEY = "librae_more_backtests"
-_OTHER_KEY = "librae_other_backtest"
-# Backtest cards on the strip; the rest are chosen from a list.
-BACKTEST_CARDS = 5
+def _strategy_cards(cards: pd.DataFrame, chosen: str | None) -> None:
+    """Every strategy as one card in a sideways-scrolling row, grouped by mode.
 
-
-def _toggle_more() -> None:
-    st.session_state[_MORE_KEY] = not st.session_state.get(_MORE_KEY, False)
-
-
-def _choose_other(runs: dict[str, str]) -> None:
-    name = st.session_state.pop(_OTHER_KEY, None)
-    if name is not None:
-        _choose_strategy(name, runs[name])
-        st.session_state[_MORE_KEY] = False
-
-
-def _strategy_cards(cards: pd.DataFrame, chosen: str | None) -> pd.DataFrame:
-    """Strategies as one scrolling row of cards grouped by mode; returns the backtests left off.
-
-    A card opens the run it describes. Only the newest ``BACKTEST_CARDS``
-    backtests get a card, plus a chosen one; a last card lists the rest.
+    A card opens the run it describes.
     """
-    backtests = cards[cards["mode"] == "backtest"]
-    hidden = backtests.iloc[BACKTEST_CARDS:]
-    hidden = hidden[hidden["strategy_name"] != chosen]
-    shown = cards.drop(hidden.index)
     with st.container(horizontal=True, gap="medium", key="librae_strategy_cards"):
-        for mode, group in shown.groupby("mode", sort=False):
+        for mode, group in cards.groupby("mode", sort=False):
             with st.container(key=f"librae_cardgroup_{mode}", gap=None, width="content"):
                 st.html(
                     f'<div class="card-group-label">{escape(str(mode).title())} '
-                    f"<span>{len(group) + (len(hidden) if mode == 'backtest' else 0)}</span></div>"
+                    f"<span>{len(group)}</span></div>"
                 )
                 with st.container(horizontal=True, gap="small", key=f"librae_cardrow_{mode}"):
                     for index, card in group.iterrows():
@@ -129,19 +107,6 @@ def _strategy_cards(cards: pd.DataFrame, chosen: str | None) -> pd.DataFrame:
                                 on_click=_choose_strategy,
                                 args=(card["strategy_name"], card["run_id"]),
                             )
-                    if mode == "backtest" and not hidden.empty:
-                        with st.container(key="librae_cardbox_more", width="content"):
-                            st.html(
-                                ui.more_card(
-                                    len(hidden), open_=st.session_state.get(_MORE_KEY, False)
-                                )
-                            )
-                            st.button(
-                                f"{len(hidden)} more backtests",
-                                key="librae_cardpick_more",
-                                on_click=_toggle_more,
-                            )
-    return hidden
 
 
 def run_selectors(*, signal: bool = False) -> None:
@@ -179,24 +144,12 @@ def run_selectors(*, signal: bool = False) -> None:
         )
         strategies = cards["strategy_name"].tolist()
         keep_valid(name_key, strategies)
-        hidden = cards.iloc[:0]
         if strategies:
-            hidden = _strategy_cards(cards, st.session_state[name_key])
+            _strategy_cards(cards, st.session_state[name_key])
             preferred = cards.set_index("strategy_name")["run_id"].get(st.session_state[name_key])
     with st.container(
         horizontal=True, vertical_alignment="bottom", gap="medium", key="librae_run_controls"
     ):
-        if not signal and st.session_state.get(_MORE_KEY) and not hidden.empty:
-            st.selectbox(
-                "Other Backtests",
-                hidden["strategy_name"].tolist(),
-                index=None,
-                key=_OTHER_KEY,
-                placeholder=f"{len(hidden)} more backtests",
-                on_change=_choose_other,
-                args=(dict(zip(hidden["strategy_name"], hidden["run_id"], strict=True)),),
-                width=260,
-            )
         if signal:
             st.selectbox(
                 "Analysis",

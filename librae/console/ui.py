@@ -130,15 +130,6 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
     )
 
 
-def more_card(count: int, *, open_: bool) -> str:
-    """The card standing for backtests left off the strip."""
-    action = "Hide the list" if open_ else "Choose from the list"
-    return (
-        f'<div class="strategy-card more-card{" is-selected" if open_ else ""}">'
-        f'<div class="more-count">+{count} more</div><div class="card-meta">{action}</div></div>'
-    )
-
-
 def run_summary(groups: list[tuple[str, list[tuple[str, str, str, str]]]]) -> None:
     """Headline figures in titled groups; each figure is label, value, tone and definition."""
     st.html(

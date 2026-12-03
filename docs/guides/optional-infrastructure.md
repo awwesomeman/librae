@@ -208,8 +208,7 @@ The strategy cards atop Strategy form one row, scrolled sideways, grouped live,
 then sim, then backtest, each newest start first. A card shows the mode, run
 state and open positions of a polling run, its equity and return; it stands for
 the strategy's newest sim or live run, or its newest run if it was never
-deployed, and choosing it opens that run. Only the newest backtests get cards;
-the last card lists the rest.
+deployed, and choosing it opens that run.
 The mode and run selectors below the cards narrow to any other run. Lists
 cover the most recent runs, bounded by `queries.RECENT_RUNS`.
 
