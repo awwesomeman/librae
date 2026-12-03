@@ -106,9 +106,13 @@ h3 { font-size: 1.05rem !important; font-weight: 600 !important; }
 [data-testid="stMetricDelta"] { color: #526571; font-size: 12px; background: transparent; padding-left: 0; }
 [data-testid="stHorizontalBlock"]:has([data-testid="stMetricDelta"]) [data-testid="stMetric"] { min-height: 100px; }
 .run-context { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 20px; margin: 0 0 8px; padding: 12px 16px; border: 1px solid var(--console-line); border-radius: 8px; background: #fff; color: #526571; font-size: 12px; }
-.run-context-main, .run-context-details { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 18px; min-width: 0; }
-.run-context-main { color: #304754; }
 .run-name { color: #172b35; font-size: 14px; font-weight: 600; }
+.strategy-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px 20px; margin: 0 0 4px; }
+.strategy-head-main, .strategy-head-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
+.strategy-head h1.strategy-title { margin: 0; padding: .5rem 0 .25rem !important; }
+.strategy-head h1 .detail-hint > button { font-weight: inherit; letter-spacing: inherit; cursor: help; }
+.strategy-head-meta { gap: 0 8px; color: var(--console-muted); font-size: 12px; }
+.strategy-head-meta .detail-tooltip { left: auto; right: 0; }
 .run-state { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; }
 .run-state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #7c8792; flex-shrink: 0; }
 .state-running::before { background: #4a8065; }
@@ -118,7 +122,6 @@ h3 { font-size: 1.05rem !important; font-weight: 600 !important; }
 .detail-hint > button { border: 0; padding: 2px 0; background: transparent; font: inherit; color: inherit; text-align: left; cursor: help; overflow-wrap: anywhere; }
 .detail-hint > button:focus-visible { outline: 2px solid #087f8c; outline-offset: 3px; border-radius: 3px; }
 .detail-tooltip { display: none; position: absolute; top: 100%; left: 0; z-index: 70; box-sizing: border-box; width: max-content; max-width: min(320px, calc(100vw - 64px)); padding: 10px 12px; border: 1px solid #dbe4e9; border-radius: 6px; background: #fff; box-shadow: 0 5px 18px #152d3824; color: #304754; font-size: 12px; font-weight: 400; line-height: 1.6; overflow-wrap: anywhere; }
-.run-context-details .detail-tooltip { left: auto; right: 0; }
 .detail-hint:hover .detail-tooltip, .detail-hint:focus-within .detail-tooltip { display: block; }
 .data-timestamp { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; color: var(--console-muted); font-size: 12px; }
 :is(.st-key-librae_performance_toolbar, .st-key-librae_positions_toolbar, .st-key-librae_signal_toolbar) { flex-wrap: nowrap; gap: 8px; }
@@ -161,8 +164,10 @@ h3 { font-size: 1.05rem !important; font-weight: 600 !important; }
   .page-topline, .section-heading { flex-direction: column; gap: .35rem; align-items: flex-start; }
   .run-context { position: relative; align-items: flex-start; }
   .run-context .detail-hint { position: static; }
-  .run-context-details { width: 100%; }
   .run-context .detail-tooltip { left: 0; right: auto; width: 100%; max-width: 100%; }
+  .strategy-head { align-items: flex-start; }
+  .strategy-head-meta { width: 100%; }
+  .strategy-head-meta .detail-tooltip { left: 0; right: auto; }
   [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stMetric"]) { flex-wrap: wrap; gap: 10px; }
   [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stMetric"]) > [data-testid="stColumn"] { flex: 1 1 calc(50% - 10px); min-width: calc(50% - 10px); width: calc(50% - 10px); }
   [data-testid="stMetric"] { padding: 14px; }

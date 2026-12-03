@@ -3,7 +3,7 @@
 Each page renders its own selectors at its top, where a phone shows them
 without opening the sidebar; the choice lives in ``st.session_state``, which
 ``sidebar`` keeps across page switches.
-Status panels are fragments that rerun every ``REFRESH_SECONDS`` on their
+Status fragments that rerun every ``REFRESH_SECONDS`` on their
 own, so a refresh re-reads the status and leaves the rest of the page alone.
 """
 
@@ -16,6 +16,7 @@ from typing import Literal
 
 import pandas as pd
 import streamlit as st
+from streamlit.delta_generator import DeltaGenerator
 
 from librae.console import charts, db, queries, tz, ui
 from librae.core.run_config import HEARTBEAT_STALE_AFTER_POLLS
@@ -109,8 +110,12 @@ def _strategy_cards(cards: pd.DataFrame, chosen: str | None) -> None:
                             )
 
 
-def run_selectors(*, signal: bool = False) -> None:
-    """Choose a strategy, or a saved signal analysis, and one of its runs."""
+def run_selectors(*, signal: bool = False) -> DeltaGenerator | None:
+    """Choose a strategy, or a saved signal analysis, and one of its runs.
+
+    A strategy page gets back an empty container between the strategy cards and the
+    controls, for the run's title line: it needs the run the controls choose.
+    """
     sql = queries.SIGNAL_RUNS if signal else queries.RUNS
     name_key, mode_key, run_key = (
         (SIGNAL_NAME_KEY, SIGNAL_MODE_KEY, SIGNAL_RUN_KEY)
@@ -147,6 +152,7 @@ def run_selectors(*, signal: bool = False) -> None:
         if strategies:
             _strategy_cards(cards, st.session_state[name_key])
             preferred = cards.set_index("strategy_name")["run_id"].get(st.session_state[name_key])
+    header = None if signal else st.container()
     with st.container(
         horizontal=True, vertical_alignment="bottom", gap="medium", key="librae_run_controls"
     ):
@@ -189,6 +195,7 @@ def run_selectors(*, signal: bool = False) -> None:
             placeholder="No runs recorded",
             width=300,
         )
+    return header
 
 
 def selected_accounts() -> pd.DataFrame:
@@ -296,23 +303,8 @@ def as_of(ts: object, *, behind: bool = False, what: str = "The newest data") ->
         )
 
 
-@st.fragment(run_every=REFRESH_SECONDS)
-def status_panel(run_id: str, label: str) -> None:
-    """Last update, halt flag and last decision of one run."""
-    state = db.query(queries.RUN_STATE, (run_id,))
-    if state.empty:
-        return
-    row = state.iloc[0]
-    current = now()
-    status = queries.run_status(row["last_heartbeat_at"], row["poll_seconds"], current)
-    identity = (
-        '<span class="run-name">' + ui.hint(label, f"Run ID: {run_id}") + "</span>"
-        f"<span>{escape(str(row['mode']).title())} · {escape(str(row['timeframe']))}</span>"
-    )
-    if row["mode"] == "backtest":
-        st.html(f'<div class="run-context">{identity}<span>No updates yet</span></div>')
-        return
-    halted = None if pd.isna(row["halted"]) else bool(row["halted"])
+def _explain_status(row: pd.Series, status: str) -> str:
+    """What a run's status means, with the run's own check interval and Stale limit."""
     poll = row["poll_seconds"]
     valid_poll = pd.notna(poll) and poll > 0
     limit = (
@@ -331,23 +323,48 @@ def status_panel(run_id: str, label: str) -> None:
         "stale": f"No update for more than {limit}.{cadence}",
         "not polling": "No update or valid check interval is recorded for this run.",
     }[status]
-    if halted is False:
+    if row["halted"] is False or (pd.notna(row["halted"]) and not row["halted"]):
         explanation += " The checkpoint is not halted."
+    return explanation
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def title_line(run_id: str, name: str, mode: str, timeframe: str) -> None:
+    """Strategy name, mode and timeframe tags, status, and when the run last reported.
+
+    The run id is the name's hover text. A backtest has no runtime, so it shows no status.
+    """
+    tags = (
+        f'<span class="mode-badge mode-{escape(mode)}">{escape(mode.title())}</span>'
+        f'<span class="mode-badge">{escape(str(timeframe))}</span>'
+    )
+    title = f'<h1 class="strategy-title">{ui.hint(name, f"Run ID: {run_id}")}</h1>'
+    state = db.query(queries.RUN_STATE, (run_id,))
+    if mode == "backtest" or state.empty:
+        st.html(
+            f'<div class="strategy-head"><div class="strategy-head-main">{title}{tags}</div></div>'
+        )
+        return
+    row = state.iloc[0]
+    current = now()
+    status = queries.run_status(row["last_heartbeat_at"], row["poll_seconds"], current)
+    halted = None if pd.isna(row["halted"]) else bool(row["halted"])
     heartbeat = row["last_heartbeat_at"]
     decision = row["last_decision_bar"]
-    heartbeat_label = (
+    explanation = _explain_status(row, status)
+    updated = (
         "No updates yet"
         if pd.isna(heartbeat)
         else f"Updated {queries.format_age(current - heartbeat)} ago"
     )
-    decision_label = (
-        "No decision bar" if pd.isna(decision) else f"Decision {tz.local(decision):%m-%d %H:%M}"
+    last_check = (
+        "No signal check yet"
+        if pd.isna(decision)
+        else f"Signals checked on the {tz.local(decision):%m-%d %H:%M} bar"
     )
     state_class = "halted" if halted else status.replace(" ", "-")
-    st.html(
-        '<div class="run-context"><div class="run-context-main">'
-        + identity
-        + f'<span class="run-state state-{state_class}">'
+    pill = (
+        f'<span class="run-state state-{state_class}">'
         + ui.hint(
             "Halted" if halted else status.title(),
             "The checkpoint is halted; no new entries are placed." if halted else explanation,
@@ -358,28 +375,43 @@ def status_panel(run_id: str, label: str) -> None:
             if halted is None
             else ""
         )
-        + '</div><div class="run-context-details">'
-        + ui.hint(
-            heartbeat_label,
+    )
+    meta = (
+        ui.hint(
+            updated,
             explanation
             + (f" Last updated: {tz.label(heartbeat)}." if pd.notna(heartbeat) else "")
             + f" Checked {tz.label(current, '%H:%M:%S')}.",
         )
+        + '<span class="sep" aria-hidden="true">\u00b7</span>'
         + ui.hint(
-            decision_label,
-            "No decision bar is recorded in the checkpoint."
+            last_check,
+            "No signal check is recorded in the checkpoint."
             if pd.isna(decision)
-            else f"Last event decided in the checkpoint: {decision}, its bars' start, or "
-            "their availability for primaries off one bar grid.",
+            else "The strategy last checked for entry and exit signals on the bar that starts "
+            f"at {tz.label(decision)}. This is not an order time; orders are in Positions "
+            "and Runtime Events.",
         )
-        + "</div></div>"
     )
-    if halted:
+    st.html(
+        f'<div class="strategy-head"><div class="strategy-head-main">{title}{tags}{pill}</div>'
+        f'<div class="strategy-head-meta">{meta}</div></div>'
+    )
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def status_alerts(run_id: str) -> None:
+    """The halt and overdue-bar warnings of a run, refreshed with its status."""
+    state = db.query(queries.RUN_STATE, (run_id,))
+    if state.empty or state.iloc[0]["mode"] == "backtest":
+        return
+    row = state.iloc[0]
+    if row["halted"] is True or (pd.notna(row["halted"]) and bool(row["halted"])):
         st.error("The run is halted: it places no new entries until an operator resets it.")
-    if queries.is_behind(decision, row["timeframe"], row["poll_seconds"], current):
+    if queries.is_behind(row["last_decision_bar"], row["timeframe"], row["poll_seconds"], now()):
         st.warning(
-            "The last decision bar is older than two bars plus three poll cycles. "
-            "The run may have stalled, or its market may be closed.",
+            "The newest bar the strategy has evaluated is older than two bars plus three "
+            "poll cycles. The run may have stalled, or its market may be closed.",
             icon=":material/schedule:",
         )
 

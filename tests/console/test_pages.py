@@ -118,13 +118,19 @@ def test_strategy_sections_keep_account_data_and_charts_available(section, monke
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app(section).run()
     assert not app.exception
-    assert app.title
+    assert _title(app)
     assert app.dataframe or app.get("component_instance")
     if section == "Performance":
         assert app.metric[0].value == "113,200.00"
         app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
         assert not app.exception
         assert app.metric[0].value == "25,000.00"
+
+
+def _title(app: AppTest) -> str:
+    """The strategy name of the title line, without its Run ID hover text."""
+    body = _html(app, 'class="strategy-title"')
+    return re.search(r'aria-label="[^"]*">([^<]*)</button>', body).group(1)
 
 
 def _html(app: AppTest, marker: str) -> str:
@@ -207,7 +213,7 @@ def test_strategy_and_mode_only_offer_their_own_runs(monkeypatch) -> None:
     assert len(app.selectbox(key=common.RUN_KEY).options) == 1
     next(b for b in app.button if b.label == "Funding Carry").click().run()
     assert not app.exception
-    assert app.title[0].value == "Funding Carry"
+    assert _title(app) == "Funding Carry"
     assert app.session_state[common.MODE_KEY] == common.ALL_MODES
     assert app.session_state[common.RUN_KEY] == "run-carry"
     assert len(app.selectbox(key=common.RUN_KEY).options) == 1
@@ -406,19 +412,38 @@ def test_requesting_signal_analysis_sets_its_run_without_an_account(monkeypatch)
     assert common.ACCOUNT_KEY not in [widget.key for widget in app.segmented_control]
 
 
-def test_compact_status_keeps_halt_warning_and_actual_heartbeat_limit(monkeypatch) -> None:
+def test_title_line_carries_tags_status_and_the_last_report(monkeypatch) -> None:
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
     app = AppTest.from_string(
-        "from librae.console import common\ncommon.status_panel('run-carry', 'Funding Carry')"
+        "from librae.console import common\n"
+        "common.title_line('run-carry', 'Funding Carry', 'live', 'H1')\n"
+        "common.status_alerts('run-carry')"
     ).run()
     assert not app.exception
     assert "halted" in app.error[0].value
     text = " ".join(element.proto.body for element in app.get("html"))
     assert "90 seconds" in text and "Run ID: run-carry" in text
-    assert "Halted" in text
+    assert 'mode-live">Live<' in text and ">H1<" in text and "Halted" in text
+    assert "Updated " in text and "Signals checked on the " in text and "Decision" not in text
+    assert "This is not an order time; orders are in Positions and Runtime Events." in text
     assert not app.metric
+
+
+def test_a_backtest_title_line_has_no_status_or_report_time(monkeypatch) -> None:
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = AppTest.from_string(
+        "from librae.console import common\n"
+        "common.title_line('run-carry', 'Funding Carry', 'backtest', 'H1')\n"
+        "common.status_alerts('run-carry')"
+    ).run()
+    assert not app.exception
+    text = " ".join(element.proto.body for element in app.get("html"))
+    assert "Backtest" in text and "run-state" not in text and "Updated" not in text
+    assert "Signals checked" not in text
 
 
 def test_tooltip_escapes_database_names() -> None:
@@ -492,7 +517,7 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
         default_timeout=30,
     ).run()
     assert not app.exception
-    assert app.title[0].value == "Funding Carry"
+    assert _title(app) == "Funding Carry"
     cards = [e.proto.body for e in app.get("html") if 'class="strategy-card' in e.proto.body]
     by_name = {
         name: next(c for c in cards if name in c)
@@ -507,7 +532,7 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
 
     next(b for b in app.button if b.label == "Volatility Breakout").click().run()
     assert not app.exception
-    assert app.title[0].value == "Volatility Breakout"
+    assert _title(app) == "Volatility Breakout"
     assert app.session_state[common.RUN_KEY] == "run-breakout"
 
 

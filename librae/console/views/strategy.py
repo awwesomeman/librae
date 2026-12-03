@@ -5,7 +5,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from librae.console import common, db, queries, tz, ui
+from librae.console import common, db, queries, ui
 from librae.console.views import events, performance, positions
 
 
@@ -33,13 +33,14 @@ _SECTIONS = {
 
 def render() -> None:
     ui.page_topline("Strategy")
-    common.run_selectors()
+    header = common.run_selectors()
     selected = common.selection()
     if selected is None:
         return
     run = selected.run
-    ui.page_title(run["strategy_name"])
-    common.status_panel(run["run_id"], f"Run · {tz.local(run['run_at']):%Y-%m-%d %H:%M}")
+    with header:
+        common.title_line(run["run_id"], run["strategy_name"], run["mode"], run["timeframe"])
+    common.status_alerts(run["run_id"])
     row = _run_info(run["run_id"])
     # Read only when the run's info carries one, so a database without the column still works.
     description = None if row is None else row.get("description")
