@@ -352,6 +352,24 @@ class TestBuildRun:
             telegram_config={"enabled": True},
         )
 
+    def test_strategy_description_reaches_the_run_config(self, tmp_path):
+        (tmp_path / "config.yaml").write_text(
+            textwrap.dedent(
+                """\
+                strategy:
+                  symbol: MU
+                  timeframe: 1d
+                  description: |
+                    Buys the open after a gap down.
+                    Exits at the close.
+                """
+            )
+        )
+
+        config, _ = build_run("test_strat", str(tmp_path / "run.py"))
+
+        assert config.description == "Buys the open after a gap down.\nExits at the close.\n"
+
     def test_execution_policy_defaults_and_explicit_unlimited(self, tmp_path):
         config_path = tmp_path / "config.yaml"
         config_path.write_text(

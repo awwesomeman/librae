@@ -955,6 +955,23 @@ def test_register_run_persists_poll_seconds_for_runtime_health() -> None:
     assert write_run.call_args.kwargs["config_hash"] == config.config_hash
 
 
+def test_register_run_persists_the_description() -> None:
+    config = make_test_cfg(mode="sim", description="Sells strength.\nCovers at the mean.")
+    callbacks = _TimescaleCallbacks(
+        config,
+        {"BTCUSDT": resolve_symbol(config, "BTCUSDT")},
+        None,
+    )
+
+    with (
+        patch("librae.db.timescale_writer.write_run_metadata", autospec=True) as write_run,
+        patch("librae.db.timescale_writer.write_strategy_performance", autospec=True),
+    ):
+        callbacks.register_run("run-1")
+
+    assert write_run.call_args.kwargs["description"] == "Sells strength.\nCovers at the mean."
+
+
 def test_register_run_persists_resolved_per_symbol_data_sources() -> None:
     config = make_test_cfg(
         data_source="multi",

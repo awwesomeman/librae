@@ -61,7 +61,7 @@ RUN_STATE = """
 RUN_INFO = """
     SELECT run_id, mode, symbols, timeframe, session_mode, data_source,
            data_source_by_symbol, primary_subscriptions, poll_seconds,
-           started_at, ended_at, params, execution_policy, risk_policy
+           started_at, ended_at, params, execution_policy, risk_policy, description
     FROM backtest_runs
     WHERE run_id = %s
 """

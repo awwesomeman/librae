@@ -191,6 +191,16 @@ def test_runtime_operational_settings_are_validated_but_do_not_change_config_has
             RuntimePolicy(**{field: True})
 
 
+def test_description_is_kept_but_does_not_change_config_hash() -> None:
+    described = _config(description="Mean reversion on the spread.\nExits at zero.")
+
+    assert described.description == "Mean reversion on the spread.\nExits at zero."
+    assert _config().description is None
+    assert described.config_hash == _config().config_hash
+    with pytest.raises(TypeError, match="description"):
+        _config(description={"summary": "nested"})
+
+
 def test_execution_policy_is_validated_and_part_of_config_hash() -> None:
     unlimited = _config(execution=ExecutionPolicy(max_bar_volume_participation_rate=None))
     capped = _config(execution=ExecutionPolicy(max_bar_volume_participation_rate=0.1))

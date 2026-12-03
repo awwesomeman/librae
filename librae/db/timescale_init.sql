@@ -31,12 +31,12 @@ CREATE TABLE IF NOT EXISTS librae_schema_revision (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 INSERT INTO librae_schema_revision (singleton, revision)
-VALUES (TRUE, 10)
+VALUES (TRUE, 11)
 ON CONFLICT (singleton) DO NOTHING;
 DO $$
 BEGIN
-    IF (SELECT revision FROM librae_schema_revision WHERE singleton = TRUE) <> 10 THEN
-        RAISE EXCEPTION 'database schema revision does not match bootstrap revision 10';
+    IF (SELECT revision FROM librae_schema_revision WHERE singleton = TRUE) <> 11 THEN
+        RAISE EXCEPTION 'database schema revision does not match bootstrap revision 11';
     END IF;
 END
 $$;
@@ -137,6 +137,8 @@ CREATE TABLE IF NOT EXISTS backtest_runs (
     backtest_revision TEXT,
     backtest_cache_key VARCHAR(32),
     execution_identity JSONB,
+    -- The strategy's free-text description for readers; not part of config_hash.
+    description     TEXT,
     CONSTRAINT chk_mode CHECK (mode IN ('backtest', 'sim', 'live')),
     CONSTRAINT chk_run_data_sources_object
         CHECK (jsonb_typeof(data_source_by_symbol) = 'object'),
@@ -496,6 +498,13 @@ BEGIN
            SELECT 1
            FROM information_schema.columns
            WHERE table_schema = current_schema()
+             AND table_name = 'backtest_runs'
+             AND column_name = 'description'
+       )
+       OR NOT EXISTS (
+           SELECT 1
+           FROM information_schema.columns
+           WHERE table_schema = current_schema()
              AND table_name = 'signal_events'
              AND column_name = 'inputs'
        )
@@ -505,7 +514,7 @@ BEGIN
            WHERE indexrelid = to_regclass(target || '.idx_run_bars_unique')
              AND indnullsnotdistinct
        ) THEN
-        RAISE EXCEPTION 'bootstrap did not produce the complete Librae schema revision 10';
+        RAISE EXCEPTION 'bootstrap did not produce the complete Librae schema revision 11';
     END IF;
 END
 $$;

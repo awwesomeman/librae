@@ -220,6 +220,7 @@ def write_run_metadata(
     primary_subscriptions: Sequence[MarketDataSubscription],
     poll_seconds: int | None = None,
     params: dict | None = None,
+    description: str | None = None,
     execution_policy: dict | None = None,
     risk_policy: dict | None = None,
     config_hash: str | None = None,
@@ -268,13 +269,14 @@ def write_run_metadata(
                 data_source_by_symbol, primary_subscriptions, session_mode,
                 started_at, ended_at, run_at, mode, poll_seconds,
                 params, execution_policy, risk_policy, config_hash,
-                backtest_revision, backtest_cache_key, execution_identity)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                backtest_revision, backtest_cache_key, execution_identity, description)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                ON CONFLICT (run_id) DO UPDATE SET
                  strategy_name=EXCLUDED.strategy_name,
                  run_at=EXCLUDED.run_at,
                  poll_seconds=EXCLUDED.poll_seconds,
                  params=EXCLUDED.params,
+                 description=EXCLUDED.description,
                  execution_policy=EXCLUDED.execution_policy,
                  risk_policy=EXCLUDED.risk_policy,
                  config_hash=EXCLUDED.config_hash,
@@ -313,6 +315,7 @@ def write_run_metadata(
         backtest_revision,
         backtest_cache_key,
         json.dumps(execution_identity) if execution_identity is not None else None,
+        description,
     )
     if cur is not None:
         require_current_schema(cur)
@@ -400,6 +403,7 @@ def save_backtest_output(
     exit_signal_series_by_symbol: Mapping[str, pd.Series] | None = None,
     signal_inputs_by_symbol: Mapping[str, pd.Series] | None = None,
     params: dict | None = None,
+    description: str | None = None,
     execution_policy: dict | None = None,
     risk_policy: dict | None = None,
     config_hash: str | None = None,
@@ -419,6 +423,7 @@ def save_backtest_output(
             symbol, indexed like the signal series; each signal stores the
             inputs of its bar.
         params: Optional strategy_name parameters dict to store as JSONB.
+        description: Optional free text describing the strategy, stored as is.
         execution_policy: Resolved fill and liquidity assumptions to store.
         risk_policy: Resolved engine-level portfolio limits to store.
         config_hash: Deterministic engine-configuration hash.
@@ -507,6 +512,7 @@ def save_backtest_output(
             session_mode=meta.session_mode,
             primary_subscriptions=meta.primary_subscriptions,
             params=params,
+            description=description,
             execution_policy=execution_policy,
             risk_policy=risk_policy,
             config_hash=config_hash,
@@ -1460,6 +1466,7 @@ def save_signal_results(
                     backtest_revision=revision,
                     backtest_cache_key=backtest_cache_key,
                     params=config.params if config else None,
+                    description=config.description if config else None,
                     execution_policy=asdict(config.execution) if config else None,
                     risk_policy=asdict(config.risk) if config else None,
                     cur=cur,
@@ -1581,6 +1588,7 @@ def save_strategy_results(
         exit_signal_series_by_symbol=exit_signal_series_by_symbol,
         signal_inputs_by_symbol=signal_inputs_by_symbol,
         params=config.params,
+        description=config.description,
         execution_policy=asdict(config.execution),
         risk_policy=asdict(config.risk),
         config_hash=config.config_hash,

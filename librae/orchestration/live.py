@@ -357,6 +357,7 @@ class _TimescaleCallbacks:
             primary_subscriptions=subscriptions,
             poll_seconds=self._config.runtime.poll_seconds,
             params=self._config.params,
+            description=self._config.description,
             execution_policy=asdict(self._config.execution),
             risk_policy=asdict(self._config.risk),
             config_hash=self._config.config_hash,
