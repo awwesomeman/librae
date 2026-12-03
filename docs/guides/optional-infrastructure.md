@@ -195,16 +195,21 @@ Times display in `LIBRAE_CONSOLE_TIMEZONE` (an IANA name such as
 UTC.
 
 Use **Overview** for the recent run directory; clicking a strategy name opens
-**Strategy** with that run and account. A strategy run opens with its summary
-(return against the account's first equity point, then the stored drawdown and
-trade statistics), its rules and its settings, then groups Performance,
-Positions and Runtime Events; the summary and the financial views use the
-account selection.
-The strategy cards atop Strategy show each strategy's mode, run state (for a
-polling run), equity, return and open positions, live first, then sim, then
-backtest, each newest start first. A card stands for the strategy's newest sim
-or live run, or its newest run if it was never deployed, and choosing it opens
-that run.
+**Strategy** with that run and account. A strategy run opens with its status
+and, when the run's info carries one, its description as written; then come
+Performance, Positions, Runtime Events and Settings. Performance and Positions
+use the account selection. Performance leads with the account's results:
+return, net P&L and drawdown from the equity curve (return against the first
+equity point), then trade statistics and Sharpe from the stored summary, as of
+its last recompute. Settings groups the run's configuration, params and
+policies; Bar Sessions is the sessions the bars cover, not when the strategy
+trades.
+The strategy cards atop Strategy form one row, scrolled sideways, grouped live,
+then sim, then backtest, each newest start first. A card shows the mode, run
+state and open positions of a polling run, its equity and return; it stands for
+the strategy's newest sim or live run, or its newest run if it was never
+deployed, and choosing it opens that run. Only the newest backtests get cards;
+the last card lists the rest.
 The mode and run selectors below the cards narrow to any other run. Lists
 cover the most recent runs, bounded by `queries.RECENT_RUNS`.
 

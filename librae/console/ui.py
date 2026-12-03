@@ -60,28 +60,6 @@ def hint(label: str, explanation: str) -> str:
     )
 
 
-def result_table(rows: list[tuple[str, str, str, str]]) -> None:
-    """Keep preformatted results in paired metric/value tables that stack on narrow screens."""
-    midpoint = (len(rows) + 1) // 2
-    tables = []
-    for group in (rows[:midpoint], rows[midpoint:]):
-        body = "".join(
-            '<tr><th scope="row">'
-            + hint(label, explanation)
-            + '</th><td><div class="result-value">'
-            + f'<span class="result-primary">{escape(value)}</span>'
-            + (f'<span class="result-secondary">{escape(amount)}</span>' if amount else "")
-            + "</div></td></tr>"
-            for label, value, amount, explanation in group
-        )
-        tables.append(
-            '<table class="result-table" aria-label="Performance Details">'
-            '<thead><tr><th scope="col">Metric</th><th scope="col">Value</th></tr></thead>'
-            f"<tbody>{body}</tbody></table>"
-        )
-    st.html('<div class="results-grid">' + "".join(tables) + "</div>")
-
-
 def margin_breakdown(rows: list[tuple[str, str, str]], currency: str | None) -> None:
     """Reveal margin amounts and equity shares on hover, focus or touch."""
     meanings = {
@@ -132,14 +110,14 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
     if pd.notna(card["return"]):
         sign = "up" if card["return"] >= 0 else "down"
         figures += f'<span class="card-return {sign}">{card["return"]:+.2%}</span>'
-    if pd.isna(card["open_positions"]):
-        positions = ""
-    elif card["open_positions"] == 0:
-        positions = "Flat"
-    else:
-        positions = f"{int(card['open_positions'])} open"
+    # Positions left at a backtest's end are not monitored, so its card omits them.
+    notes = []
+    if card["mode"] != "backtest" and pd.notna(card["open_positions"]):
+        count = int(card["open_positions"])
+        notes.append(f"{count} open" if count else "No position")
     if card["accounts"] > 1:
-        positions += f" · {int(card['accounts'])} accounts"
+        notes.append(f"{int(card['accounts'])} accounts")
+    positions = " · ".join(notes)
     return (
         f'<div class="strategy-card{" is-selected" if selected else ""}">'
         f'<div class="card-name"><span class="run-state state-{status.replace(" ", "-")}"></span>'
@@ -152,36 +130,40 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
     )
 
 
-def run_summary(items: list[tuple[str, str, str, str]]) -> None:
-    """The run's headline figures as one strip: label, value, sub-value and definition."""
+def more_card(count: int, *, open_: bool) -> str:
+    """The card standing for backtests left off the strip."""
+    action = "Hide the list" if open_ else "Choose from the list"
+    return (
+        f'<div class="strategy-card more-card{" is-selected" if open_ else ""}">'
+        f'<div class="more-count">+{count} more</div><div class="card-meta">{action}</div></div>'
+    )
+
+
+def run_summary(groups: list[tuple[str, list[tuple[str, str, str, str]]]]) -> None:
+    """Headline figures in titled groups; each figure is label, value, tone and definition."""
     st.html(
         '<div class="kpis" aria-label="Run Summary">'
         + "".join(
-            f'<div class="kpi{" " + tone if tone else ""}"><div class="kpi-label">'
-            + hint(label, explanation)
-            + f'</div><div class="kpi-value">{escape(value)}</div></div>'
-            for label, value, tone, explanation in items
+            f'<div class="kpi-group"><div class="kpi-group-title">{escape(title)}</div>'
+            '<div class="kpi-row">'
+            + "".join(
+                f'<div class="kpi{" " + tone if tone else ""}"><div class="kpi-label">'
+                + hint(label, explanation)
+                + f'</div><div class="kpi-value">{escape(value)}</div></div>'
+                for label, value, tone, explanation in items
+            )
+            + "</div></div>"
+            for title, items in groups
         )
         + "</div>"
     )
 
 
-def strategy_rules(rules: list[tuple[str, str]] | None) -> None:
-    """The strategy's rules in words, or a note that none are recorded."""
-    if rules is None:
-        body = (
-            '<p class="rules-missing">No rule description is recorded for this strategy; '
-            "its settings follow below.</p>"
-        )
-    else:
-        body = "".join(
-            f'<div class="rule"><span class="rule-label">{escape(label)}</span>'
-            f'<span class="rule-text">{escape(text)}</span></div>'
-            for label, text in rules
-        )
+def strategy_description(text: str) -> None:
+    """The strategy's description as written: line breaks kept, no markup read."""
     st.html(
-        '<section class="rules" aria-label="Strategy Rules"><h3 class="panel-title">Strategy Rules</h3>'
-        f'<div class="rules-list">{body}</div></section>'
+        '<section class="description" aria-label="Strategy Description">'
+        f'<h3 class="panel-title">Strategy</h3><p>{escape(text.strip())}</p></section>'
     )
 
 
@@ -189,31 +171,38 @@ def strategy_rules(rules: list[tuple[str, str]] | None) -> None:
 SETTINGS_SHOWN = 8
 
 
-def _settings_rows(rows: list[tuple[str, str]]) -> str:
+def _settings_rows(rows: list[tuple[str, str]], hints: dict[str, str]) -> str:
     return "".join(
-        f'<div class="kv"><span class="kv-key">{escape(key)}</span>'
-        f'<span class="kv-value">{escape(value)}</span></div>'
+        '<div class="kv"><span class="kv-key">'
+        + (hint(key, hints[key]) if key in hints else escape(key))
+        + f'</span><span class="kv-value">{escape(value)}</span></div>'
         for key, value in rows
     )
 
 
-def settings(groups: list[tuple[str, list[tuple[str, str]]]]) -> None:
-    """Every setting of the run, one card per group; a long group folds its tail."""
+def settings(
+    groups: list[tuple[str, list[tuple[str, str]]]], hints: dict[str, str] | None = None
+) -> None:
+    """Every setting of the run, one card per group; a long group folds its tail.
+
+    ``hints`` defines settings by name, shown on hover, focus or touch.
+    """
+    hints = hints or {}
     cards = []
     for title, rows in groups:
         rest = rows[SETTINGS_SHOWN:]
         more = (
             f'<details class="kv-more"><summary><span class="kv-open">Show all {len(rows)}</span>'
             '<span class="kv-close">Show fewer</span></summary>'
-            f"{_settings_rows(rest)}</details>"
+            f"{_settings_rows(rest, hints)}</details>"
             if rest
             else ""
         )
         cards.append(
             f'<div class="settings-card"><h4>{escape(title)}</h4>'
-            f"{_settings_rows(rows[:SETTINGS_SHOWN])}{more}</div>"
+            f"{_settings_rows(rows[:SETTINGS_SHOWN], hints)}{more}</div>"
         )
     st.html(
-        '<section class="settings" aria-label="Settings"><h3 class="panel-title">Settings</h3>'
+        '<section class="settings" aria-label="Settings">'
         f'<div class="settings-grid">{"".join(cards)}</div></section>'
     )

@@ -289,13 +289,26 @@ def _text(value: object) -> str:
     return str(value) if str(value) else EMPTY
 
 
+# A run's session_mode says which of a venue's sessions its bars cover.
+_BAR_SESSIONS = {
+    "extended": "All sessions",
+    "regular": "Regular hours only",
+    "overnight": "Overnight session only",
+}
+# Definitions shown beside run settings whose name alone misleads.
+RUN_INFO_HINTS = {
+    "Bar Sessions": "The sessions the run's bar data covers, not when the strategy "
+    "trades; the strategy description says when it enters and exits.",
+}
+
+
 def run_info_rows(row: pd.Series) -> list[tuple[str, str]]:
     """Label and text of a run's scalar settings; per-symbol sources only when set."""
     rows = [
         ("Mode", _text(row["mode"])),
         ("Symbols", _text(row["symbols"])),
         ("Timeframe", _text(row["timeframe"])),
-        ("Session Mode", _text(row["session_mode"])),
+        ("Bar Sessions", _BAR_SESSIONS.get(row["session_mode"], _text(row["session_mode"]))),
         ("Data Source", _text(row["data_source"])),
     ]
     by_symbol = row["data_source_by_symbol"]
@@ -446,6 +459,31 @@ def with_drawdown(equity: pd.DataFrame) -> pd.DataFrame:
     out["drawdown"] = drawdown
     out["drawdown_amount"] = values - values / (1.0 + drawdown)
     return out
+
+
+def equity_result(curve: pd.DataFrame, first_equity: float | None) -> dict[str, float]:
+    """Total return, net P&L and worst drawdown of an account, from its equity curve.
+
+    ``curve`` is the account's equity rows as loaded, in time order, with the
+    columns ``with_drawdown`` adds. Return and net P&L compare its latest point
+    with ``first_equity``, the account's first equity point, which stays the
+    account's own when the rows loaded were cut; the drawdown covers only the
+    rows loaded. Unknown inputs leave NaN.
+    """
+    nan = float("nan")
+    if curve.empty:
+        return dict.fromkeys(
+            ("total_return", "net_pnl", "max_drawdown", "max_drawdown_amount"), nan
+        )
+    latest = float(curve["equity"].iloc[-1])
+    base = float(first_equity) if first_equity is not None and pd.notna(first_equity) else nan
+    base = base if base > 0 else nan
+    return {
+        "total_return": latest / base - 1.0,
+        "net_pnl": latest - base,
+        "max_drawdown": float(curve["drawdown"].min()),
+        "max_drawdown_amount": float(curve["drawdown_amount"].min()),
+    }
 
 
 def position_snapshot(
@@ -648,22 +686,6 @@ def strategy_cards(runs: pd.DataFrame, overview: pd.DataFrame, now: datetime) ->
         ["mode_order", "started_at"], ascending=[True, False], na_position="last", kind="stable"
     )
     return out[columns].reset_index(drop=True)
-
-
-_RULES = (
-    ("entry", "Entry"),
-    ("exit", "Exit"),
-    ("stop_loss", "Stop Loss"),
-    ("take_profit", "Take Profit"),
-    ("sizing", "Position Size"),
-)
-
-
-def rule_rows(rules: object) -> list[tuple[str, str]] | None:
-    """Label and text of a strategy's rules in a fixed order; None when none are recorded."""
-    if not isinstance(rules, dict) or not rules:
-        return None
-    return [(label, str(rules.get(key) or "Not described")) for key, label in _RULES]
 
 
 def settings_groups(row: pd.Series) -> list[tuple[str, list[tuple[str, str]]]]:

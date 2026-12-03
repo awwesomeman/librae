@@ -138,25 +138,28 @@ def _settings(app: AppTest) -> dict[str, dict[str, str]]:
     section = fromstring(_html(app, 'class="settings"'))
     return {
         card.find("h4").text: {
-            row[0].text: row[1].text for row in card.iter("div") if row.get("class") == "kv"
+            (row[0].findtext(".//button") or row[0].text): row[1].text
+            for row in card.iter("div")
+            if row.get("class") == "kv"
         }
         for card in section.iter("div")
         if card.get("class") == "settings-card"
     }
 
 
-def test_settings_follow_the_rules_in_groups_on_the_page(monkeypatch) -> None:
+def test_settings_are_the_last_section_grouped_and_without_an_account(monkeypatch) -> None:
     from librae.console import common
 
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app().run()
-    assert not app.exception
     assert not app.expander
-    bodies = [e.proto.body for e in app.get("html")]
-    rules = next(i for i, b in enumerate(bodies) if 'class="rules"' in b)
-    assert 'class="settings"' in bodies[rules + 1]
+    assert not any('class="settings"' in e.proto.body for e in app.get("html"))
+    assert app.radio(key=common.SECTION_KEY).options[-1] == "Settings"
+    app.radio(key=common.SECTION_KEY).set_value("Settings").run()
+    assert not app.exception
+    assert common.ACCOUNT_KEY not in [widget.key for widget in app.segmented_control]
     groups = _settings(app)
     assert list(groups) == ["Run", "Params", "Execution Policy", "Risk Policy"]
     assert groups["Run"]["Mode"] == "sim"
@@ -166,6 +169,7 @@ def test_settings_follow_the_rules_in_groups_on_the_page(monkeypatch) -> None:
     assert groups["Risk Policy"]["max_position_weight"] == "0.5"
 
     app.segmented_control(key=common.MODE_KEY).set_value("backtest").run()
+    app.radio(key=common.SECTION_KEY).set_value("Settings").run()
     assert not app.exception
     groups = _settings(app)
     assert list(groups) == ["Run", "Params"]
@@ -228,8 +232,9 @@ def test_switching_sections_preserves_run_and_account_scope(monkeypatch) -> None
     assert not app.exception
     assert common.ACCOUNT_KEY not in [widget.key for widget in app.segmented_control]
     assert app.session_state[common.RUN_KEY] == "run-trend-backtest"
-    # The run summary atop the page reads the account's stored summary on every section.
-    assert not any(sql in (queries.EQUITY, queries.OPEN_POSITIONS) for sql, _ in calls)
+    assert not any(
+        sql in (queries.PERFORMANCE, queries.EQUITY, queries.OPEN_POSITIONS) for sql, _ in calls
+    )
     assert (queries.RUNTIME_EVENTS, ("run-trend-backtest", queries.RECENT_EVENTS)) in calls
     app.radio(key=common.SECTION_KEY).set_value("Positions").run()
     assert not app.exception
@@ -305,7 +310,7 @@ def test_run_directory_keeps_signal_only_runs(monkeypatch) -> None:
     app = AppTest.from_string("from librae.console.views import runs\nruns.render()").run()
     assert not app.exception
     assert "run-signals" in app.dataframe[0].value["run_id"].tolist()
-    assert app.metric[0].value == "6"
+    assert app.metric[0].value == str(len(query(queries.RUNS)))
 
 
 def test_overview_distinguishes_missing_historical_and_delayed_equity(monkeypatch) -> None:
@@ -325,7 +330,7 @@ def test_overview_distinguishes_missing_historical_and_delayed_equity(monkeypatc
     assert not app.exception
     assert app.title[0].value == "Overview"
     table = app.dataframe[0].value.set_index("run_id")
-    assert table["freshness"].to_dict() == {
+    expected = {
         "run-trend": "Current",
         "run-signals": "No Data",
         "run-carry": "Not Monitored",
@@ -333,6 +338,7 @@ def test_overview_distinguishes_missing_historical_and_delayed_equity(monkeypatc
         "run-backtest": "Historical",
         "run-trend-backtest": "Historical",
     }
+    assert {key: table["freshness"][key] for key in expected} == expected
     assert "behind" not in table.columns
     assert not app.dataframe[0].proto.selection_mode
 
@@ -449,17 +455,24 @@ def test_strategy_cards_run_live_then_sim_then_backtest_and_follow_deployments()
 
     cards = queries.strategy_cards(runs, overview, newest)
 
-    assert cards["strategy_name"].tolist() == [
+    assert cards["strategy_name"].tolist()[:7] == [
         "Funding Carry",
         "Volatility Breakout",
         "Momentum Trend",
+        "Opening Range",
+        "Basis Spread",
+        "Night Session",
         "Signal Lab",
-        "Mean Reversion",
     ]
+    assert cards["mode"].tolist() == sorted(cards["mode"], key=["live", "sim", "backtest"].index)
+    started = runs.set_index("run_id").loc[cards["run_id"], "started_at"].reset_index(drop=True)
+    for _, group in started.groupby(cards["mode"]):
+        assert group.is_monotonic_decreasing
     card = cards.set_index("strategy_name").loc["Momentum Trend"]
     assert (card["run_id"], card["mode"], card["status"]) == ("run-trend", "sim", "running")
     assert (card["equity"], card["open_positions"], card["accounts"]) == (113200.0, 2, 1)
-    assert card["return"] == pytest.approx(0.132)
+    first = overview.set_index("run_id").loc["run-trend", "first_equity"]
+    assert card["return"] == pytest.approx(113200.0 / first - 1.0)
     signal_only = cards.set_index("strategy_name").loc["Signal Lab"]
     assert pd.isna(signal_only["return"]) and signal_only["accounts"] == 0
 
@@ -485,7 +498,9 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     }
     assert "is-selected" in by_name["Funding Carry"] and "Halted" in by_name["Funding Carry"]
     assert "Stale" in by_name["Volatility Breakout"]
-    assert "Running" in by_name["Momentum Trend"] and "+13.20%" in by_name["Momentum Trend"]
+    first = query(queries.ACCOUNT_OVERVIEW).set_index("run_id").loc["run-trend", "first_equity"]
+    assert "Running" in by_name["Momentum Trend"]
+    assert f"{113200.0 / first - 1.0:+.2%}" in by_name["Momentum Trend"]
     assert by_name["Mean Reversion"].count("Backtest") == 1
 
     next(b for b in app.button if b.label == "Volatility Breakout").click().run()
@@ -494,44 +509,62 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     assert app.session_state[common.RUN_KEY] == "run-breakout"
 
 
-def test_the_run_summary_leads_with_return_and_stored_trade_statistics(monkeypatch) -> None:
-    from tests.console.sample_data import query
+def test_results_strip_tops_performance_with_each_figure_once(monkeypatch) -> None:
+    from xml.etree.ElementTree import fromstring
 
-    monkeypatch.setattr(db, "query", query)
-    app = _strategy_app().run()
-    assert not app.exception
-    summary = _html(app, 'class="kpis"')
-    assert "+13.20%" in summary and "+13,200.00 USD" in summary
-    for value in ("-3.40%", "128", "58.6%", "1.72", "1.84"):
-        assert f'class="kpi-value">{value}<' in summary
-
-
-def test_strategy_rules_lead_the_page_or_say_none_are_recorded(monkeypatch) -> None:
     from librae.console import common
 
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app().run()
-    rules = _html(app, 'class="rules"')
-    assert "Stop Loss" in rules and "1.5 x ATR(14)" in rules
+    assert not app.exception
+    bodies = [e.proto.body for e in app.get("html")]
+    strip = next(b for b in bodies if 'class="kpis"' in b)
+    assert not any("results-grid" in b for b in bodies)
+    assert app.radio(key=common.SECTION_KEY).value == "Performance"
+    groups = {
+        group.find("./div[@class='kpi-group-title']").text: [
+            kpi.find(".//button").text
+            for kpi in group.iter("div")
+            if (kpi.get("class") or "").split()[:1] == ["kpi"]
+        ]
+        for group in fromstring(strip).iter("div")
+        if group.get("class") == "kpi-group"
+    }
+    assert list(groups.values()) == [
+        ["Total Return", "Net P&L (USD)", "Max Equity Drawdown"],
+        ["Trades", "Win Rate", "Profit Factor", "Period Sharpe", "Period Sortino", "Max Drawdown"],
+    ]
+    labels = [label for labels in groups.values() for label in labels]
+    assert len(labels) == len(set(labels))
+    assert not [m for m in app.metric if m.label in labels]
+
+    app.radio(key=common.SECTION_KEY).set_value("Positions").run()
+    assert not any('class="kpis"' in e.proto.body for e in app.get("html"))
+
+
+def test_a_description_shows_as_written_and_is_left_out_when_missing(monkeypatch) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import DESCRIPTIONS, query
+
+    def read(sql, params=()):
+        frame = query(sql, params)
+        if sql == queries.RUN_INFO and params[0] == "run-trend":
+            frame["description"] = DESCRIPTIONS["run-trend"] + "\n<b>**not markup**</b>"
+        return frame
+
+    monkeypatch.setattr(db, "query", read)
+    app = _strategy_app().run()
+    bodies = [e.proto.body for e in app.get("html")]
+    at = next(i for i, b in enumerate(bodies) if 'class="description"' in b)
+    assert "Entry: long when" in bodies[at] and "\nExit: close" in bodies[at]
+    assert "&lt;b&gt;**not markup**&lt;/b&gt;" in bodies[at]
+    assert any('class="kpis"' in b for b in bodies[at + 1 :])
 
     app.segmented_control(key=common.MODE_KEY).set_value("backtest").run()
-    assert "No rule description" in _html(app, 'class="rules"')
-
-
-def test_rule_rows_keep_a_fixed_order_and_name_what_is_missing() -> None:
-    rows = queries.rule_rows({"exit": "On the mean", "entry": "On a breakout"})
-
-    assert [label for label, _ in rows] == [
-        "Entry",
-        "Exit",
-        "Stop Loss",
-        "Take Profit",
-        "Position Size",
-    ]
-    assert rows[0][1] == "On a breakout" and rows[2][1] == "Not described"
-    assert queries.rule_rows(None) is None and queries.rule_rows({}) is None
+    assert not any('class="description"' in e.proto.body for e in app.get("html"))
 
 
 def test_closed_trades_list_newest_first_with_a_running_total(monkeypatch) -> None:
@@ -567,3 +600,57 @@ def test_times_show_in_the_configured_zone_and_name_it(monkeypatch) -> None:
     )
 
     assert dict(queries.run_info_rows(row))["Started"] == "2026-03-01 09:00:00 Asia/Taipei"
+
+
+def test_cards_note_positions_only_where_they_are_monitored(monkeypatch) -> None:
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app().run()
+    cards = [e.proto.body for e in app.get("html") if 'class="strategy-card' in e.proto.body]
+
+    def card(name: str) -> str:
+        return next(c for c in cards if f"<span>{name}</span>" in c)
+
+    assert "No position" in card("Opening Range") and "2 open" in card("Momentum Trend")
+    assert "Flat" not in card("Mean Reversion") and " open" not in card("Mean Reversion")
+
+
+def test_backtest_cards_stop_at_five_and_the_rest_open_from_a_list(monkeypatch) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app().run()
+    backtests = [b.label for b in app.button if b.key and b.key.startswith("librae_cardpick_")]
+    cards = queries.strategy_cards(
+        query(queries.RUNS), query(queries.ACCOUNT_OVERVIEW), pd.Timestamp.now(tz="UTC")
+    )
+    names = cards.loc[cards["mode"] == "backtest", "strategy_name"].tolist()
+    hidden = names[common.BACKTEST_CARDS :]
+    assert hidden and not set(hidden) & set(backtests)
+    assert f"{len(hidden)} more backtests" in backtests
+    assert not [s for s in app.selectbox if s.label == "Other Backtests"]
+
+    app.button(key="librae_cardpick_more").click().run()
+    other = next(s for s in app.selectbox if s.label == "Other Backtests")
+    assert other.options == hidden
+    other.select(hidden[-1]).run()
+    assert not app.exception
+    assert app.title[0].value == hidden[-1]
+    assert hidden[-1] in [b.label for b in app.button]
+    assert not [s for s in app.selectbox if s.label == "Other Backtests"]
+
+
+def test_bar_sessions_name_the_data_not_the_trading_hours(monkeypatch) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app().run()
+    app.radio(key=common.SECTION_KEY).set_value("Settings").run()
+    assert _settings(app)["Run"]["Bar Sessions"] == "All sessions"
+    settings = _html(app, 'class="settings"')
+    assert "strategy description" in settings

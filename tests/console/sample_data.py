@@ -6,23 +6,53 @@ import numpy as np
 import pandas as pd
 from librae.console import queries
 
-# Rule descriptions have no stored source yet; these stand in for one in the preview.
-RULES = {
-    "run-trend": {
-        "entry": "Long when the close breaks above the 20-bar upper band (2 sigma) "
-        "while the 50-bar trend is rising.",
-        "exit": "Close when the close falls back below the 20-bar mean.",
-        "stop_loss": "1.5 x ATR(14) below the entry price, placed with the entry.",
-        "take_profit": "None; the trend exit takes profit.",
-        "sizing": "Risk 0.5% of equity per trade, at most 50% of equity in one position.",
-    },
-    "run-carry": {
-        "entry": "Short the perpetual and buy spot when the 8-hour funding rate is above "
-        "0.01% for three settlements.",
-        "exit": "Unwind both legs when funding turns negative or the basis inverts.",
-        "stop_loss": "Unwind if the basis moves 1% against the position.",
-        "sizing": "Equal notional legs, 40% of equity.",
-    },
+# Each run's latest equity on its main account; the signal-only run has none.
+FINAL_EQUITY = {
+    "run-trend": 113200.0,
+    "run-carry": 105400.0,
+    "run-breakout": 98750.0,
+    "run-backtest": 124800.0,
+    "run-trend-backtest": 120000.0,
+}
+PARAMS = {
+    "run-trend": {"lookback": 20, "bands": {"upper": 2.0, "lower": -2.0}},
+    "run-trend-backtest": {"lookback": 20, "bands": {"upper": 2.0, "lower": -2.0}},
+    "run-carry": {"funding_threshold": 0.0001, "settlements": 3, "basis_stop": 0.01},
+    "run-breakout": {"atr_window": 14, "breakout_atr": 2.5},
+    "run-backtest": {"zscore_window": 48, "entry_z": 2.0, "exit_z": 0.5},
+}
+
+# More strategies, so the strip of strategy cards scrolls and folds its backtests.
+EXTRA_RUNS = [
+    (f"run-{name.lower().replace(' ', '-')}", name, mode, days, poll, 10 if poll else 0)
+    for name, mode, days, poll in [
+        ("Opening Range", "sim", 4, 30),
+        ("Basis Spread", "sim", 6, 30),
+        ("Night Session", "sim", 7, 60),
+        ("Pairs Rotation", "backtest", 13, None),
+        ("Gap Fade", "backtest", 14, None),
+        ("RSI Reversion", "backtest", 15, None),
+        ("Donchian Breakout", "backtest", 16, None),
+        ("Vol Target", "backtest", 17, None),
+        ("Calendar Spread", "backtest", 18, None),
+        ("Momentum Decay", "backtest", 19, None),
+    ]
+]
+FINAL_EQUITY |= {key: 100000.0 + 1500.0 * (i - 4) for i, (key, *_) in enumerate(EXTRA_RUNS)}
+
+# Strategy descriptions have no stored source yet; these stand in for one in the preview.
+DESCRIPTIONS = {
+    "run-trend": """Entry: long when the close breaks above the 20-bar upper band (2 sigma) \
+while the 50-bar trend is rising.
+Exit: close when the close falls back below the 20-bar mean.
+Stop loss: 1.5 x ATR(14) below the entry price, placed with the entry.
+Take profit: none; the trend exit takes profit.
+Size: risk 0.5% of equity per trade, at most 50% of equity in one position.""",
+    "run-carry": """Entry: short the perpetual and buy spot when the 8-hour funding rate is \
+above 0.01% for three settlements.
+Exit: unwind both legs when funding turns negative or the basis inverts.
+Stop loss: unwind if the basis moves 1% against the position.
+Size: equal notional legs, 40% of equity.""",
 }
 
 
@@ -60,18 +90,25 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
                 ("run-breakout", "Volatility Breakout", "live", 5, 60, 480),
                 ("run-backtest", "Mean Reversion", "backtest", 10, None, 0),
                 ("run-trend-backtest", "Momentum Trend", "backtest", 12, None, 0),
+                *EXTRA_RUNS,
             ]
         ]
     )
-    equity = pd.DataFrame(
-        {
-            "ts": times,
-            "equity": 100000 + x * 55 + np.sin(x / 10) * 800,
-            "gross_exposure": 0.6 + np.sin(x / 12) * 0.1,
-            "net_exposure": 0.2 + np.sin(x / 14) * 0.1,
-            "concentration": 0.35,
-        }
-    )
+    base = 100000 + x * 55 + np.sin(x / 10) * 800
+
+    def curve(run_id: str, account_id: str) -> pd.DataFrame:
+        """One account's equity, scaled so its last point is the run's latest equity."""
+        final = FINAL_EQUITY[run_id] if account_id == "USD-main" else 25000.0
+        return pd.DataFrame(
+            {
+                "ts": times,
+                "equity": base * final / base[-1],
+                "gross_exposure": 0.6 + np.sin(x / 12) * 0.1,
+                "net_exposure": 0.2 + np.sin(x / 14) * 0.1,
+                "concentration": 0.35,
+            }
+        )
+
     events = pd.DataFrame(
         [
             {
@@ -130,12 +167,13 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
         row.update(halted=params[0] == "run-carry", last_decision_bar=times[-1])
         return pd.DataFrame([row])
     if sql == queries.RUN_INFO:
-        live = params[0] != "run-trend-backtest"
+        mode = runs.loc[runs["run_id"] == params[0], "mode"].iloc[0]
+        live = mode != "backtest"
         return pd.DataFrame(
             [
                 {
                     "run_id": params[0],
-                    "mode": "sim" if live else "backtest",
+                    "mode": mode,
                     "symbols": ["BTCUSDT", "ETHUSDT"],
                     "timeframe": "H1",
                     "session_mode": "extended",
@@ -145,12 +183,12 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
                     "poll_seconds": 30 if live else None,
                     "started_at": current - pd.Timedelta(days=3),
                     "ended_at": pd.NaT if live else current,
-                    "params": {"lookback": 20, "bands": {"upper": 2.0, "lower": -2.0}},
+                    "params": PARAMS.get(params[0], PARAMS["run-trend"]),
                     "execution_policy": {"order_type": "market"} if live else None,
                     "risk_policy": {"max_position_weight": 0.5, "max_drawdown_rate": 0.2}
                     if live
                     else {},
-                    "rules": RULES.get(params[0]),
+                    "description": DESCRIPTIONS.get(params[0]),
                 }
             ]
         )
@@ -165,28 +203,29 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
             account_id="USD-main",
             currency="USD",
             last_equity_at=times[-1],
-            equity=runs["run_id"].map(
-                {
-                    "run-trend": 113200.0,
-                    "run-carry": 105400.0,
-                    "run-breakout": 98750.0,
-                    "run-backtest": 124800.0,
-                    "run-trend-backtest": 120000.0,
-                }
+            equity=runs["run_id"].map(FINAL_EQUITY),
+            first_equity=runs["run_id"].map(
+                lambda run_id: (
+                    curve(run_id, "USD-main")["equity"].iloc[0]
+                    if run_id in FINAL_EQUITY
+                    else np.nan
+                )
             ),
-            first_equity=100000.0,
             gross_exposure=0.65,
             net_exposure=0.2,
             concentration=0.35,
-            open_positions=runs["run_id"].map(
+            open_positions=runs["run_id"]
+            .map(
                 {
                     "run-trend": 2,
                     "run-carry": 2,
                     "run-breakout": 1,
                     "run-backtest": 0,
                     "run-trend-backtest": 0,
+                    "run-opening-range": 0,
                 }
-            ),
+            )
+            .fillna(1),
             halted=runs["run_id"] == "run-carry",
         )
         overview.loc[overview["run_id"] == "run-signals", ["account_id", "currency"]] = None
@@ -204,10 +243,9 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
         ] = np.nan
         return overview
     if sql == queries.LATEST_EQUITY:
-        value = 113200.0 if params[1] == "USD-main" else 25000.0
-        return pd.DataFrame({"ts": [times[-1]], "equity": [value]})
+        return curve(params[0], params[1]).iloc[[-1]][["ts", "equity"]].reset_index(drop=True)
     if sql == queries.EQUITY:
-        return equity.iloc[::-1].reset_index(drop=True)
+        return curve(params[0], params[1]).iloc[::-1].reset_index(drop=True)
     if sql == queries.PERFORMANCE:
         return pd.DataFrame(
             [

@@ -383,7 +383,7 @@ def test_run_info_rows_show_a_live_run_and_dash_what_is_missing() -> None:
         "Mode": "sim",
         "Symbols": "AAA, BBB",
         "Timeframe": "H1",
-        "Session Mode": "regular",
+        "Bar Sessions": "Regular hours only",
         "Data Source": queries.EMPTY,
         "Data Source By Symbol": "BBB: other",
         "Primary Subscriptions": queries.EMPTY,

@@ -57,22 +57,22 @@ def test_drawdown_comes_from_the_loaded_equity_and_the_summary_is_labelled_as_st
     monkeypatch.setattr(db, "query", read)
     app = _strategy_app().run()
     assert not app.exception
-    table = next(
-        item.proto.body for item in app.get("html") if 'class="results-grid"' in item.proto.body
-    )
+    strip = next(item.proto.body for item in app.get("html") if 'class="kpis"' in item.proto.body)
     rows = {
-        row.find("./th//button").text: " ".join(row.find("./td").itertext())
-        for row in fromstring(table).findall(".//tbody/tr")
+        kpi.find(".//button").text: kpi.find("./div[@class='kpi-value']").text
+        for kpi in fromstring(strip).iter("div")
+        if (kpi.get("class") or "").split()[:1] == ["kpi"]
     }
     equity = queries.oldest_first(
         query(queries.EQUITY, ("run-trend", "USD-main", queries.HISTORY_ROWS))
     )
     curve = queries.with_drawdown(equity)
-    assert rows["Max Equity Drawdown"] == (
-        f"{curve['drawdown'].min():.2%} {curve['drawdown_amount'].min():,.2f} USD"
-    )
-    assert rows["Max Drawdown at Last Recompute"] == "-3.40%"
-    assert rows["Total Return"] == "11.25% 11,250.00 USD"
+    assert rows["Max Equity Drawdown"] == f"{curve['drawdown'].min():.2%}"
+    assert rows["Max Drawdown"] == "-3.40%"
+    first = query(queries.ACCOUNT_OVERVIEW).set_index("run_id").loc["run-trend", "first_equity"]
+    latest = equity["equity"].iloc[-1]
+    assert rows["Total Return"] == f"{latest / first - 1:+.2%}"
+    assert rows["Net P&L (USD)"] == f"{latest - first:+,.0f}"
     assert rows["Trades"] == "128"
     assert rows["Period Sharpe"] == "1.84"
     assert rows["Period Sortino"] == "2.31"
