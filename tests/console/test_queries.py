@@ -35,6 +35,12 @@ def test_single_table_statements_name_columns_that_exist() -> None:
     assert sum(resolved is not None for resolved in checked.values()) >= 10
 
 
+def test_run_info_reads_the_runs_description() -> None:
+    selected = queries.RUN_INFO.split("SELECT", 1)[1].split("FROM", 1)[0]
+
+    assert "description" in {column.strip() for column in selected.split(",")}
+
+
 def test_statements_only_read() -> None:
     for name, sql in STATEMENTS.items():
         words = set(sql.upper().split())

@@ -601,7 +601,11 @@ document scoped to layering, boundaries, and naming conventions.
 #### Engine configuration and repository options
 
 `RunConfig` contains only inputs that define engine behavior, results, or live
-runtime policy. `librae.orchestration.cli.build_run()` returns it together with a
+runtime policy, plus an optional free-text `description` of the strategy
+(`strategy.description` in `config.yaml`) for people reading the run. The
+description is stored with the run and left out of `config_hash`, so editing it
+neither reruns a cached backtest nor changes a live checkpoint's key.
+`librae.orchestration.cli.build_run()` returns it together with a
 `RunOptions` value for repository-owned behavior such as TimescaleDB wiring,
 dry-run notification suppression, caller-owned backtest revision, and
 replacement of an existing cached run. Direct library users can construct
@@ -953,6 +957,8 @@ no separate primary-symbol column. Single-asset convenience remains
 `RunConfig.symbol` in memory. The table stores `params`, `execution_policy`,
 and `risk_policy` in separate JSONB columns so strategy logic, fill
 assumptions, and portfolio limits cannot drift into one untyped bag.
+`description` holds `RunConfig.description` as given, NULL when unset; every
+mode writes it on the same path as `params`.
 `config_hash` remains a non-unique configuration identity for analysis.
 `backtest_revision` records the caller-owned code/data fingerprint, and the
 nullable unique `backtest_cache_key` is the only backtest deduplication

@@ -1,11 +1,12 @@
 """Unified run configuration — single source of truth for all execution paths.
 
 RunConfig is a frozen dataclass that holds result-affecting run parameters and
-one explicit non-result policy:
+two explicit non-result fields:
 - Strategy params (stored in DB backtest_runs.params)
 - Execution policy (typed fill and liquidity assumptions)
 - Risk policy (typed engine-level portfolio limits)
 - Runtime polling policy (not stored in DB)
+- Description (free text for readers, stored in DB backtest_runs.description)
 
 CLI workflows use ``build_run()`` in ``librae/orchestration/cli.py``; library
 callers may construct the validated dataclass directly.
@@ -416,8 +417,11 @@ class RunConfig:
     # requests only the venue's regular session.
     session_mode: MarketDataSessionMode = "extended"
 
-    # === Non-result policies (excluded from config_hash) ===
+    # === Non-result fields (excluded from config_hash) ===
     runtime: RuntimePolicy = field(default_factory=RuntimePolicy)
+    # Free text for people reading the run, stored with it. Editing it must not
+    # change a run's identity, its backtest cache key or its live checkpoint.
+    description: str | None = None
 
     def __post_init__(self) -> None:
         """Validate invariants and detach mutable caller-owned values."""
@@ -542,7 +546,7 @@ class RunConfig:
             overrides=self.instrument_overrides or {},
         )
         object.__setattr__(self, "timeframe", to_canonical(self.timeframe))
-        for field_name in ("start", "end"):
+        for field_name in ("start", "end", "description"):
             value = getattr(self, field_name)
             if value is not None and not isinstance(value, str):
                 raise TypeError(f"{field_name} must be a string or None")
@@ -631,7 +635,7 @@ class RunConfig:
         Includes: strategy_name, symbols, timeframe, market, data_source, broker,
         session_mode, calendar_id, account, start, end, params, cost_overrides,
         symbol_cost_overrides, instrument_overrides, execution, risk.
-        Excludes: runtime behavior.
+        Excludes: runtime behavior and description.
         """
         blob = json.dumps(
             _canonicalize_for_hash(
