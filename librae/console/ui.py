@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from html import escape
 from pathlib import Path
 
@@ -10,6 +11,8 @@ import streamlit as st
 
 from librae.console import tz
 
+_FONTS = Path(__file__).with_name("frontend") / "fonts"
+
 THEME_DEFAULTS = {
     "STREAMLIT_THEME_BASE": "light",
     "STREAMLIT_THEME_PRIMARY_COLOR": "#087f8c",
@@ -17,7 +20,7 @@ THEME_DEFAULTS = {
     "STREAMLIT_THEME_SECONDARY_BACKGROUND_COLOR": "#ffffff",
     "STREAMLIT_THEME_TEXT_COLOR": "#172b35",
     "STREAMLIT_THEME_BORDER_COLOR": "#e3e9ed",
-    "STREAMLIT_THEME_FONT": '"Segoe UI", sans-serif',
+    "STREAMLIT_THEME_FONT": 'Inter, system-ui, -apple-system, "Segoe UI", sans-serif',
     "STREAMLIT_THEME_BASE_FONT_SIZE": "14",
     "STREAMLIT_THEME_SHOW_WIDGET_BORDER": "true",
     "STREAMLIT_THEME_SIDEBAR_BACKGROUND_COLOR": "#152d38",
@@ -28,8 +31,18 @@ THEME_DEFAULTS = {
 }
 
 
+def _font_face() -> str:
+    """``@font-face`` for the vendored Inter, inlined so no launch path needs static serving."""
+    font = base64.b64encode((_FONTS / "inter-latin-wght-normal.woff2").read_bytes()).decode()
+    return (
+        "@font-face { font-family: Inter; font-style: normal; font-weight: 100 900; "
+        f"font-display: swap; src: url(data:font/woff2;base64,{font}) format('woff2'); }}"
+    )
+
+
 def apply_style() -> None:
-    st.html(Path(__file__).with_name("style.css"))
+    css = (Path(__file__).with_name("style.css")).read_text(encoding="utf-8")
+    st.html(f"<style>{_font_face()}\n{css}</style>")
 
 
 def page_topline(section: str) -> None:

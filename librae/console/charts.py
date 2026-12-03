@@ -212,7 +212,7 @@ def histogram(values: pd.Series, label: str) -> go.Figure:
         template="plotly_white",
         paper_bgcolor="#ffffff",
         plot_bgcolor="#ffffff",
-        font={"family": "Segoe UI, Arial, sans-serif", "size": 12, "color": "#526571"},
+        font={"family": "Inter, system-ui, sans-serif", "size": 12, "color": "#47606d"},
         hoverlabel={"bgcolor": "#ffffff", "font_color": "#172b35", "bordercolor": "#dbe4e9"},
     )
     fig.update_xaxes(title_text=label, tickformat="~%", gridcolor="#edf1f4", automargin=True)

@@ -10,6 +10,7 @@ own, so a refresh re-reads the status and leaves the rest of the page alone.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from html import escape
 from typing import Literal
@@ -322,7 +323,7 @@ def as_of(ts: object, *, behind: bool = False, what: str = "The newest data") ->
     )
     if behind:
         st.warning(
-            f"{what} is older than two bars plus three poll cycles: the run may have "
+            f"{what} is older than two bars plus three check intervals: the run may have "
             "stalled (a market closure also explains it).",
             icon=":material/schedule:",
         )
@@ -433,7 +434,7 @@ def status_alerts(run_id: str) -> None:
     if queries.is_behind(row["last_decision_bar"], row["timeframe"], row["poll_seconds"], now()):
         st.warning(
             "The newest bar the strategy has evaluated is older than two bars plus three "
-            "poll cycles. The run may have stalled, or its market may be closed.",
+            "check intervals. The run may have stalled, or its market may be closed.",
             icon=":material/schedule:",
         )
 
@@ -446,9 +447,16 @@ def missing_bars(mode: str) -> str:
 
 
 def refresh_toolbar(
-    ts: object, page: Literal["performance", "positions", "signal"], *, what: str
+    ts: object,
+    page: Literal["performance", "positions", "signal"],
+    *,
+    what: str,
+    extra: Callable[[], None] | None = None,
 ) -> None:
-    """Keep freshness and whole-page refresh together without resetting selections."""
+    """Keep freshness and whole-page refresh together without resetting selections.
+
+    ``extra`` draws one more control between the two, on the same line.
+    """
     checked = now()
     has_data = ts is not None and pd.notna(ts)
     freshness = (
@@ -474,6 +482,8 @@ def refresh_toolbar(
             + "</div>",
             width="content",
         )
+        if extra is not None:
+            extra()
         if st.button(
             "Refresh",
             icon=":material/refresh:",

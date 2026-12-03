@@ -53,7 +53,15 @@ def _validate_metadata_and_package_data(*, expect_editable: bool) -> None:
     assert (package_root / "db" / "timescale_init.sql").is_file()
     assert (package_root / "console" / "app.py").is_file()
     assert (package_root / "console" / "style.css").is_file()
-    for name in ("index.html", "chart.js", "vendor/NOTICE", "vendor/LICENSE"):
+    for name in (
+        "index.html",
+        "chart.js",
+        "vendor/NOTICE",
+        "vendor/LICENSE",
+        "fonts/inter-latin-wght-normal.woff2",
+        "fonts/OFL.txt",
+        "fonts/NOTICE",
+    ):
         assert (package_root / "console" / "frontend" / name).is_file(), name
 
 

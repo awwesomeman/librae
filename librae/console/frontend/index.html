@@ -5,16 +5,17 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Strategy Monitor chart</title>
     <style>
+      @font-face { font-family: Inter; font-style: normal; font-weight: 100 900; font-display: swap; src: url("fonts/inter-latin-wght-normal.woff2") format("woff2"); }
       html, body { margin: 0; padding: 0; background: #ffffff; }
       body {
         color: #172b35;
-        font: 12px/1.4 "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+        font: 500 12.5px/1.45 Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
         font-variant-numeric: tabular-nums;
         overflow: hidden;
       }
       .frame { box-sizing: border-box; display: flex; flex-direction: column; border: 1px solid #e3e9ed; border-radius: 8px; overflow: hidden; }
       .bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; min-height: 30px; padding: 4px 8px 4px 12px; border-bottom: 1px solid #edf1f4; }
-      .readout { display: flex; flex-wrap: wrap; gap: 2px 12px; min-width: 0; color: #526571; }
+      .readout { display: flex; flex-wrap: wrap; gap: 2px 12px; min-width: 0; color: #47606d; }
       .readout b { color: #172b35; font-weight: 600; }
       .readout .swatch { display: inline-block; width: 8px; height: 8px; margin-right: 5px; border-radius: 2px; vertical-align: 0; }
       .actions { display: flex; gap: 4px; }
@@ -22,9 +23,9 @@
       .actions button:hover { background: #f5f9fb; }
       .actions button:focus-visible { outline: 2px solid #087f8c; outline-offset: 1px; }
       .plot { position: relative; flex: 1 1 auto; min-height: 0; }
-      .legend { display: flex; flex-wrap: wrap; gap: 2px 14px; padding: 4px 12px 6px; border-top: 1px solid #edf1f4; color: #526571; }
+      .legend { display: flex; flex-wrap: wrap; gap: 2px 14px; padding: 4px 12px 6px; border-top: 1px solid #edf1f4; color: #47606d; }
       .legend:empty { display: none; }
-      .legend .mark { display: inline-block; width: 12px; margin-right: 4px; text-align: center; font-size: 11px; }
+      .legend .mark { display: inline-block; width: 12px; margin-right: 4px; text-align: center; font-size: 11px; font-weight: 600; }
     </style>
     <script src="vendor/lightweight-charts-5.2.1.standalone.production.js"></script>
     <script src="chart.js" defer></script>

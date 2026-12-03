@@ -85,7 +85,7 @@ include = ["librae*"]
 [tool.setuptools.package-data]
 librae = ["_scaffold/env.example"]
 "librae.db" = ["*.sql"]
-"librae.console" = ["*.css", "frontend/*.html", "frontend/*.js", "frontend/vendor/*"]
+"librae.console" = ["*.css", "frontend/*.html", "frontend/*.js", "frontend/vendor/*", "frontend/fonts/*"]
 
 [tool.setuptools_scm]
 # Derives the version from git tags/commit distance instead of a hand-maintained

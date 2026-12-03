@@ -30,6 +30,23 @@ def _strategy_app(section: str = "Performance") -> AppTest:
     )
 
 
+def test_the_stylesheet_sets_type_only_from_the_scale_and_the_font_ships_inline() -> None:
+    import re
+    from pathlib import Path
+
+    from librae.console import ui
+
+    css = (Path(ui.__file__).with_name("style.css")).read_text(encoding="utf-8")
+    sizes = re.findall(r"(?<!-)font-size:\s*([^;}]+)", css)
+    scale = [s for s in sizes if s.strip().startswith("var(--fs-")]
+    # Only the scale's own definitions (--fs-*: 24px) carry a literal size.
+    assert len(scale) == len(sizes) and "font-size: var(--fs-body)" in css
+    assert not re.search(r"font-size:\s*[\d.]+(px|rem|em)", css)
+    face = ui._font_face()
+    assert face.startswith("@font-face { font-family: Inter;") and "base64," in face
+    assert ui.THEME_DEFAULTS["STREAMLIT_THEME_FONT"].startswith("Inter,")
+
+
 def test_every_page_imports() -> None:
     for page in PAGES:
         assert callable(importlib.import_module(f"librae.console.views.{page}").render)
@@ -419,6 +436,58 @@ def test_run_directory_keeps_signal_only_runs(monkeypatch) -> None:
     assert not app.exception
     assert "run-signals" in app.dataframe[0].value["run_id"].tolist()
     assert app.metric[0].value == str(len(query(queries.RUNS)))
+
+
+def test_the_run_directory_runs_by_mode_then_start_and_clicks_follow_that_order(
+    monkeypatch,
+) -> None:
+    from librae.console.views import runs as runs_view
+
+    from tests.console.sample_data import query
+
+    def two_accounts(sql, params=()):
+        frame = query(sql, params)
+        if sql == queries.ACCOUNT_OVERVIEW:
+            second = frame[frame["run_id"] == "run-trend"].assign(account_id="USD-secondary")
+            frame = pd.concat([frame, second], ignore_index=True)
+            # One run with no start time falls back to its run time.
+            frame.loc[frame["run_id"] == "run-breakout", "started_at"] = pd.NaT
+        return frame
+
+    monkeypatch.setattr(db, "query", two_accounts)
+    app = AppTest.from_string("from librae.console.views import runs\nruns.render()").run()
+    assert not app.exception
+    assert not app.multiselect
+    shown = app.dataframe[0].value
+    modes = shown["mode"].str.lower().tolist()
+    assert modes == sorted(modes, key=["live", "sim", "backtest"].index)
+    ids = shown["run_id"].tolist()
+    assert ids.index("run-carry") < ids.index("run-breakout")  # live: newest start first
+    assert ids == app.session_state["librae_runs_shown"]
+    trend = [i for i, run_id in enumerate(ids) if run_id == "run-trend"]
+    assert trend == list(range(trend[0], trend[0] + 2))  # one run's accounts stay together
+    assert runs_view.clicked_run(trend[1], app.session_state["librae_runs_shown"]) == "run-trend"
+    assert app.session_state["librae_runs_accounts_shown"][trend[1]] == "USD-secondary"
+
+
+def test_directory_order_puts_live_before_sim_before_backtest_newest_start_first() -> None:
+    now = pd.Timestamp("2026-12-01", tz="UTC")
+    table = pd.DataFrame(
+        {
+            "run_id": ["b1", "s1", "l1", "l2", "s2"],
+            "account_id": ["a"] * 5,
+            "mode": ["backtest", "sim", "live", "live", "sim"],
+            "started_at": [
+                now,
+                now,
+                now - pd.Timedelta(days=2),
+                pd.NaT,
+                now - pd.Timedelta(days=1),
+            ],
+            "run_at": [now] * 4 + [now - pd.Timedelta(days=1)],
+        }
+    )
+    assert queries.directory_order(table)["run_id"].tolist() == ["l2", "l1", "s1", "s2", "b1"]
 
 
 def test_overview_distinguishes_missing_historical_and_delayed_equity(monkeypatch) -> None:

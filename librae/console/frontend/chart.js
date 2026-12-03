@@ -184,9 +184,9 @@
       autoSize: true,
       layout: {
         background: { type: "solid", color: "#ffffff" },
-        textColor: "#526571",
-        fontFamily: '"Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif',
-        fontSize: 11,
+        textColor: "#47606d",
+        fontFamily: 'Inter, system-ui, -apple-system, "Segoe UI", sans-serif',
+        fontSize: 12,
         attributionLogo: true,
         panes: { separatorColor: "#e3e9ed" },
       },
@@ -198,6 +198,13 @@
       // A vertical swipe scrolls the page; a horizontal one pans the chart.
       handleScroll: { vertTouchDrag: false },
     });
+    // Canvas text is measured when drawn: redraw once the face has loaded.
+    if (document.fonts && document.fonts.load) {
+      const created = chart;
+      document.fonts.load("500 12px Inter").then(() => {
+        if (chart === created) chart.applyOptions({ layout: { fontSize: 12 } });
+      });
+    }
     for (const series of spec.series) {
       const api = chart.addSeries(SERIES[series.type], options(series), series.pane);
       handles.push({ api, data: [] });

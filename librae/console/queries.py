@@ -78,7 +78,8 @@ RUN_INFO = """
 # (length, text) of event_id, whose numeric suffix makes "-10" follow "-9".
 ACCOUNT_OVERVIEW = """
     WITH RECURSIVE recent_runs AS (
-      SELECT run_id, strategy_name, mode, timeframe, poll_seconds, last_heartbeat_at
+      SELECT run_id, strategy_name, mode, timeframe, poll_seconds, last_heartbeat_at,
+             run_at, started_at
       FROM backtest_runs
       ORDER BY run_at DESC, run_id
       LIMIT %s
@@ -128,7 +129,7 @@ ACCOUNT_OVERVIEW = """
     SELECT r.strategy_name, r.mode, r.timeframe, r.run_id, le.account_id, le.currency,
            le.ts AS last_equity_at, le.equity, le.first_equity, le.gross_exposure,
            le.net_exposure, le.concentration, pc.open_positions, r.poll_seconds, r.last_heartbeat_at,
-           rs.halted
+           r.run_at, r.started_at, rs.halted
     FROM recent_runs r
     LEFT JOIN latest_equity le ON le.run_id = r.run_id
     LEFT JOIN position_counts pc ON pc.run_id = le.run_id AND pc.account_id = le.account_id
@@ -395,7 +396,7 @@ def is_behind(
     """Whether ``latest``, a bar's start, is older than the run should ever let it get.
 
     The next bar completes two bar lengths after the start of this one, and a
-    polling run notices it within three poll cycles. Market closures are not
+    polling run notices it within three check intervals. Market closures are not
     modelled, so a run on a session calendar reads as behind while closed.
     """
     if latest is None or pd.isna(latest):
@@ -442,6 +443,28 @@ def with_status(frame: pd.DataFrame, now: datetime) -> pd.DataFrame:
     out["status"] = status
     out["behind"] = behind
     return out
+
+
+def directory_order(table: pd.DataFrame) -> pd.DataFrame:
+    """Runs by mode (live, sim, backtest), then start newest first (run time if none).
+
+    The rows of one run, one per account, stay together.
+    """
+    rank = table["mode"].map(_MODE_ORDER).fillna(len(_MODE_ORDER))
+    started = pd.to_datetime(table["started_at"], utc=True).fillna(
+        pd.to_datetime(table["run_at"], utc=True)
+    )
+    order = (
+        table.assign(_rank=rank, _started=started)
+        .sort_values(
+            ["_rank", "_started", "run_id", "account_id"],
+            ascending=[True, False, True, True],
+            na_position="last",
+            kind="stable",
+        )
+        .index
+    )
+    return table.loc[order].reset_index(drop=True)
 
 
 def with_drawdown(equity: pd.DataFrame) -> pd.DataFrame:
