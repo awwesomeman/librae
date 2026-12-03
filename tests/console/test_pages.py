@@ -767,7 +767,10 @@ def test_toolbars_name_the_bar_their_data_is_as_of_rather_than_an_age(monkeypatc
         "Start time of the newest bar stored for this run; bars are written when they close."
         in toolbar
     )
-    assert "Auto Refresh" in toolbar and "min ago" not in toolbar.split("detail-tooltip")[0]
+    assert "Auto Refresh" not in toolbar and "min ago" not in toolbar.split("detail-tooltip")[0]
+    refresh = next(b for b in app.button if b.key == "librae_performance_refresh")
+    assert f"every {common.REFRESH_SECONDS} seconds" in refresh.help
+    assert "every 5 minutes" in refresh.help and "whole page now" in refresh.help
     app.radio(key=common.SECTION_KEY).set_value("Positions").run()
     assert "Positions as of the " in _html(app, "data-timestamp")
 

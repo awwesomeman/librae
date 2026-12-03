@@ -471,12 +471,6 @@ def refresh_toolbar(
         st.html(
             '<div class="data-timestamp">'
             + ui.hint(freshness, timestamp + f"Snapshot checked {tz.label(checked, '%H:%M:%S')}.")
-            + ui.hint(
-                "Auto Refresh",
-                f"Latest snapshot: every {REFRESH_SECONDS} seconds. "
-                "Historical results and charts: every 5 minutes. "
-                "Refresh updates the whole page immediately.",
-            )
             + "</div>",
             width="content",
         )
@@ -485,6 +479,9 @@ def refresh_toolbar(
             icon=":material/refresh:",
             type="tertiary",
             key=f"librae_{page}_refresh",
+            help=f"Latest snapshot: every {REFRESH_SECONDS} seconds. "
+            f"Historical results and charts: every {HISTORY_REFRESH_SECONDS // 60} minutes. "
+            "Refresh updates the whole page now.",
         ):
             db.clear_query_cache()
             st.rerun()
