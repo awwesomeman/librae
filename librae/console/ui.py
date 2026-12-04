@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 from html import escape
 from pathlib import Path
 
@@ -31,6 +32,7 @@ THEME_DEFAULTS = {
 }
 
 
+@functools.cache
 def _font_face() -> str:
     """``@font-face`` for the vendored Inter, inlined so no launch path needs static serving."""
     font = base64.b64encode((_FONTS / "inter-latin-wght-normal.woff2").read_bytes()).decode()
@@ -40,9 +42,14 @@ def _font_face() -> str:
     )
 
 
+@functools.cache
+def _stylesheet() -> str:
+    css = Path(__file__).with_name("style.css").read_text(encoding="utf-8")
+    return f"<style>{_font_face()}\n{css}</style>"
+
+
 def apply_style() -> None:
-    css = (Path(__file__).with_name("style.css")).read_text(encoding="utf-8")
-    st.html(f"<style>{_font_face()}\n{css}</style>")
+    st.html(_stylesheet())
 
 
 def page_topline(section: str) -> None:

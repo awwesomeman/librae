@@ -163,6 +163,14 @@ EQUITY = """
     LIMIT %s
 """
 
+FIRST_EQUITY = """
+    SELECT equity
+    FROM equity_curve
+    WHERE run_id = %s AND account_id = %s
+    ORDER BY ts
+    LIMIT 1
+"""
+
 LATEST_EQUITY = """
     SELECT ts, equity
     FROM equity_curve
@@ -445,17 +453,21 @@ def with_status(frame: pd.DataFrame, now: datetime) -> pd.DataFrame:
     return out
 
 
+def _started(table: pd.DataFrame) -> pd.Series:
+    """When each run started, its run time where none was recorded."""
+    return pd.to_datetime(table["started_at"], utc=True).fillna(
+        pd.to_datetime(table["run_at"], utc=True)
+    )
+
+
 def directory_order(table: pd.DataFrame) -> pd.DataFrame:
     """Runs by mode (live, sim, backtest), then start newest first (run time if none).
 
     The rows of one run, one per account, stay together.
     """
     rank = table["mode"].map(_MODE_ORDER).fillna(len(_MODE_ORDER))
-    started = pd.to_datetime(table["started_at"], utc=True).fillna(
-        pd.to_datetime(table["run_at"], utc=True)
-    )
     order = (
-        table.assign(_rank=rank, _started=started)
+        table.assign(_rank=rank, _started=_started(table))
         .sort_values(
             ["_rank", "_started", "run_id", "account_id"],
             ascending=[True, False, True, True],
@@ -526,9 +538,7 @@ def equity_result(curve: pd.DataFrame, first_equity: float | None) -> dict[str, 
     """
     nan = float("nan")
     if curve.empty:
-        return dict.fromkeys(
-            ("total_return", "net_pnl", "max_drawdown", "max_drawdown_amount"), nan
-        )
+        return dict.fromkeys(("total_return", "net_pnl", "max_drawdown"), nan)
     latest = float(curve["equity"].iloc[-1])
     base = float(first_equity) if first_equity is not None and pd.notna(first_equity) else nan
     base = base if base > 0 else nan
@@ -536,7 +546,6 @@ def equity_result(curve: pd.DataFrame, first_equity: float | None) -> dict[str, 
         "total_return": latest / base - 1.0,
         "net_pnl": latest - base,
         "max_drawdown": float(curve["drawdown"].min()),
-        "max_drawdown_amount": float(curve["drawdown_amount"].min()),
     }
 
 
@@ -728,8 +737,8 @@ def strategy_cards(
     chosen = runs[runs["mode"] == mode].drop_duplicates("strategy_name")
     if chosen.empty:
         return pd.DataFrame(columns=columns)
-    cards = chosen.set_index("run_id")[["strategy_name", "mode", "started_at"]]
-    states = with_status(overview, now) if not overview.empty else overview
+    cards = chosen.set_index("run_id")[["strategy_name", "mode", "started_at", "run_at"]]
+    states = with_status(overview, now)
     by_run = states.groupby("run_id", sort=False)
     per_run = pd.DataFrame(
         {
@@ -744,7 +753,8 @@ def strategy_cards(
     out = cards.join(per_run).rename_axis("run_id").reset_index()
     out["return"] = out["equity"] / out["first_equity"].where(out["first_equity"] > 0) - 1.0
     out["accounts"] = out["accounts"].fillna(0).astype(int)
-    out = out.sort_values("started_at", ascending=False, na_position="last", kind="stable")
+    out["_started"] = _started(out)
+    out = out.sort_values("_started", ascending=False, na_position="last", kind="stable")
     return out[columns].reset_index(drop=True)
 
 

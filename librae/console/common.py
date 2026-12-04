@@ -362,8 +362,8 @@ def title_line(run_id: str, name: str, mode: str, timeframe: str) -> None:
     """
     tags = f'<span class="mode-badge">{escape(str(timeframe))}</span>'
     title = f'<h1 class="strategy-title">{ui.hint(name, f"Run ID: {run_id}")}</h1>'
-    state = db.query(queries.RUN_STATE, (run_id,))
-    if mode == "backtest" or state.empty:
+    state = None if mode == "backtest" else db.query(queries.RUN_STATE, (run_id,))
+    if state is None or state.empty:
         st.html(
             f'<div class="strategy-head"><div class="strategy-head-main">{title}{tags}</div></div>'
         )
@@ -499,11 +499,10 @@ def refresh_toolbar(
 
 def first_equity(run_id: str, account_id: str) -> float | None:
     """The account's first equity point, the base its return is measured from."""
-    overview = db.query(queries.ACCOUNT_OVERVIEW, (queries.RECENT_RUNS,))
-    match = overview.loc[
-        (overview["run_id"] == run_id) & (overview["account_id"] == account_id), "first_equity"
-    ]
-    return None if match.empty or pd.isna(match.iloc[0]) else float(match.iloc[0])
+    first = db.query(queries.FIRST_EQUITY, (run_id, account_id))
+    return (
+        None if first.empty or pd.isna(first["equity"].iloc[0]) else float(first["equity"].iloc[0])
+    )
 
 
 def history(sql: str, params: tuple) -> pd.DataFrame:

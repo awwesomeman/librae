@@ -479,3 +479,25 @@ def test_period_risk_matches_what_the_stored_summary_computes() -> None:
     assert risk["period_sortino"] == pytest.approx(stored.period_sortino)
     assert all(np.isnan(v) for v in queries.period_risk(curve.iloc[:1]).values())
     assert all(np.isnan(v) for v in queries.period_risk(curve.assign(equity=0.0)).values())
+
+
+def test_equity_result_measures_return_against_the_accounts_first_equity() -> None:
+    ts = pd.date_range("2026-01-01", periods=4, freq="h", tz="UTC")
+    curve = queries.with_drawdown(pd.DataFrame({"ts": ts, "equity": [100.0, 120.0, 90.0, 110.0]}))
+
+    result = queries.equity_result(curve, 100.0)
+
+    assert result == {
+        "total_return": pytest.approx(0.10),
+        "net_pnl": pytest.approx(10.0),
+        "max_drawdown": pytest.approx(-0.25),
+    }
+    # The base is the account's own first point, not the first row loaded.
+    assert queries.equity_result(curve, 80.0)["net_pnl"] == pytest.approx(30.0)
+    for unknown in (None, float("nan"), 0.0, -5.0):
+        result = queries.equity_result(curve, unknown)
+        assert np.isnan(result["total_return"]) and np.isnan(result["net_pnl"])
+        assert result["max_drawdown"] == pytest.approx(-0.25)
+    empty = queries.equity_result(curve.iloc[0:0], 100.0)
+    assert set(empty) == {"total_return", "net_pnl", "max_drawdown"}
+    assert all(np.isnan(value) for value in empty.values())

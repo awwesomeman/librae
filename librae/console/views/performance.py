@@ -13,8 +13,7 @@ _TOTAL_RETURN = (
 )
 _LOADED = f"over the equity rows loaded (the latest {queries.HISTORY_ROWS:,} at most)"
 _MAX_DRAWDOWN = (
-    f"Largest fall from a previous equity peak {_LOADED}, with open positions as marked. "
-    "The worst percentage and amount can occur at different times."
+    f"Largest fall from a previous equity peak {_LOADED}, with open positions as marked."
 )
 _PERIOD_RISK = (
     "Computed {_LOADED} as the stored summary computes it, so it moves with every bar. "
@@ -209,8 +208,8 @@ def _account_charts(
     )
     if len(equity) == queries.HISTORY_ROWS:
         st.caption(
-            "Drawdown, here and as Max Equity Drawdown below, is measured only within "
-            "the rows shown, from their own peak."
+            "Drawdown, here and in the results row, and Period Sharpe and Sortino are "
+            "measured only within the rows shown, from their own peak."
         )
 
     left, right = st.columns(2)
@@ -237,5 +236,5 @@ def _account_charts(
             )
             st.caption(
                 "One value per exit, financing included; legs sharing a group_id and entry "
-                "time count as one trade, as in Performance Details."
+                "time count as one trade, as in the Trades figure."
             )

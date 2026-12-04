@@ -195,22 +195,25 @@ Times display in `LIBRAE_CONSOLE_TIMEZONE` (an IANA name such as
 UTC.
 
 Use **Overview** for the recent run directory; clicking a strategy name opens
-**Strategy** with that run and account. A strategy run opens with its status
-and, when the run's info carries one, its description as written; then come
-Performance, Positions, Runtime Events and Settings. Performance and Positions
-use the account selection. Performance leads with the account's results:
-return, net P&L and drawdown from the equity curve (return against the first
-equity point), then trade statistics and Sharpe from the stored summary, as of
-its last recompute. Settings groups the run's configuration, params and
+**Strategy** with that run and account. A strategy run opens with its header (name, timeframe, status, when it last
+updated and which bar its signals were last checked on) and, when the run
+stores a description, that text as written; then come Performance, Positions,
+Runtime Events and Settings. Performance and Positions use the account
+selection. Performance leads with one row of the account's results: return, net
+P&L, drawdown, Period Sharpe and Period Sortino from the equity curve (return
+against the first equity point; the figures cover the latest
+`queries.HISTORY_ROWS` rows), then trade count, win rate and profit factor from
+the stored summary, which changes only when a trade closes. Settings groups the run's configuration, params and
 policies; Bar Sessions is the sessions the bars cover, not when the strategy
 trades.
-The strategy cards atop Strategy form one row, scrolled sideways, grouped live,
-then sim, then backtest, each newest start first. A card shows the mode, run
-state and open positions of a polling run, its equity and return; it stands for
-the strategy's newest sim or live run, or its newest run if it was never
-deployed, and choosing it opens that run.
-The mode and run selectors below the cards narrow to any other run. Lists
-cover the most recent runs, bounded by `queries.RECENT_RUNS`.
+A mode filter atop Strategy (Live, Sim, Backtest, each with its strategy count)
+limits one sideways-scrolled row of strategy cards to that mode, newest start
+first. A card shows the mode, run state and open positions of a polling run, its
+equity and return; it stands for the strategy's newest run of the chosen mode, so
+a strategy with live and sim runs has a card under each, and choosing it opens
+that run. The header's Mode control (the strategy's own modes) and Run list narrow
+to any other run of the strategy. Lists cover the most recent runs, bounded by
+`queries.RECENT_RUNS`.
 
 Time-series charts use TradingView Lightweight Charts, bundled in the package
 with its license and notice, so the browser loads no chart code from the
@@ -218,8 +221,9 @@ network. A candle chart opens on its newest bars and an equity curve on the
 whole run; dragging pans, the price axis fits the visible range, and
 **Latest** returns to the newest bars.
 
-**Signal** selects from runs with recorded signals, independently of the
-Strategy selection and without an account. **View Signals** in Strategy opens
+**Signal** uses the same mode filter, cards and run header over runs with
+recorded signals, and shares the chosen strategy and mode with Strategy; no
+account applies. **View Signals** in Strategy opens
 the same run in Signal. Analysis names come from the saved `strategy_name`;
 they can label a standalone analysis without a portfolio backtest.
 `save_signal_results()` needs a `run_id` to appear in the console and

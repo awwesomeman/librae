@@ -640,19 +640,86 @@ def test_title_line_carries_tags_status_and_the_last_report(monkeypatch) -> None
     assert not app.metric
 
 
-def test_a_backtest_title_line_has_no_status_or_report_time(monkeypatch) -> None:
+def test_a_backtest_shows_no_status_and_never_reads_run_state(monkeypatch) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import query
+
+    calls = []
+
+    def record(sql, params=()):
+        calls.append((sql, params))
+        return query(sql, params)
+
+    monkeypatch.setattr(db, "query", record)
+    app = _strategy_app().run()
+    app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY).set_value("backtest").run()
+    assert not app.exception and not app.error
+    assert app.session_state[common.RUN_KEY] == "run-trend-backtest"
+    head = _html(app, 'class="strategy-head"')
+    assert ">H1<" in head and "run-state" not in head and "Updated" not in head
+    assert "Signals checked" not in head
+    assert not [p for sql, p in calls if sql == queries.RUN_STATE and p == ("run-trend-backtest",)]
+
+    # The title line alone, handed a backtest, does not query either.
+    calls.clear()
+    AppTest.from_string(
+        "from librae.console import common\n"
+        "common.title_line('run-backtest', 'Mean Reversion', 'backtest', 'H1')"
+    ).run()
+    assert queries.RUN_STATE not in [sql for sql, _ in calls]
+
+
+def test_the_results_row_reads_one_accounts_first_equity_not_the_run_directory(
+    monkeypatch,
+) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import query
+
+    calls = []
+
+    def record(sql, params=()):
+        calls.append(sql)
+        return query(sql, params)
+
+    monkeypatch.setattr(db, "query", record)
+    first = query(queries.FIRST_EQUITY, ("run-trend", "USD-main"))["equity"].iloc[0]
+    assert common.first_equity("run-trend", "USD-main") == first
+    assert calls == [queries.FIRST_EQUITY]
+
+
+def test_a_deep_link_to_a_run_outside_the_recent_list_warns_and_shows_a_valid_run(
+    monkeypatch,
+) -> None:
+    from librae.console import common
+
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
     app = AppTest.from_string(
+        "import streamlit as st\n"
         "from librae.console import common\n"
-        "common.title_line('run-carry', 'Funding Carry', 'backtest', 'H1')\n"
-        "common.status_alerts('run-carry')"
+        "from librae.console.views import strategy\n"
+        "st.session_state.setdefault(common.MODE_KEY, 'sim')\n"
+        "common.request_run('run-gone')\n"
+        "common.sidebar()\nstrategy.render()",
+        default_timeout=30,
     ).run()
     assert not app.exception
-    text = " ".join(element.proto.body for element in app.get("html"))
-    assert ">H1<" in text and "run-state" not in text and "Updated" not in text
-    assert "Signals checked" not in text
+    assert "no longer in the recent run list" in app.warning[0].value
+    runs = query(queries.RUNS).set_index("run_id")
+    shown = app.session_state[common.RUN_KEY]
+    assert shown in runs.index
+    assert runs.loc[shown, "mode"] == app.session_state[common.MODE_KEY]
+    assert runs.loc[shown, "strategy_name"] == app.session_state[common.STRATEGY_KEY]
+
+
+def test_the_stylesheet_and_font_are_built_once() -> None:
+    from librae.console import ui
+
+    assert ui._stylesheet() is ui._stylesheet()
+    assert ui._font_face() is ui._font_face()
 
 
 def test_tooltip_escapes_database_names() -> None:
@@ -723,6 +790,26 @@ def test_cards_list_the_strategies_of_one_mode_with_each_ones_newest_run() -> No
         "backtest": len(backtest),
     }
     assert queries.strategy_cards(runs.iloc[0:0], overview, newest, "live").empty
+
+
+def test_cards_survive_an_empty_overview_and_order_by_run_time_when_start_is_missing() -> None:
+    from tests.console.sample_data import query
+
+    runs = query(queries.RUNS)
+    now = pd.Timestamp.now(tz="UTC")
+    empty = query(queries.ACCOUNT_OVERVIEW).iloc[0:0]
+    cards = queries.strategy_cards(runs, empty, now, "sim")
+    assert cards["strategy_name"].tolist()[0] == "Momentum Trend"
+    assert cards["status"].isna().all() and cards["accounts"].eq(0).all()
+
+    # A run with no start time sorts by its run time, not last.
+    runs = runs.copy()
+    runs.loc[runs["run_id"] == "run-basis-spread", ["started_at", "run_at"]] = [
+        pd.NaT,
+        now + pd.Timedelta(days=1),
+    ]
+    first = queries.strategy_cards(runs, query(queries.ACCOUNT_OVERVIEW), now, "sim")
+    assert first["strategy_name"].iloc[0] == "Basis Spread"
 
 
 def test_a_strategy_with_live_and_sim_runs_has_a_card_under_each_mode() -> None:

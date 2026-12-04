@@ -44,8 +44,7 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 [data-testid="stSidebar"] [data-testid="stPageLink-NavLink"] p { font-size: var(--fs-body); font-weight: var(--fw-meta); }
 [data-testid="stSidebar"] [data-testid="stPageLink-NavLink"] { padding: .7rem .85rem; border-radius: 7px; margin: .1rem 0; }
 [data-testid="stSidebar"] [data-testid="stPageLink-NavLink"][aria-current="page"] { background: #23424e; }
-.sidebar-section { margin: 1.5rem 0 .5rem; padding-top: 1.2rem; border-top: 1px solid #314852; color: #9bb0ba; font-size: var(--fs-meta); font-weight: var(--fw-meta); line-height: var(--lh-meta); }
-.sidebar-foot { margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid #314852; color: #9bb0ba; font-size: var(--fs-meta); font-weight: var(--fw-meta); line-height: var(--lh-meta); line-height: 1.9; }
+.sidebar-foot { margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid #314852; color: #9bb0ba; font-size: var(--fs-meta); font-weight: var(--fw-meta); line-height: 1.9; }
 .sidebar-foot strong { color: #d3e0e6; font-weight: var(--fw-section); }
 .sidebar-foot a { color: #9bd3d9; }
 .st-key-librae_strategy_cards { flex-wrap: nowrap; overflow-x: auto; padding: 2px 2px 4px; scroll-snap-type: x proximity; scrollbar-width: thin; scrollbar-color: #b9c9d1 #eef2f5; }
@@ -68,7 +67,6 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .card-meta, .card-figures { display: flex; align-items: baseline; gap: 8px; white-space: nowrap; }
 .card-figures { justify-content: space-between; }
 .card-equity { color: var(--text-primary); font-size: var(--fs-body); font-weight: var(--fw-section); }
-.card-more { color: var(--text-muted); }
 .mode-badge { padding: 1px 6px; border-radius: 4px; background: #eef2f5; color: var(--text-secondary); font-size: var(--fs-overline); font-weight: var(--fw-overline); line-height: var(--lh-overline); }
 .mode-live { background: #fbeaea; color: #9c3a3a; }
 .mode-sim { background: #e4f3f4; color: #086c78; }
@@ -90,7 +88,7 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .kv-toggle { position: absolute; width: 1px; height: 1px; margin: 0; opacity: 0; pointer-events: none; }
 .kv-more { display: none; }
 .kv-toggle:checked + .kv-more { display: block; }
-.kv-label { display: block; padding: 6px 0 2px; color: #087f8c; font-size: var(--fs-meta); font-weight: var(--fw-meta); line-height: var(--lh-meta); font-weight: var(--fw-section); cursor: pointer; }
+.kv-label { display: block; padding: 6px 0 2px; color: #087f8c; font-size: var(--fs-meta); font-weight: var(--fw-section); line-height: var(--lh-meta); cursor: pointer; }
 .kv-toggle:focus-visible ~ .kv-label { outline: 2px solid #087f8c; outline-offset: 2px; border-radius: 3px; }
 .kv-close, .kv-toggle:checked ~ .kv-label .kv-open { display: none; }
 .kv-toggle:checked ~ .kv-label .kv-close { display: inline; }

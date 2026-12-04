@@ -1,4 +1,4 @@
-"""Signal analysis entry point, independent of the account and strategy view selection."""
+"""Signal analysis: the Strategy page's mode filter, cards and run header over runs with signals."""
 
 from __future__ import annotations
 

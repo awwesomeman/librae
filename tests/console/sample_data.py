@@ -242,6 +242,8 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
             ],
         ] = np.nan
         return overview
+    if sql == queries.FIRST_EQUITY:
+        return curve(params[0], params[1]).iloc[[0]][["equity"]].reset_index(drop=True)
     if sql == queries.LATEST_EQUITY:
         return curve(params[0], params[1]).iloc[[-1]][["ts", "equity"]].reset_index(drop=True)
     if sql == queries.EQUITY:
