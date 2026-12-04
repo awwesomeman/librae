@@ -62,8 +62,8 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .strategy-card { box-sizing: border-box; display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--console-line); border-radius: 8px; background: #fff; color: var(--text-secondary); font-size: var(--fs-meta); font-weight: var(--fw-meta); line-height: var(--lh-meta); }
 [class*="st-key-librae_cardbox_"]:hover .strategy-card { border-color: #b4c7d0; }
 .strategy-card.is-selected { border-color: #087f8c; box-shadow: inset 0 0 0 1px #087f8c; background: #f2f9fa; }
-.card-name { display: flex; align-items: center; gap: 7px; min-width: 0; color: var(--text-primary); font-size: var(--fs-section); font-weight: var(--fw-section); line-height: var(--lh-section); }
-.card-name > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-name { min-width: 0; color: var(--text-primary); font-size: var(--fs-section); font-weight: var(--fw-section); line-height: var(--lh-section); }
+.card-name > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card-meta, .card-figures { display: flex; align-items: baseline; gap: 8px; white-space: nowrap; }
 .card-figures { justify-content: space-between; }
 .card-equity { color: var(--text-primary); font-size: var(--fs-body); font-weight: var(--fw-section); }
@@ -129,7 +129,8 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .strategy-head h1.strategy-title { margin: 0; padding: 0 !important; }
 .strategy-head h1 .detail-hint > button { font-weight: inherit; letter-spacing: inherit; cursor: help; }
 .strategy-head-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; color: var(--text-muted); font-size: var(--fs-meta); font-weight: var(--fw-meta); line-height: var(--lh-meta); }
-.run-state { display: inline-flex; align-items: center; gap: 7px; font-size: var(--fs-body); font-weight: var(--fw-section); }
+/* The one mark for a run state, a dot and its word, on cards and in the header; it takes the size of its row. */
+.run-state { display: inline-flex; align-items: center; gap: 6px; font-weight: var(--fw-section); }
 .run-state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #7c8792; flex-shrink: 0; }
 .state-running::before { background: #4a8065; }
 .state-stale::before { background: #ad762d; }

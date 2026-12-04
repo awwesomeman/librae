@@ -119,8 +119,9 @@ _STATE_LABELS = {"running": "Running", "stale": "Stale", "halted": "Halted"}
 def strategy_card(card: pd.Series, *, selected: bool) -> str:
     """One strategy's name, mode, run state, equity, return and open positions.
 
-    ``card`` is one row of ``queries.strategy_cards``. The state appears only
-    for a polling run; a backtest's mode already says it has none.
+    ``card`` is one row of ``queries.strategy_cards``. The mode is a tag; the state is a
+    dot with its word, shown only for a polling run (a backtest's mode already says it has
+    none).
     """
     status = card["status"] if isinstance(card["status"], str) else "unknown"
     state = _STATE_LABELS.get(status, "") if card["mode"] != "backtest" else ""
@@ -144,11 +145,14 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
     positions = " · ".join(notes)
     return (
         f'<div class="strategy-card{" is-selected" if selected else ""}">'
-        f'<div class="card-name"><span class="run-state state-{status.replace(" ", "-")}"></span>'
-        f"<span>{escape(str(card['strategy_name']))}</span></div>"
+        f'<div class="card-name"><span>{escape(str(card["strategy_name"]))}</span></div>'
         f'<div class="card-meta"><span class="mode-badge mode-{escape(str(card["mode"]))}">'
         f"{escape(str(card['mode']).title())}</span>"
-        + (f"<span>{state}</span>" if state else "")
+        + (
+            f'<span class="run-state state-{status.replace(" ", "-")}">{state}</span>'
+            if state
+            else ""
+        )
         + f'<span class="card-positions">{escape(positions)}</span></div>'
         f'<div class="card-figures">{figures}</div></div>'
     )

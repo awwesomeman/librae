@@ -640,6 +640,30 @@ def test_title_line_carries_tags_status_and_the_last_report(monkeypatch) -> None
     assert not app.metric
 
 
+def test_the_state_leads_the_meta_row_apart_from_the_tags(monkeypatch) -> None:
+    from tests.console.sample_data import query
+
+    def unknown_halt(sql, params=()):
+        frame = query(sql, params)
+        if sql == queries.RUN_STATE:
+            frame["halted"] = None
+        return frame
+
+    monkeypatch.setattr(db, "query", unknown_halt)
+    app = AppTest.from_string(
+        "from librae.console import common\n"
+        "common.title_line('run-carry', 'Funding Carry', 'live', 'H1')"
+    ).run()
+    head = _html(app, 'class="strategy-head"')
+    main, meta = head.split('<div class="strategy-head-meta">')
+    assert ">H1<" in main and "run-state" not in main
+    assert meta.startswith('<span class="run-state state-running">')
+    assert meta.index("run-state") < meta.index("Updated ") < meta.index("Signals checked")
+    # An unknown halt flag is part of the state's hint, not a second inline label.
+    assert "Halt Unknown" not in head
+    assert "No halt flag is recorded in the latest checkpoint." in meta
+
+
 def test_a_backtest_shows_no_status_and_never_reads_run_state(monkeypatch) -> None:
     from librae.console import common
 
@@ -853,6 +877,14 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
 
     live = cards()
     assert list(live) == ["Funding Carry", "Volatility Breakout"]
+    # The state is one dot-and-word unit after the mode tag, never a bare dot by the name.
+    halted = live["Funding Carry"]
+    assert re.search(r'card-name"><span>Funding Carry</span></div>', halted)
+    assert halted.index('class="mode-badge') < halted.index(
+        'class="run-state state-halted">Halted<'
+    )
+    assert '"run-state state-stale">Stale<' in live["Volatility Breakout"]
+    assert not re.search(r"run-state[^>]*></span>", halted)
     assert "is-selected" in live["Funding Carry"] and "Halted" in live["Funding Carry"]
     assert "Stale" in live["Volatility Breakout"]
     next(b for b in app.button if b.label == "Volatility Breakout").click().run()
@@ -870,6 +902,7 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     backtest = cards()
     assert backtest["Mean Reversion"].count("Backtest") == 1
     assert "Running" not in backtest["Mean Reversion"]
+    assert "run-state" not in backtest["Mean Reversion"]
     assert "Momentum Trend" in backtest and "Funding Carry" not in backtest
 
 

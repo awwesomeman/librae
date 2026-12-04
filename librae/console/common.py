@@ -356,9 +356,10 @@ def _explain_status(row: pd.Series, status: str) -> str:
 
 @st.fragment(run_every=REFRESH_SECONDS)
 def title_line(run_id: str, name: str, mode: str, timeframe: str) -> None:
-    """Strategy name, timeframe tag and status, with when the run last reported below.
+    """Strategy name and timeframe tag, with the run state and when it last reported below.
 
-    The run id is the name's hover text. A backtest has no runtime, so it shows no status.
+    The run id is the name's hover text. A backtest has no runtime, so it shows only the
+    name and tag.
     """
     tags = f'<span class="mode-badge">{escape(str(timeframe))}</span>'
     title = f'<h1 class="strategy-title">{ui.hint(name, f"Run ID: {run_id}")}</h1>'
@@ -386,21 +387,18 @@ def title_line(run_id: str, name: str, mode: str, timeframe: str) -> None:
         else f"Signals checked on the {tz.local(decision):%m-%d %H:%M} bar"
     )
     state_class = "halted" if halted else status.replace(" ", "-")
+    state_hint = (
+        "The checkpoint is halted; no new entries are placed." if halted else explanation
+    ) + (" No halt flag is recorded in the latest checkpoint." if halted is None else "")
     pill = (
         f'<span class="run-state state-{state_class}">'
-        + ui.hint(
-            "Halted" if halted else status.title(),
-            "The checkpoint is halted; no new entries are placed." if halted else explanation,
-        )
+        + ui.hint("Halted" if halted else status.title(), state_hint)
         + "</span>"
-        + (
-            ui.hint("Halt Unknown", "No halt flag is recorded in the latest checkpoint.")
-            if halted is None
-            else ""
-        )
     )
     meta = (
-        ui.hint(
+        pill
+        + '<span class="sep" aria-hidden="true">\u00b7</span>'
+        + ui.hint(
             updated,
             explanation
             + (f" Last updated: {tz.label(heartbeat)}." if pd.notna(heartbeat) else "")
@@ -417,7 +415,7 @@ def title_line(run_id: str, name: str, mode: str, timeframe: str) -> None:
         )
     )
     st.html(
-        f'<div class="strategy-head"><div class="strategy-head-main">{title}{tags}{pill}</div>'
+        f'<div class="strategy-head"><div class="strategy-head-main">{title}{tags}</div>'
         f'<div class="strategy-head-meta">{meta}</div></div>'
     )
 
