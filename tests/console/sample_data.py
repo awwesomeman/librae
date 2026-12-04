@@ -40,7 +40,7 @@ EXTRA_RUNS = [
 ]
 FINAL_EQUITY |= {key: 100000.0 + 1500.0 * (i - 4) for i, (key, *_) in enumerate(EXTRA_RUNS)}
 
-# Strategy descriptions have no stored source yet; these stand in for one in the preview.
+# Descriptions as runs store them (backtest_runs.description); runs not listed have none.
 DESCRIPTIONS = {
     "run-trend": """Entry: long when the close breaks above the 20-bar upper band (2 sigma) \
 while the 50-bar trend is rising.

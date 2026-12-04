@@ -42,8 +42,8 @@ def render() -> None:
         common.title_line(run["run_id"], run["strategy_name"], run["mode"], run["timeframe"])
     common.status_alerts(run["run_id"])
     row = _run_info(run["run_id"])
-    # Read only when the run's info carries one, so a database without the column still works.
-    description = None if row is None else row.get("description")
+    # The description is optional plain text; a run without one shows no block.
+    description = None if row is None else row["description"]
     if isinstance(description, str) and description.strip():
         ui.strategy_description(description)
 
