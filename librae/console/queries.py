@@ -717,7 +717,8 @@ def strategy_cards(
     """One row per strategy that has a run of ``mode``, describing its newest one.
 
     The card stands for that run, which is also the run list's default, so a strategy
-    with live and sim runs has a card under each mode. Cards run newest start first.
+    with live and sim runs has a card under each mode; ``runs`` counts the strategy's
+    runs of that mode among ``runs``. Cards run newest start first.
     ``runs`` is ``RUNS`` (newest first) and ``overview`` is ``ACCOUNT_OVERVIEW``. The
     figures are the run's most recently updated account's, and ``return`` is its
     latest equity over its first equity point; ``accounts`` counts the accounts,
@@ -733,8 +734,10 @@ def strategy_cards(
         "return",
         "open_positions",
         "accounts",
+        "runs",
     ]
-    chosen = runs[runs["mode"] == mode].drop_duplicates("strategy_name")
+    of_mode = runs[runs["mode"] == mode]
+    chosen = of_mode.drop_duplicates("strategy_name")
     if chosen.empty:
         return pd.DataFrame(columns=columns)
     cards = chosen.set_index("run_id")[["strategy_name", "mode", "started_at", "run_at"]]
@@ -753,6 +756,7 @@ def strategy_cards(
     out = cards.join(per_run).rename_axis("run_id").reset_index()
     out["return"] = out["equity"] / out["first_equity"].where(out["first_equity"] > 0) - 1.0
     out["accounts"] = out["accounts"].fillna(0).astype(int)
+    out["runs"] = out["strategy_name"].map(of_mode.groupby("strategy_name").size()).astype(int)
     out["_started"] = _started(out)
     out = out.sort_values("_started", ascending=False, na_position="last", kind="stable")
     return out[columns].reset_index(drop=True)

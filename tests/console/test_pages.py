@@ -836,6 +836,38 @@ def test_cards_survive_an_empty_overview_and_order_by_run_time_when_start_is_mis
     assert first["strategy_name"].iloc[0] == "Basis Spread"
 
 
+def test_a_card_counts_the_strategys_runs_of_its_mode() -> None:
+    from librae.console import ui
+
+    from tests.console.sample_data import query
+
+    runs = query(queries.RUNS)
+    extra = runs[runs["run_id"] == "run-trend"].copy()
+    extra["run_id"] = "run-trend-older"
+    extra[["run_at", "started_at"]] -= pd.Timedelta(days=9)
+    runs = pd.concat([runs, extra], ignore_index=True)
+    overview, now = query(queries.ACCOUNT_OVERVIEW), pd.Timestamp.now(tz="UTC")
+
+    sim = queries.strategy_cards(runs, overview, now, "sim").set_index("strategy_name")
+    backtest = queries.strategy_cards(runs, overview, now, "backtest").set_index("strategy_name")
+    assert sim.loc["Momentum Trend", "runs"] == 2 and sim.loc["Opening Range", "runs"] == 1
+    assert backtest.loc["Momentum Trend", "runs"] == 1  # a sim run is not a backtest run
+
+    def footer(frame: pd.DataFrame, name: str, **override: int) -> str:
+        """The footer's tag and note text, tags stripped."""
+        card = frame.loc[name].copy()
+        card["strategy_name"] = name
+        for key, value in override.items():
+            card[key] = value
+        html = ui.strategy_card(card, selected=False).split('<div class="card-foot">')[1]
+        return re.sub(r"<[^>]+>", "|", html).strip("|").replace("||", "|").strip("|")
+
+    assert footer(sim, "Momentum Trend") == "Sim|2 open positions · 2 runs"
+    assert footer(sim, "Opening Range") == "Sim|No position"
+    assert footer(backtest, "Mean Reversion") == "Backtest"
+    assert footer(backtest, "Mean Reversion", runs=3) == "Backtest|3 runs"
+
+
 def test_a_strategy_with_live_and_sim_runs_has_a_card_under_each_mode() -> None:
     from tests.console.sample_data import query
 
@@ -877,12 +909,13 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
 
     live = cards()
     assert list(live) == ["Funding Carry", "Volatility Breakout"]
-    # The state is one dot-and-word unit after the mode tag, never a bare dot by the name.
+    # Row 1 is the name and, at its right, the state as one dot-and-word unit; the mode tag
+    # sits in the footer, below the figures.
     halted = live["Funding Carry"]
     assert re.search(r'card-name"><span>Funding Carry</span></div>', halted)
-    assert halted.index('class="mode-badge') < halted.index(
-        'class="run-state state-halted">Halted<'
-    )
+    top = halted.split('<div class="card-figures">')[0]
+    assert 'class="run-state state-halted">Halted<' in top and "mode-badge" not in top
+    assert halted.split('<div class="card-foot">')[1].startswith('<span class="mode-badge')
     assert '"run-state state-stale">Stale<' in live["Volatility Breakout"]
     assert not re.search(r"run-state[^>]*></span>", halted)
     assert "is-selected" in live["Funding Carry"] and "Halted" in live["Funding Carry"]
@@ -1036,6 +1069,7 @@ def test_cards_note_positions_only_where_they_are_monitored(monkeypatch) -> None
 
     assert "No position" in card("Opening Range") and "2 open positions" in card("Momentum Trend")
     assert "1 open position<" in card("Basis Spread")
+    assert "runs" not in card("Momentum Trend")
     app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("backtest").run()
     assert "Flat" not in card("Mean Reversion") and " open" not in card("Mean Reversion")
 

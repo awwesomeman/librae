@@ -117,21 +117,24 @@ _STATE_LABELS = {"running": "Running", "stale": "Stale", "halted": "Halted"}
 
 
 def strategy_card(card: pd.Series, *, selected: bool) -> str:
-    """One strategy's name, mode, run state, equity, return and open positions.
+    """One strategy's card: name and run state, equity and return, then a small footer.
 
-    ``card`` is one row of ``queries.strategy_cards``. The mode is a tag; the state is a
-    dot with its word, shown only for a polling run (a backtest's mode already says it has
-    none).
+    ``card`` is one row of ``queries.strategy_cards``. The state is a dot with its word,
+    shown only for a polling run (a backtest's mode already says it has none). The footer
+    holds the mode tag and, muted, the open positions, the account count when there is
+    more than one account and the run count when there is more than one run.
     """
     status = card["status"] if isinstance(card["status"], str) else "unknown"
     state = _STATE_LABELS.get(status, "") if card["mode"] != "backtest" else ""
-    currency = card["currency"] if pd.notna(card["currency"]) else ""
     if pd.notna(card["equity"]):
-        equity = f"{card['equity']:,.0f} {currency}".strip()
-        figures = f'<span class="card-equity">{escape(equity)}</span>'
+        currency = (
+            f' <span class="card-currency">{escape(card["currency"])}</span>'
+            if (pd.notna(card["currency"]) and card["currency"])
+            else ""
+        )
+        figures = f'<span class="card-equity">{card["equity"]:,.0f}{currency}</span>'
     else:
         figures = '<span class="card-empty">No equity yet</span>'
-
     if pd.notna(card["return"]):
         sign = "up" if card["return"] >= 0 else "down"
         figures += f'<span class="card-return {sign}">{card["return"]:+.2%}</span>'
@@ -144,19 +147,22 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
         )
     if card["accounts"] > 1:
         notes.append(f"{int(card['accounts'])} accounts")
-    positions = " · ".join(notes)
+    if card["runs"] > 1:
+        notes.append(f"{int(card['runs'])} runs")
+    footer = f"<span>{escape(' · '.join(notes))}</span>" if notes else ""
     return (
         f'<div class="strategy-card{" is-selected" if selected else ""}">'
+        '<div class="card-top">'
         f'<div class="card-name"><span>{escape(str(card["strategy_name"]))}</span></div>'
-        f'<div class="card-meta"><span class="mode-badge mode-{escape(str(card["mode"]))}">'
-        f"{escape(str(card['mode']).title())}</span>"
         + (
             f'<span class="run-state state-{status.replace(" ", "-")}">{state}</span>'
             if state
             else ""
         )
-        + f'<span class="card-positions">{escape(positions)}</span></div>'
-        f'<div class="card-figures">{figures}</div></div>'
+        + "</div>"
+        f'<div class="card-figures">{figures}</div>'
+        f'<div class="card-foot"><span class="mode-badge mode-{escape(str(card["mode"]))}">'
+        f"{escape(str(card['mode']).title())}</span>{footer}</div></div>"
     )
 
 
