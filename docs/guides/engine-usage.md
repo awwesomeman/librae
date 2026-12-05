@@ -1629,10 +1629,13 @@ At a set of marks and a time, `librae.core.margin` values:
 - **maintenance margin**: the market value for a spot long, the maintenance
   terms for every other position;
 - **available margin**: equity less initial margin, which
-  `ctx.account.available_margin` shows the strategy.
+  `ctx.account.available_margin` shows the strategy; less maintenance margin
+  instead when that is larger, which only a position grown past its bracket
+  cap by price can make it.
 
 The instrument owns its terms, a `MarginSpec` (`basis` `rate` or
-`per_contract`, and `initial` and `maintenance` by the time they take effect):
+`per_contract`, and `initial` and `maintenance` by the time they take effect;
+rate-basis terms may carry the venue's notional brackets):
 
 | Instrument | Terms |
 |---|---|
@@ -1641,32 +1644,56 @@ The instrument owns its terms, a `MarginSpec` (`basis` `rate` or
 | spot short | the market's short-sale terms (`us_equity`: Reg T 50% initial, FINRA 30% maintenance); a symbol with no market declares `margin` |
 | spot long | none: fully paid |
 
-A declaration holds for the whole run:
+A declaration holds for the whole run. Flat rates
+(`{"basis": "rate", "initial": ..., "maintenance": ...}`) apply at any
+notional; a venue that margins by notional bracket, as Binance USDⓈ-M does,
+is declared with its bracket table:
 
 ```python
 instrument_overrides={
     "BTCUSDTPERP": {
         "instrument_type": "contract_perpetual",
         "currency": "USDT",
-        "margin": {"basis": "rate", "initial": 0.008, "maintenance": 0.004, "max_notional": 50000},
-        "leverage": 5,  # optional: the initial rate becomes max(0.008, 1 / 5)
+        "margin": {
+            "basis": "rate",
+            "brackets": [  # by ascending cap; each floor is the previous cap
+                {"notional_cap": 50_000, "max_leverage": 125, "maintenance": 0.004,
+                 "maintenance_amount": 0},
+                {"notional_cap": 250_000, "max_leverage": 100, "maintenance": 0.005,
+                 "maintenance_amount": 50},
+                # ... the venue's remaining brackets
+            ],
+        },
+        "leverage": 5,  # optional: the initial rate becomes 1 / 5
     },
 }
 ```
 
-The figures are illustrative: declare the venue's terms. A contract with no
-terms is refused when its instrument is resolved, a run may not replace a
-registered spec, and margin keys in `cost_overrides` or
-`symbol_cost_overrides` are refused. `leverage` (at least 1, rate basis only)
-only raises the initial rate; maintenance stays the spec's, and live
-preflight checks the venue holds the contract in cross margin at that
-leverage. An entry that would take a rate-basis position past `max_notional`
-is skipped as `margin_bracket_exceeded`, never shrunk, an unsized
-`quantity=None` entry included (give an explicit quantity or a `leverage`);
-a deferring rebalance cancels such an addition, and a fully paid spot long is
-never held to a bracket. A position grown past it by price alone keeps the
-rates. A leverage above what the spec allows (one over its initial rate)
-would loosen it and is refused. Spot without short-sale terms cannot be sold short.
+The figures are illustrative: declare the venue's terms (the
+[ADR amendment](../decisions/2026-12-05-account-level-margin.md#amendment-2026-12-06-notional-brackets)
+maps Binance's bracket fields). A contract with no terms is refused when its
+instrument is resolved, a run may not replace a registered spec, and margin
+keys in `cost_overrides` or `symbol_cost_overrides` are refused.
+
+- **Brackets**: a position's maintenance is its notional times its bracket's
+  rate less that bracket's amount; a position grown past the last cap by
+  price stays on the last bracket. The amounts must keep maintenance
+  continuous at every cap (zero at zero), or the declaration is refused.
+- **Leverage** (at least 1, rate basis only): the initial rate becomes one
+  over it, never below the spec's (with brackets, one over the first
+  bracket's maximum when unset); maintenance stays the spec's. A leverage
+  above what the spec allows (one over its initial rate) would loosen it and
+  is refused. Live preflight checks the venue holds the contract in cross
+  margin at that leverage.
+- **Notional cap**: with brackets, a position may be opened only up to the
+  cap of the last bracket whose `max_leverage` reaches the leverage, so a
+  lower leverage reaches later brackets. An entry past it is skipped as
+  `margin_bracket_exceeded`, never shrunk, an unsized `quantity=None` entry
+  included (give an explicit quantity or a lower `leverage`); a deferring
+  rebalance cancels such an addition, and a fully paid spot long is never
+  held to a cap.
+
+Spot without short-sale terms cannot be sold short.
 
 Terms are looked up by stage, the same whether or not the run's bars share
 one grid: a simulated fill, and the entry admitted with it, under the terms
@@ -1694,7 +1721,7 @@ the closes the curve records, before the strategy sees the bar) checks the
 account:
 
 - **Margin call**: equity below maintenance margin queues `liquidation`
-  market exits that restore initial margin to equity after estimated exit
+  market exits that bring available margin back to zero after estimated exit
   costs, on a projected account where exits already queued count as closed.
   Positions held on margin go first, worst unrealized PnL first, each by the
   smallest executable quantity that suffices, or the whole position when
