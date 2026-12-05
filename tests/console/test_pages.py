@@ -859,7 +859,8 @@ def test_a_card_with_no_equity_or_a_long_name_keeps_its_rows() -> None:
     )
     html = ui.strategy_card(card, selected=True)
     assert "is-selected" in html and "run-state" not in html
-    assert f'title="{ui.escape(name)}"' in html and "<b>" not in html
+    assert "title=" not in html and "<b>" not in html
+    assert ui.card_tooltip(card) == f"{name} · Backtest"
     assert 'class="card-return none">\u2014<' in html and 'class="card-equity none">\u2014<' in html
     assert ">Total Return<" in html and ">Equity<" in html and "No equity yet" not in html
     assert html.count("card-foot") == 1 and "Backtest" in html
@@ -894,6 +895,9 @@ def test_a_card_counts_the_strategys_runs_of_its_mode() -> None:
 
     assert footer(sim, "Momentum Trend") == "Sim|2 open positions · 3 runs"
     assert footer(sim, "Opening Range") == "Sim|No position"
+    assert footer(sim, "Momentum Trend", accounts=2, runs=3) == (
+        "Sim|2 open positions · 2 accounts · 3 runs"
+    )
     assert footer(backtest, "Pairs Rotation") == "Backtest"
     assert footer(backtest, "Mean Reversion") == "Backtest|3 runs"
 
@@ -933,18 +937,18 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
 
     def cards() -> dict[str, str]:
         bodies = [e.proto.body for e in app.get("html") if 'class="strategy-card' in e.proto.body]
-        return {
-            re.search(r'card-name" title="[^"]*"><span>([^<]*)</span></div>', b).group(1): b
-            for b in bodies
-        }
+        return {re.search(r'card-name"><span>([^<]*)</span></div>', b).group(1): b for b in bodies}
 
     live = cards()
     assert list(live) == ["Funding Carry", "Volatility Breakout"]
     # Row 1 is the name and, at its right, the state as one dot-and-word unit; the mode tag
     # sits in the footer, below the figures.
     halted = live["Funding Carry"]
-    # The full name is in a tooltip, so a clipped name stays readable on a desktop.
-    assert re.search(r'card-name" title="Funding Carry"><span>Funding Carry</span></div>', halted)
+    # The button over the card owns the hover, so the full text is its help, not a title.
+    assert re.search(r'card-name"><span>Funding Carry</span></div>', halted)
+    assert "title=" not in halted
+    pick = next(b for b in app.button if b.label == "Funding Carry")
+    assert pick.help == "Funding Carry · Live · 2 open positions"
     # Two labelled rows, only the return coloured; the footer holds the mode tag.
     figures = halted.split('<div class="card-figures">')[1].split('<div class="card-foot">')[0]
     assert figures.index("Total Return") < figures.index('class="card-return up">+')

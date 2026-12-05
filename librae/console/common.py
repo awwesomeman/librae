@@ -118,6 +118,8 @@ def _strategy_cards(cards: pd.DataFrame, chosen: str | None, run_key: str) -> No
                     key=f"librae_cardpick_{card['mode']}_{index}",
                     on_click=_choose_strategy,
                     args=(card["strategy_name"], card["run_id"], run_key),
+                    # The button covers the card, so its tooltip is the card's full text.
+                    help=ui.card_tooltip(card),
                 )
 
 

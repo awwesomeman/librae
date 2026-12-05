@@ -116,15 +116,35 @@ def margin_breakdown(rows: list[tuple[str, str, str]], currency: str | None) -> 
 _STATE_LABELS = {"running": "Running", "stale": "Stale", "halted": "Halted"}
 
 
+def card_notes(card: pd.Series) -> list[str]:
+    """The footer's notes: open positions, accounts and runs, each only where it applies."""
+    # Positions left at a backtest's end are not monitored, so its card omits them.
+    notes = []
+    if card["mode"] != "backtest" and pd.notna(card["open_positions"]):
+        count = int(card["open_positions"])
+        notes.append(
+            f"{count} open position{'s' if count != 1 else ''}" if count else "No position"
+        )
+    if card["accounts"] > 1:
+        notes.append(f"{int(card['accounts'])} accounts")
+    if card["runs"] > 1:
+        notes.append(f"{int(card['runs'])} runs")
+    return notes
+
+
+def card_tooltip(card: pd.Series) -> str:
+    """A card's full name and footer, for the hover text of the button laid over it."""
+    return " · ".join([str(card["strategy_name"]), str(card["mode"]).title(), *card_notes(card)])
+
+
 def strategy_card(card: pd.Series, *, selected: bool) -> str:
     """One strategy's card: name and run state, return and equity, then a footer.
 
-    ``card`` is one row of ``queries.strategy_cards``. The name is one line, its full text
-    in a ``title``; the state is a dot with its word, shown only for a polling run (a
-    backtest's mode already says it has none). Total Return, the only coloured figure, and
-    Equity are labelled rows, a dash where there is no equity yet. The footer holds the mode tag and, muted, the open
-    positions, the account count when there is more than one account and the run count when
-    there is more than one run.
+    ``card`` is one row of ``queries.strategy_cards``. The name is one line; its full text
+    is the hover text of the button over the card (``card_tooltip``). The state is a dot with
+    its word, shown only for a polling run (a backtest's mode already says it has none).
+    Total Return, the only coloured figure, and Equity are labelled rows, a dash where there
+    is no equity yet. The footer holds the mode tag and, muted, ``card_notes``.
     """
     status = card["status"] if isinstance(card["status"], str) else "unknown"
     state = _STATE_LABELS.get(status, "") if card["mode"] != "backtest" else ""
@@ -142,24 +162,13 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
         f'<div class="card-row"><span class="card-label">Total Return</span>{total_return}</div>'
         f'<div class="card-row"><span class="card-label">Equity</span>{equity}</div>'
     )
-    # Positions left at a backtest's end are not monitored, so its card omits them.
-    notes = []
-    if card["mode"] != "backtest" and pd.notna(card["open_positions"]):
-        count = int(card["open_positions"])
-        notes.append(
-            f"{count} open position{'s' if count != 1 else ''}" if count else "No position"
-        )
-    if card["accounts"] > 1:
-        notes.append(f"{int(card['accounts'])} accounts")
-    if card["runs"] > 1:
-        notes.append(f"{int(card['runs'])} runs")
-    text = escape(" · ".join(notes))
-    footer = f'<span title="{text}">{text}</span>' if notes else ""
+    notes = card_notes(card)
+    footer = f"<span>{escape(' · '.join(notes))}</span>" if notes else ""
     name = escape(str(card["strategy_name"]))
     return (
         f'<div class="strategy-card{" is-selected" if selected else ""}">'
         '<div class="card-top">'
-        f'<div class="card-name" title="{name}"><span>{name}</span></div>'
+        f'<div class="card-name"><span>{name}</span></div>'
         + (
             f'<span class="run-state state-{status.replace(" ", "-")}">{state}</span>'
             if state
