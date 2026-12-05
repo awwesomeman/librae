@@ -127,18 +127,20 @@ ON CONFLICT (run_id, account_id, ts) DO NOTHING;
 -- Price/Liquidation Buffer %/Margin ROI %/Margin Mode all have something to
 -- show — including in Position Snapshot, which only reflects currently-open
 -- rows. liquidation_price = entry*(1+maintenance-margin_rate) for longs,
--- entry*(1-maintenance+margin_rate) for shorts (see
--- CostModel.liquidation_price). The still-open leg intentionally uses lower
+-- entry*(1-maintenance+margin_rate) for shorts: an isolated-margin level the
+-- engine no longer computes, kept only to fill the column until it is
+-- dropped. The still-open leg intentionally uses lower
 -- leverage than the (already-closed) arb pair so its liquidation_price stays
 -- below the BTCUSDT OHLCV path's actual range near "now" — otherwise a
 -- position shown as still open would already be past liquidation.
 --
--- cash_flow values below approximate the engine's outlay/proceeds formula
--- (see executor.py's _margin_fields/build_close_event): open/add =
--- -(this fill's notional*margin_rate + this row's commission+slippage+tax);
--- reduce/close = closed_margin + realized_pnl (folds entry-vs-exit cost attribution
--- into the given net PnL rather than re-deriving gross_pnl — fine for fake
--- demo data, not meant to reconcile to the cent).
+-- cash_flow values below approximate the engine's wallet-balance ledger
+-- (see executor.py's cash_notional): open/add = -(spot notional + this row's
+-- commission+slippage+tax), a perpetual paying only the costs; reduce/close =
+-- the closed spot notional at entry + realized_pnl, a perpetual only the
+-- realized_pnl (folds entry-vs-exit cost attribution into the given net PnL
+-- rather than re-deriving gross_pnl — fine for fake demo data, not meant to
+-- reconcile to the cent).
 INSERT INTO position_events
     (event_id, run_id, account_id, currency, strategy_name, mode, timeframe, ts,
      symbol, side, event_type,
@@ -181,12 +183,12 @@ VALUES
      NOW() - INTERVAL '6 days', 'BTCUSDT', 'long', 'open',
      0.08, 63000, 63000, 0.08, 5040, 0.5, 0.15, 0, NULL, NULL,
      NOW() - INTERVAL '6 days', 0, 'basis_arb_entry', 'funding_arb_1', 'day',
-     504.0, 10.0, 59850.0, NULL, 'dynamic', -504.65),
+     504.0, 10.0, 59850.0, NULL, 'dynamic', -0.65),
     ('seed_evt_7', 'seed_test_run', 'default', 'USDT', 'seed_test', 'backtest', 'H1',
      NOW() - INTERVAL '6 days', 'SOLUSDT', 'short', 'open',
      15, 135, 135, 15, 2025, 0.3, 0.08, 0, NULL, NULL,
      NOW() - INTERVAL '6 days', 0, 'basis_arb_entry', 'funding_arb_1', 'day',
-     202.5, 10.0, 141.75, NULL, 'dynamic', -202.88),
+     202.5, 10.0, 141.75, NULL, 'dynamic', -0.38),
     -- ETH lifecycle closes out (day -4), spot
     ('seed_evt_8', 'seed_test_run', 'default', 'USDT', 'seed_test', 'backtest', 'H1',
      NOW() - INTERVAL '4 days', 'ETHUSDT', 'long', 'close',
@@ -199,12 +201,12 @@ VALUES
      NOW() - INTERVAL '2 days', 'BTCUSDT', 'long', 'close',
      0.08, 64000, 63000, 0, 5120, 0.5, 0.15, 0, 80.00, 0.0159,
      NOW() - INTERVAL '6 days', 96, 'basis_arb_exit', 'funding_arb_1', 'day',
-     0, NULL, NULL, 0.159, 'dynamic', 584.0),
+     0, NULL, NULL, 0.159, 'dynamic', 80.0),
     ('seed_evt_10', 'seed_test_run', 'default', 'USDT', 'seed_test', 'backtest', 'H1',
      NOW() - INTERVAL '2 days', 'SOLUSDT', 'short', 'close',
      15, 132, 135, 0, 1980, 0.3, 0.08, 0, 45.00, 0.0222,
      NOW() - INTERVAL '6 days', 96, 'basis_arb_exit', 'funding_arb_1', 'day',
-     0, NULL, NULL, 0.222, 'dynamic', 247.5),
+     0, NULL, NULL, 0.222, 'dynamic', 45.0),
     -- Fresh BTC lifecycle, still open at "now" (day -1) — also leveraged
     -- (4x, lower than the arb pair above), so the currently-held row in
     -- Position Snapshot (not just closed Trade Events rows) demos
@@ -217,7 +219,7 @@ VALUES
      NOW() - INTERVAL '1 day', 'BTCUSDT', 'long', 'open',
      0.06, 65000, 65000, 0.06, 3900, 0.4, 0.12, 0, NULL, NULL,
      NOW() - INTERVAL '1 day', 0, 'entry_signal', NULL, 'day', 975.0, 4.0, 52000.0, NULL,
-     'dynamic', -975.52)
+     'dynamic', -0.52)
 ON CONFLICT (event_id, ts) DO NOTHING;
 
 -- Funding payments for the leveraged BTC/SOL arb pair while held (day -6 to

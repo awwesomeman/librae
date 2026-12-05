@@ -212,7 +212,7 @@ def test_grouped_entries_are_admitted_on_available_margin_after_their_exit_legs(
     data = pd.DataFrame(rows).set_index(["symbol", "datetime"]).sort_index()
     script = {
         0: [OrderIntent(action="long", symbol="AAA", quantity=60.0)],
-        # Cash is 400, the pair's initial margin; AAA's loss of 300 leaves
+        # Cash, 1,000, covers the pair's 400 of initial margin; AAA's loss of 300 leaves
         # equity 700 against AAA's 570, so 130 available.
         2: [
             OrderIntent(action="long", symbol="BBB", quantity=20.0, group_id="pair"),
@@ -392,7 +392,7 @@ def test_a_gap_below_zero_ends_in_a_bankrupt_account_that_is_reported_and_stored
 
 
 def test_maintenance_alone_does_not_liquidate_a_position_the_account_can_carry() -> None:
-    """With maintenance set and ample free cash, a 3% adverse move leaves one
+    """With maintenance set and ample available margin, a 3% adverse move leaves one
     contract open: no position has a liquidation level of its own."""
     bars = [
         20_000.0,
@@ -436,7 +436,7 @@ def test_a_perpetual_at_five_times_leverage_is_reduced_once_equity_falls_below_m
     ever crossed, but the account's equity falls below maintenance margin, and
     the call cuts it to what the equity left can carry."""
     timestamps = pd.date_range("2026-01-01", periods=9, freq="h", tz="UTC")
-    # 400 x 100 at 0.2 initial margin leaves 2,000 cash of 10,000; each
+    # 400 x 100 at 0.2 initial margin leaves 2,000 of 10,000 available; each
     # settlement charges the long 2,470, so four leave 120 of equity against
     # 160 of maintenance (0.004 of 40,000).
     rates = [np.nan, np.nan, 0.06175, 0.06175, 0.06175, 0.06175, np.nan, np.nan, np.nan]
@@ -546,8 +546,9 @@ def _crypto_config(
 
 def test_a_hedge_reduces_its_perpetual_first_and_sells_spot_only_for_the_cash_left_short() -> None:
     """Spot long 800 and a 5x perpetual short of 1,000, both at 100, use all
-    100,000 of cash. At 130 the short has lost 30,000: closing it is not
-    enough (cash would be -10,000), so spot is sold for that deficit only."""
+    100,000 of available margin, leaving 20,000 of cash. At 130 the short has
+    lost 30,000: closing it is not enough (cash would be -10,000), so spot is
+    sold for that deficit only."""
     prices = {"SPOT": [100.0, 100.0, 130.0, 130.0, 130.0, 130.0]}
     prices["PERP"] = list(prices["SPOT"])
     config = _crypto_config({"SPOT": _ZERO_COSTS, "PERP": _PERPETUAL}, {"PERP"})
@@ -603,7 +604,7 @@ def test_the_perpetual_exit_costs_decide_whether_spot_is_sold_worst_first(
             "PERP": {**_PERPETUAL, "commission_rate": perpetual_commission},
         },
         {"PERP"},
-        # The entry's commission is funded on top, so cash after the entries is 20,000.
+        # The entry's commission is funded on top, so cash after the entries is 40,000.
         initial_cash=100_000.0 + perpetual_commission * 100.0 * 1_000.0,
         quantity_steps={"AAA": 1.0, "BBB": 1.0},
     )
@@ -1117,7 +1118,7 @@ def test_a_tiny_deficit_still_queues_a_reduction_that_can_fill() -> None:
     )
     # Equity is 0.001 below both requirements (20,000): a cut of 5e-11 units.
     evaluation = evaluate_margin(
-        -0.001,
+        20_000.0 - 0.001,
         {"BIG": position},
         prices={"BIG": price},
         get_cost_model=lambda _symbol: costs,
@@ -1132,7 +1133,7 @@ def test_a_tiny_deficit_still_queues_a_reduction_that_can_fill() -> None:
 
 
 def test_a_pure_price_drop_reduces_a_five_times_perpetual_long() -> None:
-    """500 at 100 on 10,000 uses all cash. At 80.3 equity (150) is below
+    """500 at 100 on 10,000 uses all available margin. At 80.3 equity (150) is below
     maintenance (0.004 of 40,150): the long is cut to what 150 margins, not
     closed at a level of its own."""
     timestamps = pd.date_range("2026-01-01", periods=6, freq="h", tz="UTC")

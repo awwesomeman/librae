@@ -406,6 +406,11 @@ ledger stops moving margin through cash:
   unrealized PnL.
 - `position_events.cash_flow` changes meaning for contracts and spot shorts;
   no metric reads it (`closed_trades` uses PnL and financing).
+- No run crosses the change: the checkpoint document version is bumped
+  with no loadable previous version, so a simulation restarts as a new run
+  rather than having its cash restated, and the database keeps its schema
+  revision. A row's `cash_flow` therefore means what the build that wrote
+  its run meant.
 - Live cash reconciliation is not a reason for this change and is left as
   it is: broker `total` means equity on Shioaji and something else on other
   venues, which is why that check only alerts.
@@ -470,11 +475,10 @@ PRs below:
   help), and `seed_fake_data.sql`.
 
 Each schema change bumps the reference revision; the deployment migrates
-existing databases. Rows already written keep their values; the
-deployment records the cutover time, after which contract `cash_flow`
-means costs and realized PnL only. They are not rewritten: a formula over
-history written under another model is more likely to corrupt it than fix
-it.
+existing databases. Rows already written keep their values under the runs
+that wrote them, which section 7 keeps on one side of its change. They are
+not rewritten: a formula over history written under another model is more
+likely to corrupt it than fix it.
 
 ### Migration of existing configs and results
 
@@ -509,8 +513,9 @@ engine writes).
    Fixes defects 1, 2, 4, 6, 7.
 2. **Cash is the wallet balance.** Section 7, with `calc_equity`'s new
    signature; equity curves of the existing suite unchanged; `cash_flow`
-   assertions updated. Lands after PR 1, which already moved every check off
-   cash.
+   assertions updated; checkpoint version bumped with no loadable previous
+   version, and no schema revision. Lands after PR 1, which already moved
+   every check off cash.
 3. **Instrument margin spec, with TAIFEX history.** `MarginSpec` on products
    and symbols and in `instrument_overrides`; the TX/MTX/TMF table compiled
    back to the start of the bars backtests use, each entry citing its
@@ -593,8 +598,8 @@ The backtest/sim equivalence test follows the pattern in
   perpetual leverage, and a perpetual declares its venue's terms once.
 - TAIFEX terms become data to keep current: each revision is one table
   entry, and a run outside coverage is refused.
-- `position_events` loses three columns and, from a recorded cutover,
-  changes the meaning of `cash_flow` for contracts and spot shorts.
+- `position_events` loses three columns, and runs written after section 7
+  lands read `cash_flow` as wallet cash for contracts and spot shorts.
 
 ## Decisions taken
 
@@ -612,7 +617,10 @@ The maintainer accepted all seven recommendations:
 4. **TAIFEX terms live in librae's product registry**, compiled from TAIFEX
    notices and updated by PR, not in a series the data repository collects.
 5. **Cash is the wallet balance**; rows already written keep their values
-   and the cutover is recorded rather than their `cash_flow` rewritten.
+   rather than their `cash_flow` rewritten. Amended 2026-12-06: while only
+   simulations run, engine changes may break checkpoint compatibility, so
+   simulations restart as new runs across the change and no run spans it;
+   this replaces recording a cutover time.
 6. **Spot margin loans are refused** until a strategy needs them.
 7. **`liquidation_price`, `margin_mode` and `margin_roi` are dropped** from
    `position_events`.

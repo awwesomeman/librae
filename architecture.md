@@ -561,12 +561,12 @@ document scoped to layering, boundaries, and naming conventions.
 
 | Function | Description |
 |------|------|
-| `simulate_fill(intent, price, cash, cost_model)` | build a deterministic simulated fill |
+| `simulate_fill(intent, price, available_margin, cost_model)` | build a deterministic simulated fill |
 | `calc_equity(cash, positions, ...)` | calculate mark-to-market equity and the immutable strategy snapshot |
 | `execute_order_intents(intents, ...)` | deterministic simulated intent matching; also reused on a copy for live request sizing |
 | `execute_portfolio_weights(targets, ...)` | deterministic weight sizing and reduce-then-add planning |
 | `apply_execution_fill(...)` | apply an externally confirmed price/quantity/cost/timestamp without re-simulating it |
-| `close_position(pos, exit_price, cost_model)` | close-out PnL + proceeds |
+| `close_position(pos, exit_price, cost_model, spot=...)` | close-out PnL + wallet-balance proceeds |
 | `available_metrics(kind=...)` | list supported summary or series metric names without computing them |
 | `summarize_performance(period_returns, ...)` | selectable full-sample metrics over caller-aligned return columns; no annualization |
 | `compute_performance_series(period_returns, ...)` | selectable return, wealth, cumulative-return, and drawdown paths |
@@ -593,7 +593,7 @@ document scoped to layering, boundaries, and naming conventions.
 - **PositionState in core**: backtest and live share the same mutable position type, tracking `total_entry_cost` to avoid float drift when scaling.
 - **Pre-computed bars**: `_precompute_bars()` converts the DataFrame to a dict-of-dicts once up front, avoiding a per-bar `to_dict()` call in the hot loop.
 - **Immutable engine output**: frozen result dataclasses use tuple collections in engine-produced `BacktestOutput`; `Context` and `PortfolioWeights.weights` expose read-only mappings. Mutable `PositionState` remains internal.
-- **Unified margin-rate formula**: `margin_rate` = the fraction of notional that actually leaves available cash. On entry, `cash -= notional * margin_rate + costs`; on exit, `proceeds = notional * margin_rate + gross_pnl - exit_costs`; equity's `mtm += unrealized + notional * margin_rate`. One formula covers spot (1.0), US short selling (0.5, Reg T), Taiwan margin short selling (0.9), and futures (0.067). Callers can override the default via `cost_overrides`; a spot long rate other than 1.0 is refused (below it would be a margin loan without interest), and a maintenance rate above an initial rate is refused.
+- **Cash is the wallet balance** (`cash_notional` in `librae/core/executor.py`): spot exchanges its notional with cash (buying pays it, selling or a short sale receives it); a contract moves only costs, realized PnL on reduce or close, and financing. Equity is cash plus each spot position's signed market value and each contract's unrealized PnL, so `calc_equity` takes each instrument's kind (`is_spot`) beside its cost model. Margin never moves through cash: `margin_rate` is an initial requirement on equity (spot long 1.0, US short selling 0.5 under Reg T, futures e.g. 0.075), which callers may override via `cost_overrides`; a spot long rate other than 1.0 is refused (below it would be a margin loan without interest), and a maintenance rate above an initial rate is refused.
 - **Account-level margin** ([decision](docs/decisions/2026-12-05-account-level-margin.md)): a run is one account whose positions share one margin pool. `librae/core/margin.py` values equity, initial margin (`margin_rate` of mark notional; a spot long its market value) and maintenance margin at one set of marks; backtest, sim and live planning share it. An entry is admitted only when its initial margin and costs fit in `available_margin` (equity less initial margin) at the execution marks; closes are never blocked. In backtest and sim, an equity point below maintenance queues `liquidation` reductions that restore initial margin after exit costs (margin positions first, worst unrealized PnL first; spot is sold only for the cash left short) and puts the account in margin call: only engine-owned exits run and decisions are skipped as `margin_call` until the reductions fill and equity covers maintenance again. An equity point at or below zero closes every position and halts the account as bankrupt. Live leaves margin calls to the broker, whose liquidation surfaces as a reconciliation mismatch.
 
 ### Config API
@@ -731,7 +731,7 @@ adapter must state all three as well.
 
 `quantity_step`, `min_quantity`, `min_notional`, and a fixed `price_increment`
 are stable, cross-mode execution facts. The core rounds quantities down before
-cash, liquidity, and risk checks, applies the entry minimum notional, and
+margin, liquidity, and risk checks, applies the entry minimum notional, and
 rejects explicit prices outside a configured fixed grid so a backtest cannot
 fill an order that live planning already knows is impossible. Cost-model
 `tick_size` remains an execution-cost approximation, never price-grid

@@ -31,6 +31,7 @@ def _run(
     cost_model: CostModel = ZERO_COST,
     positions: dict[str, PositionState] | None = None,
     cash: float = 100_000.0,
+    spot: bool = True,
 ):
     """Run execute_order_intents and return (events, trades, positions)."""
     if positions is None:
@@ -42,6 +43,7 @@ def _run(
         TS,
         get_price=lambda sym, action: 100.0,
         get_cost_model=lambda sym: cost_model,
+        is_spot=lambda _symbol: spot,
         primary_symbol="TEST",
     )
     return result.events, result.trades, positions
@@ -65,6 +67,7 @@ class TestConfirmedFillGroupMetadata:
             TS,
             order_side="buy",
             cost_model=ZERO_COST,
+            spot=True,
             group_id="pair-1",
             time_in_force="gtc",
         )
@@ -88,6 +91,7 @@ class TestConfirmedFillGroupMetadata:
             TS,
             order_side="buy",
             cost_model=ZERO_COST,
+            spot=True,
             group_id="pair-1",
             time_in_force="ioc",
         )
@@ -110,6 +114,7 @@ class TestConfirmedFillGroupMetadata:
             TS,
             order_side="sell",
             cost_model=ZERO_COST,
+            spot=True,
             group_id="pair-1",
             time_in_force="day",
         )
@@ -153,6 +158,7 @@ class TestConfirmedFillGroupMetadata:
             TS,
             order_side="buy",
             cost_model=ZERO_COST,
+            spot=True,
             group_id=group_id,
         )
         return result
@@ -373,6 +379,7 @@ class TestReduceCloseEvents:
             TS,
             order_side="sell",
             cost_model=ZERO_COST,
+            spot=True,
         )
 
         assert result.events[0].commission == 2.0
@@ -468,6 +475,7 @@ class TestMarginFields:
         events, _, _ = _run(
             [OrderIntent(action="long", symbol="TEST", quantity=2.0)],
             cost_model=LEVERAGED,
+            spot=False,
         )
         e = events[0]
         assert np.isclose(e.margin_locked, 20.0)  # 200 notional * 0.1
@@ -482,6 +490,7 @@ class TestMarginFields:
                 OrderIntent(action="long", symbol="TEST", quantity=1.0),
             ],
             cost_model=LEVERAGED,
+            spot=False,
         )
         add_event = events[1]
         pos = positions["TEST"]
@@ -508,6 +517,7 @@ class TestMarginFields:
             [OrderIntent(action="close", symbol="TEST")],
             cost_model=LEVERAGED,
             positions=positions,
+            spot=False,
         )
         e = events[0]
         assert e.margin_locked == 0.0
@@ -534,6 +544,7 @@ class TestMarginFields:
             [OrderIntent(action="close", symbol="TEST", quantity=4.0)],
             cost_model=LEVERAGED,
             positions=positions,
+            spot=False,
         )
         e = events[0]
         assert e.event_type == "reduce"
@@ -580,6 +591,7 @@ class TestMarginFields:
             [OrderIntent(action="close", symbol="TEST")],
             cost_model=LEVERAGED,
             positions=positions,
+            spot=False,
         )
         e = events[0]
         # gross_pnl = (100-80)*2 = 40; closed_margin = 80*2*0.1 = 16
@@ -606,6 +618,7 @@ class TestMarginFields:
             TS,
             order_side="buy",
             cost_model=LEVERAGED,
+            spot=False,
         )
         open_event = open_result.events[0]
         assert np.isclose(open_event.margin_locked, 16.0)  # 80*2*0.1
@@ -627,6 +640,7 @@ class TestMarginFields:
             TS,
             order_side="sell",
             cost_model=LEVERAGED,
+            spot=False,
         )
         close_event = close_result.events[0]
         assert close_event.margin_locked == 0.0
@@ -651,6 +665,7 @@ class TestComplexLifecycle:
                 TS,
                 get_price=lambda sym, action: price,
                 get_cost_model=lambda sym: ZERO_COST,
+                is_spot=lambda _symbol: True,
                 primary_symbol="TEST",
             )
             all_events.extend(result.events)
@@ -701,6 +716,7 @@ class TestShortLifecycle:
                 TS,
                 get_price=lambda sym, action: price,
                 get_cost_model=lambda sym: ZERO_COST,
+                is_spot=lambda _symbol: True,
                 primary_symbol="TEST",
             )
             all_events.extend(result.events)

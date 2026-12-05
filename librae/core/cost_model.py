@@ -48,9 +48,9 @@ class CostModel:
         tick_size: Minimum price increment.
         tax_rate: Per-side tax rate (e.g. 0.00002 for TW futures). Applied symmetrically on both buy and sell.
         long_margin_rate: Initial margin of a long as a fraction of notional,
-            deducted from cash when it opens. Spot=1.0 (pay full notional; a
-            spot long is fully paid, so a lower rate is refused), futures=
-            initial_margin/notional (e.g. 0.067).
+            a requirement on the account's equity (librae.core.margin), not
+            cash moved. Spot=1.0 (a spot long is fully paid, so a lower rate
+            is refused), futures=initial_margin/notional (e.g. 0.067).
         short_margin_rate: Initial margin of a short as a fraction of notional.
             US equity=0.5 (Reg T 50%), TW equity=0.9 (融券保證金 90%), futures same as long.
         volume_impact_ticks: Extra slippage_ticks-equivalent at 100% participation
@@ -306,10 +306,11 @@ class CostModel:
         *,
         bar_volume: float | None = None,
     ) -> float:
-        """Estimate the cash an entry takes: its initial margin plus costs.
+        """Estimate what an entry takes from available margin: its initial margin plus costs.
 
-        It is also what the entry takes from available margin, so sizing and
-        admission compare it with that (librae.core.margin).
+        Sizing and admission compare it with available margin
+        (librae.core.margin). It is not the entry's cash flow: a contract
+        entry pays only its costs from cash.
         """
         notional = price * quantity * self.multiplier
         return notional * self.margin_rate(side) + self.total_cost(

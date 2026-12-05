@@ -58,9 +58,11 @@ class Position:
 class AccountSnapshot:
     """Strategy-visible snapshot of one isolated account ledger.
 
-    ``available_margin`` is equity less the initial margin of the open
-    positions at the same marks: what an entry's initial margin and costs
-    may use (see ``librae.core.margin``).
+    ``cash`` is the wallet balance: margin never moves through it, so a
+    contract position leaves it unchanged but for costs, realized PnL and
+    financing. ``available_margin`` is equity less the initial margin of the
+    open positions at the same marks: what an entry's initial margin and
+    costs may use (see ``librae.core.margin``).
     """
 
     currency: str
@@ -196,7 +198,7 @@ class OrderIntent:
             on them: a leg that cannot fill as written — no executable price, a
             close for a symbol holding nothing, or a close larger than the
             position — raises before anything is staged, while a shortfall the
-            venue decides (cash, minimum notional, bar volume, ADV) rolls the
+            venue decides (margin, minimum notional, bar volume, ADV) rolls the
             staged mutation back and reports a group_unfillable runtime event.
             Explicit limit/protective prices outside a configured fixed grid
             fail before staging. An entry leg
@@ -223,7 +225,7 @@ class OrderIntent:
             Backtest and simulation model these from bar data alone, which
             answers exactly two questions: how many events the order stays
             eligible on, and whether a short fill counts. "Available now"
-            means this engine's own participation/notional/cash limits, not
+            means this engine's own participation/notional/margin limits, not
             book depth — queue position is deliberately not modeled. A market
             order resolves on its first eligible event, so its lifetime is
             vacuous; only a limit order can rest. A lifetime is measured from

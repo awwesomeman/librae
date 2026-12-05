@@ -205,6 +205,7 @@ def _portfolio_risk_values(
     *,
     prices: Mapping[str, float],
     get_cost_model: Callable[[str], CostModel],
+    is_spot: Callable[[str], bool],
 ) -> tuple[float, float, float]:
     """Return equity, gross notional, and absolute net notional."""
     signed_notionals = calculate_signed_position_notionals(
@@ -217,6 +218,7 @@ def _portfolio_risk_values(
         positions,
         get_price=lambda symbol, _position: prices[symbol],
         get_cost_model=get_cost_model,
+        is_spot=is_spot,
     )
     return (
         equity,
@@ -233,6 +235,7 @@ def validate_exposure_transition(
     cash_after: float,
     prices: Mapping[str, float],
     get_cost_model: Callable[[str], CostModel],
+    is_spot: Callable[[str], bool],
     max_gross_exposure: float | None,
     max_net_exposure: float | None,
 ) -> None:
@@ -244,12 +247,14 @@ def validate_exposure_transition(
         positions_before,
         prices=prices,
         get_cost_model=get_cost_model,
+        is_spot=is_spot,
     )
     equity_after, gross_notional_after, net_notional_after = _portfolio_risk_values(
         cash_after,
         positions_after,
         prices=prices,
         get_cost_model=get_cost_model,
+        is_spot=is_spot,
     )
     if equity_before <= EPSILON or equity_after <= EPSILON:
         if (
@@ -559,6 +564,17 @@ def side_multiplier(side: PositionSide) -> float:
     return -1.0 if side == "short" else 1.0
 
 
+def cash_notional(side: PositionSide, notional: float, *, spot: bool) -> float:
+    """The notional a position exchanged with cash: signed for spot, none for a contract.
+
+    Cash is the wallet balance. Buying spot pays its notional and a short
+    sale receives it, so a spot position holds its signed notional outside
+    cash; a contract moves only costs, realized PnL and financing through
+    cash, and its margin is a requirement on equity (``librae.core.margin``).
+    """
+    return side_multiplier(side) * notional if spot else 0.0
+
+
 def _margin_fields(
     entry_price: float,
     remaining_quantity: float,
@@ -597,16 +613,20 @@ def calc_equity(
     *,
     get_price: Callable[[str, PositionState], float],
     get_cost_model: Callable[[str], CostModel],
+    is_spot: Callable[[str], bool],
 ) -> tuple[float, dict[str, Position]]:
     """Compute portfolio MTM value and position snapshot in a single pass.
 
-    Shared by backtest and live engines.
+    Shared by backtest and live engines. Equity is the wallet balance plus
+    each spot position's signed market value and each contract's unrealized
+    PnL (see ``cash_notional``).
 
     Args:
-        cash: Current cash balance.
+        cash: Current cash (wallet) balance.
         positions: Mutable position states keyed by symbol.
         get_price: (symbol, pos) -> current price for the position.
         get_cost_model: (symbol) -> CostModel for the symbol.
+        is_spot: (symbol) -> whether the instrument is spot rather than a contract.
 
     Returns (mark_to_market, {symbol: Position}).
     """
@@ -619,7 +639,7 @@ def calc_equity(
             ps.side
         )
         entry_notional = ps.entry_price * ps.quantity * cost_model.multiplier
-        mtm += unrealized + entry_notional * cost_model.margin_rate(ps.side)
+        mtm += unrealized + cash_notional(ps.side, entry_notional, spot=is_spot(sym))
         snapshot[sym] = Position(
             symbol=sym,
             side=ps.side,
@@ -727,10 +747,14 @@ def close_position(
     exit_price: float,
     cost_model: CostModel,
     *,
+    spot: bool,
     quantity: float | None = None,
     bar_volume: float | None = None,
 ) -> tuple[TradePnL, float, bool]:
     """Close a position (full or partial).
+
+    ``spot`` says whether the instrument is spot, whose notional moves
+    through cash (see ``cash_notional``), or a contract.
 
     Returns (TradePnL, cash_proceeds, fully_closed).
     """
@@ -758,13 +782,12 @@ def close_position(
         exit_bar_volume=bar_volume,
     )
 
-    # WHY: proceeds = margin_locked + PnL - exit costs.
-    # margin_locked = entry_notional * margin_rate (what was deducted on open).
-    # Works for all cases: spot long (rate=1.0), spot short, futures.
+    # The closed quantity's notional at entry plus its gross PnL is the
+    # notional a spot exit exchanges at the exit price (selling a long
+    # receives it, covering a short pays it); a contract exchanges none.
     entry_notional = pos.entry_price * close_qty * cost_model.multiplier
-    margin_locked = entry_notional * cost_model.margin_rate(pos.side)
     exit_costs = pnl.exit_commission + pnl.exit_slippage + pnl.exit_tax
-    proceeds = margin_locked + pnl.gross_pnl - exit_costs
+    proceeds = cash_notional(pos.side, entry_notional, spot=spot) + pnl.gross_pnl - exit_costs
 
     return pnl, proceeds, fully_closed
 
@@ -776,6 +799,7 @@ def build_close_event(
     cost_model: CostModel,
     reason: str,
     *,
+    spot: bool,
     quantity: float | None = None,
     bar_volume: float | None = None,
     time_in_force: TimeInForce | None = None,
@@ -794,6 +818,7 @@ def build_close_event(
         pos,
         exit_price,
         cost_model,
+        spot=spot,
         quantity=close_qty,
         bar_volume=bar_volume,
     )
@@ -844,6 +869,7 @@ def apply_execution_fill(
     *,
     order_side: Literal["buy", "sell"],
     cost_model: CostModel,
+    spot: bool,
     reason: str = "",
     group_id: str | None = None,
     time_in_force: TimeInForce | None = None,
@@ -854,7 +880,8 @@ def apply_execution_fill(
     quantity, or costs. ``fill`` must already contain the execution venue's
     confirmed average price, filled quantity, and cash-denominated costs.
     The order side plus current position determines whether the fill opens,
-    adds, reduces, or closes exposure.
+    adds, reduces, or closes exposure. ``spot`` says whether the fill
+    exchanges its notional with cash (see ``cash_notional``).
 
     Crossing through an existing position is rejected. Strategies must close
     first and open the opposite side with a separate order, which keeps every
@@ -884,7 +911,7 @@ def apply_execution_fill(
     notional = fill.price * fill.quantity * cost_model.multiplier
 
     if position is None or position.side == entry_side:
-        outlay = notional * cost_model.margin_rate(entry_side) + costs
+        outlay = cash_notional(entry_side, notional, spot=spot) + costs
         event_type: Literal["open", "add"] = "open" if position is None else "add"
         if position is None:
             position = PositionState(
@@ -971,9 +998,8 @@ def apply_execution_fill(
     margin_locked, leverage, margin_mode = _margin_fields(
         position.entry_price, remaining_quantity, position.side, cost_model
     )
-    closed_margin = entry_notional * cost_model.margin_rate(position.side)
-    margin_roi = _margin_roi(net_pnl, closed_margin)
-    proceeds = closed_margin + gross_pnl - costs
+    margin_roi = _margin_roi(net_pnl, entry_notional * cost_model.margin_rate(position.side))
+    proceeds = cash_notional(position.side, entry_notional, spot=spot) + gross_pnl - costs
     event = PositionEvent(
         ts=ts,
         symbol=symbol,
@@ -1081,6 +1107,7 @@ def check_stop_targets(
     ts: datetime,
     *,
     get_cost_model: Callable[[str], CostModel],
+    is_spot: Callable[[str], bool],
     max_bar_volume_participation_rate: float | None = None,
     max_adv_participation_rate: float | None = None,
     get_volume: Callable[[str], float | None] | None = None,
@@ -1178,6 +1205,7 @@ def check_stop_targets(
             price,
             cost_model,
             reason,
+            spot=is_spot(sym),
             quantity=close_quantity,
             bar_volume=bar_volume,
         )
@@ -1277,6 +1305,7 @@ def liquidate_all(
     ts: datetime,
     *,
     get_cost_model: Callable[[str], CostModel],
+    is_spot: Callable[[str], bool],
     reason: str,
     max_bar_volume_participation_rate: float | None = None,
     max_adv_participation_rate: float | None = None,
@@ -1344,6 +1373,7 @@ def liquidate_all(
             price,
             cost_model,
             reason,
+            spot=is_spot(sym),
             quantity=close_quantity,
             bar_volume=bar_volume,
         )
@@ -1761,13 +1791,13 @@ def _try_fill(
     bar_volume: float | None = None,
     normalize_quantity: Callable[[float], float] | None = None,
     min_notional: float | None = None,
-) -> tuple[Fill | None, float, str | None]:
+) -> tuple[Fill | None, str | None]:
     """Attempt a fill and check that its initial margin and costs fit in available margin.
 
-    Returns (fill, outlay, None), or (None, 0.0, skip_reason) when rejected.
+    Returns (fill, None), or (None, skip_reason) when rejected.
     """
     if _impact_volume_unavailable(cost_model, bar_volume):
-        return None, 0.0, "volume_unavailable"
+        return None, "volume_unavailable"
     fill = simulate_fill(
         action,
         price,
@@ -1778,13 +1808,13 @@ def _try_fill(
     )
     if not fill or fill.quantity <= 0:
         reason = "insufficient_margin" if action.quantity is None else "quantity_not_executable"
-        return None, 0.0, reason
+        return None, reason
     if max_notional is not None:
         fill = _cap_fill_to_notional(
             fill, existing_qty, cost_model, max_notional, bar_volume=bar_volume
         )
         if fill is None:
-            return None, 0.0, "notional_capped"
+            return None, "notional_capped"
         if normalize_quantity is not None:
             fill = _shrink_fill(
                 fill,
@@ -1793,11 +1823,11 @@ def _try_fill(
                 bar_volume,
             )
             if fill is None:
-                return None, 0.0, "notional_capped"
+                return None, "notional_capped"
     if max_volume_qty is not None:
         fill = _cap_fill_to_volume(fill, cost_model, max_volume_qty, bar_volume=bar_volume)
         if fill is None:
-            return None, 0.0, "volume_capped"
+            return None, "volume_capped"
         if normalize_quantity is not None:
             fill = _shrink_fill(
                 fill,
@@ -1806,14 +1836,14 @@ def _try_fill(
                 bar_volume,
             )
             if fill is None:
-                return None, 0.0, "volume_capped"
+                return None, "volume_capped"
     if min_notional is not None:
         # Venue minimums apply to the executable order price, not to a
         # research-only slippage adjustment produced by the cost model.
         notional = price * fill.quantity * cost_model.multiplier
         tolerance = max(EPSILON, min_notional * EPSILON)
         if notional < min_notional - tolerance:
-            return None, 0.0, "notional_below_minimum"
+            return None, "notional_below_minimum"
     # All-or-none is measured here, after every cap above, so a participation
     # limit, a position-notional cap, or lot rounding cancels the order rather
     # than booking a short fill the strategy never asked for. ``quantity`` is
@@ -1821,7 +1851,7 @@ def _try_fill(
     # not treated as a shortfall. Insufficient margin keeps its own reason
     # below: it rejects the order outright rather than shortening it.
     if _fok_falls_short(action.time_in_force, requested=action.quantity, fillable=fill.quantity):
-        return None, 0.0, "fok_not_fully_fillable"
+        return None, "fok_not_fully_fillable"
     outlay = cost_model.estimate_entry_outlay(
         price,
         fill.quantity,
@@ -1829,8 +1859,20 @@ def _try_fill(
         bar_volume=bar_volume,
     )
     if available_margin - outlay < -EPSILON:
-        return None, 0.0, "insufficient_margin"
-    return fill, outlay, None
+        return None, "insufficient_margin"
+    return fill, None
+
+
+def _entry_cash_outlay(fill: Fill, cost_model: CostModel, *, spot: bool) -> float:
+    """Cash an entry fill takes from the wallet: a spot entry's signed notional, plus costs.
+
+    A contract entry takes only its costs; what it takes from available
+    margin is ``CostModel.estimate_entry_outlay``.
+    """
+    notional = fill.price * fill.quantity * cost_model.multiplier
+    return cash_notional(fill.side, notional, spot=spot) + (
+        fill.commission + fill.slippage + fill.tax
+    )
 
 
 def _fok_falls_short(
@@ -1965,6 +2007,7 @@ def execute_order_intents(
     *,
     get_price: Callable[[str, OrderIntent], float | None],
     get_cost_model: Callable[[str], CostModel],
+    is_spot: Callable[[str], bool],
     primary_symbol: str,
     max_position_notional: float | None = None,
     max_order_notional: float | None = None,
@@ -2026,6 +2069,7 @@ def execute_order_intents(
             ts,
             get_price=get_price,
             get_cost_model=get_cost_model,
+            is_spot=is_spot,
             marks=marks,
             primary_symbol=primary_symbol,
             max_position_notional=max_position_notional,
@@ -2061,6 +2105,7 @@ def execute_order_intents(
             positions,
             get_price=mark,
             get_cost_model=get_cost_model,
+            is_spot=is_spot,
         )
 
     # Resolve every intent's price once so grouped intents can be checked for
@@ -2117,7 +2162,7 @@ def execute_order_intents(
 
             if sym not in positions:
                 # OPEN NEW
-                fill, outlay, skip_reason = _try_fill(
+                fill, skip_reason = _try_fill(
                     action,
                     price,
                     available_margin(sym, price),
@@ -2149,7 +2194,8 @@ def execute_order_intents(
                         cost_model,
                         max_order_notional,
                     )
-                    cash_delta -= outlay
+                    cash_outlay = _entry_cash_outlay(fill, cost_model, spot=is_spot(sym))
+                    cash_delta -= cash_outlay
                     positions[sym] = PositionState(
                         symbol=sym,
                         side=fill.side,
@@ -2189,7 +2235,7 @@ def execute_order_intents(
                             margin_locked=margin_locked,
                             leverage=leverage,
                             margin_mode=margin_mode,
-                            cash_flow=-outlay,
+                            cash_flow=-cash_outlay,
                         )
                     )
                     volume_consumed[sym] = volume_consumed.get(sym, 0.0) + fill.quantity
@@ -2204,7 +2250,7 @@ def execute_order_intents(
                     logger.warning("Scaling %s requires explicit quantity, skipping", sym)
                     runtime_events.append(_skipped(ts, "missing_quantity", symbol=sym))
                     continue
-                fill, outlay, skip_reason = _try_fill(
+                fill, skip_reason = _try_fill(
                     action,
                     price,
                     available_margin(sym, price),
@@ -2236,7 +2282,8 @@ def execute_order_intents(
                         cost_model,
                         max_order_notional,
                     )
-                    cash_delta -= outlay
+                    cash_outlay = _entry_cash_outlay(fill, cost_model, spot=is_spot(sym))
+                    cash_delta -= cash_outlay
                     scale_into_position(positions[sym], fill, cost_model)
                     pos = positions[sym]
                     # WHY: re-issuing an add with a new stop/target lets a
@@ -2269,7 +2316,7 @@ def execute_order_intents(
                             margin_locked=margin_locked,
                             leverage=leverage,
                             margin_mode=margin_mode,
-                            cash_flow=-outlay,
+                            cash_flow=-cash_outlay,
                         )
                     )
                     volume_consumed[sym] = volume_consumed.get(sym, 0.0) + fill.quantity
@@ -2344,6 +2391,7 @@ def execute_order_intents(
                 price,
                 cost_model,
                 reason,
+                spot=is_spot(sym),
                 quantity=requested_qty,
                 bar_volume=bar_volume,
                 time_in_force=time_in_force,
@@ -2461,6 +2509,7 @@ def _execute_order_intent_groups_atomically(
     *,
     get_price: Callable[[str, OrderIntent], float | None],
     get_cost_model: Callable[[str], CostModel],
+    is_spot: Callable[[str], bool],
     marks: Mapping[str, float] | None,
     primary_symbol: str,
     max_position_notional: float | None,
@@ -2501,6 +2550,7 @@ def _execute_order_intent_groups_atomically(
 
     common_kwargs = {
         "get_cost_model": get_cost_model,
+        "is_spot": is_spot,
         "marks": marks,
         "primary_symbol": primary_symbol,
         "max_position_notional": max_position_notional,
@@ -2786,6 +2836,7 @@ def _plan_portfolio_weights(
     *,
     get_reference_price: Callable[[str], float | None],
     get_cost_model: Callable[[str], CostModel],
+    is_spot: Callable[[str], bool],
     get_fresh_price: Callable[[str], float | None] | None = None,
     get_executable_quantity: Callable[[str, float], float] | None = None,
 ) -> tuple[PortfolioRebalanceState, dict[str, float]]:
@@ -2811,6 +2862,7 @@ def _plan_portfolio_weights(
         positions,
         get_price=lambda symbol, _position: valuation_prices[symbol],
         get_cost_model=get_cost_model,
+        is_spot=is_spot,
     )
     if equity <= EPSILON:
         raise ValueError("rebalance requires positive execution-time equity")
@@ -2878,6 +2930,7 @@ def execute_portfolio_weights(
     get_price: Callable[[str, OrderIntent], float | None],
     get_reference_price: Callable[[str], float | None] | None = None,
     get_cost_model: Callable[[str], CostModel],
+    is_spot: Callable[[str], bool],
     primary_symbol: str,
     max_position_notional: float | None = None,
     max_order_notional: float | None = None,
@@ -2927,6 +2980,7 @@ def execute_portfolio_weights(
         cash,
         get_reference_price=reference_price,
         get_cost_model=get_cost_model,
+        is_spot=is_spot,
         get_executable_quantity=get_executable_quantity,
     )
     # An unresolved leg is an unheld symbol, so always an addition.
@@ -2982,6 +3036,7 @@ def execute_portfolio_weights(
         ts,
         get_price=get_price,
         get_cost_model=get_cost_model,
+        is_spot=is_spot,
         primary_symbol=primary_symbol,
         max_bar_volume_participation_rate=max_bar_volume_participation_rate,
         max_adv_participation_rate=max_adv_participation_rate,
@@ -2999,7 +3054,7 @@ def execute_portfolio_weights(
     cash_after_reductions = cash + reduction_result.cash_delta
     scaled_additions, margin_events = _scale_additions_to_margin(
         additions,
-        _available_margin_at(cash_after_reductions, positions, marks, get_cost_model),
+        _available_margin_at(cash_after_reductions, positions, marks, get_cost_model, is_spot),
         ts,
         prices=prices,
         get_cost_model=get_cost_model,
@@ -3013,6 +3068,7 @@ def execute_portfolio_weights(
         ts,
         get_price=get_price,
         get_cost_model=get_cost_model,
+        is_spot=is_spot,
         primary_symbol=primary_symbol,
         max_position_notional=max_position_notional,
         max_order_notional=max_order_notional,
@@ -3043,6 +3099,7 @@ def _available_margin_at(
     positions: dict[str, PositionState],
     marks: Mapping[str, float] | None,
     get_cost_model: Callable[[str], CostModel],
+    is_spot: Callable[[str], bool],
 ) -> float:
     """Available margin with held positions at ``marks``, or at entry without one."""
     return calc_available_margin(
@@ -3050,6 +3107,7 @@ def _available_margin_at(
         positions,
         get_price=lambda symbol, position: (marks or {}).get(symbol, position.entry_price),
         get_cost_model=get_cost_model,
+        is_spot=is_spot,
     )
 
 
@@ -3236,6 +3294,7 @@ def execute_portfolio_rebalance_slice(
     get_price: Callable[[str, OrderIntent], float | None],
     get_fresh_price: Callable[[str], float | None],
     get_cost_model: Callable[[str], CostModel],
+    is_spot: Callable[[str], bool],
     primary_symbol: str,
     max_position_notional: float | None = None,
     max_order_notional: float | None = None,
@@ -3422,6 +3481,7 @@ def execute_portfolio_rebalance_slice(
         ts,
         get_price=lambda symbol, _action: reduction_prices.get(symbol),
         get_cost_model=get_cost_model,
+        is_spot=is_spot,
         primary_symbol=primary_symbol,
         max_bar_volume_participation_rate=max_bar_volume_participation_rate,
         max_adv_participation_rate=max_adv_participation_rate,
@@ -3483,7 +3543,9 @@ def execute_portfolio_rebalance_slice(
 
     scaled_additions, margin_events = _scale_additions_to_margin(
         addition_intents,
-        _available_margin_at(cash_after_reductions, working_positions, marks, get_cost_model),
+        _available_margin_at(
+            cash_after_reductions, working_positions, marks, get_cost_model, is_spot
+        ),
         ts,
         prices=addition_prices,
         get_cost_model=get_cost_model,
@@ -3519,6 +3581,7 @@ def execute_portfolio_rebalance_slice(
         ts,
         get_price=lambda symbol, _action: addition_prices.get(symbol),
         get_cost_model=get_cost_model,
+        is_spot=is_spot,
         primary_symbol=primary_symbol,
         max_position_notional=max_position_notional,
         max_order_notional=max_order_notional,
@@ -3793,8 +3856,8 @@ def validate_strategy_decision(
             ):
                 raise ValueError(
                     f"{intent.symbol or primary_symbol} time_in_force='fok' requires an "
-                    "explicit quantity on an entry: a cash-sized order has no requested "
-                    "amount to fill in full"
+                    "explicit quantity on an entry: an order sized to available margin has "
+                    "no requested amount to fill in full"
                 )
             # A configured broker adds its own rules on top: the same
             # combination that a broker-neutral run accepts is refused here
@@ -4020,7 +4083,7 @@ def _resting_fill_candidates(
     """Return reached non-open limits that need transactional execution.
 
     Price reachability only decides whether staging is needed. The canonical
-    executor still decides whether cash, quantity, and liquidity permit a
+    executor still decides whether margin, quantity, and liquidity permit a
     positive fill; the ambiguity guard consumes its resulting events instead
     of duplicating those sizing rules.
     """
@@ -4142,6 +4205,7 @@ def execute_pending_decision_and_stops(
     bars: dict[str, dict[str, float]],
     *,
     get_cost_model: Callable[[str], CostModel],
+    is_spot: Callable[[str], bool],
     primary_symbol: str,
     max_position_notional: float | None = None,
     max_order_notional: float | None = None,
@@ -4262,6 +4326,7 @@ def execute_pending_decision_and_stops(
         common_kwargs = {
             "get_price": get_price,
             "get_cost_model": get_cost_model,
+            "is_spot": is_spot,
             "marks": execution_marks,
             "primary_symbol": primary_symbol,
             "max_position_notional": max_position_notional,
@@ -4299,6 +4364,7 @@ def execute_pending_decision_and_stops(
                         get_reference_price=get_valuation_price,
                         get_fresh_price=get_fresh_reference_price,
                         get_cost_model=get_cost_model,
+                        is_spot=is_spot,
                         get_executable_quantity=get_executable_quantity,
                     )
                 fill_result = execute_portfolio_rebalance_slice(
@@ -4354,6 +4420,7 @@ def execute_pending_decision_and_stops(
                 cash_after=cash + fill_result.cash_delta,
                 prices=validation_prices,
                 get_cost_model=get_cost_model,
+                is_spot=is_spot,
                 max_gross_exposure=max_gross_exposure,
                 max_net_exposure=max_net_exposure,
             )
@@ -4377,6 +4444,7 @@ def execute_pending_decision_and_stops(
             bars,
             ts,
             get_cost_model=get_cost_model,
+            is_spot=is_spot,
             max_bar_volume_participation_rate=max_bar_volume_participation_rate,
             max_adv_participation_rate=max_adv_participation_rate,
             get_volume=get_previous_volume,

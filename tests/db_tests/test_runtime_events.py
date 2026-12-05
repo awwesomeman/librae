@@ -61,7 +61,7 @@ def test_write_runtime_event_upserts_same_event(mock_get_conn: MagicMock) -> Non
         ts=ts,
         event_type="decision_skipped",
         symbol="BTCUSDT",
-        detail={"reason": "insufficient_cash"},
+        detail={"reason": "insufficient_margin"},
     )
 
     sql, values = cursor.execute.call_args.args
@@ -71,7 +71,7 @@ def test_write_runtime_event_upserts_same_event(mock_get_conn: MagicMock) -> Non
         "run-1",
         "decision_skipped",
         "BTCUSDT",
-        '{"reason": "insufficient_cash"}',
+        '{"reason": "insufficient_margin"}',
     )
 
 

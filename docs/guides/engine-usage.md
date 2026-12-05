@@ -382,7 +382,8 @@ scalar values; `account_id` remains a stable persistence and reporting key.
 
 Strategies normally use `ctx.cash` and `ctx.equity`; `ctx.account` and
 `ctx.account_id` expose the same ledger when its currency or explicit id is
-useful. A deployment with separate broker accounts or currencies runs one
+useful. `ctx.cash` is the wallet balance, not what an entry may still use:
+that is `ctx.account.available_margin` (see [Account margin](#account-margin)). A deployment with separate broker accounts or currencies runs one
 Librae engine per account and coordinates them outside the engine. Librae does
 not provide FX conversion, transfer, borrowing, settlement, cross-account
 netting, or atomic execution across runs.
@@ -638,7 +639,7 @@ and raises `ValueError` if one cannot: a leg with no executable price, a
 `close` for a symbol with no open position, or a `close` whose quantity
 exceeds the position. These are decision-time errors the strategy can see
 and fix on the first bar, so they fail loudly rather than as a skip event.
-Once past that gate, a group that the venue only partly fills — cash, bar
+Once past that gate, a group that the venue only partly fills — margin, bar
 volume, or ADV budget — is rolled back with no mutation and recorded as a
 `group_unfillable` runtime event with its `failed_reasons`; the ungrouped
 intents and other groups in the same decision still execute. See
@@ -685,7 +686,7 @@ Execution then deliberately diverges:
 
 Quantity feasibility does not diverge. `SymbolInfo.quantity_step` and
 `min_quantity`, when configured, round explicit and target-derived quantities
-toward zero before cash, volume, and risk checks in both modes. Grouped legs
+toward zero before margin, volume, and risk checks in both modes. Grouped legs
 must preserve their relative scale after rounding. Live adapters remain the
 final authority for current venue-specific precision and minimums, and their
 prepared result is checked again before submission. Short feasibility does not
@@ -1186,7 +1187,7 @@ exceeded `RunConfig.runtime.poll_seconds`.
   `max_rebalance_delay_bars`. Resolved audit legs include requested, filled,
   and remaining quantity; unresolved legs explicitly report target notionals
   and `awaiting_fresh_price`. Events aggregate phase detail to the durable
-  `(timestamp, event type, symbol)` identity. Cash-scaled tails are final only
+  `(timestamp, event type, symbol)` identity. Margin-scaled tails are final only
   after all possible reductions complete, and a protective exit cancels the
   same symbol's remaining target.
 - `warmup_periods`: positive batch feature-history retention across backtest
@@ -1227,7 +1228,7 @@ whether a short fill counts:
 | `"gtc"` | until filled or the run ends | kept; no working remainder |
 | unset | one event | kept silently — no lifetime was requested |
 
-"Enough to fill" means this engine's own participation, notional, and cash
+"Enough to fill" means this engine's own participation, notional, and margin
 limits; book depth and queue position are deliberately not modeled, so this is
 not an exchange matching engine. Mainstream bar-based backtesters model order
 lifetime but not `ioc`/`fok` at all — librae defines them against the
@@ -1237,7 +1238,7 @@ Two properties are worth stating outright. A market order resolves on its
 first eligible event, so its lifetime is vacuous and every value behaves
 alike; only a limit order can rest. And only *price* eligibility persists: an
 event that priced a resting order and then refused it for an operational
-reason (cash, a participation cap, a notional limit) has resolved that
+reason (margin, a participation cap, a notional limit) has resolved that
 decision and reports its own `decision_skipped` reason, rather than silently
 retrying every bar and hiding a standing misconfiguration.
 
@@ -1261,8 +1262,8 @@ whole book.
 
 A `group_id` leg may not use `"day"` or `"gtc"`. A group executes atomically
 on one event, so a leg that outlived it would break the all-or-none contract;
-`"fok"` on an entry leg also needs an explicit quantity, because a cash-sized
-order has no requested amount to fill in full.
+`"fok"` on an entry leg also needs an explicit quantity, because an order sized
+to available margin has no requested amount to fill in full.
 
 Preflight rejects only what this engine cannot express, which keeps a run with
 no configured broker venue-neutral. Set `broker` (or
@@ -1296,7 +1297,7 @@ adapter at submission.
   the venue's band is a bad order, not a remainder, and still halts. The
   position stays in the ledger because the venue still holds it; see the
   [runbook](operational-runbook.md#unclosable-remainders) for what to do.
-  After preparation the order is replayed through the same notional, cash,
+  After preparation the order is replayed through the same notional, margin,
   position, and exposure checks as the original request.
 - `max_gross_exposure` / `max_net_exposure`: backtest/sim validate every
   complete strategy decision batch (`list[OrderIntent]`, grouped or not, or
@@ -1643,6 +1644,11 @@ At a set of marks, `librae.core.margin` values:
   rate above either side's initial rate is refused;
 - **available margin**: equity less initial margin, which
   `ctx.account.available_margin` shows the strategy.
+
+Margin is a requirement on equity and never moves through cash, which is the
+wallet balance: a contract's entry pays only its costs and its exits realize
+PnL, while spot exchanges its notional, a short sale crediting its proceeds
+([ledger contract](../../architecture.md#design-decisions)).
 
 An open, an add, or the opening part of a reversal is admitted only when its
 initial margin plus estimated costs fits in available margin, with the

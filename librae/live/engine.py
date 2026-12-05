@@ -1324,9 +1324,6 @@ class LiveTrader:
 
     # --- Durable runtime state ---
 
-    def _cash_for_symbol(self, symbol: str) -> float:
-        return self._cash
-
     def _record_resting_since(
         self,
         decision: StrategyDecision,
@@ -2525,7 +2522,8 @@ class LiveTrader:
                 self._account_id,
             )
             return
-        drift_pct = abs(broker_total - self._cash) / max(self._cash, EPSILON)
+        # Wallet cash can be negative (contract losses, funding) while equity is not.
+        drift_pct = abs(broker_total - self._cash) / max(abs(self._cash), EPSILON)
         if drift_pct <= self.CASH_RECONCILE_TOLERANCE_PCT:
             return
         logger.warning(
@@ -5476,6 +5474,7 @@ class LiveTrader:
                 self._positions,
                 get_price=lambda symbol, _position: exposure_prices[symbol],
                 get_cost_model=self._get_cost_model,
+                is_spot=self._is_spot,
             )
             max_position_notional = self._risk_policy.max_position_weight * max(
                 execution_equity, 0.0
@@ -5527,6 +5526,7 @@ class LiveTrader:
                 ts,
                 get_price=lambda _symbol, _action: risk_price,
                 get_cost_model=self._get_cost_model,
+                is_spot=self._is_spot,
                 primary_symbol=primary_symbol,
                 max_position_notional=max_position_notional,
                 max_order_notional=max_order_notional,
@@ -5565,6 +5565,7 @@ class LiveTrader:
                     cash_after=prepared_cash,
                     prices=prepared_exposure_prices,
                     get_cost_model=self._get_cost_model,
+                    is_spot=self._is_spot,
                     max_gross_exposure=self._risk_policy.max_gross_exposure,
                     max_net_exposure=self._risk_policy.max_net_exposure,
                 )
@@ -5580,6 +5581,7 @@ class LiveTrader:
                     get_price=get_price,
                     get_reference_price=lambda symbol: prices.get(symbol),
                     get_cost_model=self._get_cost_model,
+                    is_spot=self._is_spot,
                     primary_symbol=primary_symbol,
                     max_position_notional=max_position_notional,
                     max_order_notional=max_order_notional,
@@ -5644,6 +5646,7 @@ class LiveTrader:
                         ts,
                         order_side=order_side,
                         cost_model=self._get_cost_model(event.symbol),
+                        spot=self._is_spot(event.symbol),
                         reason=event.reason,
                         group_id=event.group_id,
                         time_in_force=event.time_in_force,
@@ -5656,6 +5659,7 @@ class LiveTrader:
                         cash_after=replay_cash,
                         prices=replay_prices,
                         get_cost_model=self._get_cost_model,
+                        is_spot=self._is_spot,
                         max_gross_exposure=self._risk_policy.max_gross_exposure,
                         max_net_exposure=self._risk_policy.max_net_exposure,
                     )
@@ -5666,6 +5670,7 @@ class LiveTrader:
                     cash_after=self._cash + result.cash_delta,
                     prices=exposure_prices,
                     get_cost_model=self._get_cost_model,
+                    is_spot=self._is_spot,
                     max_gross_exposure=self._risk_policy.max_gross_exposure,
                     max_net_exposure=self._risk_policy.max_net_exposure,
                 )
@@ -5825,6 +5830,7 @@ class LiveTrader:
                             else prices.get(requested_symbol)
                         ),
                         get_cost_model=self._get_cost_model,
+                        is_spot=self._is_spot,
                         primary_symbol=primary_symbol,
                         max_position_notional=max_position_notional,
                         max_order_notional=max_order_notional,
@@ -5879,6 +5885,7 @@ class LiveTrader:
                             cash_after=unit_cash,
                             prices=unit_exposure_prices,
                             get_cost_model=self._get_cost_model,
+                            is_spot=self._is_spot,
                             max_gross_exposure=self._risk_policy.max_gross_exposure,
                             max_net_exposure=self._risk_policy.max_net_exposure,
                         )
@@ -7008,6 +7015,7 @@ class LiveTrader:
                 report.executed_at,
                 order_side=report.side,
                 cost_model=self._get_cost_model(report.symbol),
+                spot=self._is_spot(report.symbol),
                 reason=request.reason,
                 group_id=request.group_id,
                 time_in_force=request.time_in_force,
@@ -7866,6 +7874,7 @@ class LiveTrader:
                     self._positions,
                     get_price=self._get_last_price,
                     get_cost_model=self._get_cost_model,
+                    is_spot=self._is_spot,
                 ),
             ),
             period_index=self._period_index,
@@ -7998,6 +8007,7 @@ class LiveTrader:
                 bars,
                 ts,
                 get_cost_model=self._get_cost_model,
+                is_spot=self._is_spot,
                 max_bar_volume_participation_rate=self._max_bar_volume_participation_rate,
                 max_adv_participation_rate=self._max_adv_participation_rate,
                 get_volume=lambda symbol: previous_volumes.get(symbol),
@@ -8017,6 +8027,7 @@ class LiveTrader:
                     self._positions,
                     get_price=lambda symbol, _position: exposure_prices[symbol],
                     get_cost_model=self._get_cost_model,
+                    is_spot=self._is_spot,
                 )
                 max_position_notional = self._risk_policy.max_position_weight * max(
                     execution_equity, 0.0
@@ -8028,6 +8039,7 @@ class LiveTrader:
                 ready_decision,
                 bars,
                 get_cost_model=self._get_cost_model,
+                is_spot=self._is_spot,
                 primary_symbol=primary_symbol,
                 max_position_notional=max_position_notional,
                 max_order_notional=self._risk_policy.max_order_notional,
@@ -8306,6 +8318,7 @@ class LiveTrader:
             self._positions,
             get_price=self._get_last_price,
             get_cost_model=self._get_cost_model,
+            is_spot=self._is_spot,
         )
 
     def _check_drawdown(

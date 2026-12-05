@@ -6,6 +6,7 @@ edge cases.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
@@ -102,6 +103,7 @@ def _run_actions(
     cash: float = 100_000.0,
     prices: dict[str, float] | None = None,
     cm: CostModel | None = None,
+    spot: bool = True,
 ) -> ExecutionResult:
     if positions is None:
         positions = {}
@@ -115,6 +117,7 @@ def _run_actions(
         TS,
         get_price=lambda s, action: prices.get(s),
         get_cost_model=lambda s: cm,
+        is_spot=lambda _symbol: spot,
         primary_symbol="TEST",
     )
 
@@ -184,7 +187,7 @@ class TestClosePosition:
     def test_partial_close_pnl(self):
         cm = _zero_cost()
         pos = _make_pos(entry_price=100.0, quantity=10.0, cm=cm)
-        pnl, _proceeds, fully_closed = close_position(pos, 110.0, cm, quantity=5.0)
+        pnl, _proceeds, fully_closed = close_position(pos, 110.0, cm, spot=True, quantity=5.0)
 
         assert not fully_closed
         assert pnl.gross_pnl == pytest.approx(50.0)  # (110-100)*5
@@ -194,8 +197,8 @@ class TestClosePosition:
         pos1 = _make_pos(entry_price=100.0, quantity=10.0, cm=cm)
         pos2 = _make_pos(entry_price=100.0, quantity=10.0, cm=cm)
 
-        pnl_full, _, closed_full = close_position(pos1, 110.0, cm)
-        pnl_qty, _, closed_qty = close_position(pos2, 110.0, cm, quantity=10.0)
+        pnl_full, _, closed_full = close_position(pos1, 110.0, cm, spot=True)
+        pnl_qty, _, closed_qty = close_position(pos2, 110.0, cm, spot=True, quantity=10.0)
 
         assert closed_full and closed_qty
         assert pnl_full.net_pnl == pytest.approx(pnl_qty.net_pnl)
@@ -211,37 +214,34 @@ class TestShortPositions:
         """Sell@100, close@90 → profit."""
         cm = _zero_cost()
         pos = _make_pos(side="short", entry_price=100.0, quantity=1.0, cm=cm)
-        pnl, proceeds, _ = close_position(pos, 90.0, cm)
+        pnl, proceeds, _ = close_position(pos, 90.0, cm, spot=True)
 
         assert pnl.gross_pnl == pytest.approx(10.0)
-        assert proceeds == pytest.approx(110.0)  # collateral 100 + profit 10
+        assert proceeds == pytest.approx(-90.0)  # covering buys back at 90; the sale credited 100
 
     def test_short_losing(self):
         """Sell@100, close@110 → loss."""
         cm = _zero_cost()
         pos = _make_pos(side="short", entry_price=100.0, quantity=1.0, cm=cm)
-        pnl, proceeds, _ = close_position(pos, 110.0, cm)
+        pnl, proceeds, _ = close_position(pos, 110.0, cm, spot=True)
 
         assert pnl.gross_pnl == pytest.approx(-10.0)
-        assert proceeds == pytest.approx(90.0)  # collateral 100 - loss 10
+        assert proceeds == pytest.approx(-110.0)  # covering buys back at 110
 
     def test_short_round_trip_zero_cost(self):
         """Short round-trip at same price → cash unchanged."""
-        cm = _zero_cost()
-        initial_cash = 100_000.0
-        outlay = cm.estimate_entry_outlay(100.0, 1.0, side="short")
-        cash_after_entry = initial_cash - outlay
+        positions: dict[str, PositionState] = {}
+        opened = _run_actions([OrderIntent(action="short", symbol="TEST", quantity=1.0)], positions)
+        _, proceeds, _ = close_position(positions["TEST"], 100.0, _zero_cost(), spot=True)
 
-        pos = _make_pos(side="short", entry_price=100.0, quantity=1.0, cm=cm)
-        _, proceeds, _ = close_position(pos, 100.0, cm)
-
-        assert cash_after_entry + proceeds == pytest.approx(initial_cash)
+        assert opened.cash_delta == pytest.approx(100.0)  # the short sale is credited
+        assert opened.cash_delta + proceeds == pytest.approx(0.0)
 
     def test_short_close_tax_symmetric(self):
         """Tax is symmetric — buy-to-cover also incurs tax."""
         cm = _tw_futures_cost()
         pos = _make_pos(side="short", entry_price=20000.0, quantity=1.0, cm=cm)
-        pnl, _, _ = close_position(pos, 19900.0, cm)
+        pnl, _, _ = close_position(pos, 19900.0, cm, spot=False)
 
         # 19900 * 1 * 1.0 * 0.00002 = 0.398
         assert pnl.exit_tax == pytest.approx(19900.0 * 0.00002)
@@ -321,15 +321,15 @@ class TestScalingIntegration:
 
         # Single full close
         pos_full = _make_pos(entry_price=100.0, quantity=10.0, cm=cm)
-        pnl_full, _, _ = close_position(pos_full, 150.0, cm)
+        pnl_full, _, _ = close_position(pos_full, 150.0, cm, spot=True)
 
         # Two partials + rest
         pos_parts = _make_pos(entry_price=100.0, quantity=10.0, cm=cm)
-        pnl1, _, _ = close_position(pos_parts, 150.0, cm, quantity=3.0)
+        pnl1, _, _ = close_position(pos_parts, 150.0, cm, spot=True, quantity=3.0)
         reduce_position(pos_parts, 3.0)
-        pnl2, _, _ = close_position(pos_parts, 150.0, cm, quantity=4.0)
+        pnl2, _, _ = close_position(pos_parts, 150.0, cm, spot=True, quantity=4.0)
         reduce_position(pos_parts, 4.0)
-        pnl3, _, _ = close_position(pos_parts, 150.0, cm)
+        pnl3, _, _ = close_position(pos_parts, 150.0, cm, spot=True)
 
         total_pnl = pnl1.net_pnl + pnl2.net_pnl + pnl3.net_pnl
         assert total_pnl == pytest.approx(pnl_full.net_pnl)
@@ -414,7 +414,7 @@ class TestEdgeCases:
         """Close more than held → clamp to full close."""
         cm = _zero_cost()
         pos = _make_pos(quantity=10.0, cm=cm)
-        pnl, _, fully_closed = close_position(pos, 110.0, cm, quantity=999.0)
+        pnl, _, fully_closed = close_position(pos, 110.0, cm, spot=True, quantity=999.0)
 
         assert fully_closed
         assert pnl.gross_pnl == pytest.approx(100.0)  # (110-100)*10, not *999
@@ -423,7 +423,7 @@ class TestEdgeCases:
         """Close with quantity=0 does nothing."""
         cm = _zero_cost()
         pos = _make_pos(cm=cm)
-        _pnl, proceeds, fully_closed = close_position(pos, 110.0, cm, quantity=0.0)
+        _pnl, proceeds, fully_closed = close_position(pos, 110.0, cm, spot=True, quantity=0.0)
 
         assert not fully_closed
         assert proceeds == 0.0
@@ -432,13 +432,13 @@ class TestEdgeCases:
         """Very small fractional quantity → costs are non-negative."""
         cm = _crypto_cost()
         pos = _make_pos(entry_price=100.0, quantity=1e-8, cm=cm)
-        pnl, _proceeds, _ = close_position(pos, 110.0, cm)
+        pnl, _proceeds, _ = close_position(pos, 110.0, cm, spot=True)
 
         assert pnl.commission >= 0
         assert pnl.slippage >= 0
 
-    def test_scale_insufficient_cash_rejected(self):
-        """Scaling rejected when cash insufficient."""
+    def test_scale_insufficient_margin_rejected(self):
+        """Scaling rejected when available margin is insufficient."""
         positions: dict[str, PositionState] = {}
         _run_actions(
             [OrderIntent(action="long", symbol="TEST", quantity=10.0)],
@@ -447,7 +447,7 @@ class TestEdgeCases:
             prices={"TEST": 100.0},
         )
 
-        # Only ~100 cash left, try to add 10 more @ 100
+        # Cash 100 is all the available margin left; adding 10 @ 100 needs 1,000
         result = _run_actions(
             [OrderIntent(action="long", symbol="TEST", quantity=10.0)],
             positions,
@@ -508,7 +508,7 @@ class TestEdgeCases:
         pos = _make_pos(entry_price=100.0, quantity=10.0, cm=cm)
         scale_into_position(pos, _make_fill(price=120.0, quantity=10.0, cm=cm), cm)
 
-        pnl, _, fully_closed = close_position(pos, 130.0, cm)
+        pnl, _, fully_closed = close_position(pos, 130.0, cm, spot=True)
 
         assert fully_closed
         expected_avg = (100.0 * 10.0 + 120.0 * 10.0) / 20.0  # 110
@@ -582,10 +582,15 @@ def _futures_cost() -> CostModel:
 
 
 class TestMarginRate:
-    """Margin rate affects cash outlay, proceeds, and equity — not PnL."""
+    """Margin rate sets what an entry takes from available margin, not cash.
+
+    Cash is the wallet balance: spot exchanges its notional (a short sale
+    credits it, covering pays the buyback), a contract moves only costs and
+    realized PnL, and equity is the same either way.
+    """
 
     def test_us_short_outlay_is_half_notional(self):
-        """Reg T: short locks 50% of notional from trader's cash."""
+        """Reg T: a short takes 50% of notional from available margin."""
         cm = _us_equity_cost()
         outlay = cm.estimate_entry_outlay(200.0, 100.0, side="short")
         # notional=20000, margin=20000*0.5=10000, costs=0
@@ -602,74 +607,94 @@ class TestMarginRate:
         outlay = cm.estimate_entry_outlay(20_000.0, 1.0, side="long")
         assert outlay == pytest.approx(100_000.0)  # 10% of 1M
 
-    def test_us_short_proceeds_correct(self):
-        """Short $20k at 200, close at 180 → profit $2k, proceeds = $12k."""
+    def test_us_short_sale_credits_its_proceeds(self):
+        result = _run_actions(
+            [OrderIntent(action="short", symbol="TEST", quantity=100.0)],
+            prices={"TEST": 200.0},
+            cm=_us_equity_cost(),
+        )
+
+        assert result.cash_delta == pytest.approx(20_000.0)
+        assert result.events[0].cash_flow == pytest.approx(20_000.0)
+
+    def test_us_short_cover_pays_the_buyback(self):
+        """Short $20k at 200, cover at 180 → profit $2k, paid by a $18k buyback."""
         cm = _us_equity_cost()
         pos = _make_pos(side="short", entry_price=200.0, quantity=100.0, cm=cm)
-        pnl, proceeds, _ = close_position(pos, 180.0, cm)
+        pnl, proceeds, _ = close_position(pos, 180.0, cm, spot=True)
 
         assert pnl.gross_pnl == pytest.approx(2_000.0)
-        # margin_locked = 20000 * 0.5 = 10000
-        assert proceeds == pytest.approx(12_000.0)  # 10000 + 2000
+        assert proceeds == pytest.approx(-18_000.0)
 
-    def test_us_short_losing_proceeds(self):
-        """Short $20k at 200, close at 220 → loss $2k, proceeds = $8k."""
+    def test_us_short_losing_cover(self):
+        """Short $20k at 200, cover at 220 → loss $2k."""
         cm = _us_equity_cost()
         pos = _make_pos(side="short", entry_price=200.0, quantity=100.0, cm=cm)
-        pnl, proceeds, _ = close_position(pos, 220.0, cm)
+        pnl, proceeds, _ = close_position(pos, 220.0, cm, spot=True)
 
         assert pnl.gross_pnl == pytest.approx(-2_000.0)
-        assert proceeds == pytest.approx(8_000.0)  # 10000 - 2000
+        assert proceeds == pytest.approx(-22_000.0)
 
     def test_us_short_round_trip_cash_balanced(self):
         """Open short, close at same price → cash unchanged."""
         cm = _us_equity_cost()
-        initial_cash = 100_000.0
-        outlay = cm.estimate_entry_outlay(200.0, 100.0, side="short")
-        cash_after = initial_cash - outlay  # 90000
+        positions: dict[str, PositionState] = {}
+        opened = _run_actions(
+            [OrderIntent(action="short", symbol="TEST", quantity=100.0)],
+            positions,
+            prices={"TEST": 200.0},
+            cm=cm,
+        )
+        _, proceeds, _ = close_position(positions["TEST"], 200.0, cm, spot=True)
 
-        pos = _make_pos(side="short", entry_price=200.0, quantity=100.0, cm=cm)
-        _, proceeds, _ = close_position(pos, 200.0, cm)
+        assert opened.cash_delta + proceeds == pytest.approx(0.0)
 
-        assert cash_after + proceeds == pytest.approx(initial_cash)
+    def test_futures_open_takes_only_its_costs(self):
+        cm = replace(_futures_cost(), commission_per_contract=40.0)
+        result = _run_actions(
+            [OrderIntent(action="long", symbol="TEST", quantity=1.0)],
+            cash=500_000.0,
+            prices={"TEST": 20_000.0},
+            cm=cm,
+            spot=False,
+        )
+
+        assert result.cash_delta == pytest.approx(-40.0)
+        assert result.events[0].cash_flow == pytest.approx(-40.0)
 
     def test_futures_round_trip_cash_balanced(self):
         """Futures: open + close at same price → cash unchanged."""
         cm = _futures_cost()
-        initial_cash = 500_000.0
-        outlay = cm.estimate_entry_outlay(20_000.0, 1.0, side="long")
-        cash_after = initial_cash - outlay
-
-        pos = _make_pos(
-            side="long",
-            entry_price=20_000.0,
-            quantity=1.0,
+        positions: dict[str, PositionState] = {}
+        opened = _run_actions(
+            [OrderIntent(action="long", symbol="TEST", quantity=1.0)],
+            positions,
+            cash=500_000.0,
+            prices={"TEST": 20_000.0},
             cm=cm,
+            spot=False,
         )
-        _, proceeds, _ = close_position(pos, 20_000.0, cm)
+        _, proceeds, _ = close_position(positions["TEST"], 20_000.0, cm, spot=False)
 
-        assert cash_after + proceeds == pytest.approx(initial_cash)
+        assert opened.cash_delta + proceeds == pytest.approx(0.0)
 
     def test_futures_short_profitable(self):
-        """Futures short: price drops → profit."""
+        """Futures short: price drops → profit, and only the profit reaches cash."""
         cm = _futures_cost()
         pos = _make_pos(side="short", entry_price=20_000.0, quantity=1.0, cm=cm)
-        pnl, proceeds, _ = close_position(pos, 19_800.0, cm)
+        pnl, proceeds, _ = close_position(pos, 19_800.0, cm, spot=False)
 
         # gross_pnl = (20000-19800)*1*50 = 10000
         assert pnl.gross_pnl == pytest.approx(10_000.0)
-        # margin_locked = 20000*1*50*0.1 = 100000
-        assert proceeds == pytest.approx(110_000.0)  # 100000 + 10000
+        assert proceeds == pytest.approx(10_000.0)
 
     def test_equity_with_margin(self):
-        """calc_equity reflects margin_locked, not full notional."""
+        """A spot short's equity is the cash its sale left less the buyback at the mark."""
         from librae.core.executor import calc_equity
 
         cm = _us_equity_cost()
         pos = _make_pos(side="short", entry_price=200.0, quantity=100.0, cm=cm)
-        initial_cash = 100_000.0
-        outlay = cm.estimate_entry_outlay(200.0, 100.0, side="short")  # 10000
-        cash = initial_cash - outlay  # 90000
+        cash = 100_000.0 + 20_000.0  # the short sale credited 20000
 
         # Price drops to 180 → unrealized profit = 2000
         mtm, _ = calc_equity(
@@ -677,8 +702,9 @@ class TestMarginRate:
             {"TEST": pos},
             get_price=lambda s, p: 180.0,
             get_cost_model=lambda s: cm,
+            is_spot=lambda _symbol: True,
         )
-        # 90000 + 10000 (margin_locked) + 2000 (unrealized) = 102000
+        # 120000 - 18000 (buyback at the mark) = 102000
         assert mtm == pytest.approx(102_000.0)
 
     def test_sizing_respects_margin(self):
@@ -691,6 +717,7 @@ class TestMarginRate:
             cash=100_000.0,
             prices={"TEST": 20_000.0},
             cm=cm,
+            spot=False,
         )
         # outlay_per_unit = 20000 * 50 * 0.1 = 100000
         # qty = 100000 / 100000 = 1.0

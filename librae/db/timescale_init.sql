@@ -282,11 +282,11 @@ CREATE TABLE IF NOT EXISTS position_events (
     -- isolated-margin perps). Same leverage number means different things
     -- under each mode — see librae/config/market_config.py's MarginMode.
     margin_mode     TEXT,
-    -- Net cash impact of this fill on the account: negative on open/add
-    -- (outlay = notional*margin_rate + this row's commission+slippage+tax),
-    -- positive on reduce/close (proceeds = released margin + realized PnL -
-    -- exit costs). Already nets out commission/slippage/tax — not a second
-    -- copy of those columns, the total after them.
+    -- What this fill moved in the account's wallet balance, net of this row's
+    -- commission+slippage+tax (the total after them, not a second copy).
+    -- Spot: buying pays the notional, selling or selling short receives it.
+    -- Contracts: only the costs, plus the gross PnL a reduce or close
+    -- realizes; margin is a requirement on equity, never moved through cash.
     cash_flow       DOUBLE PRECISION,
     CONSTRAINT chk_event_side CHECK (side IN ('long', 'short')),
     CONSTRAINT chk_event_type CHECK (event_type IN ('open', 'add', 'reduce', 'close')),
