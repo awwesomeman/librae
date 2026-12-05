@@ -127,25 +127,7 @@ def _account_now(
     denominator = latest_equity if latest_equity and latest_equity > 0 else float("nan")
     unit = f" {currency}" if currency else ""
     latest_ts = latest["ts"].iloc[0] if not latest.empty else None
-    breakdown = None
-    if not positions.empty:
-        breakdown = queries.margin_breakdown(snapshot, latest_equity).sort_values(
-            "amount", ascending=False, na_position="last"
-        )
-    common.refresh_toolbar(
-        latest_ts,
-        "performance",
-        what="Equity",
-        extra=None
-        if breakdown is None
-        else lambda: ui.margin_breakdown(
-            [
-                (row.margin_mode, _fmt(row.amount, ",.2f"), _fmt(row.share, ".1%"))
-                for row in breakdown.itertuples()
-            ],
-            currency,
-        ),
-    )
+    common.refresh_toolbar(latest_ts, "performance", what="Equity")
     if poll_seconds is not None and queries.is_behind(
         latest_ts, timeframe, poll_seconds, common.now()
     ):

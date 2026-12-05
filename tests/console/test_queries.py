@@ -156,7 +156,6 @@ def test_position_snapshot_marks_to_the_latest_bar_with_the_multiplier() -> None
                 "notional": 10_000.0,  # multiplier 50
                 "margin_locked": 1_000.0,
                 "leverage": 10.0,
-                "margin_mode": "fixed",
                 "liquidation_price": 120.0,
                 "entry_at": NOW,
             },
@@ -170,7 +169,6 @@ def test_position_snapshot_marks_to_the_latest_bar_with_the_multiplier() -> None
                 "notional": 10.0,
                 "margin_locked": 10.0,
                 "leverage": 1.0,
-                "margin_mode": "unlevered",
                 "liquidation_price": None,
                 "entry_at": NOW,
             },
@@ -257,21 +255,14 @@ def test_trade_returns_drop_financing_older_than_cut_events(
     assert queries.trade_returns(events, financing).tolist() == pytest.approx([0.05])
 
 
-def test_margin_totals_preserve_unknown_values_and_regimes() -> None:
+def test_margin_total_is_unknown_when_any_position_lacks_it() -> None:
     snapshot = pd.DataFrame(
         {
-            "margin_mode": ["unlevered", "fixed", "fixed", "dynamic", None],
             "margin_locked": [100.0, 20.0, None, 40.0, 10.0],
         }
     )
-    totals = queries.margin_breakdown(snapshot, 1000).set_index("margin_mode")
-    assert totals.loc["unlevered", "share"] == pytest.approx(0.1)
-    assert totals.loc["dynamic", "amount"] == 40
-    assert totals.loc["Unknown", "amount"] == 10
-    assert pd.isna(totals.loc["fixed", "amount"])
     assert pd.isna(queries.complete_total(snapshot["margin_locked"]))
     assert queries.complete_total(pd.Series(dtype=float)) == 0
-    assert queries.margin_breakdown(snapshot, 0)["share"].isna().all()
 
 
 @pytest.mark.parametrize("reference", [None, float("nan"), 0])

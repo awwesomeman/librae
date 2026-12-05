@@ -19,12 +19,24 @@ _SNAPSHOT_COLUMNS = {
     "market_price": st.column_config.NumberColumn(
         "Mark", format="%.4f", help="Close of the run's latest stored bar."
     ),
-    "mtm_pnl": st.column_config.NumberColumn("MTM P&L", format="%.2f"),
-    "mtm_return": st.column_config.NumberColumn("MTM return", format="percent"),
-    "margin_locked": st.column_config.NumberColumn("Margin locked", format="%.2f"),
-    "leverage": st.column_config.NumberColumn("Leverage", format="%.2f"),
-    "margin_mode": st.column_config.TextColumn("Margin mode"),
-    "liquidation_price": st.column_config.NumberColumn("Liquidation", format="%.4f"),
+    "mtm_pnl": st.column_config.NumberColumn("Unrealized P&L", format="%.2f"),
+    "mtm_return": st.column_config.NumberColumn("Unrealized return", format="percent"),
+    "margin_locked": st.column_config.NumberColumn(
+        "Margin locked",
+        format="%.2f",
+        help="Entry notional times the margin rate, for the quantity still open.",
+    ),
+    "leverage": st.column_config.NumberColumn(
+        "Leverage",
+        format="%.2f",
+        help="Entry notional over margin locked, for the quantity still open.",
+    ),
+    "liquidation_price": st.column_config.NumberColumn(
+        "Liquidation",
+        format="%.4f",
+        help="Price at which the position would be liquidated: an isolated-margin "
+        "estimate from the entry price that ignores fees and funding.",
+    ),
     "liquidation_buffer": st.column_config.NumberColumn(
         "Liquidation buffer", format="percent", help="Distance from mark to liquidation."
     ),
@@ -33,8 +45,12 @@ _SNAPSHOT_COLUMNS = {
     ),
 }
 
+# Margin columns are left out of the table while no open position has a value for them.
+_MARGIN_COLUMNS = ("margin_locked", "leverage", "liquidation_price", "liquidation_buffer")
+
 _TRADE_COLUMNS = {
     "exit_at": st.column_config.DatetimeColumn("Exit", format=tz.TABLE_FORMAT, timezone=tz.NAME),
+    "entry_at": st.column_config.DatetimeColumn("Entry", format=tz.TABLE_FORMAT, timezone=tz.NAME),
     "symbol": st.column_config.TextColumn("Symbol"),
     "side": st.column_config.TextColumn("Side"),
     "net_pnl": st.column_config.NumberColumn(
@@ -46,7 +62,6 @@ _TRADE_COLUMNS = {
     "cumulative_pnl": st.column_config.NumberColumn(
         "Cumulative P&L", format="%+.2f", help="Net P&L of this and every earlier trade shown."
     ),
-    "entry_at": st.column_config.DatetimeColumn("Entry", format=tz.TABLE_FORMAT, timezone=tz.NAME),
     "periods_held": st.column_config.NumberColumn("Bars held"),
     "costs": st.column_config.NumberColumn(
         "Costs", format="%.2f", help="Commission, slippage and tax, entry and exit."
@@ -63,20 +78,57 @@ _EVENT_COLUMNS = {
     "price": st.column_config.NumberColumn("Price", format="%.4f"),
     "realized_pnl": st.column_config.NumberColumn("P&L", format="%+.2f"),
     "net_return": st.column_config.NumberColumn(
-        "Return %", format="%.2f", help="Net P&L over entry notional, in percent."
+        "Return",
+        format="percent",
+        help="Net P&L over the entry notional of the quantity closed.",
     ),
     "reason": st.column_config.TextColumn("Reason"),
     "remaining_quantity": st.column_config.NumberColumn("Position after", format="%.4f"),
     "entry_price": st.column_config.NumberColumn("Avg entry", format="%.4f"),
-    "cash_flow": st.column_config.NumberColumn("Cash flow", format="%.2f"),
+    "cash_flow": st.column_config.NumberColumn(
+        "Cash flow",
+        format="%.2f",
+        help="Cash this fill moved in the account. Negative when opening or adding: "
+        "margin and costs paid. When reducing or closing: margin released "
+        "plus gross P&L, less exit costs.",
+    ),
     "cost": st.column_config.NumberColumn("Cost", format="%.2f"),
     "margin_roi": st.column_config.NumberColumn(
-        "Margin return %", format="%.2f", help="Net P&L over the margin it used, in percent."
+        "Margin return",
+        format="percent",
+        help="Net P&L over the margin that backed the quantity closed.",
     ),
-    "margin_mode": st.column_config.TextColumn("Margin mode"),
-    "group_id": st.column_config.TextColumn("Group"),
-    "periods_held": st.column_config.NumberColumn("Periods"),
+    "group_id": st.column_config.TextColumn(
+        "Group", help="Fills sharing a group were placed together as one multi-leg order."
+    ),
+    "periods_held": st.column_config.NumberColumn(
+        "Bars held", help="Bars the position was held when it was reduced or closed."
+    ),
 }
+
+# Only these fills realize a result; open and add rows carry no holding time.
+_EXIT_EVENTS = ("reduce", "close")
+
+
+def _without_empty(table: pd.DataFrame, columns: tuple[str, ...]) -> pd.DataFrame:
+    """The table without those of ``columns`` that hold no value in any row."""
+    return table.drop(columns=[name for name in columns if table[name].isna().all()])
+
+
+def _events_table(events: pd.DataFrame) -> pd.DataFrame:
+    """Fills newest first, as the Position Events table shows them.
+
+    The engine writes the two return columns in percent; the table shows them
+    as fractions, like Closed Trades. Holding time is blank on fills that open
+    or add, and a group column nothing fills is left out.
+    """
+    table = events.assign(cost=events["commission"] + events["slippage"] + events["tax"])
+    table = table.sort_values("ts", ascending=False)[list(_EVENT_COLUMNS)]
+    table["net_return"] = table["net_return"].astype(float) / 100
+    table["margin_roi"] = table["margin_roi"].astype(float) / 100
+    held = pd.to_numeric(table["periods_held"], errors="coerce")
+    table["periods_held"] = held.where(table["event_type"].isin(_EXIT_EVENTS))
+    return _without_empty(table, ("group_id",))
 
 
 def _trades_of(trades: pd.DataFrame, symbol: str | None) -> pd.DataFrame:
@@ -126,7 +178,8 @@ def _open_positions(run_id: str, account_id: str, mode: str) -> None:
     if snapshot.empty:
         st.info("Flat: no open position.")
     else:
-        st.dataframe(snapshot, column_config=_SNAPSHOT_COLUMNS, hide_index=True)
+        shown = _without_empty(snapshot, _MARGIN_COLUMNS)
+        st.dataframe(shown, column_config=_SNAPSHOT_COLUMNS, hide_index=True)
         if snapshot["market_price"].isna().any():
             st.caption(f"A position without a mark has no stored bar. {common.missing_bars(mode)}")
 
@@ -200,9 +253,8 @@ def _fills(selected: common.Selection) -> None:
     if shown.empty:
         st.info(f"No fills recorded for {symbol or 'this account'}.")
         return
-    shown = shown.assign(cost=shown["commission"] + shown["slippage"] + shown["tax"])
     st.dataframe(
-        shown.sort_values("ts", ascending=False)[list(_EVENT_COLUMNS)],
+        _events_table(shown),
         column_config=_EVENT_COLUMNS,
         hide_index=True,
     )

@@ -6,6 +6,7 @@ import importlib
 import re
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 from librae.console import db, queries
@@ -1068,9 +1069,154 @@ def test_closed_trades_list_newest_first_with_a_running_total(monkeypatch) -> No
     app = _strategy_app("Positions").run()
     assert not app.exception
     trades = app.dataframe[1].value
-    assert list(trades.columns[:3]) == ["exit_at", "symbol", "side"]
+    assert list(trades.columns[:4]) == ["exit_at", "entry_at", "symbol", "side"]
     assert trades["exit_at"].is_monotonic_decreasing
     assert trades["cumulative_pnl"].iloc[0] == pytest.approx(trades["net_pnl"].sum())
+
+
+def _labels(table) -> dict[str, dict]:
+    """The label, help and format each column of a drawn table was configured with."""
+    import json
+
+    return json.loads(table.proto.columns)
+
+
+def _positions_page(monkeypatch, reshape=lambda sql, frame: frame):
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", lambda sql, params=(): reshape(sql, query(sql, params)))
+    app = _strategy_app("Positions").run()
+    assert not app.exception
+    return app
+
+
+def test_open_positions_say_unrealized_and_leave_out_the_margin_mode(monkeypatch) -> None:
+    table = _positions_page(monkeypatch).dataframe[0]
+
+    assert "margin_mode" not in table.value.columns
+    labels = _labels(table)
+    assert labels["mtm_pnl"]["label"] == "Unrealized P&L"
+    assert labels["mtm_return"]["label"] == "Unrealized return"
+    for column in ("margin_locked", "leverage", "liquidation_price"):
+        assert labels[column]["help"]
+
+
+def test_open_positions_hide_a_margin_column_that_no_position_fills(monkeypatch) -> None:
+    margin = ["margin_locked", "leverage", "liquidation_price", "liquidation_buffer"]
+    shown = _positions_page(monkeypatch).dataframe[0].value
+    assert set(margin) <= set(shown.columns)
+
+    def liquidation_unset(sql, frame):
+        return frame.assign(liquidation_price=np.nan) if sql == queries.OPEN_POSITIONS else frame
+
+    shown = _positions_page(monkeypatch, liquidation_unset).dataframe[0].value
+    assert not {"liquidation_price", "liquidation_buffer"} & set(shown.columns)
+    assert {"margin_locked", "leverage"} <= set(shown.columns)
+
+    def unlevered(sql, frame):
+        if sql != queries.OPEN_POSITIONS:
+            return frame
+        return frame.assign(margin_locked=np.nan, leverage=np.nan, liquidation_price=np.nan)
+
+    shown = _positions_page(monkeypatch, unlevered).dataframe[0].value
+    assert not set(margin) & set(shown.columns)
+    assert {"entry_at", "mtm_pnl"} <= set(shown.columns)
+
+
+def test_position_events_lose_the_margin_mode_and_show_returns_as_percent(monkeypatch) -> None:
+    table = _positions_page(monkeypatch).dataframe[2]
+    events = table.value
+    labels = _labels(table)
+
+    assert "margin_mode" not in events.columns
+    assert labels["net_return"]["label"] == "Return"
+    assert labels["margin_roi"]["label"] == "Margin return"
+    assert labels["net_return"]["type_config"]["format"] == "percent"
+    assert labels["margin_roi"]["type_config"]["format"] == "percent"
+    # The engine writes both in percent, the sample's close is 1.0% on a 2.0% margin return.
+    closes = events[events["event_type"] == "close"]
+    assert closes["margin_roi"].eq(0.02).all()
+    assert (closes["net_return"].abs() < 0.05).all() and closes["net_return"].gt(0).any()
+    assert labels["cash_flow"]["help"]
+
+
+def test_bars_held_is_blank_on_fills_that_open_or_add(monkeypatch) -> None:
+    def held_everywhere(sql, frame):
+        return frame.assign(periods_held=3) if sql == queries.POSITION_EVENTS else frame
+
+    table = _positions_page(monkeypatch, held_everywhere).dataframe[2]
+    events = table.value
+
+    assert _labels(table)["periods_held"]["label"] == "Bars held"
+    opening = events["event_type"] == "open"
+    assert opening.any() and events.loc[opening, "periods_held"].isna().all()
+    assert events.loc[~opening, "periods_held"].eq(3).all()
+
+
+def test_bars_held_is_blank_on_add_rows_and_a_missing_one_stays_blank() -> None:
+    from librae.console.views import positions
+
+    events = pd.DataFrame(
+        {
+            "ts": pd.date_range("2026-03-01", periods=5, freq="h"),
+            "event_type": ["open", "add", "reduce", "close", "close"],
+            "periods_held": [0, 2, 4, 6, None],
+            "net_return": [None, None, 1.5, -2.0, 0.0],
+            "margin_roi": [None, None, 3.0, -4.0, 0.0],
+            "commission": 1.0,
+            "slippage": 0.0,
+            "tax": 0.0,
+        }
+    )
+    events = events.reindex(columns=[*positions._EVENT_COLUMNS, "commission", "slippage", "tax"])
+    table = positions._events_table(events)
+
+    assert table.sort_values("ts")["periods_held"].isna().tolist() == [
+        True,
+        True,
+        False,
+        False,
+        True,
+    ]
+    assert table["net_return"].dropna().sort_values().tolist() == pytest.approx([-0.02, 0.0, 0.015])
+    assert "group_id" not in table.columns
+
+
+def test_the_event_group_column_shows_only_when_a_fill_has_a_group(monkeypatch) -> None:
+    table = _positions_page(monkeypatch).dataframe[2]
+    assert "group_id" not in table.value.columns
+
+    def grouped(sql, frame):
+        return frame.assign(group_id="hedge") if sql == queries.POSITION_EVENTS else frame
+
+    table = _positions_page(monkeypatch, grouped).dataframe[2]
+    assert "group_id" in table.value.columns
+    assert "together" in _labels(table)["group_id"]["help"]
+
+
+def test_the_run_directory_explains_its_figures_and_ends_on_the_run_id(monkeypatch) -> None:
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = AppTest.from_string("from librae.console.views import runs\nruns.render()").run()
+    assert not app.exception
+    table = app.dataframe[0]
+    labels = _labels(table)
+
+    assert table.value.columns[-1] == "run_id"
+    for column in ("gross_exposure", "net_exposure", "concentration", "last_equity_at"):
+        assert "equity" in labels[column]["help"]
+
+
+def test_runtime_events_list_the_event_types_the_engine_writes(monkeypatch) -> None:
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app("Runtime Events").run()
+    assert not app.exception
+    help_ = _labels(app.dataframe[0])["event_type"]["help"]
+    for kind in ("state_recovered", "decision_skipped", "halted", "halt_reset", "group_failed"):
+        assert kind in help_
 
 
 def _price_chart(monkeypatch, reshape=lambda sql, frame: frame):

@@ -25,7 +25,14 @@ def _events(run_id: str) -> None:
         shown,
         column_config={
             "ts": st.column_config.DatetimeColumn("Time", format=tz.TABLE_FORMAT, timezone=tz.NAME),
-            "event_type": st.column_config.TextColumn("Event"),
+            "event_type": st.column_config.TextColumn(
+                "Event",
+                help="state_recovered: the run restored its saved state on start. "
+                "decision_skipped: a decision hit a constraint and was not executed; "
+                "Reason says which. halted: trading stopped. halt_reset: an "
+                "operator started a new risk epoch. group_failed: one order group "
+                "failed while the account kept trading.",
+            ),
             "symbol": st.column_config.TextColumn("Symbol"),
             "reason": st.column_config.TextColumn("Reason"),
             "detail": st.column_config.TextColumn("Detail"),

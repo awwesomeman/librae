@@ -188,7 +188,7 @@ OPEN_POSITIONS = """
     FROM (
       SELECT DISTINCT ON (symbol)
         symbol, side, remaining_quantity, entry_price, entry_at, price, fill_quantity,
-        notional, margin_locked, leverage, liquidation_price, margin_mode
+        notional, margin_locked, leverage, liquidation_price
       FROM position_events
       WHERE run_id = %s AND account_id = %s
       ORDER BY symbol, ts DESC, length(event_id) DESC, event_id DESC
@@ -198,7 +198,7 @@ OPEN_POSITIONS = """
 
 POSITION_EVENTS = """
     SELECT ts, symbol, event_type, side, fill_quantity, price, notional, cash_flow,
-           realized_pnl, net_return, margin_roi, margin_mode, entry_price, entry_at,
+           realized_pnl, net_return, margin_roi, entry_price, entry_at,
            remaining_quantity, commission, slippage, tax, entry_commission, entry_slippage,
            entry_tax, group_id, periods_held, reason
     FROM position_events
@@ -575,7 +575,6 @@ def position_snapshot(
         "weight",
         "margin_locked",
         "leverage",
-        "margin_mode",
         "liquidation_price",
         "liquidation_buffer",
         "entry_at",
@@ -604,19 +603,6 @@ def position_snapshot(
 def complete_total(values: pd.Series) -> float:
     """Zero for a flat account; unknown if any open position is missing a value."""
     return float("nan") if values.isna().any() else float(values.sum())
-
-
-def margin_breakdown(snapshot: pd.DataFrame, equity: float | None) -> pd.DataFrame:
-    """Margin by engine regime, preserving unknown amounts and unlabelled modes."""
-    grouped = (
-        snapshot.assign(margin_mode=snapshot["margin_mode"].fillna("Unknown"))
-        .groupby("margin_mode")["margin_locked"]
-        .agg(complete_total)
-        .rename("amount")
-        .reset_index()
-    )
-    grouped["share"] = grouped["amount"] / equity if equity and equity > 0 else np.nan
-    return grouped
 
 
 def bar_window(

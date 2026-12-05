@@ -84,35 +84,6 @@ def hint(label: str, explanation: str) -> str:
     )
 
 
-def margin_breakdown(rows: list[tuple[str, str, str]], currency: str | None) -> None:
-    """Reveal margin amounts and equity shares on hover, focus or touch."""
-    meanings = {
-        "unlevered": "Full notional is locked; no leverage.",
-        "fixed": "Margin is set by the exchange or regulator.",
-        "dynamic": "Margin is based on trader-selected leverage.",
-        "Unknown": "No margin mode is recorded for these positions.",
-    }
-    body = "".join(
-        '<tr><th scope="row">'
-        + f'<span title="{escape(meanings.get(mode, "Margin mode recorded for these positions."))}">'
-        + escape(mode.title())
-        + "</span>"
-        + f"</th><td>{escape(amount)}</td><td>{escape(share)}</td></tr>"
-        for mode, amount, share in rows
-    )
-    unit = f" ({escape(currency)})" if currency else ""
-    st.html(
-        '<div class="margin-hint"><button type="button" class="margin-trigger" '
-        'aria-describedby="librae-margin-details">Margin Breakdown</button>'
-        '<div class="margin-breakdown" id="librae-margin-details" role="tooltip">'
-        "<table><caption>Margin Breakdown</caption>"
-        f'<thead><tr><th scope="col">Mode</th><th scope="col">Locked{unit}</th>'
-        '<th scope="col">Of Equity</th></tr></thead>'
-        f"<tbody>{body}</tbody></table></div></div>",
-        width="content",
-    )
-
-
 _STATE_LABELS = {"running": "Running", "stale": "Stale", "halted": "Halted"}
 
 
