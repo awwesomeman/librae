@@ -16,16 +16,17 @@ _COLUMNS = {
     "mode": st.column_config.TextColumn("Mode"),
     "status": st.column_config.TextColumn(
         "Status",
-        help="Running: updated within three check intervals; Stale: no update for longer "
-        "than that; Halted: the checkpoint says so; Not Polling: a backtest or a run "
-        "without updates.",
+        help="The same state as the strategy header: Running; Market closed, alive and "
+        "waiting for its market to open; Stalled, the engine stopped reporting or its "
+        "data is overdue; Halted, the checkpoint says so; Bankrupt, equity is gone. "
+        "Not Polling is a backtest.",
     ),
     "freshness": st.column_config.TextColumn(
         "Data Freshness",
-        help="Latest account equity: Current = within two bars plus three check intervals; "
-        "Delayed = beyond that limit; Historical = backtest, no live freshness check; "
-        "No Data = no equity recorded; Not Monitored = no updates. "
-        "Market closures can also explain delayed data.",
+        help="Latest stored bar against its market's calendar: Current = the next bar is "
+        "not yet due, or arrived within three check intervals of its close; Delayed = "
+        "overdue while the market is open; Historical = backtest, no live freshness check; "
+        "No Data = no equity recorded.",
     ),
     "account_id": st.column_config.TextColumn("Account"),
     "currency": st.column_config.TextColumn("Currency"),
@@ -56,7 +57,7 @@ _COLUMNS = {
         "Updated",
         format=tz.TABLE_FORMAT,
         timezone=tz.NAME,
-        help="When the run last reported; a run with no update for three check intervals is Stale.",
+        help="When the run last reported; a run with no update for three check intervals is Stalled.",
     ),
     "run_id": st.column_config.TextColumn("Run ID"),
 }
@@ -74,22 +75,27 @@ def render() -> None:
 @st.fragment(run_every=common.REFRESH_SECONDS)
 def _overview() -> None:
     overview = db.query(queries.ACCOUNT_OVERVIEW, (queries.RECENT_RUNS,))
+    marks = db.query(queries.RECENT_MARKS, (queries.RECENT_RUNS,))
     if overview.empty:
         st.info("No runs recorded yet. Saved strategy runs and signal analyses appear here.")
         return
-    table = queries.with_status(overview, common.now())
+    table = queries.with_health(overview, marks, common.now())
     cols = st.columns(4)
     cols[0].metric(
         "Runs",
         table["run_id"].nunique(),
         help=f"The latest {queries.RECENT_RUNS} recorded runs, including runs without account data.",
     )
-    cols[1].metric("Running", table.loc[table["status"] == "running", "run_id"].nunique())
-    attention = table["status"].isin(["stale", "halted"]) | table["behind"]
+    cols[1].metric(
+        "Running",
+        table.loc[table["status"].isin(["running", "closed"]), "run_id"].nunique(),
+        help="Runs that are reporting; a run waiting for its market to open counts.",
+    )
+    attention = table["status"].isin(["stalled", "halted", "bankrupt"]) | table["behind"]
     cols[2].metric(
         "Needs Attention",
         table.loc[attention, "run_id"].nunique(),
-        help="Runs that are Stale or halted, or have overdue equity data. Market closures can also explain overdue data.",
+        help="Runs that are Stalled, Halted or Bankrupt, or have overdue data while their market is open.",
     )
     cols[3].metric(
         "Accounts",
@@ -97,10 +103,6 @@ def _overview() -> None:
         help="Distinct account IDs among these runs; balances are not combined.",
     )
     ui.section_header("Run Directory", f"Latest {queries.RECENT_RUNS} runs · Open a strategy name")
-    if table["behind"].any():
-        st.warning(
-            "A polling run has overdue equity data: see Data Freshness.", icon=":material/schedule:"
-        )
     table = queries.directory_order(table)
     table["freshness"] = [freshness_label(row) for _, row in table.iterrows()]
     st.session_state[_SHOWN_KEY] = table["run_id"].tolist()
@@ -109,7 +111,8 @@ def _overview() -> None:
     )
     st.dataframe(
         table[list(_COLUMNS)].assign(
-            status=table["status"].str.title(), mode=table["mode"].str.title()
+            status=table["status"].map(lambda status: ui.STATE_LABELS.get(status, "Not Polling")),
+            mode=table["mode"].str.title(),
         ),
         column_config={
             **_COLUMNS,
@@ -140,13 +143,11 @@ def clicked_run(row: int | None, shown: list[str]) -> str | None:
 
 
 def freshness_label(row: pd.Series) -> str:
-    """Describe the existing equity freshness flag without treating missing data as current."""
+    """Describe a run's data freshness without treating missing data as current."""
     if pd.isna(row["last_equity_at"]):
         return "No Data"
     if row["mode"] == "backtest":
         return "Historical"
-    if row["status"] == "not polling":
-        return "Not Monitored"
     return "Delayed" if row["behind"] else "Current"
 
 

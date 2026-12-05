@@ -6,6 +6,9 @@ browser or a database. Each statement takes positional ``%s`` parameters.
 
 from __future__ import annotations
 
+import json
+import logging
+from dataclasses import dataclass
 from datetime import datetime
 
 import numpy as np
@@ -21,8 +24,16 @@ from librae.core.metrics import (
     solvent_length,
     summarize_performance,
 )
+from librae.core.readiness import next_expected_close
 from librae.core.run_config import HEARTBEAT_STALE_AFTER_POLLS
+from librae.core.trading_calendar import (
+    ALWAYS_OPEN_CALENDAR,
+    next_segment_open_after,
+    segment_closes,
+)
 from librae.core.utils import interval_to_timedelta
+
+logger = logging.getLogger(__name__)
 
 # Result sizes are bounded: the runs listed, and the newest rows of a run.
 RECENT_RUNS = 200
@@ -51,10 +62,11 @@ SIGNAL_RUNS = """
 """
 
 # Halt flag and last decision bar come from the live runtime's checkpoint, the
-# state a restart resumes from; a backtest has no checkpoint row.
+# state a restart resumes from; a backtest has no checkpoint row. A run is
+# bankrupt when any of its accounts is.
 RUN_STATE = """
     SELECT br.mode, br.timeframe, br.poll_seconds, br.last_heartbeat_at,
-           rs.halted, rs.last_decision_bar
+           rs.halted, rs.last_decision_bar, sp.bankrupt
     FROM backtest_runs br
     LEFT JOIN LATERAL (
       SELECT bool_or((state->>'halted')::boolean) AS halted,
@@ -62,6 +74,11 @@ RUN_STATE = """
       FROM execution_runtime_state
       WHERE run_id = br.run_id
     ) rs ON true
+    LEFT JOIN LATERAL (
+      SELECT COALESCE(bool_or(bankrupt), false) AS bankrupt
+      FROM strategy_performance
+      WHERE run_id = br.run_id
+    ) sp ON true
     WHERE br.run_id = %s
 """
 
@@ -134,16 +151,56 @@ ACCOUNT_OVERVIEW = """
     SELECT r.strategy_name, r.mode, r.timeframe, r.run_id, le.account_id, le.currency,
            le.ts AS last_equity_at, le.equity, le.first_equity, le.gross_exposure,
            le.net_exposure, le.concentration, pc.open_positions, r.poll_seconds, r.last_heartbeat_at,
-           r.run_at, r.started_at, rs.halted
+           r.run_at, r.started_at, rs.halted, rs.last_decision_bar, sp.bankrupt
     FROM recent_runs r
     LEFT JOIN latest_equity le ON le.run_id = r.run_id
     LEFT JOIN position_counts pc ON pc.run_id = le.run_id AND pc.account_id = le.account_id
     LEFT JOIN LATERAL (
-      SELECT bool_or((state->>'halted')::boolean) AS halted
+      SELECT bool_or((state->>'halted')::boolean) AS halted,
+             MAX((state->>'last_cycle_ts')::timestamptz) AS last_decision_bar
       FROM execution_runtime_state
       WHERE run_id = r.run_id
     ) rs ON true
+    LEFT JOIN LATERAL (
+      SELECT COALESCE(bool_or(bankrupt), false) AS bankrupt
+      FROM strategy_performance
+      WHERE run_id = r.run_id
+    ) sp ON true
     ORDER BY le.ts DESC NULLS LAST, r.strategy_name, r.run_id
+"""
+
+# The newest stored bar of each symbol of the recent sim and live runs, with the calendar
+# that says when the next one is due. Like LATEST_MARKS, whose symbols they share, it
+# steps through each run's symbols on the (run_id, symbol, ts) index and takes the newest
+# version of the newest bar, so nothing scans the bars of a run.
+RECENT_MARKS = """
+    WITH RECURSIVE recent AS (
+      SELECT run_id, mode
+      FROM backtest_runs
+      ORDER BY run_at DESC, run_id
+      LIMIT %s
+    ),
+    run_symbols AS (
+      SELECT r.run_id,
+        (SELECT MIN(symbol) FROM run_bars WHERE run_id = r.run_id) AS symbol
+      FROM recent r
+      WHERE r.mode <> 'backtest'
+      UNION ALL
+      SELECT s.run_id,
+        (SELECT MIN(symbol) FROM run_bars WHERE run_id = s.run_id AND symbol > s.symbol)
+      FROM run_symbols s
+      WHERE s.symbol IS NOT NULL
+    )
+    SELECT s.run_id, s.symbol, b.ts, b.calendar_id, b.session_mode
+    FROM run_symbols s
+    JOIN LATERAL (
+      SELECT ts, calendar_id, session_mode
+      FROM run_bars
+      WHERE run_id = s.run_id AND symbol = s.symbol
+      ORDER BY ts DESC, observed_at DESC NULLS LAST, available_at DESC
+      LIMIT 1
+    ) b ON true
+    WHERE s.symbol IS NOT NULL
 """
 
 RUN_ACCOUNTS = """
@@ -155,7 +212,7 @@ RUN_ACCOUNTS = """
 
 PERFORMANCE = """
     SELECT currency, net_pnl, total_return, max_drawdown, period_sharpe, period_sortino,
-           win_rate, profit_factor, trades
+           win_rate, profit_factor, trades, bankrupt
     FROM strategy_performance
     WHERE run_id = %s AND account_id = %s
 """
@@ -218,12 +275,29 @@ FINANCING_CASH_FLOWS = """
 """
 
 # run_bars keeps every version of a bar it received; a run used the last one.
-# Bars a backtest stored have no observed_at and fall back to available_at.
+# Bars a backtest stored have no observed_at and fall back to available_at. The
+# calendar and session mode say when the symbol's next bar is due.
 LATEST_MARKS = """
-    SELECT DISTINCT ON (symbol) symbol, ts, close
-    FROM run_bars
-    WHERE run_id = %s
-    ORDER BY symbol, ts DESC, observed_at DESC NULLS LAST, available_at DESC
+    WITH RECURSIVE run_symbols AS (
+      SELECT (SELECT MIN(symbol) FROM run_bars WHERE run_id = r.run_id) AS symbol, r.run_id
+      FROM (SELECT %s::text AS run_id) r
+      UNION ALL
+      SELECT (SELECT MIN(symbol) FROM run_bars WHERE run_id = s.run_id AND symbol > s.symbol),
+             s.run_id
+      FROM run_symbols s
+      WHERE s.symbol IS NOT NULL
+    )
+    SELECT s.symbol, b.ts, b.close, b.calendar_id, b.session_mode
+    FROM run_symbols s
+    JOIN LATERAL (
+      SELECT ts, close, calendar_id, session_mode
+      FROM run_bars
+      WHERE run_id = s.run_id AND symbol = s.symbol
+      ORDER BY ts DESC, observed_at DESC NULLS LAST, available_at DESC
+      LIMIT 1
+    ) b ON true
+    WHERE s.symbol IS NOT NULL
+    ORDER BY s.symbol
 """
 
 RUN_BARS = """
@@ -324,7 +398,7 @@ RUN_INFO_HINTS = {
     "trades; the strategy description says when it enters and exits.",
     "Check Interval": "The engine fetches market data at this interval; after "
     f"{HEARTBEAT_STALE_AFTER_POLLS} missed updates ({HEARTBEAT_STALE_AFTER_POLLS}\u00d7 the "
-    "interval) the run is marked Stale. Set by runtime.poll_seconds in the run config "
+    "interval) the run is marked Stalled. Set by runtime.poll_seconds in the run config "
     "(--poll-seconds on the command line).",
 }
 
@@ -368,6 +442,37 @@ def flatten_settings(settings: object, prefix: str = "") -> list[tuple[str, str]
         else:
             rows.append((name, _text(value)))
     return rows
+
+
+def _margin_call(detail: dict) -> tuple[str, str]:
+    """A ``margin_call`` event's reason and detail as sentences."""
+    equity = float(detail["equity"])
+    maintenance = float(detail["maintenance_margin"])
+    initial = float(detail["initial_margin"])
+    figures = (
+        f"Equity {equity:,.2f}, maintenance margin {maintenance:,.2f}, "
+        f"initial margin {initial:,.2f}."
+    )
+    if detail.get("bankrupt"):
+        return "Bankrupt", f"{figures} Equity is gone: every position is closed out."
+    cuts = ", ".join(f"{cut['symbol']} {cut['quantity']:g}" for cut in detail.get("reductions", []))
+    return "Equity below maintenance margin", f"{figures} Reducing {cuts}." if cuts else figures
+
+
+def readable_events(events: pd.DataFrame) -> pd.DataFrame:
+    """``RUNTIME_EVENTS`` rows with each margin call's JSON read as a sentence.
+
+    Other events keep their stored reason and detail; so does a margin call whose
+    detail is not the shape the engine writes.
+    """
+    out = events.copy()
+    for index, row in events[events["event_type"] == "margin_call"].iterrows():
+        try:
+            reason, detail = _margin_call(json.loads(row["detail"]))
+        except (TypeError, ValueError, KeyError):
+            continue
+        out.loc[index, ["reason", "detail"]] = [reason, detail]
+    return out
 
 
 def oldest_first(frame: pd.DataFrame) -> pd.DataFrame:
@@ -422,6 +527,143 @@ def is_behind(
     return pd.Timestamp(now) - pd.Timestamp(latest) > allowance
 
 
+@dataclass(frozen=True)
+class RunHealth:
+    """Where a polling run stands: the one state every page shows for it.
+
+    ``state`` is ``running``, ``closed`` (alive, waiting for ``next_open``),
+    ``stalled``, ``halted`` or ``bankrupt``. A stalled run says why in
+    ``cause``: ``no_heartbeat`` (nothing recorded), ``heartbeat`` (the engine
+    stopped reporting), ``data`` (the market is open but ``symbol``'s next
+    bar is overdue) or ``unplaced`` (the newest bar is old, and no calendar could say
+    whether the market was closed). ``late`` is whether data is overdue, whatever
+    the state.
+    """
+
+    state: str
+    cause: str = ""
+    symbol: str | None = None
+    next_open: pd.Timestamp | None = None
+    late: bool = False
+
+
+def _flag(value: object) -> bool:
+    return False if value is None or pd.isna(value) else bool(value)
+
+
+def _market_wait(
+    last: pd.Timestamp,
+    timeframe: str,
+    calendar_id: str,
+    session_mode: str,
+    now: pd.Timestamp,
+    grace: pd.Timedelta,
+) -> tuple[bool, pd.Timestamp | None]:
+    """``(late, next_open)`` for a symbol whose newest stored bar starts at ``last``.
+
+    The engine's own rule decides lateness first: the next bar is due when the
+    calendar says it closes (``next_expected_close``, which skips a weekend or a
+    holiday), and late once ``grace`` for the feed has passed. A symbol that is not
+    late is then asked of the trading calendar directly, never inferred from where the
+    next bar starts, which says nothing about a bar that spans sessions (a daily or
+    weekly bar, a lunch break): ``next_open`` is None while ``now`` is inside one of
+    the calendar's trading segments and the next segment's open otherwise. A 24/7
+    market is always open. The raise is the calendar's own when it cannot place the
+    bar.
+    """
+    expected = pd.Timestamp(
+        next_expected_close(
+            last, timeframe=timeframe, calendar_id=calendar_id, session_mode=session_mode
+        )
+    )
+    if now > expected + grace:
+        return True, None
+    if calendar_id == ALWAYS_OPEN_CALENDAR:
+        return False, None
+    minute = pd.DatetimeIndex([now.floor("min")])
+    if pd.notna(segment_closes(minute, "M1", calendar_id, session_mode=session_mode)[0]):
+        return False, None
+    return False, pd.Timestamp(next_segment_open_after(now, calendar_id, session_mode=session_mode))
+
+
+_WARNED: set[tuple[str, str]] = set()
+
+
+def _warn_unplaced(calendar_id: str, error: Exception) -> None:
+    """Log once per calendar why its bars fall back to the bar-age rule."""
+    key = (calendar_id, type(error).__name__)
+    if key not in _WARNED:
+        _WARNED.add(key)
+        logger.warning(
+            "console: calendar %r cannot place a run's newest bar (%s: %s); "
+            "using the bar age, which does not know market closures",
+            calendar_id,
+            type(error).__name__,
+            error,
+        )
+
+
+def run_health(row: pd.Series, marks: pd.DataFrame, now: datetime) -> RunHealth:
+    """The one state of a polling run, for its header, its card and the run directory.
+
+    ``row`` has the run's ``timeframe``, ``poll_seconds``, ``last_heartbeat_at``,
+    ``halted``, ``bankrupt`` and ``last_decision_bar``, and ``marks`` the newest stored
+    bar of each of its symbols (``LATEST_MARKS``). Bankruptcy and a halt come first;
+    then a silent engine (``run_status``), which a closed market does not explain;
+    last, each symbol's newest bar against its own trading calendar, so that a bar
+    the market has not yet opened for is not overdue. A run with no stored bar, or
+    whose calendar cannot place one, falls back to ``is_behind`` on the bar's time
+    (``last_decision_bar`` when none is stored), which does not know closures; the
+    verdict is then ``unplaced``, not an overdue bar of an open market.
+    """
+    poll = row["poll_seconds"]
+    grace = pd.Timedelta(
+        seconds=float(poll) * HEARTBEAT_STALE_AFTER_POLLS if pd.notna(poll) and poll > 0 else 0
+    )
+    current = pd.Timestamp(now)
+    late_symbol: str | None = None
+    late = False
+    opens: list[pd.Timestamp] = []
+    for mark in marks.itertuples():
+        try:
+            behind, next_open = _market_wait(
+                pd.Timestamp(mark.ts),
+                row["timeframe"],
+                mark.calendar_id,
+                mark.session_mode,
+                current,
+                grace,
+            )
+        except (ValueError, RuntimeError) as error:
+            _warn_unplaced(mark.calendar_id, error)
+            behind = is_behind(mark.ts, row["timeframe"], poll, now)
+            next_open = None
+        else:
+            if behind and late_symbol is None:
+                late_symbol = mark.symbol
+        late = late or behind
+        if next_open is not None:
+            opens.append(next_open)
+    if marks.empty:
+        late = is_behind(row["last_decision_bar"], row["timeframe"], poll, now)
+    soonest = min(opens) if len(opens) == len(marks) and opens else None
+    found = {"late": late, "symbol": late_symbol}
+    if _flag(row["bankrupt"]):
+        return RunHealth("bankrupt", **found)
+    if _flag(row["halted"]):
+        return RunHealth("halted", **found)
+    heartbeat = run_status(row["last_heartbeat_at"], poll, now)
+    if heartbeat != "running":
+        cause = "no_heartbeat" if heartbeat == "not polling" else "heartbeat"
+        return RunHealth("stalled", cause, **found)
+    if late:
+        # An overdue bar a calendar placed is named; one it could not place is not.
+        return RunHealth("stalled", "data" if late_symbol else "unplaced", **found)
+    if soonest is not None:
+        return RunHealth("closed", next_open=soonest, **found)
+    return RunHealth("running", **found)
+
+
 def format_age(age: pd.Timedelta) -> str:
     seconds = max(age.total_seconds(), 0.0)
     if seconds < 120:
@@ -433,34 +675,44 @@ def format_age(age: pd.Timedelta) -> str:
     return f"{seconds / 86400:.0f} d"
 
 
-def with_status(frame: pd.DataFrame, now: datetime) -> pd.DataFrame:
-    """Add ``status`` and ``behind`` for the runs overview.
+def with_health(frame: pd.DataFrame, marks: pd.DataFrame, now: datetime) -> pd.DataFrame:
+    """Add ``status`` and ``behind`` to ``ACCOUNT_OVERVIEW`` rows, from ``run_health``.
 
-    ``status`` is ``halted`` when the checkpoint says so, otherwise the
-    heartbeat status; ``behind`` flags a polling run whose latest equity
-    point is older than its timeframe allows.
+    ``marks`` is ``RECENT_MARKS``. ``status`` is the run's state, the same word its
+    header chip shows; a backtest is ``not polling``. ``behind`` flags a polling run
+    whose data is overdue by its own market's calendar. A run's account rows share
+    one verdict, read from the same checkpoint fields as the header's.
     """
     out = frame.copy()
-    rows = zip(
-        out["last_heartbeat_at"],
-        out["poll_seconds"],
-        out["halted"],
-        out["last_equity_at"],
-        out["timeframe"],
-        strict=True,
-    )
-    status, behind = [], []
-    for heartbeat, poll, halted, latest, timeframe in rows:
-        state = run_status(heartbeat, poll, now)
-        polling = state != "not polling"
-        status.append("halted" if polling and not pd.isna(halted) and bool(halted) else state)
-        behind.append(polling and is_behind(latest, timeframe, poll, now))
-    out["status"] = status
-    out["behind"] = behind
+    stored = {run_id: group for run_id, group in marks.groupby("run_id")}
+    verdicts: dict[str, RunHealth | None] = {}
+    for row in out.itertuples(index=False):
+        if row.run_id in verdicts:
+            continue
+        if row.mode == "backtest":
+            verdicts[row.run_id] = None
+            continue
+        verdicts[row.run_id] = run_health(
+            pd.Series(
+                {
+                    "timeframe": row.timeframe,
+                    "poll_seconds": row.poll_seconds,
+                    "last_heartbeat_at": row.last_heartbeat_at,
+                    "halted": row.halted,
+                    "bankrupt": row.bankrupt,
+                    "last_decision_bar": row.last_decision_bar,
+                }
+            ),
+            stored.get(row.run_id, marks.iloc[:0]),
+            now,
+        )
+    health = [verdicts[run_id] for run_id in out["run_id"]]
+    out["status"] = ["not polling" if h is None else h.state for h in health]
+    out["behind"] = [h is not None and h.late for h in health]
     return out
 
 
-def _started(table: pd.DataFrame) -> pd.Series:
+def started(table: pd.DataFrame) -> pd.Series:
     """When each run started, its run time where none was recorded."""
     return pd.to_datetime(table["started_at"], utc=True).fillna(
         pd.to_datetime(table["run_at"], utc=True)
@@ -474,7 +726,7 @@ def directory_order(table: pd.DataFrame) -> pd.DataFrame:
     """
     rank = table["mode"].map(_MODE_ORDER).fillna(len(_MODE_ORDER))
     order = (
-        table.assign(_rank=rank, _started=_started(table))
+        table.assign(_rank=rank, _started=started(table))
         .sort_values(
             ["_rank", "_started", "run_id", "account_id"],
             ascending=[True, False, True, True],
@@ -605,16 +857,22 @@ def bar_window(
     timeframe: str,
     latest: pd.Timestamp,
     trade: tuple[pd.Timestamp, pd.Timestamp] | None = None,
+    held_since: pd.Timestamp | None = None,
 ) -> tuple[pd.Timestamp, pd.Timestamp]:
     """The time range of bars to load: the newest ``DEFAULT_WINDOW_BARS``, or around a trade.
 
     ``trade`` is its ``(entry_at, exit_at)``; the range then runs
-    ``TRADE_PAD_BARS`` bar lengths beyond each end. Bar lengths are wall-clock,
+    ``TRADE_PAD_BARS`` bar lengths beyond each end. Otherwise ``held_since``, the
+    entry of a position still open, extends the range back to its entry when that is
+    older than the newest ``DEFAULT_WINDOW_BARS``. Bar lengths are wall-clock,
     so a market with closures holds fewer bars than the count.
     """
     step = interval_to_timedelta(timeframe)
     if trade is None:
-        return latest - DEFAULT_WINDOW_BARS * step, latest
+        start = latest - DEFAULT_WINDOW_BARS * step
+        if held_since is not None and pd.notna(held_since):
+            start = min(start, held_since - TRADE_PAD_BARS * step)
+        return start, latest
     entry_at, exit_at = trade
     return entry_at - TRADE_PAD_BARS * step, exit_at + TRADE_PAD_BARS * step
 
@@ -729,14 +987,15 @@ def mode_counts(runs: pd.DataFrame) -> dict[str, int]:
 
 
 def strategy_cards(
-    runs: pd.DataFrame, overview: pd.DataFrame, now: datetime, mode: str
+    runs: pd.DataFrame, overview: pd.DataFrame, marks: pd.DataFrame, now: datetime, mode: str
 ) -> pd.DataFrame:
     """One row per strategy that has a run of ``mode``, describing its newest one.
 
     The card stands for that run, which is also the run list's default, so a strategy
     with live and sim runs has a card under each mode; ``runs`` counts the strategy's
     runs of that mode among ``runs``. Cards run newest start first.
-    ``runs`` is ``RUNS`` (newest first) and ``overview`` is ``ACCOUNT_OVERVIEW``. The
+    ``runs`` is ``RUNS`` (newest first), ``overview`` is ``ACCOUNT_OVERVIEW`` and ``marks`` is
+    ``RECENT_MARKS``; the card's state is the run's ``run_health``. The
     figures are the run's most recently updated account's, and ``return`` is its
     latest equity over its first equity point; ``accounts`` counts the accounts,
     as balances in different accounts are never added up.
@@ -758,7 +1017,7 @@ def strategy_cards(
     if chosen.empty:
         return pd.DataFrame(columns=columns)
     cards = chosen.set_index("run_id")[["strategy_name", "mode", "started_at", "run_at"]]
-    states = with_status(overview, now)
+    states = with_health(overview, marks, now)
     by_run = states.groupby("run_id", sort=False)
     per_run = pd.DataFrame(
         {
@@ -774,7 +1033,7 @@ def strategy_cards(
     out["return"] = out["equity"] / out["first_equity"].where(out["first_equity"] > 0) - 1.0
     out["accounts"] = out["accounts"].fillna(0).astype(int)
     out["runs"] = out["strategy_name"].map(of_mode.groupby("strategy_name").size()).astype(int)
-    out["_started"] = _started(out)
+    out["_started"] = started(out)
     out = out.sort_values("_started", ascending=False, na_position="last", kind="stable")
     return out[columns].reset_index(drop=True)
 

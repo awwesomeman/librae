@@ -53,7 +53,13 @@ def _body(selected: common.Selection) -> None:
     if not symbols:
         st.info(f"This run recorded no {signal_type} signals.")
         return
-    symbol = controls[3].selectbox("Symbol", symbols, key="librae_signal_symbol")
+    if len(symbols) > 1:
+        symbol = controls[3].selectbox("Symbol", symbols, key="librae_signal_symbol")
+    else:
+        symbol = symbols[0]
+        with controls[3]:
+            ui.field("Symbol", symbol, stacked=True)
+    common.refresh_button("signal")
     _snapshot(run_id, signal_type, symbol, direction, price_col)
     _analysis(selected, signal_type, symbol, direction, price_col)
 
@@ -62,18 +68,12 @@ def _body(selected: common.Selection) -> None:
 def _snapshot(run_id: str, signal_type: str, symbol: str, direction: str, price_col: str) -> None:
     summary = db.query(queries.SIGNAL_SUMMARY, (run_id, signal_type, symbol, queries.HISTORY_ROWS))
     if summary.empty or not summary.iloc[0]["signal_count"]:
-        common.refresh_toolbar(None, "signal", what="Price")
         st.info("No signals recorded for this selection.")
         return
     last = summary.iloc[0]
     reference = db.query(queries.SIGNAL_REFERENCE, (run_id, symbol, last["last_ts"]))
     marks = db.query(queries.LATEST_MARKS, (run_id,))
     mark = marks.loc[marks["symbol"] == symbol]
-    common.refresh_toolbar(
-        mark["ts"].max() if not mark.empty else None,
-        "signal",
-        what="Price",
-    )
     ui.section_header("Latest Signals")
     value = None
     if not reference.empty and not mark.empty and mark.iloc[0]["ts"] >= reference.iloc[0]["ts"]:
@@ -148,21 +148,21 @@ def _analysis(
     left, right = st.columns(2)
     chart_key = f"signal_{run_id}_{signal_type}_{symbol}_{direction}_{price_col}_{n}_{k}"
     with left:
-        st.subheader(
+        ui.section_header(
             "Cumulative Return",
-            help="Sum of each signal's forward return. Each signal is counted independently.",
+            "Sum of each signal's forward return, each counted independently",
         )
         charts.show(
             charts.lines(stats, {"cumulative_return": "Cumulative return"}, percent=True),
             key=f"{chart_key}_cumulative",
         )
     with right:
-        st.subheader("Rolling Mean Return")
+        ui.section_header("Rolling Mean Return")
         charts.show(
             charts.lines(stats, {"rolling_mean_return": f"Rolling {k} mean return"}, percent=True),
             key=f"{chart_key}_mean",
         )
-    st.subheader("Rolling Edge Ratio")
+    ui.section_header("Rolling Edge Ratio")
     charts.show(
         charts.lines(stats, {"rolling_edge_ratio": f"Rolling {k} edge ratio"}),
         key=f"{chart_key}_edge",

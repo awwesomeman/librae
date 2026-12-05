@@ -74,6 +74,7 @@ console = [
   "streamlit>=1.67,<2",  # dataframe name actions use ButtonColumn
   "plotly>=6,<8",
   "psycopg2-binary>=2.9",
+  "exchange-calendars>=4.5",  # tells a closed market from a stalled run
 ]
 dev = [
   "ruff==0.16.0",

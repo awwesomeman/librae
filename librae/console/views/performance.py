@@ -19,6 +19,11 @@ _PERIOD_RISK = (
     "Computed {_LOADED} as the stored summary computes it, so it moves with every bar. "
     "Period figures are not annualized."
 ).replace("{_LOADED}", _LOADED)
+_BANKRUPT = (
+    "The account's equity curve reached zero or below. Total return and max drawdown come "
+    "from the raw curve and can pass -100%; the period statistics stop at the last positive "
+    "equity point."
+)
 _CLOSED_TRADES = (
     "From closed trades only, so the stored summary is current; legs sharing a "
     "group_id and entry time count as one trade."
@@ -36,14 +41,9 @@ def render(selected: common.Selection) -> None:
     if selected.account_id is None:
         st.info("This run has not written an equity curve yet.")
         return
+    common.refresh_button("performance")
     _summary(run["run_id"], selected.account_id, selected.currency)
-    _account_now(
-        run["run_id"],
-        selected.account_id,
-        selected.currency,
-        run["timeframe"],
-        run["poll_seconds"] if run["mode"] != "backtest" else None,
-    )
+    _account_now(run["run_id"], selected.account_id, selected.currency)
     _history(selected)
 
 
@@ -68,6 +68,12 @@ def _summary(run_id: str, account_id: str, currency: str | None) -> None:
     risk = queries.period_risk(equity)
     stored = db.query(queries.PERFORMANCE, (run_id, account_id))
     kpi = stored.iloc[0] if not stored.empty else pd.Series(dtype=object)
+    bankrupt = kpi.get("bankrupt")
+    if pd.notna(bankrupt) and bankrupt:
+        ui.state_note(
+            ui.status_chip("bankrupt", ui.STATE_LABELS["bankrupt"], _BANKRUPT),
+            "Equity reached zero or below.",
+        )
     ui.run_summary(
         [
             (
@@ -109,14 +115,8 @@ def _summary(run_id: str, account_id: str, currency: str | None) -> None:
 
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
-def _account_now(
-    run_id: str,
-    account_id: str,
-    currency: str | None,
-    timeframe: str,
-    poll_seconds: float | None,
-) -> None:
-    """Equity and open positions now; ``poll_seconds`` is None for a run that does not poll."""
+def _account_now(run_id: str, account_id: str, currency: str | None) -> None:
+    """Equity and open positions now."""
     latest = db.query(queries.LATEST_EQUITY, (run_id, account_id))
     positions = db.query(queries.OPEN_POSITIONS, (run_id, account_id))
     marks = db.query(queries.LATEST_MARKS, (run_id,))
@@ -126,17 +126,6 @@ def _account_now(
     margin = queries.complete_total(snapshot["initial_margin"])
     denominator = latest_equity if latest_equity and latest_equity > 0 else float("nan")
     unit = f" {currency}" if currency else ""
-    latest_ts = latest["ts"].iloc[0] if not latest.empty else None
-    common.refresh_toolbar(latest_ts, "performance", what="Equity")
-    if poll_seconds is not None and queries.is_behind(
-        latest_ts, timeframe, poll_seconds, common.now()
-    ):
-        st.warning(
-            "The latest equity point is older than two bars plus three check intervals: "
-            "the run may have stalled (a market closure also explains it).",
-            icon=":material/schedule:",
-        )
-
     cols = st.columns(4)
     cols[0].metric(f"Equity ({currency})" if currency else "Equity", _fmt(latest_equity, ",.2f"))
     cols[1].metric("Open Positions", len(positions))
@@ -197,7 +186,9 @@ def _account_charts(
 
     left, right = st.columns(2)
     with left:
-        st.subheader("Exposure")
+        ui.section_header(
+            "Exposure", "Notional as a share of equity; Largest is the biggest single position"
+        )
         charts.show(
             charts.lines(
                 equity,
@@ -206,9 +197,12 @@ def _account_charts(
             ),
             key=f"exposure_{run_id}_{account_id}",
         )
-        st.caption("Notional as a share of equity; Largest is the biggest single position.")
     with right:
-        st.subheader("Trade Returns")
+        ui.section_header(
+            "Trade Returns",
+            "One value per exit, financing included; legs sharing a group_id and entry "
+            "time count as one trade",
+        )
         returns = queries.trade_returns(events, financing)
         if returns.empty:
             st.info("No closed trades yet.")
@@ -216,8 +210,4 @@ def _account_charts(
             st.plotly_chart(
                 charts.histogram(returns, "Net return on entry notional, per trade"),
                 key=f"trade_returns_{run_id}_{account_id}",
-            )
-            st.caption(
-                "One value per exit, financing included; legs sharing a group_id and entry "
-                "time count as one trade, as in the Trades figure."
             )

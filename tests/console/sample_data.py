@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import functools
+import json
+
 import numpy as np
 import pandas as pd
 from librae.console import queries
+from librae.core.trading_calendar import period_start
 
 # Each run's latest equity on its main account; the signal-only run has none.
 FINAL_EQUITY = {
@@ -64,6 +68,64 @@ Size: equal notional legs, 40% of equity.""",
 }
 
 
+# A sim run whose market is closed (a weekend, a holiday or between sessions), and one
+# whose account went bankrupt; the other sim and live runs have their own states.
+CLOSED_RUN = "run-opening-range"
+BANKRUPT_RUN = "run-basis-spread"
+FINAL_EQUITY[BANKRUPT_RUN] = -500.0
+
+_CALENDARS = (
+    ("XTAIFEX", "extended"),
+    ("SIFMA_US", "regular"),
+    ("XNYS", "regular"),
+    ("XTKS", "regular"),
+    ("XLON", "regular"),
+    ("XHKG", "regular"),
+)
+
+
+@functools.cache
+def _closed_market(minute: pd.Timestamp) -> tuple[str, str, pd.Timestamp]:
+    """A calendar whose market is closed at ``minute``, its session mode and newest bar start.
+
+    Some exchange is always closed, so the preview shows the closed state at any hour.
+    """
+    for calendar_id, session_mode in _CALENDARS:
+        for back in range(15, 60 * 24 * 10, 15):
+            candidate = minute.floor("15min") - pd.Timedelta(minutes=back)
+            try:
+                aligned = period_start(candidate, "H1", calendar_id, session_mode=session_mode)
+            except ValueError:
+                continue
+            if aligned != candidate:
+                continue
+            closed = queries.run_health(
+                pd.Series(
+                    {
+                        "bankrupt": False,
+                        "halted": False,
+                        "last_heartbeat_at": minute,
+                        "poll_seconds": 30,
+                        "timeframe": "H1",
+                        "last_decision_bar": candidate,
+                    }
+                ),
+                pd.DataFrame(
+                    {
+                        "symbol": ["BTCUSDT"],
+                        "ts": [candidate],
+                        "calendar_id": [calendar_id],
+                        "session_mode": [session_mode],
+                    }
+                ),
+                minute,
+            )
+            if closed.state == "closed":
+                return calendar_id, session_mode, candidate
+            break
+    raise AssertionError("no sample calendar is closed")
+
+
 def query(sql: str, params: tuple = ()) -> pd.DataFrame:
     current = pd.Timestamp.now(tz="UTC").floor("min")
     times = pd.date_range(end=current.floor("h") - pd.Timedelta(hours=1), periods=240, freq="h")
@@ -108,10 +170,14 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
     def curve(run_id: str, account_id: str) -> pd.DataFrame:
         """One account's equity, scaled so its last point is the run's latest equity."""
         final = FINAL_EQUITY[run_id] if account_id == "USD-main" else 25000.0
+        equity = base * final / base[-1]
+        if run_id == BANKRUPT_RUN:
+            # Margin calls eat the account: equity falls through zero at the end.
+            equity = np.linspace(100000.0, final, len(times))
         return pd.DataFrame(
             {
                 "ts": times,
-                "equity": base * final / base[-1],
+                "equity": equity,
                 "gross_exposure": 0.6 + np.sin(x / 12) * 0.1,
                 "net_exposure": 0.2 + np.sin(x / 14) * 0.1,
                 "concentration": 0.35,
@@ -131,6 +197,14 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
             "low": long_close - 150,
             "close": long_close,
         }
+    )
+
+    # ETHUSDT trades near 1/20 of BTCUSDT; its short was opened 840 bars before the newest.
+    eth_scale = 0.05
+    eth_entry_at = long_times[-841]
+    eth_entry = round(float(long_close[-841]) * eth_scale, 2)
+    eth_bars = long_bars.assign(
+        **{column: long_bars[column] * eth_scale for column in ("open", "high", "low", "close")}
     )
 
     def round_trip(i: int, side: str) -> list[dict]:
@@ -186,9 +260,36 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
         (1060 + i, "short" if n % 3 == 2 else "long") for n, i in enumerate(range(20, 240, 15))
     ]
     older_trades = [(i, "long") for i in range(100, 1000, 150)]
+    eth_open = {
+        "ts": eth_entry_at,
+        "symbol": "ETHUSDT",
+        "event_type": "open",
+        "side": "short",
+        "fill_quantity": 4.0,
+        "price": eth_entry,
+        "notional": eth_entry * 4.0,
+        "cash_flow": eth_entry * 4.0,
+        "realized_pnl": 0.0,
+        "net_return": np.nan,
+        "entry_price": eth_entry,
+        "entry_at": eth_entry_at,
+        "remaining_quantity": 4.0,
+        "commission": 1.0,
+        "slippage": 0.5,
+        "tax": 0.0,
+        "entry_commission": 0.0,
+        "entry_slippage": 0.0,
+        "entry_tax": 0.0,
+        "group_id": None,
+        "periods_held": 0,
+        "reason": "Signal entry",
+    }
     events = pd.DataFrame(
-        [row for i, side in (*older_trades, *recent_trades) for row in round_trip(i, side)]
-    )
+        [
+            *(row for i, side in (*older_trades, *recent_trades) for row in round_trip(i, side)),
+            eth_open,
+        ]
+    ).sort_values("ts", kind="stable", ignore_index=True)
     financing = pd.DataFrame(
         [
             {
@@ -213,7 +314,11 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
         return runs.loc[runs["run_id"] != "run-breakout"].reset_index(drop=True)
     if sql == queries.RUN_STATE:
         row = runs.loc[runs.run_id == params[0]].iloc[0].to_dict()
-        row.update(halted=params[0] == "run-carry", last_decision_bar=times[-1])
+        row.update(
+            halted=params[0] == "run-carry",
+            bankrupt=params[0] == BANKRUPT_RUN,
+            last_decision_bar=times[-1],
+        )
         return pd.DataFrame([row])
     if sql == queries.RUN_INFO:
         mode = runs.loc[runs["run_id"] == params[0], "mode"].iloc[0]
@@ -276,6 +381,8 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
             )
             .fillna(1),
             halted=runs["run_id"] == "run-carry",
+            bankrupt=runs["run_id"] == BANKRUPT_RUN,
+            last_decision_bar=times[-1],
         )
         overview.loc[overview["run_id"] == "run-signals", ["account_id", "currency"]] = None
         overview.loc[overview["run_id"] == "run-signals", "last_equity_at"] = pd.NaT
@@ -310,6 +417,7 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
                     "win_rate": 0.586,
                     "profit_factor": 1.72,
                     "trades": 128,
+                    "bankrupt": params[0] == BANKRUPT_RUN,
                 }
             ]
         )
@@ -320,24 +428,44 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
                     "symbol": symbol,
                     "side": side,
                     "remaining_quantity": quantity,
-                    "entry_price": price,
-                    "entry_at": times[-12],
+                    "entry_price": entry,
+                    "entry_at": times[-12] if symbol == "BTCUSDT" else eth_entry_at,
                     "price": price,
                     "fill_quantity": quantity,
                     "notional": price * quantity,
                     "initial_margin": price * quantity / 2,
                     "leverage": 2.0,
                 }
-                for symbol, side, quantity, price in [
-                    ("BTCUSDT", "long", 0.4, 62000.0),
-                    ("ETHUSDT", "short", 4.0, 3200.0),
+                for symbol, side, quantity, price, entry in [
+                    ("BTCUSDT", "long", 0.4, 62000.0, 62000.0),
+                    ("ETHUSDT", "short", 4.0, 3200.0, eth_entry),
                 ]
             ]
         )
-    if sql == queries.LATEST_MARKS:
-        return pd.DataFrame(
-            {"symbol": ["BTCUSDT", "ETHUSDT"], "ts": [times[-1]] * 2, "close": [close[-1], 3150.0]}
+
+    def marks_of(run_id: str) -> pd.DataFrame:
+        """The newest bar of each symbol; the closed run's market is not open now."""
+        marks = pd.DataFrame(
+            {
+                "symbol": ["BTCUSDT", "ETHUSDT"],
+                "ts": [times[-1]] * 2,
+                "close": [close[-1], 3150.0],
+                "calendar_id": "24/7",
+                "session_mode": "extended",
+            }
         )
+        if run_id == CLOSED_RUN:
+            calendar_id, session_mode, newest = _closed_market(current)
+            marks = marks.assign(ts=newest, calendar_id=calendar_id, session_mode=session_mode)
+        return marks
+
+    if sql == queries.LATEST_MARKS:
+        return marks_of(params[0])
+    if sql == queries.RECENT_MARKS:
+        polling = runs.loc[runs["mode"] != "backtest", "run_id"]
+        return pd.concat(
+            [marks_of(run_id).assign(run_id=run_id) for run_id in polling], ignore_index=True
+        )[["run_id", "symbol", "ts", "calendar_id", "session_mode"]]
     if sql == queries.POSITION_EVENTS:
         return events.iloc[::-1].reset_index(drop=True)
     if sql == queries.FINANCING_CASH_FLOWS:
@@ -346,7 +474,8 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
         return pd.DataFrame({"symbol": ["BTCUSDT"]})
     if sql == queries.RUN_BARS_BETWEEN:
         start, end = pd.Timestamp(params[2]), pd.Timestamp(params[3])
-        window = long_bars[(long_bars["ts"] >= start) & (long_bars["ts"] <= end)]
+        series = eth_bars if params[1] == "ETHUSDT" else long_bars
+        window = series[(series["ts"] >= start) & (series["ts"] <= end)]
         return window.iloc[::-1].reset_index(drop=True)
     if sql == queries.RUN_BARS:
         return bars.iloc[::-1].reset_index(drop=True)
@@ -367,6 +496,16 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
     if sql == queries.SIGNAL_REFERENCE:
         return bars.loc[bars["ts"] > params[2]].head(1)
     if sql == queries.RUNTIME_EVENTS:
+        called = {
+            "equity": 9400.0,
+            "initial_margin": 11200.0,
+            "maintenance_margin": 9800.0,
+            "reductions": [
+                {"symbol": "BTCUSDT", "quantity": 0.2},
+                {"symbol": "ETHUSDT", "quantity": 1},
+            ],
+            "bankrupt": False,
+        }
         return pd.DataFrame(
             [
                 {
@@ -374,13 +513,20 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
                     "event_type": kind,
                     "symbol": symbol,
                     "reason": reason,
-                    "detail": '{"source": "synthetic preview"}',
+                    "detail": detail,
                 }
-                for i, (kind, symbol, reason) in enumerate(
+                for i, (kind, symbol, reason, detail) in enumerate(
                     [
-                        ("runtime_started", "", "Runtime checkpoint restored"),
-                        ("decision_skipped", "BTCUSDT", "No newly completed bar"),
-                        ("halted", "ETHUSDT", "Reconciliation requires operator review"),
+                        ("runtime_started", "", "Runtime checkpoint restored", None),
+                        ("decision_skipped", "BTCUSDT", "No newly completed bar", None),
+                        ("halted", "ETHUSDT", "Reconciliation requires operator review", None),
+                        ("margin_call", "", None, json.dumps(called)),
+                        (
+                            "margin_call",
+                            "",
+                            None,
+                            json.dumps({**called, "equity": -500.0, "bankrupt": True}),
+                        ),
                     ]
                 )
             ]

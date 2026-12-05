@@ -41,12 +41,68 @@ def test_fill_markers_stand_apart_from_the_candles() -> None:
     markers = {marker["label"]: marker for marker in spec["markers"]}
 
     assert not {candle["up"], candle["down"]} & {marker["color"] for marker in markers.values()}
-    assert markers["Buy to open"]["shape"] == "arrowUp"
-    assert markers["Sell to open"]["shape"] == "arrowDown"
-    assert markers["Buy to close"]["shape"] == markers["Sell to close"]["shape"] == "circle"
-    assert markers["Buy to open"]["color"] == markers["Buy to close"]["color"]
+    # A buy points up and a sell points down, whether it opens or closes; the softer
+    # tone of a close tells it from an open.
+    assert {markers[label]["shape"] for label in markers if label.startswith("Buy")} == {"arrowUp"}
+    assert {markers[label]["shape"] for label in markers if label.startswith("Sell")} == {
+        "arrowDown"
+    }
     assert markers["Buy to open"]["color"] != markers["Sell to open"]["color"]
+    assert markers["Buy to open"]["color"] != markers["Buy to close"]["color"]
     assert [marker["price"] for marker in spec["markers"]] == [1.0, 1.2, 1.4, 1.6]
+
+
+def test_a_fill_is_written_on_the_chart_as_its_side_and_quantity() -> None:
+    events = pd.DataFrame(
+        {
+            "ts": [NOW, NOW + pd.Timedelta(minutes=1), NOW + pd.Timedelta(minutes=2)],
+            "price": [1.0, 1.2, 1.4],
+            "event_type": ["open", "close", "close"],
+            "side": ["long", "long", "short"],
+            "fill_quantity": [1.0, 0.25, 1234.5],
+            "realized_pnl": [0.0, 5.0, 1.0],
+            "net_return": [np.nan, 1.5, 0.1],
+            "reason": [None, None, None],
+        }
+    )
+
+    spec = charts.candles_with_markers(_bars(2), queries.fill_markers(events))
+
+    assert [m["text"] for m in spec["markers"]] == ["Buy 1", "Sell 0.25", "Buy 1,234.5"]
+    # Signals carry no quantity, so they have no text.
+    signals = pd.DataFrame({"ts": [NOW], "price": [1.0], "label": ["Entry signal"]})
+    assert "text" not in charts.candles_with_markers(_bars(2), signals)["markers"][0]
+
+
+def test_the_chart_places_buys_below_and_sells_above_their_price_at_a_larger_size() -> None:
+    script = (FRONTEND / "chart.js").read_text(encoding="utf-8")
+
+    assert 'arrowUp: "atPriceBottom"' in script and 'arrowDown: "atPriceTop"' in script
+    assert "size: marker.text ? 2 : 1" in script and "text: marker.text" in script
+    assert "createPriceLine" in script and "LWC.LineStyle.Dashed" in script
+
+
+def test_an_open_position_is_a_labelled_line_at_its_entry_price() -> None:
+    bars = _bars(300)
+    entered = bars["ts"].iloc[40]
+    no_fills = pd.DataFrame(columns=["ts", "price", "label"])
+
+    gain = charts.open_position("long", 1.0, 40640.0, 25.5, entered)
+    loss = charts.open_position("short", 0.25, 2646.15, -1234.0, entered)
+    unknown = charts.open_position("long", 2.0, 100.0, float("nan"), entered)
+
+    assert gain["label"] == "Long 1 @ 40,640 \u00b7 P&L +25.50"
+    assert loss["label"] == "Short 0.25 @ 2,646.15 \u00b7 P&L -1,234.00"
+    assert unknown["label"] == "Long 2 @ 100"
+    assert len({gain["color"], loss["color"], unknown["color"]}) == 3
+    spec = charts.candles_with_markers(bars, no_fills, position=gain)
+    json.dumps(spec, allow_nan=False)
+    assert spec["position"] == gain and spec["position"]["price"] == 40640.0
+    # The view opens from the bar the position was entered on, 260 bars back.
+    entry_bar = spec["series"][0]["data"][40][0]
+    assert spec["focus_from"] == entry_bar
+    assert charts.candles_with_markers(bars, no_fills)["focus_from"] is None
+    assert charts.candles_with_markers(bars, no_fills)["position"] is None
 
 
 def test_a_fill_marker_carries_what_its_tooltip_shows() -> None:
@@ -197,3 +253,14 @@ def test_a_repeated_clock_hour_is_drawn_once(monkeypatch) -> None:
 
     assert [value for _, value in data] == [1.0, 3.0]
     assert data[0][0] < data[1][0]
+
+
+def test_a_position_stored_without_an_entry_time_is_drawn_without_moving_the_view() -> None:
+    no_fills = pd.DataFrame(columns=["ts", "price", "label"])
+
+    line = charts.open_position("long", 1.0, 100.0, 5.0, pd.NaT)
+    spec = charts.candles_with_markers(_bars(300), no_fills, position=line)
+
+    json.dumps(spec, allow_nan=False)
+    assert line["at"] is None and spec["focus_from"] is None
+    assert spec["position"]["label"] == "Long 1 @ 100 · P&L +5.00"

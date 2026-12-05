@@ -40,8 +40,6 @@ def render() -> None:
     run = selected.run
     with header:
         common.title_line(run["run_id"], run["strategy_name"], run["mode"], run["timeframe"])
-    if run["mode"] != "backtest":
-        common.status_alerts(run["run_id"])
     row = _run_info(run["run_id"])
     # The description is optional plain text; a run without one shows no block.
     description = None if row is None else row["description"]

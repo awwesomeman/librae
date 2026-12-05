@@ -27,11 +27,13 @@ def test_account_snapshot_distinguishes_flat_from_incomplete(case, monkeypatch) 
     monkeypatch.setattr(db, "query", read)
     app = AppTest.from_string(
         "from librae.console.views.performance import _account_now\n"
-        "_account_now('run-trend', 'USD-main', 'USD', 'H1', 30)",
+        "_account_now('run-trend', 'USD-main', 'USD')",
         default_timeout=30,
     ).run()
     assert not app.exception
     metrics = {m.label: m for m in app.metric}
+    assert "marked to stored bars" in metrics["Unrealized P&L"].help
+    assert "USD" in metrics["Unrealized P&L"].help
     if case == "flat":
         assert metrics["Unrealized P&L"].value == "0.00"
         assert metrics["Initial Margin"].value == "0.0%"

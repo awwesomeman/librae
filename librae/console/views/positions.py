@@ -143,6 +143,7 @@ def render(selected: common.Selection) -> None:
     if selected.account_id is None:
         st.info("This run has not written an equity curve yet.")
         return
+    common.refresh_button("positions")
     _open_positions(selected.run["run_id"], selected.account_id, selected.run["mode"])
     _fills(selected)
 
@@ -156,12 +157,6 @@ def _open_positions(run_id: str, account_id: str, mode: str) -> None:
         marks,
         float(latest["equity"].iloc[0]) if not latest.empty else None,
     )
-    marked = marks.loc[marks["symbol"].isin(snapshot["symbol"]), "ts"]
-    common.refresh_toolbar(
-        marked.max() if not marked.empty else latest["ts"].max(),
-        "positions",
-        what="Positions",
-    )
     ui.section_header("Open Positions", "Marked to the latest stored bar")
     if snapshot.empty:
         st.info("Flat: no open position.")
@@ -170,6 +165,15 @@ def _open_positions(run_id: str, account_id: str, mode: str) -> None:
         st.dataframe(shown, column_config=_SNAPSHOT_COLUMNS, hide_index=True)
         if snapshot["market_price"].isna().any():
             st.caption(f"A position without a mark has no stored bar. {common.missing_bars(mode)}")
+
+
+def _held(run_id: str, account_id: str, symbol: str, marks: pd.DataFrame) -> pd.Series | None:
+    """The account's open position in ``symbol``, marked to the latest stored bar, if any."""
+    snapshot = queries.position_snapshot(
+        db.query(queries.OPEN_POSITIONS, (run_id, account_id)), marks, None
+    )
+    held = snapshot[snapshot["symbol"] == symbol]
+    return None if held.empty else held.iloc[0]
 
 
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
@@ -188,6 +192,8 @@ def _fills(selected: common.Selection) -> None:
     symbol = symbols[0] if symbols else None
     if len(symbols) > 1:
         symbol = st.selectbox("Symbol", symbols, key=f"librae_positions_symbol_{run_id}", width=240)
+    elif symbol is not None:
+        ui.field("Symbol", symbol)
 
     own = _trades_of(trades, symbol)
     table = own.assign(costs=own["commission"] + own["slippage"] + own["tax"])[list(_TRADE_COLUMNS)]
@@ -201,10 +207,13 @@ def _fills(selected: common.Selection) -> None:
         what = "This run stored no bars" if symbol is None else f"{symbol} has no stored bars"
         st.info(f"{what}. {common.missing_bars(selected.run['mode'])}")
     else:
+        # A chosen trade is the subject, so the open position matters only on the latest view.
+        held = None if trade is not None else _held(run_id, account_id, symbol, marks)
         start, end = queries.bar_window(
             selected.run["timeframe"],
             marks.loc[marks["symbol"] == symbol, "ts"].max(),
             None if trade is None else (trade["entry_at"], trade["exit_at"]),
+            None if held is None else held["entry_at"],
         )
         bars = common.history(queries.RUN_BARS_BETWEEN, (run_id, symbol, start, end))
         if bars.empty:
@@ -218,8 +227,19 @@ def _fills(selected: common.Selection) -> None:
             # Reduces and the final close of one position share an entry time, so the exit
             # is part of the key: each trade gets its own chart and is fitted to the view.
             span = "latest" if trade is None else f"{trade['entry_at']}_{trade['exit_at']}"
+            line = None
+            if held is not None:
+                line = charts.open_position(
+                    held["side"],
+                    held["remaining_quantity"],
+                    held["entry_price"],
+                    held["mtm_pnl"],
+                    held["entry_at"],
+                )
             charts.show(
-                charts.candles_with_markers(bars, markers, fit_all=trade is not None),
+                charts.candles_with_markers(
+                    bars, markers, fit_all=trade is not None, position=line
+                ),
                 key=f"fills_{run_id}_{account_id}_{symbol}_{span}",
             )
 

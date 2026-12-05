@@ -25,24 +25,24 @@ RECENT_POINTS = 120
 
 _component = components.declare_component("chart", path=str(Path(__file__).with_name("frontend")))
 
-_EQUITY_COLOR = "#087f8c"
-_DRAWDOWN_COLOR = "#b17d42"
-_LINE_COLORS = ("#087f8c", "#b17d42", "#6988ab", "#8b7ca4")
-# Rising candles green and falling red, as trading screens draw them.
+# Colour is the console's accent and greys; green and red mean a rising or falling
+# price here, as on trading screens, and a position's profit or loss.
+_ACCENT = "#087f8c"
+_EQUITY_COLOR = _ACCENT
+_DRAWDOWN_COLOR = "#6b7f8c"
+_LINE_COLORS = (_ACCENT, "#33454f", "#8a9aa4", "#c2ccd2")
 _UP_COLOR = "#16a34a"
 _DOWN_COLOR = "#dc2626"
-# Marker colors stay clear of the green and red candles: blue buys, amber sells.
-_BUY_COLOR = "#1d5fd1"
-_SELL_COLOR = "#e08a00"
-# Fill labels from ``queries.fill_markers``: an arrow opens and points the way
-# the trade went; a dot closes.
+# Fills sit clear of the green and red candles: the accent buys, slate sells, and
+# the softer tone of each marks the fill that closes.
 _FILL_MARKERS = {
-    "Buy to open": ("arrowUp", _BUY_COLOR),
-    "Buy to close": ("circle", _BUY_COLOR),
-    "Sell to open": ("arrowDown", _SELL_COLOR),
-    "Sell to close": ("circle", _SELL_COLOR),
+    "Buy to open": ("arrowUp", _ACCENT),
+    "Buy to close": ("arrowUp", "#5cb0b8"),
+    "Sell to open": ("arrowDown", "#33454f"),
+    "Sell to close": ("arrowDown", "#8a9aa4"),
 }
-_OTHER_MARKERS = (("circle", "#7c3aed"), ("square", "#1f2937"))
+_OTHER_MARKERS = (("circle", _ACCENT), ("square", "#33454f"))
+_POSITION_COLORS = {1: _UP_COLOR, -1: _DOWN_COLOR, 0: "#6b7f8c"}
 
 
 def _seconds(ts: pd.Series) -> pd.Series:
@@ -79,13 +79,17 @@ def _spec(
     fit_all: bool,
     markers: list[dict] | None = None,
     pane_heights: list[int | None] | None = None,
+    position: dict | None = None,
+    focus_from: int | None = None,
 ) -> dict:
     return {
         "height": height,
         "recent": RECENT_POINTS,
         "fit_all": fit_all,
+        "focus_from": focus_from,
         "series": series,
         "markers": markers or [],
+        "position": position,
         "pane_heights": pane_heights or [],
         "timezone": tz.NAME,
     }
@@ -111,7 +115,7 @@ def equity_and_drawdown(equity: pd.DataFrame) -> dict:
                 "name": "Drawdown",
                 "pane": 1,
                 "color": _DRAWDOWN_COLOR,
-                "fill": "rgba(177, 125, 66, 0.16)",
+                "fill": "rgba(107, 127, 140, 0.16)",
                 "invert": True,
                 "percent": True,
                 "data": _points(equity["ts"], equity["drawdown"], scale=100.0),
@@ -161,18 +165,56 @@ def _fill_detail(row: object) -> dict:
     return detail
 
 
+def _number(value: float) -> str:
+    """A price or quantity with thousands separators and no trailing zeros."""
+    return f"{value:,.8f}".rstrip("0").rstrip(".")
+
+
+def _marker_text(label: str, quantity: float | None) -> str:
+    """A fill's on-chart text, ``Buy 1`` or ``Sell 0.25``."""
+    side = label.split(" ", 1)[0]
+    return side if quantity is None else f"{side} {_number(quantity)}"
+
+
+def open_position(
+    side: str, quantity: float, price: float, pnl: float | None, entered: pd.Timestamp
+) -> dict:
+    """An open position drawn as a dashed line at its entry price, as ``Long 1 @ 40,640``.
+
+    ``pnl`` is its unrealized profit or loss, appended when known and colouring
+    the line by its sign; ``entered`` is when it opened, and a position stored without
+    that time is drawn without a view to move.
+    """
+    label = f"{side.title()} {_number(quantity)} @ {_number(price)}"
+    if pnl is not None and np.isfinite(pnl):
+        label += f" \u00b7 P&L {pnl:+,.2f}"
+    sign = 0 if pnl is None or not np.isfinite(pnl) else int(np.sign(pnl))
+    return {
+        "price": float(price),
+        "label": label,
+        "color": _POSITION_COLORS[sign],
+        "at": None if pd.isna(entered) else int(_seconds(pd.Series([entered])).iloc[0]),
+    }
+
+
 def candles_with_markers(
-    bars: pd.DataFrame, markers: pd.DataFrame, *, fit_all: bool = False
+    bars: pd.DataFrame,
+    markers: pd.DataFrame,
+    *,
+    fit_all: bool = False,
+    position: dict | None = None,
 ) -> dict:
     """Candlesticks with ``markers`` (``ts``, ``price``, ``label``) at their own prices.
 
     A marker sits on the bar whose period holds its time; one before the first
     bar is left out. Fill labels get a fixed shape and color (see
-    ``_FILL_MARKERS``); any other label takes the next of ``_OTHER_MARKERS``.
-    Markers from ``queries.fill_markers`` also carry the fill's own time,
-    quantity and, for a close, what it realized, for the chart's tooltip.
+    ``_FILL_MARKERS``) and the text ``Buy 1`` or ``Sell 1``; any other label takes
+    the next of ``_OTHER_MARKERS``. Markers from ``queries.fill_markers`` also
+    carry the fill's own time, quantity and, for a close, what it realized, for
+    the chart's tooltip.
     The chart opens on the newest ``RECENT_POINTS`` bars, or on every bar given
-    when ``fit_all``.
+    when ``fit_all``. A ``position`` (see ``open_position``) is drawn as a line and
+    moves the opening view back to the bar it was entered on when that is older.
     """
     candles = bars.assign(time=_seconds(bars["ts"]))
     candles = candles[_rising(candles["time"])]
@@ -192,6 +234,7 @@ def candles_with_markers(
         ).dropna(subset=["bar_time", "price"])
         for row in located.itertuples():
             shape, color = shapes[str(row.label)]
+            fill = hasattr(row, "quantity")
             placed.append(
                 {
                     "time": int(row.bar_time),
@@ -199,9 +242,12 @@ def candles_with_markers(
                     "shape": shape,
                     "color": color,
                     "label": str(row.label),
-                    **(_fill_detail(row) if hasattr(row, "quantity") else {}),
+                    **(_fill_detail(row) if fill else {}),
                 }
             )
+            if fill and str(row.label) in _FILL_MARKERS:
+                quantity = placed[-1].get("quantity")
+                placed[-1]["text"] = _marker_text(str(row.label), quantity)
     return _spec(
         [
             {
@@ -226,7 +272,17 @@ def candles_with_markers(
         height=420,
         fit_all=fit_all,
         markers=placed,
+        position=position,
+        focus_from=_entry_bar(candles["time"], position),
     )
+
+
+def _entry_bar(times: pd.Series, position: dict | None) -> int | None:
+    """The time of the bar a position was entered on, or None without a position."""
+    if position is None or position["at"] is None or times.empty:
+        return None
+    held = times[times <= position["at"]]
+    return int(held.iloc[-1] if len(held) else times.iloc[0])
 
 
 def histogram(values: pd.Series, label: str) -> go.Figure:

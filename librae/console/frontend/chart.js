@@ -14,6 +14,7 @@
     area: LWC.AreaSeries,
   };
   const GLYPHS = { arrowUp: "▲", arrowDown: "▼", circle: "●", square: "■" };
+  const PLACEMENT = { arrowUp: "atPriceBottom", arrowDown: "atPriceTop" };
 
   const frame = document.getElementById("frame");
   const plot = document.getElementById("plot");
@@ -213,28 +214,59 @@
     }
     if (!handles.length) return;
     const target = handles[0];
+    // A buy points up from below its price and a sell points down from above
+    // it, so no marker covers the price it marks; anything else sits on it.
     const points = markers.map((marker) => ({
       time: marker.time,
-      position: "atPriceMiddle",
+      position: PLACEMENT[marker.shape] || "atPriceMiddle",
       price: marker.price,
       shape: marker.shape,
       color: marker.color,
-      size: 1,
+      size: marker.text ? 2 : 1,
+      text: marker.text || "",
     }));
     if (target.markers) target.markers.setMarkers(points);
     else target.markers = LWC.createSeriesMarkers(target.api, points);
     drawLegend(markers);
   }
 
+  // The view opens on the newest bars, or from the bar an open position was
+  // entered on when that is older, so the entry is never off-screen.
   function showRecent() {
     const count = Math.max(0, ...handles.map(({ data }) => data.length));
     // A phone-width chart shows fewer bars, so each candle stays readable.
     const shown = Math.min(current.recent, Math.max(30, Math.floor(plot.clientWidth / 6)));
-    if (count > shown) {
-      chart.timeScale().setVisibleLogicalRange({ from: count - shown, to: count + 2 });
+    let from = count - shown;
+    if (current.focus_from !== null && current.focus_from !== undefined) {
+      const entry = handles[0].data.findIndex((row) => row.time >= current.focus_from);
+      // A margin before the entry keeps its marker and label inside the view.
+      if (entry >= 0) from = Math.min(from, entry - Math.max(3, Math.round((count - entry) * 0.04)));
+    }
+    if (from > 0) {
+      chart.timeScale().setVisibleLogicalRange({ from, to: count + 2 });
     } else {
       chart.timeScale().fitContent();
     }
+  }
+
+  // The open position: a dashed line at its entry price, titled with its size
+  // and result and drawn in the colour of that result's sign.
+  function setPosition(position) {
+    if (!handles.length) return;
+    const target = handles[0];
+    if (target.line) {
+      target.api.removePriceLine(target.line);
+      target.line = null;
+    }
+    if (!position) return;
+    target.line = target.api.createPriceLine({
+      price: position.price,
+      color: position.color,
+      lineWidth: 1,
+      lineStyle: LWC.LineStyle.Dashed,
+      axisLabelVisible: true,
+      title: position.label,
+    });
   }
 
   function build(spec) {
@@ -292,6 +324,7 @@
       handles[index].data = data;
     });
     setMarkers(spec.markers);
+    setPosition(spec.position);
     const panes = chart.panes();
     spec.pane_heights.forEach((height, index) => {
       if (height && panes[index]) panes[index].setHeight(height);
@@ -303,6 +336,7 @@
       spec.height,
       spec.recent,
       spec.fit_all,
+      spec.focus_from,
       spec.series.map(({ type, name, pane, color }) => [type, name, pane, color]),
     ]);
     current = spec;

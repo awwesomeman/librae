@@ -18,6 +18,7 @@ def _events(run_id: str) -> None:
         st.info("No runtime events: the run has not restarted, skipped a decision or halted.")
         return
     ui.section_header("Event Log", f"Run-wide · Latest {len(events):,} events")
+    events = queries.readable_events(events)
     kinds = sorted(events["event_type"].unique())
     chosen = st.multiselect("Event Types", kinds, default=kinds)
     shown = events[events["event_type"].isin(chosen)]
@@ -42,4 +43,3 @@ def _events(run_id: str) -> None:
         column_order=["ts", "event_type", "symbol", "reason", "detail"],
         hide_index=True,
     )
-    common.as_of(events["ts"].max())
