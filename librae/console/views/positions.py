@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import pandas as pd
 import streamlit as st
 
 from librae.console import charts, common, db, queries, tz, ui
+from librae.core.utils import interval_to_timedelta
 
 _SNAPSHOT_COLUMNS = {
     "symbol": st.column_config.TextColumn("Symbol"),
@@ -77,6 +79,26 @@ _EVENT_COLUMNS = {
 }
 
 
+def _trades_of(trades: pd.DataFrame, symbol: str | None) -> pd.DataFrame:
+    """One symbol's closed trades, a hedge's joined symbols counting for each leg, newest first."""
+    if symbol is not None and not trades.empty:
+        legs = trades["symbol"].fillna("").str.split(" / ")
+        trades = trades[legs.map(lambda names: symbol in names)]
+    return trades.assign(cumulative_pnl=trades["net_pnl"].astype(float).cumsum()).iloc[::-1]
+
+
+def _fills_of(events: pd.DataFrame, symbol: str | None) -> pd.DataFrame:
+    """One symbol's fills; every fill when the run has no symbol to filter by."""
+    return events if symbol is None or events.empty else events[events["symbol"] == symbol]
+
+
+def _chosen_trade(key: str, table: pd.DataFrame) -> pd.Series | None:
+    """The row selected in the closed-trades table, read before the table is drawn below the chart."""
+    state = st.session_state.get(key)
+    rows = state["selection"]["rows"] if state else []
+    return table.iloc[rows[0]] if rows and rows[0] < len(table) else None
+
+
 def render(selected: common.Selection) -> None:
     if selected.account_id is None:
         st.info("This run has not written an equity curve yet.")
@@ -111,48 +133,76 @@ def _open_positions(run_id: str, account_id: str, mode: str) -> None:
 
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
 def _fills(selected: common.Selection) -> None:
-    ui.section_header("Price And Fills")
     run_id, account_id = selected.run["run_id"], selected.account_id
     events = common.history(queries.POSITION_EVENTS, (run_id, account_id))
     financing = common.history(queries.FINANCING_CASH_FLOWS, (run_id, account_id))
-
-    symbols = db.query(queries.BAR_SYMBOLS, (run_id,))["symbol"].tolist()
-    if not symbols:
-        st.info(f"This run stored no bars. {common.missing_bars(selected.run['mode'])}")
-    else:
-        with st.container(horizontal=True, vertical_alignment="bottom"):
-            symbol = st.selectbox("Symbol", symbols, key="librae_positions_symbol", width=240)
-            bars = common.recent(common.history(queries.RUN_BARS, (run_id, symbol)))
-        fills = events[events["symbol"] == symbol] if not events.empty else events
-        markers = queries.fill_markers(fills)
-        markers = markers[markers["ts"] >= bars["ts"].min()] if not bars.empty else markers
-        charts.show(
-            charts.candles_with_markers(bars, markers), key=f"fills_{run_id}_{account_id}_{symbol}"
-        )
-
-    ui.section_header("Closed Trades", "Newest first")
     trades = queries.trade_list(events, financing)
-    if trades.empty:
+
+    # One read names the symbols with bars and their newest bar, so the two cannot disagree.
+    marks = db.query(queries.LATEST_MARKS, (run_id,))
+    bar_symbols = marks["symbol"].tolist()
+    # A run can fill a symbol it stored no bars for, so the events name symbols too.
+    fill_symbols = events["symbol"].dropna().unique().tolist() if not events.empty else []
+    symbols = sorted({*bar_symbols, *fill_symbols})
+    symbol = symbols[0] if symbols else None
+    if len(symbols) > 1:
+        symbol = st.selectbox("Symbol", symbols, key=f"librae_positions_symbol_{run_id}", width=240)
+
+    own = _trades_of(trades, symbol)
+    table = own.assign(costs=own["commission"] + own["slippage"] + own["tax"])[list(_TRADE_COLUMNS)]
+    # The table sits below the chart, so its selection is read from state before the chart draws.
+    # Selections are row positions, so a new closed trade must drop them rather than move them.
+    table_key = f"librae_positions_trades_{run_id}_{account_id}_{symbol}_{len(table)}"
+    trade = _chosen_trade(table_key, table)
+
+    ui.section_header("Price And Fills")
+    if symbol not in bar_symbols:
+        what = "This run stored no bars" if symbol is None else f"{symbol} has no stored bars"
+        st.info(f"{what}. {common.missing_bars(selected.run['mode'])}")
+    else:
+        start, end = queries.bar_window(
+            selected.run["timeframe"],
+            marks.loc[marks["symbol"] == symbol, "ts"].max(),
+            None if trade is None else (trade["entry_at"], trade["exit_at"]),
+        )
+        bars = common.history(queries.RUN_BARS_BETWEEN, (run_id, symbol, start, end))
+        if bars.empty:
+            st.info(f"No stored bars for {symbol} in this window.")
+        else:
+            step = interval_to_timedelta(selected.run["timeframe"])
+            markers = queries.fill_markers(_fills_of(events, symbol))
+            markers = markers[
+                (markers["ts"] >= bars["ts"].min()) & (markers["ts"] < bars["ts"].max() + step)
+            ]
+            # Reduces and the final close of one position share an entry time, so the exit
+            # is part of the key: each trade gets its own chart and is fitted to the view.
+            span = "latest" if trade is None else f"{trade['entry_at']}_{trade['exit_at']}"
+            charts.show(
+                charts.candles_with_markers(bars, markers, fit_all=trade is not None),
+                key=f"fills_{run_id}_{account_id}_{symbol}_{span}",
+            )
+
+    ui.section_header("Closed Trades", "Newest first; select a row to chart that trade")
+    if table.empty:
         st.info("No closed trades yet.")
     else:
         st.dataframe(
-            trades.assign(costs=trades["commission"] + trades["slippage"] + trades["tax"]).iloc[
-                ::-1
-            ][list(_TRADE_COLUMNS)],
+            table,
             column_config=_TRADE_COLUMNS,
             hide_index=True,
+            key=table_key,
+            on_select="rerun",
+            selection_mode="single-row",
         )
 
     ui.section_header("Position Events")
-    if events.empty:
-        st.info("No fills recorded for this account.")
+    shown = _fills_of(events, symbol)
+    if shown.empty:
+        st.info(f"No fills recorded for {symbol or 'this account'}.")
         return
-    table = events.assign(cost=events["commission"] + events["slippage"] + events["tax"])
-    symbols_filter = st.multiselect("Symbols", sorted(table["symbol"].dropna().unique()))
-    if symbols_filter:
-        table = table[table["symbol"].isin(symbols_filter)]
+    shown = shown.assign(cost=shown["commission"] + shown["slippage"] + shown["tax"])
     st.dataframe(
-        table.sort_values("ts", ascending=False)[list(_EVENT_COLUMNS)],
+        shown.sort_values("ts", ascending=False)[list(_EVENT_COLUMNS)],
         column_config=_EVENT_COLUMNS,
         hide_index=True,
     )

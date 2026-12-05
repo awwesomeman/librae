@@ -298,6 +298,10 @@ def test_fill_markers_label_the_trade_from_event_and_side() -> None:
             "price": [1.0, 2.0, 3.0, 4.0],
             "event_type": ["open", "reduce", "add", "close"],
             "side": ["long", "long", "short", "short"],
+            "fill_quantity": [1.0, 2.0, 3.0, 4.0],
+            "realized_pnl": [0.0, 5.0, 0.0, -5.0],
+            "net_return": [None, 1.0, None, -1.0],
+            "reason": [None, "Take profit", None, "Stop loss"],
         }
     )
 
@@ -307,6 +311,26 @@ def test_fill_markers_label_the_trade_from_event_and_side() -> None:
         "Sell to open",
         "Buy to close",
     ]
+
+
+def test_the_default_bar_window_ends_at_the_latest_bar_and_a_trade_gets_padding() -> None:
+    latest = pd.Timestamp("2026-03-10 12:00", tz="UTC")
+    entry, exit_ = latest - pd.Timedelta(days=3), latest - pd.Timedelta(days=2)
+
+    start, end = queries.bar_window("H1", latest)
+    assert end == latest
+    assert start == latest - pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS)
+
+    pad = pd.Timedelta(hours=queries.TRADE_PAD_BARS)
+    assert queries.bar_window("H1", latest, (entry, exit_)) == (entry - pad, exit_ + pad)
+    assert queries.bar_window("D1", latest, (entry, exit_))[0] == entry - queries.TRADE_PAD_BARS * (
+        pd.Timedelta(days=1)
+    )
+
+
+def test_bars_are_read_by_time_range_not_sliced_from_a_full_load() -> None:
+    assert "ts BETWEEN %s AND %s" in queries.RUN_BARS_BETWEEN
+    assert "LIMIT %s" in queries.RUN_BARS_BETWEEN
 
 
 def test_signal_markers_sit_on_the_latest_bar_at_or_before_the_signal() -> None:

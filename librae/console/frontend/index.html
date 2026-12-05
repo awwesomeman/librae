@@ -23,6 +23,12 @@
       .actions button:hover { background: #f5f9fb; }
       .actions button:focus-visible { outline: 2px solid #087f8c; outline-offset: 1px; }
       .plot { position: relative; flex: 1 1 auto; min-height: 0; }
+      .tip { position: absolute; z-index: 5; display: none; min-width: 190px; max-width: 280px; padding: 6px 10px; border: 1px solid #dbe4e9; border-radius: 6px; background: #fff; box-shadow: 0 2px 8px rgba(23, 43, 53, 0.14); color: #47606d; pointer-events: none; }
+      .tip > div { display: flex; justify-content: space-between; gap: 16px; }
+      .tip b { color: #172b35; font-weight: 600; text-align: right; }
+      .tip .tip-title { justify-content: flex-start; gap: 0; margin-bottom: 2px; color: #172b35; font-weight: 600; }
+      .tip .mark { display: inline-block; width: 14px; text-align: center; font-size: 11px; }
+      .tip-rule { margin: 6px 0; border: 0; border-top: 1px solid #edf1f4; }
       .legend { display: flex; flex-wrap: wrap; gap: 2px 14px; padding: 4px 12px 6px; border-top: 1px solid #edf1f4; color: #47606d; }
       .legend:empty { display: none; }
       .legend .mark { display: inline-block; width: 12px; margin-right: 4px; text-align: center; font-size: 11px; font-weight: 600; }
@@ -39,7 +45,7 @@
           <button type="button" id="all" title="Fit all loaded data">All</button>
         </div>
       </div>
-      <div class="plot" id="plot"></div>
+      <div class="plot" id="plot"><div class="tip" id="tip"></div></div>
       <div class="legend" id="legend"></div>
     </div>
   </body>

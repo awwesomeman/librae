@@ -142,13 +142,37 @@ def lines(frame: pd.DataFrame, columns: dict[str, str], *, percent: bool = False
     )
 
 
-def candles_with_markers(bars: pd.DataFrame, markers: pd.DataFrame) -> dict:
+def _fill_detail(row: object) -> dict:
+    """What a fill's tooltip shows beyond its label and price.
+
+    The columns are those ``queries.fill_markers`` adds; a close also reports
+    what it realized. Missing numbers are left out, as JSON has no NaN.
+    """
+    detail: dict = {"at": int(row.at)}
+    closes = str(row.label).endswith("to close")
+    numbers = [("quantity", row.quantity)]
+    if closes:
+        numbers += [("pnl", row.realized_pnl), ("net_return", row.net_return)]
+    for key, value in numbers:
+        if pd.notna(value) and np.isfinite(float(value)):
+            detail[key] = float(value)
+    if closes and pd.notna(row.reason) and row.reason:
+        detail["reason"] = str(row.reason)
+    return detail
+
+
+def candles_with_markers(
+    bars: pd.DataFrame, markers: pd.DataFrame, *, fit_all: bool = False
+) -> dict:
     """Candlesticks with ``markers`` (``ts``, ``price``, ``label``) at their own prices.
 
     A marker sits on the bar whose period holds its time; one before the first
     bar is left out. Fill labels get a fixed shape and color (see
     ``_FILL_MARKERS``); any other label takes the next of ``_OTHER_MARKERS``.
-    The chart opens on the newest ``RECENT_POINTS`` bars.
+    Markers from ``queries.fill_markers`` also carry the fill's own time,
+    quantity and, for a close, what it realized, for the chart's tooltip.
+    The chart opens on the newest ``RECENT_POINTS`` bars, or on every bar given
+    when ``fit_all``.
     """
     candles = bars.assign(time=_seconds(bars["ts"]))
     candles = candles[_rising(candles["time"])]
@@ -159,8 +183,9 @@ def candles_with_markers(bars: pd.DataFrame, markers: pd.DataFrame) -> dict:
     }
     placed = []
     if not candles.empty and not markers.empty:
+        seconds = _seconds(markers["ts"])
         located = pd.merge_asof(
-            markers.assign(time=_seconds(markers["ts"])).sort_values("time"),
+            markers.assign(time=seconds, at=seconds).sort_values("time", kind="stable"),
             candles[["time"]].assign(bar_time=candles["time"]),
             on="time",
             direction="backward",
@@ -174,6 +199,7 @@ def candles_with_markers(bars: pd.DataFrame, markers: pd.DataFrame) -> dict:
                     "shape": shape,
                     "color": color,
                     "label": str(row.label),
+                    **(_fill_detail(row) if hasattr(row, "quantity") else {}),
                 }
             )
     return _spec(
@@ -198,7 +224,7 @@ def candles_with_markers(bars: pd.DataFrame, markers: pd.DataFrame) -> dict:
             }
         ],
         height=420,
-        fit_all=False,
+        fit_all=fit_all,
         markers=placed,
     )
 

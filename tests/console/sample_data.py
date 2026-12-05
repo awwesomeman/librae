@@ -118,36 +118,79 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
             }
         )
 
+    # Hourly bars for 1,300 hours ending with ``times``: the fills before the latest
+    # window (``queries.DEFAULT_WINDOW_BARS``) have bars to sit on.
+    long_times = pd.date_range(end=times[-1], periods=1300, freq="h")
+    lx = np.arange(1300) - 1060
+    long_close = 60000 + lx * 12 + np.sin(lx / 8) * 500
+    long_bars = pd.DataFrame(
+        {
+            "ts": long_times,
+            "open": np.r_[long_close[0] - 60, long_close[:-1]],
+            "high": long_close + 150,
+            "low": long_close - 150,
+            "close": long_close,
+        }
+    )
+
+    def round_trip(i: int, side: str) -> list[dict]:
+        """An open at bar ``i - 10`` and its close at bar ``i`` of the long series."""
+        sign = 1.0 if side == "long" else -1.0
+        entry, exit_ = long_close[i - 10], long_close[i]
+        row = {
+            "symbol": "BTCUSDT",
+            "side": side,
+            "fill_quantity": 0.2,
+            "margin_mode": "dynamic",
+            "entry_price": entry,
+            "entry_at": long_times[i - 10],
+            "commission": 2.0,
+            "slippage": 1.0,
+            "tax": 0.0,
+            "group_id": None,
+        }
+        opened = row | {
+            "ts": long_times[i - 10],
+            "event_type": "open",
+            "price": entry,
+            "notional": entry * 0.2,
+            "cash_flow": -entry * 0.2 * sign,
+            "realized_pnl": 0.0,
+            "net_return": np.nan,
+            "margin_roi": np.nan,
+            "remaining_quantity": 0.2,
+            "entry_commission": 0.0,
+            "entry_slippage": 0.0,
+            "entry_tax": 0.0,
+            "periods_held": 0,
+            "reason": "Signal entry",
+        }
+        closed = row | {
+            "ts": long_times[i],
+            "event_type": "close",
+            "price": exit_,
+            "notional": exit_ * 0.2,
+            "cash_flow": exit_ * 0.2 * sign,
+            "realized_pnl": (exit_ - entry) * 0.2 * sign,
+            "net_return": (exit_ / entry - 1) * 100 * sign,
+            "margin_roi": 2.0,
+            "remaining_quantity": 0.0,
+            "entry_commission": 2.0,
+            "entry_slippage": 1.0,
+            "entry_tax": 0.0,
+            "periods_held": 10,
+            "reason": "Signal exit" if side == "long" else "Stop loss",
+        }
+        return [opened, closed]
+
+    # Trades inside the sample's 240 bars alternate long and short; the older ones
+    # are long trades before the latest window.
+    recent_trades = [
+        (1060 + i, "short" if n % 3 == 2 else "long") for n, i in enumerate(range(20, 240, 15))
+    ]
+    older_trades = [(i, "long") for i in range(100, 1000, 150)]
     events = pd.DataFrame(
-        [
-            {
-                "ts": times[i],
-                "symbol": "BTCUSDT",
-                "event_type": "close",
-                "side": "long",
-                "fill_quantity": 0.2,
-                "price": close[i],
-                "notional": close[i] * 0.2,
-                "cash_flow": close[i] * 0.2,
-                "realized_pnl": (close[i] - close[i - 10]) * 0.2,
-                "net_return": (close[i] / close[i - 10] - 1) * 100,
-                "margin_roi": 2.0,
-                "margin_mode": "dynamic",
-                "entry_price": close[i - 10],
-                "entry_at": times[i - 10],
-                "remaining_quantity": 0.0,
-                "commission": 2.0,
-                "slippage": 1.0,
-                "tax": 0.0,
-                "entry_commission": 2.0,
-                "entry_slippage": 1.0,
-                "entry_tax": 0.0,
-                "group_id": None,
-                "periods_held": 10,
-                "reason": "Signal exit",
-            }
-            for i in range(20, 240, 15)
-        ]
+        [row for i, side in (*older_trades, *recent_trades) for row in round_trip(i, side)]
     )
     financing = pd.DataFrame(
         [
@@ -304,8 +347,12 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
         return events.iloc[::-1].reset_index(drop=True)
     if sql == queries.FINANCING_CASH_FLOWS:
         return financing.iloc[::-1].reset_index(drop=True)
-    if sql in (queries.BAR_SYMBOLS, queries.SIGNAL_SYMBOLS):
+    if sql == queries.SIGNAL_SYMBOLS:
         return pd.DataFrame({"symbol": ["BTCUSDT"]})
+    if sql == queries.RUN_BARS_BETWEEN:
+        start, end = pd.Timestamp(params[2]), pd.Timestamp(params[3])
+        window = long_bars[(long_bars["ts"] >= start) & (long_bars["ts"] <= end)]
+        return window.iloc[::-1].reset_index(drop=True)
     if sql == queries.RUN_BARS:
         return bars.iloc[::-1].reset_index(drop=True)
     if sql == queries.SIGNALS:
