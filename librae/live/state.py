@@ -49,15 +49,17 @@ def _timestamps_from_dict(raw: dict, *, field: str) -> dict[str, datetime]:
 
 # Bump whenever this document or a persisted nested dataclass changes shape.
 # Old checkpoints are deliberately rejected instead of silently defaulted.
-_STATE_SCHEMA_VERSION = 34
+_STATE_SCHEMA_VERSION = 35
 # The one exception: previous versions that lack only fields no build writing
 # them recorded, which load empty, as that build's own restart would. Version
-# 33 lacks ``prev_equity_ts``, ``prev_equity_base``,
-# ``prev_equity_traded_notional`` and ``pending_traded_notional``; version 32
-# lacks ``pending_decided_at``, ``pending_decided_on`` and
-# ``market_exit_decided_at`` too. A later bump decides afresh which of its previous versions are additive
-# in the same way; most are not.
-_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS = (32, 33)
+# 34 lacks ``margin_call_active`` and a position's
+# ``pending_market_exit_quantity``; version 33 lacks ``prev_equity_ts``,
+# ``prev_equity_base``, ``prev_equity_traded_notional`` and
+# ``pending_traded_notional`` too; version 32 lacks ``pending_decided_at``,
+# ``pending_decided_on`` and ``market_exit_decided_at`` as well. A later bump
+# decides afresh which of its previous versions are additive in the same way;
+# most are not.
+_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS = (32, 33, 34)
 
 
 def normalize_runtime_revision(
@@ -76,6 +78,30 @@ def normalize_runtime_revision(
     if not normalized:
         raise ValueError("runtime_revision must be a non-empty string or None")
     return normalized
+
+
+def _validate_queued_exit(symbol: str, position: PositionState) -> None:
+    """Refuse a queued exit quantity no engine could have written.
+
+    It is part of a queued exit, so it needs the exit's reason, and it is a
+    positive amount no larger than the position.
+    """
+    quantity = position.pending_market_exit_quantity
+    if quantity is None:
+        return
+    if position.pending_market_exit_reason is None:
+        raise ValueError(f"position {symbol!r} queues an exit quantity without an exit reason")
+    if (
+        isinstance(quantity, bool)
+        or not isinstance(quantity, (int, float))
+        or not isfinite(quantity)
+        or quantity <= 0
+        or quantity > position.quantity + EPSILON
+    ):
+        raise ValueError(
+            f"position {symbol!r} queues an exit of {quantity!r}, which is not a positive "
+            f"quantity up to its {position.quantity!r}"
+        )
 
 
 def _pending_decision_to_dict(decision: StrategyDecision) -> dict:
@@ -353,6 +379,10 @@ class LiveRuntimeState:
     period_index: int = 0
     status_period_count: int = 0
     halted: bool = False
+    # Simulation only: the account is in margin call, running only engine-owned
+    # exits until the reductions queued on its positions fill and its equity
+    # covers maintenance margin again. Not a halt.
+    margin_call_active: bool = False
     pending_flatten: PendingFlatten | None = None
     # The bar the last target rebalance stopped on, which no decision replans,
     # and the symbols whose rebalance leg last ended unfilled with no fill since.
@@ -469,6 +499,7 @@ class LiveRuntimeState:
             "period_index": self.period_index,
             "status_period_count": self.status_period_count,
             "halted": self.halted,
+            "margin_call_active": self.margin_call_active,
             "pending_flatten": self.pending_flatten.to_dict() if self.pending_flatten else None,
             "rebalance_stopped_at": (
                 self.rebalance_stopped_at.isoformat() if self.rebalance_stopped_at else None
@@ -505,6 +536,7 @@ class LiveRuntimeState:
             position_raw = dict(item)
             position_raw["entry_at"] = _to_utc(position_raw["entry_at"])
             positions[symbol] = PositionState(**position_raw)
+            _validate_queued_exit(symbol, positions[symbol])
         return cls(
             state_key=str(raw["state_key"]),
             run_id=str(raw["run_id"]),
@@ -566,23 +598,17 @@ class LiveRuntimeState:
             ),
             equity_peak=float(raw["equity_peak"]),
             prev_equity=float(raw["prev_equity"]),
-            prev_equity_ts=(
-                _to_utc(raw["prev_equity_ts"]) if schema_version == _STATE_SCHEMA_VERSION else None
-            ),
+            prev_equity_ts=(_to_utc(raw["prev_equity_ts"]) if schema_version >= 34 else None),
             prev_equity_base=(
                 float(raw["prev_equity_base"])
-                if schema_version == _STATE_SCHEMA_VERSION and raw["prev_equity_base"] is not None
+                if schema_version >= 34 and raw["prev_equity_base"] is not None
                 else None
             ),
             prev_equity_traded_notional=(
-                float(raw["prev_equity_traded_notional"])
-                if schema_version == _STATE_SCHEMA_VERSION
-                else 0.0
+                float(raw["prev_equity_traded_notional"]) if schema_version >= 34 else 0.0
             ),
             pending_traded_notional=(
-                float(raw["pending_traded_notional"])
-                if schema_version == _STATE_SCHEMA_VERSION
-                else 0.0
+                float(raw["pending_traded_notional"]) if schema_version >= 34 else 0.0
             ),
             status_window_equity=float(raw["status_window_equity"]),
             trade_count=int(raw["trade_count"]),
@@ -590,6 +616,11 @@ class LiveRuntimeState:
             period_index=int(raw["period_index"]),
             status_period_count=int(raw["status_period_count"]),
             halted=bool(raw["halted"]),
+            margin_call_active=(
+                bool(raw["margin_call_active"])
+                if schema_version == _STATE_SCHEMA_VERSION
+                else False
+            ),
             pending_flatten=(
                 PendingFlatten.from_dict(raw["pending_flatten"])
                 if raw["pending_flatten"] is not None

@@ -249,7 +249,7 @@ without a run ID are not selectable in the console.
   caption identifies truncation), with a 30 s statement timeout. Drawdown,
   in the chart and as Max Equity Drawdown, is computed over the equity rows
   loaded with the same definition as the stored summary
-  (`compute_performance_series`).
+  (`drawdown_from_peak`).
 - Max Equity Drawdown includes open-position gains and losses. Its worst
   percentage and amount can occur at different times. Total return, net P&L,
   drawdown, Sharpe and Sortino in the stored summary are as of its last

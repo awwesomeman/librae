@@ -2,7 +2,7 @@
 
 Contains:
 - simulate_fill(): pure function for simulated fills
-- _size_position(): position sizing using all available cash
+- _size_position(): position sizing using all available margin
 - calc_trade_pnl(): shared PnL calculation for backtest + live
 - scale_into_position(): add to existing position (weighted avg)
 - reduce_position(): shrink position after partial close
@@ -11,7 +11,7 @@ Contains:
 - TradePnL: PnL breakdown dataclass
 
 Position sizing is the strategy's responsibility (set OrderIntent.quantity).
-If strategy doesn't specify quantity, executor uses all available cash
+If strategy doesn't specify quantity, executor uses all available margin
 for initial entries only. Scaling requires explicit quantity.
 """
 
@@ -30,6 +30,7 @@ import numpy as np
 from librae.core import EPSILON
 
 from .cost_model import CostModel
+from .margin import REASON_LIQUIDATION, calc_available_margin
 from .market_data import CAN_BUY_COLUMN, CAN_SELL_COLUMN
 from .run_config import RebalanceResidualPolicy
 from .strategy import (
@@ -58,7 +59,6 @@ REASON_FORCE_CLOSE = "force_close"
 REASON_DRAWDOWN_BREACH = "drawdown_breach"
 # Live only: the exits of LiveTrader.request_flatten.
 REASON_OPERATOR_FLATTEN = "operator_flatten"
-REASON_LIQUIDATION = "liquidation"
 
 
 class ExecutionUnavailableError(ValueError):
@@ -364,7 +364,12 @@ class PositionEvent:
 
 
 RuntimeEventType = Literal[
-    "state_recovered", "decision_skipped", "halted", "halt_reset", "group_failed"
+    "state_recovered",
+    "decision_skipped",
+    "halted",
+    "halt_reset",
+    "group_failed",
+    "margin_call",
 ]
 
 
@@ -377,8 +382,11 @@ class RuntimeEvent:
     still extend it deliberately. ``halted``, ``halt_reset`` and
     ``group_failed`` record a live account stopping, an operator starting a
     new risk epoch, and one order group failing while the account keeps
-    trading. ``decision_skipped`` instead covers every "a decision hit an
-    operational constraint and wasn't executed" case (insufficient cash, a
+    trading. ``margin_call`` records a simulated account queueing the
+    reductions a margin call needs, or a bankrupt account closing out
+    (``detail["bankrupt"]``). ``decision_skipped`` instead covers every "a
+    decision hit an operational constraint and wasn't executed" case
+    (insufficient margin, a
     notional/volume cap, an unresolvable side, a missing quantity, ...)
     under one type, with ``detail["reason"]`` naming which one — a free
     string, not part of the closed set, so a new reason never needs a
@@ -447,6 +455,24 @@ def _skipped(
     return RuntimeEvent(
         ts=ts, event_type="decision_skipped", symbol=symbol, detail={"reason": reason, **context}
     )
+
+
+def margin_call_skips(
+    ts: datetime,
+    decision: StrategyDecision,
+    *,
+    primary_symbol: str,
+) -> list[RuntimeEvent]:
+    """``decision_skipped`` events (reason ``margin_call``) for a discarded decision.
+
+    An account in margin call runs only engine-owned exits, so a strategy
+    decision made or still pending then is discarded: one event per symbol
+    of an intent list, one for a whole-book target.
+    """
+    if isinstance(decision, PortfolioWeights):
+        return [_skipped(ts, "margin_call", decision="portfolio_weights")]
+    symbols = sorted({intent.symbol or primary_symbol for intent in decision})
+    return [_skipped(ts, "margin_call", symbol=symbol) for symbol in symbols]
 
 
 @dataclass
@@ -538,17 +564,17 @@ def _margin_fields(
     remaining_quantity: float,
     side: PositionSide,
     cost_model: CostModel,
-) -> tuple[float, float | None, float | None, str]:
-    """(margin_locked, leverage, liquidation_price, margin_mode) for the
-    position left after an PositionEvent — zero margin_locked/no leverage once
-    fully closed (remaining_quantity == 0). margin_mode always reflects the
-    side's financing regime (unlevered/fixed/dynamic — see MarginMode), even
-    when the position is fully closed."""
+) -> tuple[float, float | None, str]:
+    """(margin_locked, leverage, margin_mode) for the position left after an
+    PositionEvent — zero margin_locked/no leverage once fully closed
+    (remaining_quantity == 0). margin_mode always reflects the side's
+    financing regime (unlevered/fixed/dynamic — see MarginMode), even when
+    the position is fully closed. No position has a liquidation price of its
+    own: a margin call is judged across the account."""
     notional = entry_price * remaining_quantity * cost_model.multiplier
     margin_locked = notional * cost_model.margin_rate(side)
     leverage = notional / margin_locked if margin_locked > EPSILON else None
-    liq_price = cost_model.liquidation_price(entry_price, side) if remaining_quantity > 0 else None
-    return margin_locked, leverage, liq_price, cost_model.margin_mode(side)
+    return margin_locked, leverage, cost_model.margin_mode(side)
 
 
 def _margin_roi(net_pnl: float, closed_margin: float) -> float | None:
@@ -773,10 +799,10 @@ def build_close_event(
     )
     trade = build_trade_result(pos, ts, exit_price, close_qty, pnl)
     remaining_qty = 0.0 if fully_closed else max(0.0, pos.quantity - close_qty)
-    margin_locked, leverage, liq_price, margin_mode = _margin_fields(
+    margin_locked, leverage, margin_mode = _margin_fields(
         pos.entry_price, remaining_qty, pos.side, cost_model
     )
-    closed_margin, _, _, _ = _margin_fields(pos.entry_price, close_qty, pos.side, cost_model)
+    closed_margin, _, _ = _margin_fields(pos.entry_price, close_qty, pos.side, cost_model)
     margin_roi = _margin_roi(pnl.net_pnl, closed_margin)
     event = PositionEvent(
         ts=ts,
@@ -803,7 +829,6 @@ def build_close_event(
         time_in_force=time_in_force,
         margin_locked=margin_locked,
         leverage=leverage,
-        liquidation_price=liq_price,
         margin_roi=margin_roi,
         margin_mode=margin_mode,
         cash_flow=proceeds,
@@ -879,7 +904,7 @@ def apply_execution_fill(
         else:
             scale_into_position(position, fill, cost_model)
 
-        margin_locked, leverage, liq_price, margin_mode = _margin_fields(
+        margin_locked, leverage, margin_mode = _margin_fields(
             position.entry_price, position.quantity, entry_side, cost_model
         )
         event = PositionEvent(
@@ -901,7 +926,6 @@ def apply_execution_fill(
             entry_at=position.entry_at,
             margin_locked=margin_locked,
             leverage=leverage,
-            liquidation_price=liq_price,
             margin_mode=margin_mode,
             cash_flow=-outlay,
         )
@@ -944,7 +968,7 @@ def apply_execution_fill(
     )
     trade = build_trade_result(position, ts, fill.price, close_quantity, pnl)
     remaining_quantity = 0.0 if fully_closed else position.quantity - close_quantity
-    margin_locked, leverage, liq_price, margin_mode = _margin_fields(
+    margin_locked, leverage, margin_mode = _margin_fields(
         position.entry_price, remaining_quantity, position.side, cost_model
     )
     closed_margin = entry_notional * cost_model.margin_rate(position.side)
@@ -975,7 +999,6 @@ def apply_execution_fill(
         time_in_force=time_in_force,
         margin_locked=margin_locked,
         leverage=leverage,
-        liquidation_price=liq_price,
         margin_roi=margin_roi,
         margin_mode=margin_mode,
         cash_flow=proceeds,
@@ -999,43 +1022,32 @@ def _crossed_market_exit(
     pos: PositionState,
     high: float,
     low: float,
-    cost_model: CostModel,
 ) -> tuple[float, str] | None:
-    """(level, reason) of the first stop-market level — liquidation, then
-    stop-loss — that the bar's range crosses, or None."""
-    is_long = pos.side == "long"
-    levels = (
-        (cost_model.liquidation_price(pos.entry_price, pos.side), REASON_LIQUIDATION),
-        (pos.stop_price, REASON_STOP_LOSS),
-    )
-    for level, reason in levels:
-        if level is not None and (low <= level if is_long else high >= level):
-            return level, reason
+    """(level, reason) of the stop-loss level the bar's range crosses, or None."""
+    level = pos.stop_price
+    if level is not None and (low <= level if pos.side == "long" else high >= level):
+        return level, REASON_STOP_LOSS
     return None
 
 
 def resolve_stop_exit(
     pos: PositionState,
     bar: dict[str, float],
-    cost_model: CostModel,
 ) -> tuple[float, str] | None:
-    """Check whether this bar's range triggers pos's liquidation, stop-loss,
-    or take-profit.
+    """Check whether this bar's range triggers pos's stop-loss or take-profit.
 
-    Liquidation and stop_price are modeled as stop-market orders: they fill
-    at the *worse* of the level and the bar open, to capture gap-through
-    risk. Liquidation is disabled (never triggers) unless
-    cost_model.maintenance_margin_rate is set — see
-    CostModel.liquidation_price. take_profit_price is modeled as a limit
-    order: it fills at the target once touched, or at a better open.
+    stop_price is modeled as a stop-market order: it fills at the *worse* of
+    the level and the bar open, to capture gap-through risk.
+    take_profit_price is modeled as a limit order: it fills at the target
+    once touched, or at a better open.
 
     The open is the bar's first observable price, so a target already
     crossed there fills first. Past the open, OHLCV cannot order the
-    extremes, so the conservative outcome wins: liquidation (an exchange
-    enforces it ahead of any resting order), then stop-loss, then
-    take-profit.
-    A previously triggered, volume-limited market exit continues at this
-    bar's open without checking the trigger level again.
+    extremes, so the conservative outcome wins: stop-loss before
+    take-profit. A queued market exit (a volume-limited stop, a drawdown or
+    margin-call exit) fills at this bar's open without checking a trigger
+    level. No position has a liquidation level of its own: a margin call is
+    judged across the account (``librae.core.margin``).
 
     Returns (fill_price, reason) or None if nothing is triggered.
     """
@@ -1048,11 +1060,11 @@ def resolve_stop_exit(
         return open_, pos.pending_market_exit_reason
 
     tp = pos.take_profit_price
-    # With the target beyond entry, a liquidation or stop level short of it is uncrossed here.
+    # With the target beyond entry, a stop level short of it is uncrossed here.
     if tp is not None and (open_ >= tp if is_long else open_ <= tp):
         return open_, REASON_TAKE_PROFIT
 
-    crossed = _crossed_market_exit(pos, high, low, cost_model)
+    crossed = _crossed_market_exit(pos, high, low)
     if crossed is not None:
         level, reason = crossed
         return (min(level, open_) if is_long else max(level, open_)), reason
@@ -1077,12 +1089,19 @@ def check_stop_targets(
     used_adv_quantity_by_symbol: dict[str, float] | None = None,
     eligible_symbols: set[str] | None = None,
     get_executable_quantity: Callable[[str, float], float] | None = None,
+    round_up_quantity: Callable[[str, float], float] | None = None,
 ) -> ExecutionResult:
     """Force-close any position whose stop-loss/take-profit is hit this bar.
 
     Used by backtest/sim — called once per bar, before the
     strategy sees this bar's Context, so a triggered stop is filled and
     reflected in the same bar's equity (real stop orders don't wait a bar).
+    A queued exit of part of a position (a margin call's reduction) fills at
+    the open, as much as this bar's liquidity allows; what it leaves stays
+    queued for the symbol's next bar, and the rest of the position keeps its
+    own stop and take-profit on this bar. With ``round_up_quantity`` (the
+    smallest executable quantity not below one), a capped fill leaves no
+    remainder, of a queued exit or of the position, too small to execute.
     Mutates *positions* in place.
     """
     trades: list[TradeResult] = []
@@ -1090,27 +1109,20 @@ def check_stop_targets(
     runtime_events: list[RuntimeEvent] = []
     cash_delta = 0.0
 
-    for sym in list(positions.keys()):
-        if eligible_symbols is not None and sym not in eligible_symbols:
-            continue
-        bar = bars.get(sym)
-        if bar is None:
-            continue
-        pos = positions[sym]
-        cost_model = get_cost_model(sym)
-        hit = resolve_stop_exit(pos, bar, cost_model)
-        if hit is None:
-            continue
-        price, reason = hit
-        # A take-profit filled at the open can leave a later stop breach for the remainder.
-        market_exit_reason = None
-        if pos.pending_market_exit_reason is None:
-            crossed = _crossed_market_exit(pos, bar["high"], bar["low"], cost_model)
-            market_exit_reason = crossed[1] if crossed is not None else None
+    def exit_position(
+        sym: str,
+        pos: PositionState,
+        bar: dict[str, float],
+        price: float,
+        reason: str,
+        cost_model: CostModel,
+        *,
+        limit: float | None,
+    ) -> float | None:
+        """Close up to ``limit`` (all when None); the quantity filled, or None when deferred."""
+        nonlocal cash_delta
         close_side: Literal["buy", "sell"] = "sell" if pos.side == "long" else "buy"
         if not order_side_is_tradable(bar, close_side):
-            if market_exit_reason is not None:
-                pos.pending_market_exit_reason = market_exit_reason
             runtime_events.append(
                 _skipped(ts, "protective_exit_deferred", symbol=sym, exit_reason=reason)
             )
@@ -1119,11 +1131,9 @@ def check_stop_targets(
                 reason,
                 sym,
             )
-            continue
+            return None
         bar_volume = get_volume(sym) if get_volume else bar.get("volume")
         if _impact_volume_unavailable(cost_model, bar_volume):
-            if market_exit_reason is not None:
-                pos.pending_market_exit_reason = market_exit_reason
             runtime_events.append(
                 _skipped(
                     ts,
@@ -1133,7 +1143,7 @@ def check_stop_targets(
                     unavailable="volume",
                 )
             )
-            continue
+            return None
         max_volume_qty = _volume_fill_limit(
             sym,
             max_bar_volume_participation_rate,
@@ -1143,18 +1153,25 @@ def check_stop_targets(
             used_bar_quantity=(used_bar_quantity_by_symbol or {}).get(sym, 0.0),
             used_adv_quantity=(used_adv_quantity_by_symbol or {}).get(sym, 0.0),
         )
-        close_quantity = pos.quantity
+        close_quantity = pos.quantity if limit is None else min(limit, pos.quantity)
         if max_volume_qty is not None:
             close_quantity = min(close_quantity, max_volume_qty)
         if get_executable_quantity is not None and close_quantity > EPSILON:
             close_quantity = get_executable_quantity(sym, close_quantity)
+        if round_up_quantity is not None and close_quantity > EPSILON:
+            target = pos.quantity if limit is None else min(limit, pos.quantity)
+            left = target - close_quantity
+            smallest = round_up_quantity(sym, left) if left > EPSILON else left
+            if smallest > left + EPSILON * max(1.0, left):
+                # Leave the smallest executable remainder rather than one no order fills.
+                close_quantity = target - smallest
+                if get_executable_quantity is not None and close_quantity > EPSILON:
+                    close_quantity = get_executable_quantity(sym, close_quantity)
         if close_quantity <= EPSILON:
-            if market_exit_reason is not None:
-                pos.pending_market_exit_reason = market_exit_reason
             runtime_events.append(
                 _skipped(ts, "protective_exit_deferred", symbol=sym, exit_reason=reason)
             )
-            continue
+            return None
         trade, event, proceeds, fully_closed = build_close_event(
             pos,
             ts,
@@ -1178,9 +1195,62 @@ def check_stop_targets(
         if fully_closed:
             del positions[sym]
         else:
-            if market_exit_reason is not None:
-                pos.pending_market_exit_reason = market_exit_reason
             reduce_position(pos, close_quantity)
+        return close_quantity
+
+    for sym in list(positions.keys()):
+        if eligible_symbols is not None and sym not in eligible_symbols:
+            continue
+        bar = bars.get(sym)
+        if bar is None:
+            continue
+        pos = positions[sym]
+        cost_model = get_cost_model(sym)
+        queued = pos.pending_market_exit_quantity
+        if pos.pending_market_exit_reason is not None and queued is not None:
+            if bar.get("high") is None or bar.get("low") is None or bar.get("open") is None:
+                continue
+            filled = exit_position(
+                sym,
+                pos,
+                bar,
+                bar["open"],
+                pos.pending_market_exit_reason,
+                cost_model,
+                limit=queued,
+            )
+            if sym not in positions:
+                continue
+            if filled is not None:
+                if queued - filled <= EPSILON:
+                    pos.pending_market_exit_reason = None
+                    pos.pending_market_exit_quantity = None
+                else:
+                    pos.pending_market_exit_quantity = queued - filled
+            # The rest of the position is an ordinary open position on this bar.
+            rest = replace(pos, pending_market_exit_reason=None, pending_market_exit_quantity=None)
+            hit = resolve_stop_exit(rest, bar)
+            if hit is None:
+                continue
+            crossed = _crossed_market_exit(rest, bar["high"], bar["low"])
+        else:
+            hit = resolve_stop_exit(pos, bar)
+            if hit is None:
+                continue
+            # A take-profit filled at the open can leave a later stop breach for the remainder.
+            crossed = (
+                _crossed_market_exit(pos, bar["high"], bar["low"])
+                if pos.pending_market_exit_reason is None
+                else None
+            )
+        price, reason = hit
+        filled = exit_position(sym, pos, bar, price, reason, cost_model, limit=None)
+        if crossed is not None and (filled is None or sym in positions):
+            # A triggered stop is a market exit: what this bar could not fill
+            # continues at the next bar's open, the whole position, which
+            # supersedes a partial queued exit.
+            pos.pending_market_exit_reason = crossed[1]
+            pos.pending_market_exit_quantity = None
 
     return ExecutionResult(
         trades=trades,
@@ -1195,9 +1265,10 @@ def queue_market_exit_all(
     *,
     reason: str,
 ) -> None:
-    """Queue market exits for the next observed tradable bar."""
+    """Queue market exits of whole positions for the next observed tradable bar."""
     for position in positions.values():
         position.pending_market_exit_reason = reason
+        position.pending_market_exit_quantity = None
 
 
 def liquidate_all(
@@ -1395,12 +1466,15 @@ def resolve_fill_price(
 def _size_position(
     cost_model: CostModel,
     price: float,
-    cash: float,
+    available_margin: float,
     side: PositionSide,
     *,
     bar_volume: float | None = None,
 ) -> float:
-    """Largest quantity whose estimate_entry_outlay fits in cash.
+    """Largest quantity whose estimate_entry_outlay fits in available margin.
+
+    The outlay is the entry's initial margin plus its costs, which is what
+    the entry takes from available margin.
 
     Solved directly rather than by pricing 1 unit and extrapolating linearly:
     min_commission is a flat per-trade floor, not a per-unit cost, so a
@@ -1420,17 +1494,17 @@ def _size_position(
     )
 
     # Below breakeven_qty, commission is pinned at the flat floor; above it,
-    # commission scales with quantity. Solve in whichever regime `cash`
+    # commission scales with quantity. Solve in whichever regime the budget
     # actually falls into.
     breakeven_qty = (
         cost_model.min_commission / marginal_commission
         if marginal_commission > EPSILON
         else float("inf")
     )
-    if cash <= linear * breakeven_qty + cost_model.min_commission:
-        qty = (cash - cost_model.min_commission) / linear
+    if available_margin <= linear * breakeven_qty + cost_model.min_commission:
+        qty = (available_margin - cost_model.min_commission) / linear
     else:
-        qty = cash / (linear + marginal_commission)
+        qty = available_margin / (linear + marginal_commission)
     qty = max(qty, 0.0)
     if (
         qty > EPSILON
@@ -1443,7 +1517,7 @@ def _size_position(
             side,
             bar_volume=bar_volume,
         )
-        > cash
+        > available_margin
     ):
         low, high = 0.0, qty
         for _ in range(60):
@@ -1454,7 +1528,7 @@ def _size_position(
                 side,
                 bar_volume=bar_volume,
             )
-            if outlay <= cash:
+            if outlay <= available_margin:
                 low = middle
             else:
                 high = middle
@@ -1597,19 +1671,22 @@ def _impact_volume_unavailable(
 def simulate_fill(
     intent: OrderIntent,
     price: float,
-    cash: float,
+    available_margin: float,
     cost_model: CostModel,
     *,
     bar_volume: float | None = None,
     normalize_quantity: Callable[[float], float] | None = None,
 ) -> Fill | None:
-    """Build a Fill for a long/short intent. Returns None if rejected."""
+    """Build a Fill for a long/short intent. Returns None if rejected.
+
+    An intent without a quantity is sized to ``available_margin``.
+    """
     # Both guards below are unreachable via _try_fill's current callers —
     # execute_order_intents only reaches this path for action in
     # ("long", "short"), and OrderIntent.__post_init__ already rejects a
     # non-positive quantity at construction. Kept as a defensive contract
     # for any future direct caller of this function; _try_fill's caller-
-    # facing "insufficient_cash" reason assumes only the sizing path below
+    # facing "insufficient_margin" reason assumes only the sizing path below
     # (qty computed by _size_position) can actually produce qty <= 0.
     if intent.action not in ("long", "short"):
         return None
@@ -1619,7 +1696,7 @@ def simulate_fill(
         qty = _size_position(
             cost_model,
             price,
-            cash,
+            available_margin,
             intent.action,
             bar_volume=bar_volume,
         )
@@ -1675,7 +1752,7 @@ def build_trade_result(
 def _try_fill(
     action: OrderIntent,
     price: float,
-    available_cash: float,
+    available_margin: float,
     cost_model: CostModel,
     *,
     max_notional: float | None = None,
@@ -1685,7 +1762,7 @@ def _try_fill(
     normalize_quantity: Callable[[float], float] | None = None,
     min_notional: float | None = None,
 ) -> tuple[Fill | None, float, str | None]:
-    """Attempt a fill and validate cash sufficiency.
+    """Attempt a fill and check that its initial margin and costs fit in available margin.
 
     Returns (fill, outlay, None), or (None, 0.0, skip_reason) when rejected.
     """
@@ -1694,13 +1771,13 @@ def _try_fill(
     fill = simulate_fill(
         action,
         price,
-        available_cash,
+        available_margin,
         cost_model,
         bar_volume=bar_volume,
         normalize_quantity=normalize_quantity,
     )
     if not fill or fill.quantity <= 0:
-        reason = "insufficient_cash" if action.quantity is None else "quantity_not_executable"
+        reason = "insufficient_margin" if action.quantity is None else "quantity_not_executable"
         return None, 0.0, reason
     if max_notional is not None:
         fill = _cap_fill_to_notional(
@@ -1741,7 +1818,7 @@ def _try_fill(
     # limit, a position-notional cap, or lot rounding cancels the order rather
     # than booking a short fill the strategy never asked for. ``quantity`` is
     # the post-normalization executable size, so venue lot rounding alone is
-    # not treated as a shortfall. Insufficient cash keeps its own reason
+    # not treated as a shortfall. Insufficient margin keeps its own reason
     # below: it rejects the order outright rather than shortening it.
     if _fok_falls_short(action.time_in_force, requested=action.quantity, fillable=fill.quantity):
         return None, 0.0, "fok_not_fully_fillable"
@@ -1751,8 +1828,8 @@ def _try_fill(
         action.action,
         bar_volume=bar_volume,
     )
-    if available_cash - outlay < -EPSILON:
-        return None, 0.0, "insufficient_cash"
+    if available_margin - outlay < -EPSILON:
+        return None, 0.0, "insufficient_margin"
     return fill, outlay, None
 
 
@@ -1901,11 +1978,18 @@ def execute_order_intents(
     get_executable_quantity: Callable[[str, float], float] | None = None,
     validate_intent_prices: Callable[[str, OrderIntent], None] | None = None,
     get_min_notional: Callable[[str], float | None] | None = None,
+    marks: Mapping[str, float] | None = None,
 ) -> ExecutionResult:
     """Execute symbol-level intents: open, scale, partial/full close.
 
     Mutates *positions* dict in place. Backtest/sim uses the resulting fills;
     live may use it only on a copied portfolio to size order requests.
+
+    An entry is admitted only when its initial margin and estimated costs fit
+    in the account's available margin (``librae.core.margin``), valued at the
+    entry's fill price for its own symbol and at ``marks`` for the others; a
+    position without a mark is valued at its entry price. Closes are never
+    blocked.
 
     max_position_notional, when set, caps every symbol's post-fill notional
     (existing + added) to this value — applied identically to new entries
@@ -1942,6 +2026,7 @@ def execute_order_intents(
             ts,
             get_price=get_price,
             get_cost_model=get_cost_model,
+            marks=marks,
             primary_symbol=primary_symbol,
             max_position_notional=max_position_notional,
             max_order_notional=max_order_notional,
@@ -1964,6 +2049,19 @@ def execute_order_intents(
     cash_delta = 0.0
     volume_consumed = used_bar_quantity_by_symbol if used_bar_quantity_by_symbol is not None else {}
     adv_consumed = used_adv_quantity_by_symbol if used_adv_quantity_by_symbol is not None else {}
+
+    def available_margin(symbol: str, price: float) -> float:
+        def mark(held: str, position: PositionState) -> float:
+            if held == symbol:
+                return price
+            return (marks or {}).get(held, position.entry_price)
+
+        return calc_available_margin(
+            cash + cash_delta,
+            positions,
+            get_price=mark,
+            get_cost_model=get_cost_model,
+        )
 
     # Resolve every intent's price once so grouped intents can be checked for
     # all-or-nothing pricing before any of them (or an unrelated intent) fills.
@@ -2022,7 +2120,7 @@ def execute_order_intents(
                 fill, outlay, skip_reason = _try_fill(
                     action,
                     price,
-                    cash + cash_delta,
+                    available_margin(sym, price),
                     cost_model,
                     max_notional=max_position_notional,
                     existing_qty=0.0,
@@ -2067,7 +2165,7 @@ def execute_order_intents(
                         take_profit_price=action.take_profit_price,
                         group_id=group_id,
                     )
-                    margin_locked, leverage, liq_price, margin_mode = _margin_fields(
+                    margin_locked, leverage, margin_mode = _margin_fields(
                         price, fill.quantity, fill.side, cost_model
                     )
                     events.append(
@@ -2090,7 +2188,6 @@ def execute_order_intents(
                             entry_at=positions[sym].entry_at,
                             margin_locked=margin_locked,
                             leverage=leverage,
-                            liquidation_price=liq_price,
                             margin_mode=margin_mode,
                             cash_flow=-outlay,
                         )
@@ -2110,7 +2207,7 @@ def execute_order_intents(
                 fill, outlay, skip_reason = _try_fill(
                     action,
                     price,
-                    cash + cash_delta,
+                    available_margin(sym, price),
                     cost_model,
                     max_notional=max_position_notional,
                     existing_qty=positions[sym].quantity,
@@ -2148,7 +2245,7 @@ def execute_order_intents(
                         pos.stop_price = action.stop_price
                     if action.take_profit_price is not None:
                         pos.take_profit_price = action.take_profit_price
-                    margin_locked, leverage, liq_price, margin_mode = _margin_fields(
+                    margin_locked, leverage, margin_mode = _margin_fields(
                         pos.entry_price, pos.quantity, pos.side, cost_model
                     )
                     events.append(
@@ -2171,7 +2268,6 @@ def execute_order_intents(
                             entry_at=pos.entry_at,
                             margin_locked=margin_locked,
                             leverage=leverage,
-                            liquidation_price=liq_price,
                             margin_mode=margin_mode,
                             cash_flow=-outlay,
                         )
@@ -2365,6 +2461,7 @@ def _execute_order_intent_groups_atomically(
     *,
     get_price: Callable[[str, OrderIntent], float | None],
     get_cost_model: Callable[[str], CostModel],
+    marks: Mapping[str, float] | None,
     primary_symbol: str,
     max_position_notional: float | None,
     max_order_notional: float | None,
@@ -2377,7 +2474,12 @@ def _execute_order_intent_groups_atomically(
     get_executable_quantity: Callable[[str, float], float] | None,
     get_min_notional: Callable[[str], float | None] | None,
 ) -> ExecutionResult:
-    """Execute grouped simulation intents against isolated staged state."""
+    """Execute grouped simulation intents against isolated staged state.
+
+    A group's legs run in order on the staged book, so an exit leg releases
+    its initial margin before a later entry leg needs it; requirements add
+    up across legs, and a group whose entries do not fit fails whole.
+    """
     units: list[tuple[str | None, list[OrderIntent]]] = []
     grouped_units: dict[str, list[OrderIntent]] = {}
     for intent in intents:
@@ -2399,6 +2501,7 @@ def _execute_order_intent_groups_atomically(
 
     common_kwargs = {
         "get_cost_model": get_cost_model,
+        "marks": marks,
         "primary_symbol": primary_symbol,
         "max_position_notional": max_position_notional,
         "max_order_notional": max_order_notional,
@@ -2430,12 +2533,12 @@ def _execute_order_intent_groups_atomically(
     }
 
     for group_id, members in units:
-        available_cash = cash + cash_delta
+        unit_cash = cash + cash_delta
         if group_id is None:
             result = execute_order_intents(
                 members,
                 positions,
-                available_cash,
+                unit_cash,
                 ts,
                 get_price=get_price,
                 used_bar_quantity_by_symbol=volume_consumed,
@@ -2455,7 +2558,7 @@ def _execute_order_intent_groups_atomically(
         result = execute_order_intents(
             members,
             staged_positions,
-            available_cash,
+            unit_cash,
             ts,
             get_price=lambda _symbol, intent, _prices=prices_by_intent: _prices[id(intent)],
             used_bar_quantity_by_symbol=staged_volume_consumed,
@@ -2463,7 +2566,7 @@ def _execute_order_intent_groups_atomically(
             **common_kwargs,
         )
         # Preflight settled that each leg can fill as written; what remains
-        # is whether the venue let it -- cash, bar volume, and ADV budgets.
+        # is whether the venue let it -- margin, bar volume, and ADV budgets.
         fully_filled = len(result.events) == len(members) and all(
             event.symbol == symbol
             and np.isclose(event.fill_quantity, expected, rtol=0.0, atol=EPSILON)
@@ -2504,9 +2607,9 @@ def _execute_order_intent_groups_atomically(
     )
 
 
-def _scale_additions_to_cash(
+def _scale_additions_to_margin(
     actions: list[OrderIntent],
-    available_cash: float,
+    available_margin: float,
     ts: datetime,
     *,
     prices: dict[str, float],
@@ -2514,22 +2617,22 @@ def _scale_additions_to_cash(
     get_volume: Callable[[str], float | None] | None = None,
     get_executable_quantity: Callable[[str, float], float] | None = None,
 ) -> tuple[list[OrderIntent], list[RuntimeEvent]]:
-    """Scale all rebalance additions by one factor when cash is insufficient.
+    """Scale all rebalance additions by one factor when available margin is short.
 
     A common factor preserves the intended cross-sectional allocation better
-    than accepting actions in symbol order until cash runs out. The binary
+    than accepting actions in symbol order until margin runs out. The binary
     search accounts for nonlinear minimum commissions.
     """
     if not actions:
         return [], []
 
-    if available_cash <= EPSILON:
-        logger.warning("Rebalance additions skipped: insufficient cash after reductions")
+    if available_margin <= EPSILON:
+        logger.warning("Rebalance additions skipped: insufficient margin after reductions")
         event = _skipped(
             ts,
-            "insufficient_cash",
+            "insufficient_margin",
             symbols=sorted({action.symbol for action in actions}),
-            available_cash=available_cash,
+            available_margin=available_margin,
         )
         return [], [event]
 
@@ -2552,24 +2655,24 @@ def _scale_additions_to_cash(
             )
         return total
 
-    if total_outlay(1.0) <= available_cash + EPSILON:
+    if total_outlay(1.0) <= available_margin + EPSILON:
         return actions, []
 
     low, high = 0.0, 1.0
     for _ in range(60):
         middle = (low + high) / 2.0
-        if total_outlay(middle) <= available_cash:
+        if total_outlay(middle) <= available_margin:
             low = middle
         else:
             high = middle
 
     if low <= EPSILON:
-        logger.warning("Rebalance additions skipped: insufficient cash after reductions")
+        logger.warning("Rebalance additions skipped: insufficient margin after reductions")
         event = _skipped(
             ts,
-            "insufficient_cash",
+            "insufficient_margin",
             symbols=sorted({action.symbol for action in actions}),
-            available_cash=available_cash,
+            available_margin=available_margin,
         )
         return [], [event]
 
@@ -2787,8 +2890,12 @@ def execute_portfolio_weights(
     get_executable_quantity: Callable[[str, float], float] | None = None,
     get_min_notional: Callable[[str], float | None] | None = None,
     reductions_only: bool = False,
+    marks: Mapping[str, float] | None = None,
 ) -> ExecutionResult:
     """Resolve and execute a portfolio rebalance as one deterministic batch.
+
+    Additions are scaled to the available margin the reductions leave, with
+    held positions valued at ``marks`` (see ``execute_order_intents``).
 
     ``reductions_only`` executes the reduction phase alone, for a caller that
     may not open or add. The additions are sized but not executed, and come
@@ -2884,14 +2991,15 @@ def execute_portfolio_weights(
         used_adv_quantity_by_symbol=adv_consumed,
         get_executable_quantity=get_executable_quantity,
         get_min_notional=get_min_notional,
+        marks=marks,
     )
     if reductions_only:
         reduction_result.pending_rebalance = withheld
         return reduction_result
     cash_after_reductions = cash + reduction_result.cash_delta
-    scaled_additions, cash_events = _scale_additions_to_cash(
+    scaled_additions, margin_events = _scale_additions_to_margin(
         additions,
-        cash_after_reductions,
+        _available_margin_at(cash_after_reductions, positions, marks, get_cost_model),
         ts,
         prices=prices,
         get_cost_model=get_cost_model,
@@ -2916,6 +3024,7 @@ def execute_portfolio_weights(
         used_adv_quantity_by_symbol=adv_consumed,
         get_executable_quantity=get_executable_quantity,
         get_min_notional=get_min_notional,
+        marks=marks,
     )
     return ExecutionResult(
         trades=[*reduction_result.trades, *addition_result.trades],
@@ -2923,9 +3032,24 @@ def execute_portfolio_weights(
         cash_delta=reduction_result.cash_delta + addition_result.cash_delta,
         runtime_events=[
             *reduction_result.runtime_events,
-            *cash_events,
+            *margin_events,
             *addition_result.runtime_events,
         ],
+    )
+
+
+def _available_margin_at(
+    cash: float,
+    positions: dict[str, PositionState],
+    marks: Mapping[str, float] | None,
+    get_cost_model: Callable[[str], CostModel],
+) -> float:
+    """Available margin with held positions at ``marks``, or at entry without one."""
+    return calc_available_margin(
+        cash,
+        positions,
+        get_price=lambda symbol, position: (marks or {}).get(symbol, position.entry_price),
+        get_cost_model=get_cost_model,
     )
 
 
@@ -3123,8 +3247,12 @@ def execute_portfolio_rebalance_slice(
     used_adv_quantity_by_symbol: dict[str, float] | None = None,
     get_executable_quantity: Callable[[str, float], float] | None = None,
     get_min_notional: Callable[[str], float | None] | None = None,
+    marks: Mapping[str, float] | None = None,
 ) -> ExecutionResult:
-    """Execute one bounded-liquidity slice and retain only true residuals."""
+    """Execute one bounded-liquidity slice and retain only true residuals.
+
+    Additions are scaled to available margin as in ``execute_portfolio_weights``.
+    """
     if residual_policy == "discard":
         raise ValueError("discard policy cannot retain a cross-bar rebalance state")
 
@@ -3303,6 +3431,7 @@ def execute_portfolio_rebalance_slice(
         used_adv_quantity_by_symbol=adv_consumed,
         get_executable_quantity=get_executable_quantity,
         get_min_notional=get_min_notional,
+        marks=marks,
     )
     for event in reduction_result.events:
         key = ("reduction", event.symbol)
@@ -3352,9 +3481,9 @@ def execute_portfolio_rebalance_slice(
         addition_prices[order.intent.symbol] = price
         attempted_by_key[key] = quantity
 
-    scaled_additions, cash_events = _scale_additions_to_cash(
+    scaled_additions, margin_events = _scale_additions_to_margin(
         addition_intents,
-        cash_after_reductions,
+        _available_margin_at(cash_after_reductions, working_positions, marks, get_cost_model),
         ts,
         prices=addition_prices,
         get_cost_model=get_cost_model,
@@ -3366,7 +3495,7 @@ def execute_portfolio_rebalance_slice(
         for order in pending_orders
         if order.phase == "reduction"
     ) or any(leg.symbol in working_positions for leg in unresolved_legs)
-    cash_limit_cancellations: dict[tuple[RebalancePhase, str], tuple[float, float]] = {}
+    margin_limit_cancellations: dict[tuple[RebalancePhase, str], tuple[float, float]] = {}
     if not has_future_reduction:
         scaled_quantity_by_symbol = {
             intent.symbol: intent.quantity or 0.0 for intent in scaled_additions
@@ -3376,7 +3505,7 @@ def execute_portfolio_rebalance_slice(
             final_quantity = scaled_quantity_by_symbol.get(intent.symbol, 0.0)
             cancelled_quantity = remaining_by_key[key] - final_quantity
             if cancelled_quantity > EPSILON:
-                cash_limit_cancellations[key] = (
+                margin_limit_cancellations[key] = (
                     remaining_by_key[key],
                     cancelled_quantity,
                 )
@@ -3401,6 +3530,7 @@ def execute_portfolio_rebalance_slice(
         used_adv_quantity_by_symbol=adv_consumed,
         get_executable_quantity=get_executable_quantity,
         get_min_notional=get_min_notional,
+        marks=marks,
     )
     for event in addition_result.events:
         key = ("addition", event.symbol)
@@ -3428,7 +3558,7 @@ def execute_portfolio_rebalance_slice(
     runtime_events = [
         *cancellation_events,
         *reduction_result.runtime_events,
-        *cash_events,
+        *margin_events,
         *addition_result.runtime_events,
     ]
     for key, (requested_quantity, cancelled_quantity) in position_limit_cancellations.items():
@@ -3451,12 +3581,12 @@ def execute_portfolio_rebalance_slice(
                 remaining_quantity=remaining_by_key[key],
             )
         )
-    for key, (requested_quantity, cancelled_quantity) in cash_limit_cancellations.items():
+    for key, (requested_quantity, cancelled_quantity) in margin_limit_cancellations.items():
         _, symbol = key
         runtime_events.append(
             _skipped(
                 ts,
-                "rebalance_constrained_by_cash",
+                "rebalance_constrained_by_margin",
                 symbol=symbol,
                 phase="addition",
                 action=next(
@@ -3652,7 +3782,7 @@ def validate_strategy_decision(
         # Venue rules are layered on top per symbol, via broker_for.
 
         for intent in decision:
-            # WHY: an entry with no quantity sizes from available cash, so
+            # WHY: an entry with no quantity sizes from available margin, so
             # there is no requested amount for "all or none" to be measured
             # against. A close with no quantity means the whole position,
             # which is a deterministic "all" — the same carve-out groups make.
@@ -3706,7 +3836,7 @@ def validate_strategy_decision(
             if intent.group_id is not None:
                 groups.setdefault(intent.group_id, []).append(intent)
         for group_id, members in groups.items():
-            # WHY: an entry with no quantity sizes from available cash, which
+            # WHY: an entry with no quantity sizes from available margin, which
             # is not deterministic across legs. A close with no quantity means
             # the whole position, which is -- and it is the only way to exit a
             # leg whose size changed underneath the strategy.
@@ -3957,8 +4087,6 @@ def _validate_no_ambiguous_stop_conflicts(
     positions_after: dict[str, PositionState],
     fill_events: list[PositionEvent],
     bars: dict[str, dict[str, float]],
-    *,
-    get_cost_model: Callable[[str], CostModel],
 ) -> None:
     """Refuse to guess the order of an actual non-open fill and protection.
 
@@ -3990,16 +4118,15 @@ def _validate_no_ambiguous_stop_conflicts(
         if before.pending_market_exit_reason is not None:
             conflicts.add(item.symbol)
             continue
-        cost_model = get_cost_model(item.symbol)
         bar = bars[item.symbol]
         before_triggered = item.check_pre_fill_protection and (
-            resolve_stop_exit(before, bar, cost_model) is not None
+            resolve_stop_exit(before, bar) is not None
         )
         after = positions_after.get(item.symbol)
         after_triggered = (
             after is not None
             and after.pending_market_exit_reason is None
-            and resolve_stop_exit(after, bar, cost_model) is not None
+            and resolve_stop_exit(after, bar) is not None
         )
         if before_triggered or after_triggered:
             conflicts.add(item.symbol)
@@ -4033,6 +4160,7 @@ def execute_pending_decision_and_stops(
     get_executable_quantity: Callable[[str, float], float] | None = None,
     validate_intent_prices: Callable[[str, OrderIntent], None] | None = None,
     get_min_notional: Callable[[str], float | None] | None = None,
+    round_up_quantity: Callable[[str, float], float] | None = None,
 ) -> tuple[float, ExecutionResult]:
     """Fill pending decisions, then check causally eligible protective exits.
 
@@ -4124,9 +4252,17 @@ def execute_pending_decision_and_stops(
         def get_execution_volume(sym: str) -> float | None:
             return get_previous_volume(sym) if get_previous_volume else None
 
+        # Admission values held positions at this bar's open, or their last
+        # mark without one, and an entry at its own fill price.
+        execution_marks = {
+            symbol: price
+            for symbol in positions
+            if (price := get_valuation_price(symbol)) is not None
+        }
         common_kwargs = {
             "get_price": get_price,
             "get_cost_model": get_cost_model,
+            "marks": execution_marks,
             "primary_symbol": primary_symbol,
             "max_position_notional": max_position_notional,
             "max_order_notional": max_order_notional,
@@ -4206,7 +4342,6 @@ def execute_pending_decision_and_stops(
             execution_positions,
             fill_result.events,
             bars,
-            get_cost_model=get_cost_model,
         )
         if enforce_portfolio_limits:
             assert exposure_prices is not None
@@ -4250,6 +4385,7 @@ def execute_pending_decision_and_stops(
             used_adv_quantity_by_symbol=used_adv_quantity_by_symbol,
             eligible_symbols=same_bar_protection_symbols,
             get_executable_quantity=get_executable_quantity,
+            round_up_quantity=round_up_quantity,
         )
         trades.extend(stop_result.trades)
         events.extend(stop_result.events)

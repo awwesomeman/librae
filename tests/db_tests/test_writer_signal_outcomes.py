@@ -394,7 +394,7 @@ def test_strategy_performance_sql_matches_account_metric_values() -> None:
     )
 
     sql, values = cursor.execute.call_args.args
-    assert sql.count("%s") == len(values) == 28
+    assert sql.count("%s") == len(values) == 29
     assert values[:6] == ("run-1", "account-a", "USD", 100.0, 110.0, 10.0)
 
 
@@ -420,7 +420,7 @@ def test_strategy_performance_baseline_never_replaces_a_stored_row(
 
     sql, values = cursor.execute.call_args.args
     assert f"ON CONFLICT (run_id, account_id) {conflict}" in sql
-    assert sql.count("%s") == len(values) == 28
+    assert sql.count("%s") == len(values) == 29
 
 
 class TestWriteEquityCurvePoint:

@@ -70,6 +70,7 @@ from librae.core.executor import (
     execute_pending_decision_and_stops,
     liquidate_all,
     log_opposite_side_refusals,
+    margin_call_skips,
     merge_pending_decisions,
     partition_pending_decision,
     queue_market_exit_all,
@@ -84,6 +85,14 @@ from librae.core.financing import (
     calculate_funding_cash_flows,
 )
 from librae.core.liquidity import calculate_lagged_adv
+from librae.core.margin import (
+    REASON_LIQUIDATION,
+    calc_available_margin,
+    evaluate_margin,
+    margin_call_detail,
+    queue_margin_reductions,
+    validate_fully_paid_spot,
+)
 from librae.core.market_data import (
     AVAILABLE_AT_COLUMN,
     CONTRACT_COLUMN,
@@ -1652,6 +1661,10 @@ class Backtest:
             for sym in self._symbols:
                 if sym != config.symbol:
                     self._cost_models[sym] = CostModel.from_config(config, symbol=sym)
+        for symbol, instrument in self._instruments.items():
+            validate_fully_paid_spot(
+                symbol, instrument.instrument_type, self._get_cost_model(symbol)
+            )
         resolved_execution = config.execution if config else execution or ExecutionPolicy()
         self._max_bar_volume_participation_rate = (
             resolved_execution.max_bar_volume_participation_rate
@@ -1738,6 +1751,7 @@ class Backtest:
                 used_adv_quantity_by_symbol=used_adv_quantity_by_symbol,
                 eligible_symbols=stop_eligible_symbols,
                 get_executable_quantity=self._get_executable_quantity,
+                round_up_quantity=self._round_up_quantity,
             )
             return cash + result.cash_delta, result
         max_position_notional = None
@@ -1774,6 +1788,7 @@ class Backtest:
             get_executable_quantity=self._get_executable_quantity,
             validate_intent_prices=self._validate_intent_prices,
             get_min_notional=self._get_min_notional,
+            round_up_quantity=self._round_up_quantity,
         )
 
     # --- Private helpers ---
@@ -1797,6 +1812,12 @@ class Backtest:
     def _can_short(self, symbol: str) -> bool:
         """Apply the instrument's short restriction."""
         return self._instruments[symbol].can_short
+
+    def _is_spot(self, symbol: str) -> bool:
+        return self._instruments[symbol].instrument_type == "spot"
+
+    def _round_up_quantity(self, symbol: str, quantity: float) -> float:
+        return self._instruments[symbol].round_up_quantity(quantity)
 
     def run(self) -> BacktestResult:
         """Execute the backtest. Generates run_id at start. Returns BacktestResult."""
@@ -1893,12 +1914,17 @@ class Backtest:
         decision_index = 0
         equity_peak = self._initial_cash
         halted = False
+        # In margin call the account runs only engine-owned exits until the
+        # call is resolved; a bankrupt account is halted for good.
+        margin_call_active = False
         adv_session_by_symbol: dict[str, object] = {}
         used_adv_quantity_by_symbol: dict[str, float] = {}
         previous_volumes: dict[str, float] = {}
         rebalance_delay_bars = 0
         unavailable_rebalance_symbols: tuple[str, ...] = ()
-        drawdown_exit_origins: dict[str, pd.Timestamp] = {}
+        # When a queued drawdown or margin-call exit was decided: it fills on
+        # its symbol's first bar starting at or after then.
+        market_exit_origins: dict[str, pd.Timestamp] = {}
         contracts = _bar_contracts(self._data)
         roll_guard = _RollGuard(contracts, self._alias_rule_session_labels(contracts))
 
@@ -2002,7 +2028,7 @@ class Backtest:
                         decision_to_execute,
                         bars,
                         primary_symbol=primary_symbol,
-                        halted=halted,
+                        halted=halted or margin_call_active,
                         get_previous_volume=get_previous_volume,
                         get_lagged_adv=get_lagged_adv,
                         used_adv_quantity_by_symbol=used_adv_quantity_by_symbol,
@@ -2011,8 +2037,8 @@ class Backtest:
                         stop_eligible_symbols={
                             symbol
                             for symbol in positions
-                            if symbol not in drawdown_exit_origins
-                            or ts >= drawdown_exit_origins[symbol]
+                            if symbol not in market_exit_origins
+                            or ts >= market_exit_origins[symbol]
                         },
                     )
                     # WHY: only an executed target is the active one. Recording it
@@ -2054,7 +2080,7 @@ class Backtest:
                         [],
                         bars,
                         primary_symbol=primary_symbol,
-                        halted=halted,
+                        halted=halted or margin_call_active,
                         get_previous_volume=get_previous_volume,
                         get_lagged_adv=get_lagged_adv,
                         used_adv_quantity_by_symbol=used_adv_quantity_by_symbol,
@@ -2093,10 +2119,11 @@ class Backtest:
                 runtime_events.extend(step_result.runtime_events)
                 log_opposite_side_refusals(step_result.runtime_events, opposite_side_logged)
                 roll_guard.after_fills(ts, bars, positions, step_result.events)
-                drawdown_exit_origins = {
+                market_exit_origins = {
                     symbol: origin
-                    for symbol, origin in drawdown_exit_origins.items()
+                    for symbol, origin in market_exit_origins.items()
                     if symbol in positions
+                    and positions[symbol].pending_market_exit_reason is not None
                 }
                 _, event_financing_cash_flows = calculate_funding_cash_flows(
                     ts,
@@ -2180,6 +2207,12 @@ class Backtest:
                 currency=self._currency,
                 cash=cash,
                 equity=mtm,
+                available_margin=calc_available_margin(
+                    cash,
+                    positions,
+                    get_price=lambda symbol, _position: last_prices[symbol],
+                    get_cost_model=self._get_cost_model,
+                ),
             )
 
             if breached:
@@ -2188,8 +2221,9 @@ class Backtest:
                     reason=REASON_DRAWDOWN_BREACH,
                 )
                 if decided_at is not None:
-                    drawdown_exit_origins.update({symbol: decided_at for symbol in positions})
+                    market_exit_origins.update({symbol: decided_at for symbol in positions})
                 halted = True
+                margin_call_active = False
                 logger.warning(
                     "Backtest account %s halted at %s: drawdown %.2f%% breached "
                     "max_drawdown_rate=%.2f%% — market exits queued for next "
@@ -2199,6 +2233,74 @@ class Backtest:
                     drawdown * 100,
                     self._risk_policy.max_drawdown_rate * 100,
                 )
+
+            # ── Step 2.5: margin call, at the marks the equity point records ──
+            if not halted:
+                evaluation = evaluate_margin(
+                    cash,
+                    positions,
+                    prices=last_prices,
+                    get_cost_model=self._get_cost_model,
+                    is_spot=self._is_spot,
+                    round_up_quantity=self._round_up_quantity,
+                    in_margin_call=margin_call_active,
+                )
+                queued_exits: list[str] = []
+                if evaluation.bankrupt:
+                    queued_exits = sorted(positions)
+                    queue_market_exit_all(positions, reason=REASON_LIQUIDATION)
+                    halted = True
+                    margin_call_active = False
+                    logger.warning(
+                        "Backtest account %s is bankrupt at %s: equity %.2f; every position "
+                        "is closed and the account halted",
+                        self._account_id,
+                        ts,
+                        evaluation.account.equity,
+                    )
+                else:
+                    if evaluation.reductions:
+                        queue_margin_reductions(positions, evaluation.reductions)
+                        queued_exits = sorted(evaluation.reductions)
+                        logger.info(
+                            "Backtest account %s in margin call at %s: equity %.2f below "
+                            "maintenance %.2f; reductions queued for %s",
+                            self._account_id,
+                            ts,
+                            evaluation.account.equity,
+                            evaluation.account.maintenance_margin,
+                            queued_exits,
+                        )
+                    if evaluation.in_margin_call and not margin_call_active:
+                        if pending_envelopes:
+                            runtime_events.extend(
+                                margin_call_skips(
+                                    ts,
+                                    _enveloped_decision(pending_envelopes),
+                                    primary_symbol=primary_symbol,
+                                )
+                            )
+                        pending_envelopes = []
+                        if pending_rebalance is not None:
+                            runtime_events.extend(
+                                _superseded_rebalance_events(
+                                    ts, pending_rebalance, reason="margin_call"
+                                )
+                            )
+                            pending_rebalance = None
+                        rebalance_delay_bars = 0
+                        unavailable_rebalance_symbols = ()
+                    margin_call_active = evaluation.in_margin_call
+                if queued_exits and decided_at is not None:
+                    market_exit_origins.update(dict.fromkeys(queued_exits, decided_at))
+                if evaluation.bankrupt or evaluation.reductions:
+                    runtime_events.append(
+                        RuntimeEvent(
+                            ts=ts,
+                            event_type="margin_call",
+                            detail=margin_call_detail(evaluation),
+                        )
+                    )
 
             market_data_view = (
                 market_data_replay.commit_primary(primary_event)
@@ -2283,6 +2385,11 @@ class Backtest:
                     can_short=self._can_short,
                 )
                 new_decision = self._without_halted_account(new_decision, halted)
+                if margin_call_active and new_decision:
+                    runtime_events.extend(
+                        margin_call_skips(ts, new_decision, primary_symbol=primary_symbol)
+                    )
+                    new_decision = []
                 require_resting_sessions(
                     new_decision,
                     primary_symbol=primary_symbol,
@@ -2349,10 +2456,12 @@ class Backtest:
             logger.warning(
                 "Discarding unresolved end-of-run strategy decision: %r", pending_decision
             )
+        # A margin-call reduction still queued is not an error: the
+        # end-of-run close below takes that position with the rest.
         unresolved_risk_exits = sorted(
             symbol
             for symbol, position in positions.items()
-            if position.pending_market_exit_reason is not None
+            if position.pending_market_exit_reason not in (None, REASON_LIQUIDATION)
         )
         if unresolved_risk_exits:
             raise ValueError(

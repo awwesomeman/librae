@@ -25,7 +25,7 @@ from librae.core.executor import (
     execute_order_intents,
     validate_strategy_decision,
 )
-from librae.core.run_config import AccountConfig, ExecutionPolicy, RiskPolicy
+from librae.core.run_config import AccountConfig, ExecutionPolicy, RiskPolicy, RunConfig
 from librae.core.strategy import (
     Context,
     OrderIntent,
@@ -124,6 +124,15 @@ def _broker_report(
             (executed_at or datetime(2025, 1, 1, tzinfo=UTC)).timestamp() * 1000
         ),
     }
+
+
+def _perpetual_cfg() -> RunConfig:
+    """A live run on one perpetual, ``PERP``: margin products are contracts, not spot."""
+    return _test_cfg(
+        mode="live",
+        symbols=["PERP"],
+        instrument_overrides={"PERP": {"instrument_type": "contract_perpetual"}},
+    )
 
 
 def _make_taifex_ohlcv_df(n: int = 5, start_hour: int = 0) -> pd.DataFrame:
@@ -5166,7 +5175,7 @@ class TestLiveExecutionLifecycle:
     @pytest.mark.parametrize(
         ("failure", "expected_message"),
         [
-            ("cash", "insufficient_cash"),
+            ("margin", "insufficient_margin"),
             ("tradability", "not tradable"),
             ("risk", "net exposure"),
         ],
@@ -5188,7 +5197,7 @@ class TestLiveExecutionLifecycle:
             on_runtime_event=runtime_events.append,
         )
         runner._last_prices = {"A": 100.0, "B": 100.0, "SOLO": 100.0}
-        quantities = 600.0 if failure in ("cash", "risk") else 1.0
+        quantities = 600.0 if failure in ("margin", "risk") else 1.0
         if failure == "risk":
             runner._risk_policy = RiskPolicy(max_net_exposure=0.5)
         bars = {
@@ -5372,21 +5381,25 @@ class TestLiveExecutionLifecycle:
         )
         runtime_events = []
         runner = make_live_trader(
-            _HoldStrategy(), adapter, cost_model=perpetual, on_runtime_event=runtime_events.append
+            _HoldStrategy(),
+            adapter,
+            config=_perpetual_cfg(),
+            cost_model=perpetual,
+            on_runtime_event=runtime_events.append,
         )
-        runner._last_prices = {"BTCUSDT": 100.0}
-        entry = [OrderIntent(action="long", symbol="BTCUSDT", quantity=10.0)]
+        runner._last_prices = {"PERP": 100.0}
+        entry = [OrderIntent(action="long", symbol="PERP", quantity=10.0)]
 
         # 10 x 100 notional at a 0.1 margin rate, plus 0.1% commission.
         adapter.get_balance.return_value = self._broker_free(101.0)
-        runner._execute_live_decision(entry, self._bars("BTCUSDT"), TEST_CLOCK_NOW)
+        runner._execute_live_decision(entry, self._bars("PERP"), TEST_CLOCK_NOW)
         adapter.get_balance.return_value = self._broker_free(100.9)
         runner._execute_live_decision(
-            entry, self._bars("BTCUSDT"), TEST_CLOCK_NOW + timedelta(hours=1)
+            entry, self._bars("PERP"), TEST_CLOCK_NOW + timedelta(hours=1)
         )
 
         assert adapter.place_order.call_count == 1
-        assert runner._positions["BTCUSDT"].quantity == 10.0
+        assert runner._positions["PERP"].quantity == 10.0
         [skip] = [event for event in runtime_events if event.event_type == "decision_skipped"]
         assert skip.detail["reason"] == "insufficient_free_balance"
         assert skip.detail["required"] == pytest.approx(101.0)
@@ -5409,7 +5422,7 @@ class TestLiveExecutionLifecycle:
         runner = make_live_trader(
             _HoldStrategy(),
             adapter,
-            config=_test_cfg(mode="live", symbols=["PERP"]),
+            config=_perpetual_cfg(),
             cost_model=asymmetric,
         )
         alerts = self._send_alerts(runner)
@@ -5652,6 +5665,66 @@ class TestLiveExecutionLifecycle:
         [alert] = alerts
         assert "2 legs need 100.00 USDT" in alert["message"]
         assert "group 'rot' cancelled" in alert["message"]
+
+    def test_a_group_needs_its_entries_initial_margin_less_what_its_exits_release(self):
+        """An exit releases its initial margin, not its proceeds: the free
+        balance already counts the position's unrealized gain."""
+        symbols = ["AAA", "BBB", "CCC"]
+        perpetual = CostModel(
+            multiplier=1.0,
+            commission_rate=0.0,
+            min_commission=0.0,
+            slippage_ticks=0.0,
+            tick_size=0.01,
+            tax_rate=0.0,
+            long_margin_rate=0.1,
+            short_margin_rate=0.1,
+            long_margin_mode="dynamic",
+            short_margin_mode="dynamic",
+        )
+        adapter = _mock_order_adapter()
+        adapter.get_balance.return_value = self._broker_free(5.0)
+        runtime_events = []
+        runner = make_live_trader(
+            _HoldStrategy(),
+            adapter,
+            config=_test_cfg(
+                mode="live",
+                symbols=symbols,
+                instrument_overrides={
+                    symbol: {"instrument_type": "contract_perpetual"} for symbol in symbols
+                },
+            ),
+            cost_model=perpetual,
+            on_runtime_event=runtime_events.append,
+        )
+        # AAA was bought at 100 and is marked at 120.
+        runner._positions["AAA"] = self._held("AAA", group_id="rotation")
+        runner._last_prices = {"AAA": 120.0, "BBB": 100.0, "CCC": 100.0}
+        bars = {**self._bars("BBB", "CCC"), "AAA": {"close": 120.0, "volume": 10_000.0}}
+
+        decisions = {
+            "rotation": [
+                OrderIntent(action="close", symbol="AAA", group_id="rotation"),
+                OrderIntent(action="long", symbol="BBB", quantity=1.0, group_id="rotation"),
+                OrderIntent(action="long", symbol="CCC", quantity=1.0, group_id="rotation"),
+            ],
+            "pair": [
+                OrderIntent(action="long", symbol="BBB", quantity=1.0, group_id="pair"),
+                OrderIntent(action="long", symbol="CCC", quantity=1.0, group_id="pair"),
+            ],
+        }
+        for hour, decision in enumerate(decisions.values()):
+            runner._execute_live_decision(decision, bars, TEST_CLOCK_NOW + timedelta(hours=hour))
+
+        adapter.place_order.assert_not_called()
+        required = {
+            event.detail["group_id"]: event.detail["required"]
+            for event in runtime_events
+            if event.event_type == "decision_skipped"
+        }
+        # BBB and CCC need 10 each; closing AAA releases 0.1 x 120 = 12.
+        assert required == {"rotation": pytest.approx(8.0), "pair": pytest.approx(20.0)}
 
     def test_unfunded_rebalance_addition_stops_the_rebalance(self):
         adapter = _mock_order_adapter()

@@ -79,7 +79,7 @@ account and therefore follows the broker-confirmed execution path.
       instrument and stressed above their base estimates.
 - [ ] Perpetual funding observations use payment timestamps and decimal rates;
       missing payments remain missing rather than being forward-filled.
-- [ ] Limit, stop, liquidation, partial-fill, terminal-exit, and insufficient
+- [ ] Limit, stop, margin-call, partial-fill, terminal-exit, and insufficient
       liquidity behavior have deterministic tests where the strategy uses
       them.
 - [ ] Live price/quantity normalization and minimum notional are verified

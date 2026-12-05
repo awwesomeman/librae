@@ -7,6 +7,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pandas as pd
 import pytest
 from librae.backtest.schema import RunMetadata, StrategyMetrics
@@ -225,6 +226,8 @@ class TestRowToStrategyMetrics:
             "total_commission": 1.0,
             "total_slippage": 0.5,
             "total_tax": 0.0,
+            # pandas reads a BOOLEAN column as numpy.bool_
+            "bankrupt": np.False_,
         }
 
         metrics = row_to_strategy_metrics(row)
@@ -253,6 +256,7 @@ class TestRowToStrategyMetrics:
             total_slippage=0.5,
             total_tax=0.0,
         )
+        assert type(metrics.bankrupt) is bool
 
 
 class TestGetRunByBacktestCacheKey:

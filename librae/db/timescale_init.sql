@@ -31,12 +31,12 @@ CREATE TABLE IF NOT EXISTS librae_schema_revision (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 INSERT INTO librae_schema_revision (singleton, revision)
-VALUES (TRUE, 11)
+VALUES (TRUE, 12)
 ON CONFLICT (singleton) DO NOTHING;
 DO $$
 BEGIN
-    IF (SELECT revision FROM librae_schema_revision WHERE singleton = TRUE) <> 11 THEN
-        RAISE EXCEPTION 'database schema revision does not match bootstrap revision 11';
+    IF (SELECT revision FROM librae_schema_revision WHERE singleton = TRUE) <> 12 THEN
+        RAISE EXCEPTION 'database schema revision does not match bootstrap revision 12';
     END IF;
 END
 $$;
@@ -332,7 +332,7 @@ CREATE INDEX IF NOT EXISTS idx_financing_cash_flows_run_id
 
 -- ============================================================
 -- runtime_events — operational audit trail (restarts, skipped decisions,
--- halts, halt resets, group failures), not a fill. event_type is
+-- halts, halt resets, group failures, simulated margin calls), not a fill. event_type is
 -- deliberately small; extend it only when a new call site actually needs to
 -- report one.
 -- ============================================================
@@ -344,7 +344,8 @@ CREATE TABLE IF NOT EXISTS runtime_events (
     detail          JSONB,
     CONSTRAINT chk_runtime_event_type
         CHECK (event_type IN (
-            'state_recovered', 'decision_skipped', 'halted', 'halt_reset', 'group_failed'
+            'state_recovered', 'decision_skipped', 'halted', 'halt_reset', 'group_failed',
+            'margin_call'
         ))
 );
 SELECT create_hypertable('runtime_events', 'ts', chunk_time_interval => INTERVAL '365 days', if_not_exists => TRUE);
@@ -387,6 +388,9 @@ CREATE TABLE IF NOT EXISTS strategy_performance (
     total_commission DOUBLE PRECISION DEFAULT 0,
     total_slippage  DOUBLE PRECISION DEFAULT 0,
     total_tax       DOUBLE PRECISION DEFAULT 0,
+    -- Equity reached zero or below: total_return and max_drawdown come from the
+    -- raw curve and can pass -1; the period statistics stop before it.
+    bankrupt        BOOLEAN NOT NULL DEFAULT false,
     PRIMARY KEY (run_id, account_id)
 );
 
@@ -510,11 +514,25 @@ BEGIN
        )
        OR NOT EXISTS (
            SELECT 1
+           FROM information_schema.columns
+           WHERE table_schema = current_schema()
+             AND table_name = 'strategy_performance'
+             AND column_name = 'bankrupt'
+       )
+       OR NOT EXISTS (
+           SELECT 1
+           FROM pg_constraint
+           WHERE conrelid = to_regclass(target || '.runtime_events')
+             AND conname = 'chk_runtime_event_type'
+             AND pg_get_constraintdef(oid) LIKE '%margin_call%'
+       )
+       OR NOT EXISTS (
+           SELECT 1
            FROM pg_index
            WHERE indexrelid = to_regclass(target || '.idx_run_bars_unique')
              AND indnullsnotdistinct
        ) THEN
-        RAISE EXCEPTION 'bootstrap did not produce the complete Librae schema revision 11';
+        RAISE EXCEPTION 'bootstrap did not produce the complete Librae schema revision 12';
     END IF;
 END
 $$;

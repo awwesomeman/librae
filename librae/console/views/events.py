@@ -31,7 +31,9 @@ def _events(run_id: str) -> None:
                 "decision_skipped: a decision hit a constraint and was not executed; "
                 "Reason says which. halted: trading stopped. halt_reset: an "
                 "operator started a new risk epoch. group_failed: one order group "
-                "failed while the account kept trading.",
+                "failed while the account kept trading. margin_call: a simulated "
+                "account fell below maintenance margin and queued reductions, or "
+                "went bankrupt and closed out.",
             ),
             "symbol": st.column_config.TextColumn("Symbol"),
             "reason": st.column_config.TextColumn("Reason"),

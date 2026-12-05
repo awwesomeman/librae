@@ -1204,9 +1204,9 @@ def write_strategy_performance(
                 avg_trade_return, exposure_ratio, total_turnover,
                 average_gross_exposure, max_gross_exposure,
                 max_abs_net_exposure, max_concentration,
-                total_commission, total_slippage, total_tax)
+                total_commission, total_slippage, total_tax, bankrupt)
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                       %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                       %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                ON CONFLICT (run_id, account_id) DO """
     sql += (
         "NOTHING"
@@ -1237,7 +1237,8 @@ def write_strategy_performance(
                  max_concentration=EXCLUDED.max_concentration,
                  total_commission=EXCLUDED.total_commission,
                  total_slippage=EXCLUDED.total_slippage,
-                 total_tax=EXCLUDED.total_tax"""
+                 total_tax=EXCLUDED.total_tax,
+                 bankrupt=EXCLUDED.bankrupt"""
     )
     params = (
         run_id,
@@ -1268,6 +1269,7 @@ def write_strategy_performance(
         metrics.total_commission,
         metrics.total_slippage,
         metrics.total_tax,
+        bool(metrics.bankrupt),
     )
     if cur is not None:
         cur.execute(sql, params)

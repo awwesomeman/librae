@@ -56,11 +56,17 @@ class Position:
 
 @dataclass(frozen=True, slots=True)
 class AccountSnapshot:
-    """Strategy-visible snapshot of one isolated account ledger."""
+    """Strategy-visible snapshot of one isolated account ledger.
+
+    ``available_margin`` is equity less the initial margin of the open
+    positions at the same marks: what an entry's initial margin and costs
+    may use (see ``librae.core.margin``).
+    """
 
     currency: str
     cash: float
     equity: float
+    available_margin: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,11 +166,11 @@ class OrderIntent:
     """A symbol-level instruction requested by a strategy.
 
     Attributes:
-        quantity: None sizes using all available cash (single-asset default).
+        quantity: None sizes using all available margin (single-asset default).
             When on_bar returns multiple long/short intents for the same bar
             (e.g. a cross-sectional/stock-picking strategy opening several
             symbols at once), leaving quantity=None on more than one of them
-            lets the first-processed OrderIntent consume all cash and starves the
+            lets the first-processed OrderIntent consume all margin and starves the
             rest — set explicit per-symbol quantity (e.g. equal-weight sizing).
         limit_price: Optional one-event limit price. Buys fill when the next
             eligible bar reaches the limit; sells fill when it reaches the
@@ -343,8 +349,8 @@ class PositionState:
 
     On scaling: entry_price is derived from total_entry_cost / (quantity * multiplier).
     Storing total_entry_cost avoids float drift on repeated add operations.
-    A volume-limited stop-market/liquidation keeps its pending exit reason so
-    the remainder continues as a market exit on the next observed bar.
+    A volume-limited stop-market or queued engine exit keeps its pending exit
+    reason so the remainder continues as a market exit on the next observed bar.
     """
 
     symbol: str
@@ -361,6 +367,9 @@ class PositionState:
     take_profit_price: float | None = None
     pending_market_exit_reason: str | None = None
     group_id: str | None = None
+    # How much of the position the queued market exit closes; None closes it
+    # all. Only a margin call queues part of a position.
+    pending_market_exit_quantity: float | None = None
 
 
 class Strategy(ABC):

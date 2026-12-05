@@ -16,8 +16,9 @@ from librae.core.metrics import (
     SignalDirection,
     SignalPriceColumn,
     closed_trades,
-    compute_performance_series,
     compute_signal_outcomes,
+    drawdown_from_peak,
+    solvent_length,
     summarize_performance,
 )
 from librae.core.run_config import HEARTBEAT_STALE_AFTER_POLLS
@@ -488,28 +489,22 @@ def directory_order(table: pd.DataFrame) -> pd.DataFrame:
 def with_drawdown(equity: pd.DataFrame) -> pd.DataFrame:
     """Add ``drawdown`` (a fraction) and ``drawdown_amount`` (in the account's currency).
 
-    The fraction comes from ``compute_performance_series``, the definition
-    the stored performance summary uses: equity against its running peak, the
-    first row counting as the starting peak. ``equity`` is in time order; the
-    result covers only the rows given. Missing or non-positive equity leaves
-    both columns empty rather than guessing.
+    Both come from equity against its running peak, the first row counting
+    as the starting peak (``drawdown_from_peak``, the definition the stored
+    performance summary uses), so a bankrupt account's drawdown passes -1.
+    ``equity`` is in time order; the result covers only the rows given.
+    Missing equity, or a first row that is not positive, leaves both columns
+    empty rather than guessing.
     """
     out = equity.copy()
     out["drawdown"] = np.nan
     out["drawdown_amount"] = np.nan
     values = out["equity"].astype(float).to_numpy()
-    if len(values) == 0 or not np.isfinite(values).all() or (values <= 0).any():
+    if len(values) == 0 or not np.isfinite(values).all() or values[0] <= 0:
         return out
-    drawdown = np.zeros(len(values))
-    if len(values) > 1:
-        returns = pd.DataFrame(
-            {"equity": values[1:] / values[:-1] - 1.0},
-            index=pd.DatetimeIndex(out["ts"].iloc[1:]),
-        )
-        series = compute_performance_series(returns, metrics=("drawdown",))
-        drawdown[1:] = series["drawdown"]["equity"].to_numpy()
-    out["drawdown"] = drawdown
-    out["drawdown_amount"] = values - values / (1.0 + drawdown)
+    peaks = np.maximum.accumulate(values)
+    out["drawdown"] = drawdown_from_peak(values)
+    out["drawdown_amount"] = values - peaks
     return out
 
 
@@ -519,15 +514,20 @@ def period_risk(curve: pd.DataFrame) -> dict[str, float]:
     ``curve`` is the equity rows as loaded, in time order. The figures come from
     ``summarize_performance``, which ``compute_all`` calls when it writes
     ``strategy_performance``, over the same period returns, so they match it up to
-    the rows loaded. Equity that is missing or not positive, or fewer than two rows,
-    leaves NaN.
+    the rows loaded: a bankrupt account's stop at its last positive point
+    (``solvent_length``). Missing equity, or fewer than two positive rows before
+    the first that is not, leaves NaN.
     """
     nan = {"period_sharpe": float("nan"), "period_sortino": float("nan")}
     values = curve["equity"].astype(float).to_numpy()
-    if len(values) < 2 or not np.isfinite(values).all() or (values <= 0).any():
+    if not np.isfinite(values).all():
+        return nan
+    solvent = solvent_length(values)
+    if solvent < 2:
         return nan
     returns = pd.DataFrame(
-        {"equity": values[1:] / values[:-1] - 1.0}, index=pd.DatetimeIndex(curve["ts"].iloc[1:])
+        {"equity": values[1:solvent] / values[: solvent - 1] - 1.0},
+        index=pd.DatetimeIndex(curve["ts"].iloc[1:solvent]),
     )
     summary = summarize_performance(returns, metrics=("period_sharpe", "period_sortino"))
     return {name: float(summary.loc[name, "equity"]) for name in nan}
@@ -592,7 +592,8 @@ def position_snapshot(
     out["mtm_pnl"] = move * out["remaining_quantity"] * multiplier
     out["mtm_return"] = move / out["entry_price"].replace(0, np.nan)
     signed_notional = sign * out["remaining_quantity"] * out["market_price"] * multiplier
-    out["weight"] = signed_notional / equity if equity else np.nan
+    # A weight is a share of positive equity; a bankrupt account has none.
+    out["weight"] = signed_notional / equity if equity is not None and equity > 0 else np.nan
     out["liquidation_buffer"] = (sign * (out["market_price"] - out["liquidation_price"])) / out[
         "market_price"
     ].replace(0, np.nan)

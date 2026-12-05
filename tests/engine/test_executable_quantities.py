@@ -536,3 +536,27 @@ def test_volume_limited_forced_close_keeps_whole_contracts() -> None:
 
     assert result.events[0].fill_quantity == 2.0
     assert positions["FUT"].quantity == 3.0
+
+
+def test_round_up_lands_on_the_step_grid_above_the_minimum() -> None:
+    """A minimum off the step grid rounds up onto it."""
+    instrument = _instrument("X", quantity_step=0.003, min_quantity=0.01)
+
+    assert instrument.round_up_quantity(0.001) == pytest.approx(0.012)
+    assert instrument.round_up_quantity(0.013) == pytest.approx(0.015)
+
+
+def test_round_up_keeps_a_quantity_within_float_noise_of_a_step() -> None:
+    """0.025 - 0.02 is 0.0050000000000000044: one step, not two."""
+    instrument = _instrument("X", quantity_step=0.001)
+
+    assert instrument.round_up_quantity(0.025 - 0.02) == pytest.approx(0.005)
+    assert instrument.round_up_quantity(0.0051) == pytest.approx(0.006)
+
+
+def test_round_up_never_rounds_a_positive_quantity_to_zero() -> None:
+    """A quantity far below a coarse step is still one step, not none."""
+    from librae.core.utils import ceil_to_step
+
+    assert ceil_to_step(1e-9, 1.0) == 1.0
+    assert _instrument("X", quantity_step=10.0).round_up_quantity(1e-8) == 10.0

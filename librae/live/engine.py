@@ -44,11 +44,11 @@ from librae.core.executor import (
     calc_equity,
     calculate_position_weights,
     check_stop_targets,
-    close_position,
     execute_order_intents,
     execute_pending_decision_and_stops,
     execute_portfolio_weights,
     log_opposite_side_refusals,
+    margin_call_skips,
     merge_pending_decisions,
     normalize_order_intents,
     order_side_is_tradable,
@@ -68,6 +68,15 @@ from librae.core.financing import (
     calculate_funding_cash_flows,
 )
 from librae.core.liquidity import calculate_lagged_adv
+from librae.core.margin import (
+    REASON_LIQUIDATION,
+    calc_available_margin,
+    evaluate_margin,
+    initial_requirement,
+    margin_call_detail,
+    queue_margin_reductions,
+    validate_fully_paid_spot,
+)
 from librae.core.market_data import (
     AVAILABLE_AT_COLUMN,
     OBSERVED_AT_COLUMN,
@@ -843,6 +852,10 @@ class LiveTrader:
             )
             for symbol in self._symbols
         }
+        for symbol, instrument in self._instruments.items():
+            validate_fully_paid_spot(
+                symbol, instrument.instrument_type, resolved_cost_models[symbol]
+            )
         self._account_id = config.account_id
         self._currency = config.account.currency
 
@@ -1076,6 +1089,10 @@ class LiveTrader:
         self._positions: dict[str, PositionState] = {}
         self._cash = config.account.initial_cash
         self._halted: bool = False
+        # Simulation only: the account is in margin call and runs only
+        # engine-owned exits until it is resolved. Unlike a halt it ends by
+        # itself, so it writes no halt file and needs no reset.
+        self._margin_call_active: bool = False
         # Operator pause: orders that open or add are dropped, exits still go out.
         self._entries_paused: bool = False
         # A halt the store has not recorded: a restart would resume unhalted
@@ -1361,6 +1378,7 @@ class LiveTrader:
             symbol: decided_at
             for symbol, decided_at in self._market_exit_decided_at.items()
             if symbol in self._positions
+            and self._positions[symbol].pending_market_exit_reason is not None
         }
         if isinstance(self._pending_decision, PortfolioWeights):
             self._pending_resting_since = {}
@@ -1570,6 +1588,7 @@ class LiveTrader:
             period_index=self._period_index,
             status_period_count=self._status_period_count,
             halted=self._halted,
+            margin_call_active=self._margin_call_active,
             pending_flatten=self._pending_flatten,
             rebalance_stopped_at=self._rebalance_stopped_at,
             failed_rebalance_symbols=sorted(self._failed_rebalance_symbols),
@@ -1645,6 +1664,7 @@ class LiveTrader:
         self._period_index = state.period_index
         self._status_period_count = state.status_period_count
         self._halted = state.halted
+        self._margin_call_active = state.margin_call_active
         self._pending_flatten = state.pending_flatten
         self._rebalance_stopped_at = state.rebalance_stopped_at
         self._failed_rebalance_symbols = set(state.failed_rebalance_symbols)
@@ -2711,15 +2731,18 @@ class LiveTrader:
         detail: Mapping[str, object],
         *,
         symbol: str | None = None,
+        ts: datetime | None = None,
     ) -> None:
-        """Offer a halt, reset or group failure once the action it records is done.
+        """Offer a halt, reset, group failure or margin call once the action it records is done.
 
         Coming last, a slow sink cannot delay the action; a failing one is
         logged rather than raised, so it neither undoes the action nor hides
         the action's own error. Stamped with the wall clock, not a bar ts:
         several can fall in one bar, and the checkpoint or broker call each
         makes first keeps two from sharing a timestamp, which the table's
-        dedupe key would merge.
+        dedupe key would merge. A margin call and the decisions it discards
+        pass ``ts``, the bar that decided them, as a backtest records them:
+        one call per bar, one skip per symbol.
 
         While the checkpoint is failing the event is held and offered once
         one lands, since a sink on the same database would drop it. The hold
@@ -2730,7 +2753,12 @@ class LiveTrader:
         if not self._on_runtime_event:
             return
         self._held_runtime_events.append(
-            RuntimeEvent(ts=self._utc_now(), event_type=event_type, symbol=symbol, detail=detail)
+            RuntimeEvent(
+                ts=self._utc_now() if ts is None else ts,
+                event_type=event_type,
+                symbol=symbol,
+                detail=detail,
+            )
         )
         self._offer_held_runtime_events()
 
@@ -2745,8 +2773,14 @@ class LiveTrader:
                 logger.exception("Runtime event %s not recorded", event.event_type)
 
     def _enter_halt(self) -> None:
-        """Mark the account halted, dropping work and any reset that must not outlive it."""
+        """Mark the account halted, dropping work and any reset that must not outlive it.
+
+        A halt runs only engine-owned exits, as a margin call does, and
+        supersedes it; ``reset_halt`` restores the call while a reduction is
+        still queued.
+        """
         self._halted = True
+        self._margin_call_active = False
         self._pending_decision = []
         self._pending_resting_since = {}
         self._live_rebalance = None
@@ -3682,6 +3716,12 @@ class LiveTrader:
                 self._last_reconciliation_at = None
                 self._resume_unverified = True
             self._halted = False
+            # A halt that queued no exits of its own leaves a margin call's
+            # reductions queued: the account is still in that call.
+            self._margin_call_active = any(
+                position.pending_market_exit_reason == REASON_LIQUIDATION
+                for position in self._positions.values()
+            )
             # A reset needs every tracked order resolved: nothing is left to
             # cancel, and a flatten still waiting is the operator's to request again.
             self._halt_cancels_pending = False
@@ -5499,6 +5539,7 @@ class LiveTrader:
                 get_executable_quantity=self._get_executable_quantity,
                 validate_intent_prices=self._validate_intent_prices,
                 get_min_notional=self._get_min_notional,
+                marks=prepared_exposure_prices,
             )
             executable_quantity = sum(event.fill_quantity for event in validation_result.events)
             if abs(executable_quantity - prepared.quantity) > EPSILON:
@@ -5551,6 +5592,7 @@ class LiveTrader:
                     get_executable_quantity=self._get_executable_quantity,
                     get_min_notional=self._get_min_notional,
                     reductions_only=withheld_entries is not None,
+                    marks=exposure_prices,
                 )
             except ExecutionPriceUnavailableError as exc:
                 if unavailable_side_symbols:
@@ -5795,6 +5837,7 @@ class LiveTrader:
                         get_executable_quantity=self._get_executable_quantity,
                         validate_intent_prices=self._validate_intent_prices,
                         get_min_notional=self._get_min_notional,
+                        marks=unit_exposure_prices,
                     )
                     if not grouped:
                         log_opposite_side_refusals(
@@ -6616,10 +6659,11 @@ class LiveTrader:
         so cash that left the account (a withdrawal, a loss booked outside the
         ledger, another strategy on the account) would still size entries, and
         a margin venue may accept such an order at a higher effective leverage
-        than the strategy sized for. The requirement is the outlay the ledger
-        debits for the entry, margin plus costs. An unreadable balance drops
-        the entry too. Exits are never checked on their own, and the orders
-        queued after a dropped entry still go out.
+        than the strategy sized for. The requirement is the initial margin the
+        entry adds plus its costs, less what exits queued ahead of it release
+        (``_margin_needed_up_front``). An unreadable balance drops the entry
+        too. Exits are never checked on their own, and the orders queued
+        after a dropped entry still go out.
 
         A group is checked once, at its first leg, since its legs go out
         serially and withholding a later leg would leave the earlier ones
@@ -6656,7 +6700,7 @@ class LiveTrader:
         free: float | None = None
         error: Exception | None = None
         try:
-            required = self._cash_needed_up_front(legs)
+            required = self._margin_needed_up_front(legs)
         except Exception as exc:
             error = exc
         else:
@@ -6736,11 +6780,12 @@ class LiveTrader:
             raise write_failure
         return True
 
-    def _cash_needed_up_front(self, legs: list[TrackedOrder]) -> float:
-        """Cash *legs* need from the account when their first entry goes out.
+    def _margin_needed_up_front(self, legs: list[TrackedOrder]) -> float:
+        """Free balance *legs* need when their first entry goes out.
 
-        Only exits queued before that entry are credited: one queued after it
-        has released nothing yet when the entry is placed.
+        Every entry leg counts, and only exits queued before the first entry
+        are credited: one queued after it has released nothing yet when the
+        entry is placed.
         """
         need = 0.0
         entry_reached = False
@@ -6748,25 +6793,31 @@ class LiveTrader:
             is_entry = leg.request.position_effect in ("open", "add")
             entry_reached = entry_reached or is_entry
             if is_entry or not entry_reached:
-                need += self._cash_needed_by(leg.request)
+                need += self._margin_needed_by(leg.request)
         return need
 
-    def _cash_needed_by(self, request: OrderRequest) -> float:
-        """Cash an order takes from the account, negative for what an exit releases."""
+    def _margin_needed_by(self, request: OrderRequest) -> float:
+        """An order's change in initial margin plus its costs, negative for what an exit releases.
+
+        An exit releases its quantity's initial margin, not its proceeds: a
+        free balance already counts the position's unrealized PnL, so closing
+        at the mark realizes nothing it did not have.
+        """
         price = (
             request.limit_price
             if request.limit_price is not None
             else self._last_prices[request.symbol]
         )
         cost_model = self._get_cost_model(request.symbol)
+        costs = cost_model.total_cost(price, request.quantity)
         if request.position_effect in ("open", "add"):
             side: Literal["long", "short"] = "long" if request.side == "buy" else "short"
-            return cost_model.estimate_entry_outlay(price, request.quantity, side)
+            return initial_requirement(side, request.quantity, price, cost_model) + costs
         position = self._positions.get(request.symbol)
         if position is None:
             return 0.0
-        _, proceeds, _ = close_position(position, price, cost_model, quantity=request.quantity)
-        return -proceeds
+        quantity = min(request.quantity, position.quantity)
+        return costs - initial_requirement(position.side, quantity, price, cost_model)
 
     def _live_order_timed_out(self, tracked: TrackedOrder) -> bool:
         """Return whether a placement-attempted order exceeded its local timeout."""
@@ -7687,6 +7738,8 @@ class LiveTrader:
             self._check_drawdown(ts, decided_at=decided_at)
         else:
             self._record_equity(ts, decided_at=decided_at)
+        if self._executor.simulation and not self._halted:
+            self._check_margin(ts, decided_at=decided_at, primary_symbol=primary_symbol)
         if self._halted:
             self._age_positions(steps)
             # The book was valued on this bar, so the bar is recorded too.
@@ -7808,6 +7861,12 @@ class LiveTrader:
                 currency=self._currency,
                 cash=self._cash,
                 equity=equity,
+                available_margin=calc_available_margin(
+                    self._cash,
+                    self._positions,
+                    get_price=self._get_last_price,
+                    get_cost_model=self._get_cost_model,
+                ),
             ),
             period_index=self._period_index,
             decision_at=(
@@ -7843,6 +7902,9 @@ class LiveTrader:
             can_short=self._can_short,
         )
         intent = self._without_halted_account(intent)
+        if self._margin_call_active and intent:
+            self._record_margin_call_skips(ts, intent, primary_symbol=primary_symbol)
+            intent = []
         self._period_index += 1
         if self._executor.simulation:
             self._validate_resting_sessions(intent, primary_symbol=primary_symbol)
@@ -7930,7 +7992,7 @@ class LiveTrader:
                 if bar.get("open") is not None
             }
         )
-        if self._halted:
+        if self._halted or self._margin_call_active:
             step_result = check_stop_targets(
                 self._positions,
                 bars,
@@ -7944,6 +8006,7 @@ class LiveTrader:
                 used_adv_quantity_by_symbol=self._adv_filled_quantities,
                 eligible_symbols=eligible_stop_symbols,
                 get_executable_quantity=self._get_executable_quantity,
+                round_up_quantity=self._round_up_quantity,
             )
             staged_cash = self._cash + step_result.cash_delta
         else:
@@ -7981,6 +8044,7 @@ class LiveTrader:
                 get_executable_quantity=self._get_executable_quantity,
                 validate_intent_prices=self._validate_intent_prices,
                 get_min_notional=self._get_min_notional,
+                round_up_quantity=self._round_up_quantity,
             )
         self._commit_simulated_results(
             cash=staged_cash,
@@ -8064,6 +8128,12 @@ class LiveTrader:
     def _get_executable_quantity(self, symbol: str, quantity: float) -> float:
         """Apply the shared instrument quantity contract before broker preparation."""
         return self._instruments[symbol].normalize_quantity(quantity)
+
+    def _is_spot(self, symbol: str) -> bool:
+        return self._instruments[symbol].instrument_type == "spot"
+
+    def _round_up_quantity(self, symbol: str, quantity: float) -> float:
+        return self._instruments[symbol].round_up_quantity(quantity)
 
     def _validate_intent_prices(self, symbol: str, intent: OrderIntent) -> None:
         """Apply the shared authoritative price grid before broker preparation."""
@@ -8271,6 +8341,83 @@ class LiveTrader:
             )
         return equity, drawdown
 
+    def _check_margin(
+        self, ts: datetime, *, decided_at: datetime | None, primary_symbol: str
+    ) -> None:
+        """Simulation: judge this equity point for a margin call, as a backtest does.
+
+        Queued reductions fill on each symbol's first bar that starts at or
+        after ``decided_at``; while the call lasts, only engine-owned exits
+        run and decisions are discarded. A bankrupt account is flattened and
+        halted like a drawdown breach. Live leaves margin calls to the broker:
+        its ledger books no funding or borrow, so a call computed from it
+        would drift from the venue's, and the broker's liquidation shows up
+        as a position mismatch that halts the run.
+
+        Every state change comes before the events that record it, which go
+        out through ``_record_runtime_event`` and so never raise.
+        """
+        evaluation = evaluate_margin(
+            self._cash,
+            self._positions,
+            prices=self._last_prices,
+            get_cost_model=self._get_cost_model,
+            is_spot=self._is_spot,
+            round_up_quantity=self._round_up_quantity,
+            in_margin_call=self._margin_call_active,
+        )
+        account = evaluation.account
+        if evaluation.bankrupt:
+            # The equity point just recorded is the one that makes the stored
+            # KPIs bankrupt.
+            self._performance_dirty = True
+            try:
+                with self._acting_through_store_outage():
+                    self._flatten_account_and_halt(
+                        ts,
+                        reason=REASON_LIQUIDATION,
+                        title="Bankrupt Account",
+                        detail=f"equity={account.equity:.2f} is not positive",
+                        decided_at=decided_at,
+                    )
+            finally:
+                self._record_runtime_event("margin_call", margin_call_detail(evaluation), ts=ts)
+            self._refresh_performance()
+            return
+        discarded: StrategyDecision = []
+        if evaluation.in_margin_call and not self._margin_call_active:
+            discarded = self._pending_decision
+            self._pending_decision = []
+            self._prune_pending_submissions(primary_symbol=primary_symbol)
+        if evaluation.reductions:
+            queue_margin_reductions(self._positions, evaluation.reductions)
+            if decided_at is not None:
+                self._market_exit_decided_at.update(
+                    dict.fromkeys(evaluation.reductions, decided_at)
+                )
+        self._margin_call_active = evaluation.in_margin_call
+        if evaluation.reductions:
+            logger.warning(
+                "LiveTrader account %s in margin call at %s: equity %.2f below maintenance "
+                "%.2f; reductions queued for %s",
+                self._account_id,
+                ts,
+                account.equity,
+                account.maintenance_margin,
+                sorted(evaluation.reductions),
+            )
+            self._record_runtime_event("margin_call", margin_call_detail(evaluation), ts=ts)
+        if discarded:
+            self._record_margin_call_skips(ts, discarded, primary_symbol=primary_symbol)
+
+    def _record_margin_call_skips(
+        self, ts: datetime, decision: StrategyDecision, *, primary_symbol: str
+    ) -> None:
+        for event in margin_call_skips(ts, decision, primary_symbol=primary_symbol):
+            self._record_runtime_event(
+                event.event_type, event.detail, symbol=event.symbol, ts=event.ts
+            )
+
     def _check_drawdown_while_orders_work(self, frames: Mapping[str, pd.DataFrame]) -> None:
         """Mark the book on each frame's latest completed bar and check drawdown.
 
@@ -8368,11 +8515,8 @@ class LiveTrader:
                 concentration,
                 turnover,
             )
-        if self._performance_dirty:
-            # The current equity point must exist before KPI recomputation.
-            if self._on_performance:
-                self._on_performance(self._run_id, self._account_id)
-            self._performance_dirty = False
+        # The current equity point must exist before KPI recomputation.
+        self._refresh_performance()
 
         # Periodic status notification (flags cached at init)
         if self._status_interval is not None:
@@ -8398,6 +8542,13 @@ class LiveTrader:
                     position=pos_str,
                 )
                 self._status_window_equity = equity
+
+    def _refresh_performance(self) -> None:
+        """Recompute the stored KPIs when a fill, payment or bankruptcy changed them."""
+        if self._performance_dirty:
+            if self._on_performance:
+                self._on_performance(self._run_id, self._account_id)
+            self._performance_dirty = False
 
     def _flatten_account_and_halt(
         self,

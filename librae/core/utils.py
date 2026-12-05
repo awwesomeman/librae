@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import UTC, datetime
-from decimal import ROUND_FLOOR, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
 from math import isfinite
 
 import pandas as pd
@@ -20,9 +20,31 @@ import pandas as pd
 
 def floor_to_step(value: float, step: float) -> float:
     """Round a positive quantity down to an executable step exactly."""
+    return _round_to_step(value, step, ROUND_FLOOR)
+
+
+def ceil_to_step(value: float, step: float) -> float:
+    """Round a positive quantity up to an executable step exactly.
+
+    A value within float noise of a step stays on it: a quantity left by
+    subtracting two on-grid quantities must not round up a whole step. A
+    positive value never rounds to zero.
+    """
+    nearest = _round_to_step(value, step, ROUND_HALF_EVEN)
+    if nearest > 0 and abs(value - nearest) <= _STEP_NOISE * max(step, abs(value)):
+        return nearest
+    return _round_to_step(value, step, ROUND_CEILING)
+
+
+# Relative to the step: well above the float error of subtracting two
+# on-grid quantities, well below any quantity a venue distinguishes.
+_STEP_NOISE = 1e-12
+
+
+def _round_to_step(value: float, step: float, rounding: str) -> float:
     if not isfinite(value) or value <= 0 or not isfinite(step) or step <= 0:
         raise ValueError("value and step must be positive and finite")
-    units = (Decimal(str(value)) / Decimal(str(step))).to_integral_value(rounding=ROUND_FLOOR)
+    units = (Decimal(str(value)) / Decimal(str(step))).to_integral_value(rounding=rounding)
     return float(units * Decimal(str(step)))
 
 

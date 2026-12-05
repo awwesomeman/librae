@@ -275,7 +275,7 @@ VALUES
     (NOW() - INTERVAL '13 days' + INTERVAL '5 minutes', 'seed_test_run', 'state_recovered', NULL,
      '{"last_cycle_ts": null, "active_orders": 0, "halted": false}'::jsonb),
     (NOW() - INTERVAL '10 days', 'seed_test_run', 'decision_skipped', 'ETHUSDT',
-     '{"reason": "insufficient_cash"}'::jsonb),
+     '{"reason": "insufficient_margin"}'::jsonb),
     (NOW() - INTERVAL '8 days', 'seed_test_run', 'state_recovered', NULL,
      '{"last_cycle_ts": "restart", "active_orders": 1, "halted": false}'::jsonb),
     (NOW() - INTERVAL '6 days' - INTERVAL '30 minutes', 'seed_test_run', 'decision_skipped', 'SOLUSDT',

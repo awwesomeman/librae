@@ -56,6 +56,7 @@ def _context(
             currency="USD",
             cash=100_000.0,
             equity=100_000.0,
+            available_margin=100_000.0,
         ),
         period_index=period_index,
     )

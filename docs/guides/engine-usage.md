@@ -187,9 +187,9 @@ next-open policy; use per-symbol `OrderIntent`s for limits.
 Historical data may additionally provide non-null boolean `can_buy` and
 `can_sell` columns as a required pair. The data adapter must normalize
 market-specific price limits, halts, auctions, and empty-book states into these
-side-level facts. Entry, ordinary close, stop, liquidation, drawdown, and
-terminal fills share the rule. Triggered adverse stops/liquidations remain
-pending until the required side is tradable — or, on every
+side-level facts. Entry, ordinary close, stop, margin-call, drawdown, and
+terminal fills share the rule. Triggered adverse stops and queued engine exits
+remain pending until the required side is tradable — or, on every
 `rebalance_residual_policy` including the default, until a bar's volume or
 ADV budget can fill any of it; a bar too thin to fill at all carries the exit
 to the next open rather than dropping it. A terminal backtest raises rather
@@ -299,7 +299,7 @@ who sets that fraction and defaults to `unlevered`, which accepts only 1.0:
 |---|---|
 | `unlevered` | always 1.0 (spot) |
 | `fixed` | set by the exchange or regulator (TAIFEX margin, Reg T) |
-| `dynamic` | chosen by the trader (isolated-margin perpetuals) |
+| `dynamic` | chosen by the trader (perpetual leverage) |
 
 ```python
 from librae import CostModel
@@ -314,10 +314,13 @@ cost_model = CostModel(
     tax_rate=0.00002,  # per side, on notional
     long_margin_rate=0.075,  # initial margin / notional
     short_margin_rate=0.075,
+    maintenance_margin_rate=0.0576,  # maintenance margin / notional
     long_margin_mode="fixed",
     short_margin_mode="fixed",
 )
 ```
+
+How the account uses these rates is in [Account margin](#account-margin).
 
 The figures are examples: use your broker's fee and the exchange's current
 margin. With a `RunConfig`, the symbol's product (`TX`, `MTX`, `TMF`) and
@@ -412,8 +415,9 @@ credentials, market data, or order execution.
 
 Within an account the engine is portfolio-level. `on_bar()` can return
 `OrderIntent`s for multiple symbols. `OrderIntent.quantity=None` spends the
-account's available cash, so multi-symbol decisions should normally use
-explicit quantities.
+account's available margin (`ctx.account.available_margin`, see
+[Account margin](#account-margin)), so multi-symbol decisions should normally
+use explicit quantities.
 
 For allocation strategies, return one `PortfolioWeights` instead:
 
@@ -446,8 +450,8 @@ symbol is unavailable; the latter lets independently tradable symbols progress.
 Both modes require a positive delay bound and are backtest-only.
 Positive weights are long, negative weights are short, and a held symbol
 omitted from `weights` targets zero. Reductions and closes execute first in
-symbol order, then additions use only the cash actually released. If entry
-costs exceed available cash, all
+symbol order, then additions use only the margin actually released. If their
+initial margin and costs exceed available margin, all
 addition quantities receive one common scale factor so symbol ordering does not
 starve later assets.
 
@@ -672,7 +676,7 @@ Execution then deliberately diverges:
 - **Backtest/sim:** an OrderIntent decided at T is eligible on that symbol's
   first observed raw bar that starts at or after T, the latest availability
   its event had seen. Bar fields, one-bar numeric limits, stops, take-profit,
-  liquidation, and estimated costs belong to this deterministic simulation
+  margin calls, and estimated costs belong to this deterministic simulation
   model.
 - **Live:** each batch of newly completed bars is an event and its ready intent
   is submitted immediately. A delayed symbol may create a second event with
@@ -896,9 +900,11 @@ placement that raises has one of two outcomes:
 
 Before an `open`/`add` order is submitted, its requirement is checked against
 the broker's free balance in the account currency (`get_balance()["free"]`).
-The requirement is `CostModel.estimate_entry_outlay` at the limit price or the
-last close: the margin plus costs the ledger debits, so a margin product needs
-its initial margin, not its notional. The ledger still sizes every order and
+The requirement is the entry's initial margin plus its costs at the limit price
+or the last close, less the initial margin that exits queued ahead of it in its
+group release (`librae.core.margin.initial_requirement`), so a margin product
+needs its initial margin, not its notional. An exit releases its initial
+margin, not its proceeds: the free balance already counts its unrealized PnL. The ledger still sizes every order and
 is never overwritten: the check never resizes an entry, it only withholds one,
 for example when a withdrawal left the account holding less than the ledger.
 
@@ -1120,7 +1126,7 @@ exceeded `RunConfig.runtime.poll_seconds`.
 
 - `max_bar_volume_participation_rate`: one cumulative per-symbol volume budget per
   simulated data event across entries, additions, reductions, ordinary
-  closes, stops, modeled liquidation, drawdown exits, and terminal exits.
+  closes, stops, margin-call reductions, drawdown exits, and terminal exits.
   Next-open, limit, and protective fills use the previous completed bar's
   volume because the execution bar's final volume is not known at their fill
   timestamp. Live planning uses the latest completed
@@ -1133,8 +1139,9 @@ exceeded `RunConfig.runtime.poll_seconds`.
   bounded by `adv_lookback_sessions`; this one is not.
   Missing (NaN) volume rejects the fill. Constrained exits are explicit partial
   fills and retain the remaining position for a later observed bar. Once a
-  bar crosses the stop or liquidation level, the remainder stays an active
-  market exit, even when a take-profit crossed at the open filled first. A
+  bar crosses the stop level, the remainder stays an active market exit, even
+  when a take-profit crossed at the open filled first; a margin-call reduction
+  keeps its unfilled quantity queued the same way. A
   terminal backtest that cannot finish exits raises.
 - `adv_lookback_sessions` + `max_adv_participation_rate`: optional session
   capacity budget. ADV is the mean total volume of exactly N completed trading
@@ -1622,17 +1629,58 @@ balances and exchange funding records remain authoritative. This contract
 does not add rate fetching, FX conversion, settlement, transfer, or cross-run
 netting.
 
-## Margin / liquidation simulation
+## Account margin
 
-`CostModel.maintenance_margin_rate` (default 0 = off, following the same "belongs to the market/instrument, not `config.params`" convention as `volume_impact_ticks`, configured via `market_config.py`/`symbols.py`/`cost_overrides`). In backtest/sim, `resolve_stop_exit` checks every bar whether a position has hit the modeled liquidation price; if so it force-closes with `REASON_LIQUIDATION`, using conservative gap-through logic. Past the bar open, the liquidation check takes priority over stop-loss/take-profit. Live does not replay this completed-bar touch as a market order: venue margin/liquidation and broker-native protective orders are authoritative.
+A run is one account whose positions share one margin pool (cross margin);
+[ADR 2026-12-05](../decisions/2026-12-05-account-level-margin.md) records why.
+At a set of marks, `librae.core.margin` values:
 
-The formula is a simplified isolated-margin approximation: long
-`entry*(1 + maintenance_margin_rate - margin_rate)`, short
-`entry*(1 - maintenance_margin_rate + margin_rate)`. It does not solve a
-venue-specific liquidation threshold from fees or accumulated funding;
-funding instead affects cash, equity, and drawdown through the event contract
-above. Spot (`margin_rate=1.0`) never triggers unless
-`maintenance_margin_rate` is set.
+- **initial margin**: each position's `margin_rate` of its mark notional; a
+  spot long is fully paid, so its rate must be exactly 1 and it requires its
+  market value;
+- **maintenance margin**: `maintenance_margin_rate` of mark notional for a
+  position held on margin, the market value for a spot long; a maintenance
+  rate above either side's initial rate is refused;
+- **available margin**: equity less initial margin, which
+  `ctx.account.available_margin` shows the strategy.
+
+An open, an add, or the opening part of a reversal is admitted only when its
+initial margin plus estimated costs fits in available margin, with the
+entry's symbol at its fill price and the other positions at the bar's open;
+an explicit quantity that does not fit is skipped as `insufficient_margin`,
+never shrunk. Closes are never blocked. A grouped decision runs its legs in
+order, so an exit leg releases its margin before a later entry needs it, and
+fails whole when its entries do not fit.
+
+In backtest and sim, every equity point (after fills, stops and financing, at
+the closes the curve records, before the strategy sees the bar) checks the
+account:
+
+- **Margin call**: equity below maintenance margin queues `liquidation`
+  market exits that restore initial margin to equity after estimated exit
+  costs, on a projected account where exits already queued count as closed.
+  Positions held on margin go first, worst unrealized PnL first, each by the
+  smallest executable quantity that suffices, or the whole position when
+  the rest would be too small to close; spot longs are sold, again
+  worst first, only for the cash still short once those are all closed. The
+  exits fill at each symbol's next open no earlier than the decision, within
+  the bar's liquidity budget; the rest of a position keeps its own stop and
+  take-profit. Until they fill and equity covers maintenance again, the
+  account runs only engine-owned exits: strategy decisions, resting orders and
+  rebalance residuals are skipped as `margin_call`. Each queueing is a
+  `margin_call` runtime event. The state is not a halt; sim checkpoints it.
+- **Bankrupt**: an equity point at or below zero closes every position at the
+  next open and halts the account for the rest of the run. Its metrics set
+  `bankrupt`: `total_return` and `max_drawdown` come from the raw curve and
+  can pass -100%, while the period statistics stop at the last positive
+  point.
+
+The check runs once per bar at the close, so a wick that recovers by the close
+escapes the call, and a gap fills at the next open. A reduction still queued
+when a backtest ends is taken by the end-of-run close.
+
+Live does not compute margin calls: the broker owns them, and a broker
+liquidation surfaces as a position mismatch that halts the run.
 
 `margin_rate`/`maintenance_margin_rate` are always a fraction of notional, never an absolute currency figure — there's no config field for e.g. "NT$636,000 initial margin" directly; a caller converts from the exchange's published absolute figure to a ratio before setting it (see `market_config.py`'s `tw_futures` entry for a worked example). Treated as static for the whole run — see `docs/plans/enhance_librae_real_trade.md`'s item B for why, and its known blind spots.
 

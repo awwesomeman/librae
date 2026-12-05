@@ -258,7 +258,7 @@ def load_performance(
                sp.avg_trade_return, sp.exposure_ratio, sp.total_turnover,
                sp.average_gross_exposure, sp.max_gross_exposure,
                sp.max_abs_net_exposure, sp.max_concentration,
-               sp.total_commission, sp.total_slippage, sp.total_tax,
+               sp.total_commission, sp.total_slippage, sp.total_tax, sp.bankrupt,
                br.strategy_name, br.symbols, br.timeframe
         FROM strategy_performance sp
         JOIN backtest_runs br ON sp.run_id = br.run_id
@@ -276,8 +276,9 @@ def load_performance(
 
 def row_to_strategy_metrics(row: Mapping[str, Any]) -> StrategyMetrics:
     """Convert one ``load_performance()`` row into a ``StrategyMetrics`` record."""
-    field_names = {f.name for f in fields(StrategyMetrics)}
-    return StrategyMetrics(**{name: row[name] for name in field_names})
+    values = {f.name: row[f.name] for f in fields(StrategyMetrics)}
+    values["bankrupt"] = bool(values["bankrupt"])
+    return StrategyMetrics(**values)
 
 
 def load_run_bars(run_id: str, dsn: str | None = None) -> pd.DataFrame:

@@ -47,7 +47,12 @@ if TYPE_CHECKING:
     from librae.core.run_config import RunConfig
     from librae.core.strategy import OrderIntent
 
-from librae.core.utils import floor_to_step, validate_contract_month, validate_futures_selector
+from librae.core.utils import (
+    ceil_to_step,
+    floor_to_step,
+    validate_contract_month,
+    validate_futures_selector,
+)
 
 type AdapterName = str
 type BrokerName = str
@@ -583,6 +588,22 @@ class SymbolInfo:
         if self.min_quantity is not None and normalized < self.min_quantity:
             return 0.0
         return normalized
+
+    def round_up_quantity(self, quantity: float) -> float:
+        """Smallest executable quantity not below ``quantity``.
+
+        For an engine exit that must close at least ``quantity``, such as a
+        margin call's reduction; ``normalize_quantity`` rounds an order down.
+        """
+        if (
+            isinstance(quantity, bool)
+            or not isinstance(quantity, Real)
+            or not isfinite(quantity)
+            or quantity <= 0
+        ):
+            raise ValueError(f"{self.symbol!r} quantity must be positive and finite")
+        least = max(float(quantity), self.min_quantity or 0.0)
+        return ceil_to_step(least, self.quantity_step) if self.quantity_step is not None else least
 
     def validate_order_prices(self, intent: OrderIntent) -> None:
         """Reject explicit order prices outside the authoritative grid."""

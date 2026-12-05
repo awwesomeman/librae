@@ -451,16 +451,17 @@ LEVERAGED = CostModel(
 
 
 class TestMarginFields:
-    """margin_locked/leverage/liquidation_price/margin_roi — computed via
-    _margin_fields()/_margin_roi() at every fill site, so backtest and live
-    share the same math."""
+    """margin_locked/leverage/margin_roi — computed via _margin_fields()/
+    _margin_roi() at every fill site, so backtest and live share the same
+    math. No position has a liquidation price of its own: a margin call is
+    judged across the account."""
 
     def test_spot_open_margin_equals_notional_and_leverage_is_one(self):
         events, _, _ = _run([OrderIntent(action="long", symbol="TEST", quantity=2.0)])
         e = events[0]
         assert e.margin_locked == 200.0  # 2 * 100 price, margin_rate=1.0
         assert e.leverage == 1.0
-        assert e.liquidation_price is None  # maintenance_margin_rate=0 disables it
+        assert e.liquidation_price is None
         assert e.margin_mode == "unlevered"
 
     def test_leveraged_open_margin_and_leverage(self):
@@ -471,15 +472,8 @@ class TestMarginFields:
         e = events[0]
         assert np.isclose(e.margin_locked, 20.0)  # 200 notional * 0.1
         assert np.isclose(e.leverage, 10.0)
-        assert np.isclose(e.liquidation_price, 95.0)  # 100 * (1 + 0.05 - 0.1)
+        assert e.liquidation_price is None
         assert e.margin_mode == "dynamic"
-
-    def test_leveraged_short_liquidation_price_is_mirrored(self):
-        events, _, _ = _run(
-            [OrderIntent(action="short", symbol="TEST", quantity=2.0)],
-            cost_model=LEVERAGED,
-        )
-        assert np.isclose(events[0].liquidation_price, 105.0)  # 100 * (1 - 0.05 + 0.1)
 
     def test_scale_in_margin_locked_tracks_combined_position(self):
         events, _, positions = _run(
@@ -518,7 +512,7 @@ class TestMarginFields:
         e = events[0]
         assert e.margin_locked == 0.0
         assert e.leverage is None
-        assert e.liquidation_price is None  # remaining_quantity == 0
+        assert e.liquidation_price is None
         assert e.margin_mode == "dynamic"  # still labels how it was financed
 
     def test_partial_reduce_keeps_remaining_margin_locked(self):
@@ -616,7 +610,7 @@ class TestMarginFields:
         open_event = open_result.events[0]
         assert np.isclose(open_event.margin_locked, 16.0)  # 80*2*0.1
         assert np.isclose(open_event.leverage, 10.0)
-        assert np.isclose(open_event.liquidation_price, 76.0)  # 80*(1+0.05-0.1)
+        assert open_event.liquidation_price is None
 
         _, close_result = apply_execution_fill(
             positions,

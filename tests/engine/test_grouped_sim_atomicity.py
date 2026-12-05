@@ -91,7 +91,7 @@ def test_cash_shortfall_rejects_whole_group_but_ungrouped_intent_still_fills() -
         "reason": "group_unfillable",
         "group_id": "pair",
         "symbols": ["A", "B"],
-        "failed_reasons": ["insufficient_cash"],
+        "failed_reasons": ["insufficient_margin"],
     }
 
 
