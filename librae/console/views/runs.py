@@ -5,7 +5,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from librae.console import common, db, queries, ui
+from librae.console import common, db, queries, tz, ui
 
 _SHOWN_KEY = "librae_runs_shown"
 _ACCOUNTS_KEY = "librae_runs_accounts_shown"
@@ -16,14 +16,15 @@ _COLUMNS = {
     "mode": st.column_config.TextColumn("Mode"),
     "status": st.column_config.TextColumn(
         "Status",
-        help="running: heartbeat within three poll cycles; stale: heartbeats missed; "
-        "halted: the checkpoint says so; not polling: a backtest or a run without a heartbeat.",
+        help="Running: updated within three check intervals; Stale: no update for longer "
+        "than that; Halted: the checkpoint says so; Not Polling: a backtest or a run "
+        "without updates.",
     ),
     "freshness": st.column_config.TextColumn(
         "Data Freshness",
-        help="Latest account equity: Current = within two bars plus three poll cycles; "
+        help="Latest account equity: Current = within two bars plus three check intervals; "
         "Delayed = beyond that limit; Historical = backtest, no live freshness check; "
-        "No Data = no equity recorded; Not Monitored = no polling heartbeat. "
+        "No Data = no equity recorded; Not Monitored = no updates. "
         "Market closures can also explain delayed data.",
     ),
     "account_id": st.column_config.TextColumn("Account"),
@@ -33,14 +34,22 @@ _COLUMNS = {
     "net_exposure": st.column_config.NumberColumn("Net Exposure", format="percent"),
     "concentration": st.column_config.NumberColumn("Concentration", format="percent"),
     "open_positions": st.column_config.NumberColumn("Open Positions"),
-    "last_equity_at": st.column_config.DatetimeColumn("Last Equity"),
-    "last_heartbeat_at": st.column_config.DatetimeColumn("Heartbeat"),
+    "last_equity_at": st.column_config.DatetimeColumn(
+        "Last Equity", format=tz.TABLE_FORMAT, timezone=tz.NAME
+    ),
+    "last_heartbeat_at": st.column_config.DatetimeColumn(
+        "Updated",
+        format=tz.TABLE_FORMAT,
+        timezone=tz.NAME,
+        help="When the run last reported; a run with no update for three check intervals is Stale.",
+    ),
     "run_id": st.column_config.TextColumn("Run ID"),
 }
 
 
 def render() -> None:
-    ui.page_header(
+    ui.page_topline("Overview")
+    ui.page_title(
         "Overview",
         "Monitor strategy runs and accounts. Open a strategy to inspect its performance and activity.",
     )
@@ -65,7 +74,7 @@ def _overview() -> None:
     cols[2].metric(
         "Needs Attention",
         table.loc[attention, "run_id"].nunique(),
-        help="Runs with a stale heartbeat, a halt flag, or overdue equity data. Market closures can also explain overdue data.",
+        help="Runs that are Stale or halted, or have overdue equity data. Market closures can also explain overdue data.",
     )
     cols[3].metric(
         "Accounts",
@@ -77,9 +86,7 @@ def _overview() -> None:
         st.warning(
             "A polling run has overdue equity data: see Data Freshness.", icon=":material/schedule:"
         )
-    modes = sorted(table["mode"].unique())
-    chosen = st.multiselect("Mode", modes, default=modes, format_func=str.title)
-    table = table[table["mode"].isin(chosen)].reset_index(drop=True)
+    table = queries.directory_order(table)
     table["freshness"] = [freshness_label(row) for _, row in table.iterrows()]
     st.session_state[_SHOWN_KEY] = table["run_id"].tolist()
     st.session_state[_ACCOUNTS_KEY] = (
@@ -129,7 +136,7 @@ def freshness_label(row: pd.Series) -> str:
 
 
 def _apply_click() -> None:
-    """Button clicks are transient; no row selection survives a refresh or filter."""
+    """Button clicks are transient; no row selection survives a refresh."""
     click = st.session_state.get(_CLICK_KEY)
     if click is None:
         return

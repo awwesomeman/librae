@@ -1,4 +1,4 @@
-"""One strategy run, with account results and run-wide analysis in one place."""
+"""One strategy run: its status and description, then results and settings by section."""
 
 from __future__ import annotations
 
@@ -8,58 +8,45 @@ import streamlit as st
 from librae.console import common, db, queries, ui
 from librae.console.views import events, performance, positions
 
+
+def _run_info(run_id: str) -> pd.Series | None:
+    info = db.query(queries.RUN_INFO, (run_id,))
+    return None if info.empty else info.iloc[0]
+
+
+def _settings(selected: common.Selection) -> None:
+    """Every setting the run started with, grouped; no account applies."""
+    row = _run_info(selected.run["run_id"])
+    if row is None:
+        st.info("No settings are recorded for this run.")
+        return
+    ui.settings(queries.settings_groups(row), queries.RUN_INFO_HINTS)
+
+
 _SECTIONS = {
     "Performance": performance.render,
     "Positions": positions.render,
     "Runtime Events": events.render,
+    "Settings": _settings,
 }
 
 
-_ROW_PIXELS = 35
-_MAX_TABLE_PIXELS = 320
-
-
-def _table(rows: list[tuple[str, str]]) -> None:
-    """Long settings scroll inside the table instead of stretching the page."""
-    st.dataframe(
-        pd.DataFrame(rows, columns=["Setting", "Value"]),
-        hide_index=True,
-        height=min((len(rows) + 1) * _ROW_PIXELS + 3, _MAX_TABLE_PIXELS),
-    )
-
-
-def _run_info(run_id: str) -> None:
-    """The run's settings, collapsed so the page opens on its results."""
-    info = db.query(queries.RUN_INFO, (run_id,))
-    if info.empty:
-        return
-    row = info.iloc[0]
-    with st.expander("Strategy Info"):
-        _table(queries.run_info_rows(row))
-        for title, column in [
-            ("Params", "params"),
-            ("Execution Policy", "execution_policy"),
-            ("Risk Policy", "risk_policy"),
-        ]:
-            rows = queries.flatten_settings(row[column])
-            if rows:
-                st.caption(title)
-                _table(rows)
-
-
 def render() -> None:
+    ui.page_topline("Strategy")
+    header = common.run_selectors()
     selected = common.selection()
-    if selected is None:
-        ui.page_header("Strategy")
+    if selected is None or header is None:
         return
     run = selected.run
-    ui.page_header(
-        run["strategy_name"],
-        "Review performance, positions and runtime events for one strategy run.",
-        section="Strategy",
-    )
-    common.status_panel(run["run_id"], f"Run · {run['run_at']:%Y-%m-%d %H:%M:%S}")
-    _run_info(run["run_id"])
+    with header:
+        common.title_line(run["run_id"], run["strategy_name"], run["mode"], run["timeframe"])
+    if run["mode"] != "backtest":
+        common.status_alerts(run["run_id"])
+    row = _run_info(run["run_id"])
+    # The description is optional plain text; a run without one shows no block.
+    description = None if row is None else row["description"]
+    if isinstance(description, str) and description.strip():
+        ui.strategy_description(description)
 
     signal_runs = db.query(queries.SIGNAL_RUNS, (queries.RECENT_RUNS,))
     if run["run_id"] in signal_runs["run_id"].values:

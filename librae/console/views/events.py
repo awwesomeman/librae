@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import streamlit as st
 
-from librae.console import common, db, queries, ui
+from librae.console import common, db, queries, tz, ui
 
 
 def render(selected: common.Selection) -> None:
@@ -24,7 +24,7 @@ def _events(run_id: str) -> None:
     st.dataframe(
         shown,
         column_config={
-            "ts": st.column_config.DatetimeColumn("Time"),
+            "ts": st.column_config.DatetimeColumn("Time", format=tz.TABLE_FORMAT, timezone=tz.NAME),
             "event_type": st.column_config.TextColumn("Event"),
             "symbol": st.column_config.TextColumn("Symbol"),
             "reason": st.column_config.TextColumn("Reason"),

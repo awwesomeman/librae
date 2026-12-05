@@ -44,7 +44,7 @@ def test_account_snapshot_distinguishes_flat_from_incomplete(case, monkeypatch) 
         assert metrics["Unrealized P&L"].value != "–"
 
 
-def test_drawdown_comes_from_the_loaded_equity_and_the_summary_is_labelled_as_stored(
+def test_risk_figures_come_from_the_loaded_equity_and_trade_figures_from_the_summary(
     monkeypatch,
 ) -> None:
     calls = []
@@ -57,28 +57,39 @@ def test_drawdown_comes_from_the_loaded_equity_and_the_summary_is_labelled_as_st
     monkeypatch.setattr(db, "query", read)
     app = _strategy_app().run()
     assert not app.exception
-    table = next(
-        item.proto.body for item in app.get("html") if 'class="results-grid"' in item.proto.body
-    )
+    strip = next(item.proto.body for item in app.get("html") if 'class="kpis"' in item.proto.body)
     rows = {
-        row.find("./th//button").text: " ".join(row.find("./td").itertext())
-        for row in fromstring(table).findall(".//tbody/tr")
+        kpi.find(".//button").text: kpi.find("./div[@class='kpi-value']").text
+        for kpi in fromstring(strip).iter("div")
+        if (kpi.get("class") or "").split()[:1] == ["kpi"]
     }
     equity = queries.oldest_first(
         query(queries.EQUITY, ("run-trend", "USD-main", queries.HISTORY_ROWS))
     )
     curve = queries.with_drawdown(equity)
-    assert rows["Max Equity Drawdown"] == (
-        f"{curve['drawdown'].min():.2%} {curve['drawdown_amount'].min():,.2f} USD"
-    )
-    assert rows["Max Drawdown at Last Recompute"] == "-3.40%"
-    assert rows["Total Return"] == "11.25% 11,250.00 USD"
+    assert rows["Max Drawdown"] == f"{curve['drawdown'].min():.2%}"
+    assert "Max Equity Drawdown" not in rows
+    risk = queries.period_risk(equity)
+    assert rows["Period Sharpe"] == f"{risk['period_sharpe']:.2f}"
+    assert rows["Period Sortino"] == f"{risk['period_sortino']:.2f}"
+    assert list(rows) == [
+        "Total Return",
+        "Net P&L (USD)",
+        "Max Drawdown",
+        "Period Sharpe",
+        "Period Sortino",
+        "Trades",
+        "Win Rate",
+        "Profit Factor",
+    ]
+    first = query(queries.ACCOUNT_OVERVIEW).set_index("run_id").loc["run-trend", "first_equity"]
+    latest = equity["equity"].iloc[-1]
+    assert rows["Total Return"] == f"{latest / first - 1:+.2%}"
+    assert rows["Net P&L (USD)"] == f"{latest - first:+,.0f}"
     assert rows["Trades"] == "128"
-    assert rows["Period Sharpe"] == "1.84"
-    assert rows["Period Sortino"] == "2.31"
     assert rows["Win Rate"] == "58.6%"
     assert rows["Profit Factor"] == "1.72"
-    app.selectbox(key="librae_account_id").select("USD-secondary").run()
+    app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
     assert calls[-1] == ("run-trend", "USD-secondary")
 
 
@@ -129,7 +140,7 @@ def test_manual_history_refresh_keeps_selection_and_clears_query_cache(monkeypat
     monkeypatch.setattr(db, "query", read)
     monkeypatch.setattr(db, "clear_query_cache", lambda: cleared.append(True))
     app = _strategy_app().run()
-    app.selectbox(key="librae_account_id").select("USD-secondary").run()
+    app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
     calls.clear()
     app.button(key="librae_performance_refresh").click().run()
     assert not app.exception
@@ -137,5 +148,5 @@ def test_manual_history_refresh_keeps_selection_and_clears_query_cache(monkeypat
     assert queries.LATEST_EQUITY in calls
     assert queries.PERFORMANCE in calls
     assert queries.EQUITY in calls
-    assert app.selectbox(key="librae_account_id").value == "USD-secondary"
+    assert app.segmented_control(key="librae_account_id").value == "USD-secondary"
     assert app.metric[0].value == "25,000.00"

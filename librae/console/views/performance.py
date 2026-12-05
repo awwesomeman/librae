@@ -1,4 +1,4 @@
-"""One run's KPIs, equity curve and drawdown, exposure, and trade returns."""
+"""One account's results strip, equity now, equity curve and drawdown, exposure, and trade returns."""
 
 from __future__ import annotations
 
@@ -7,14 +7,20 @@ import streamlit as st
 
 from librae.console import charts, common, db, queries, ui
 
-_RECOMPUTED = (
-    "From the run's stored performance summary, as of its last recompute (a sim or live "
-    "run recomputes on a reduce, close or funding event; a backtest once, when saved). "
-    "Computed from the equity curve up to then, so open positions count as marked at "
-    "that time."
+_TOTAL_RETURN = (
+    "The latest equity point against the account's first one, open positions as marked; "
+    "the amount is their difference, net P&L."
 )
+_LOADED = f"over the equity rows loaded (the latest {queries.HISTORY_ROWS:,} at most)"
+_MAX_DRAWDOWN = (
+    f"Largest fall from a previous equity peak {_LOADED}, with open positions as marked."
+)
+_PERIOD_RISK = (
+    "Computed {_LOADED} as the stored summary computes it, so it moves with every bar. "
+    "Period figures are not annualized."
+).replace("{_LOADED}", _LOADED)
 _CLOSED_TRADES = (
-    "From closed trades only, as of the summary's last recompute; legs sharing a "
+    "From closed trades only, so the stored summary is current; legs sharing a "
     "group_id and entry time count as one trade."
 )
 
@@ -30,6 +36,7 @@ def render(selected: common.Selection) -> None:
     if selected.account_id is None:
         st.info("This run has not written an equity curve yet.")
         return
+    _summary(run["run_id"], selected.account_id, selected.currency)
     _account_now(
         run["run_id"],
         selected.account_id,
@@ -38,6 +45,67 @@ def render(selected: common.Selection) -> None:
         run["poll_seconds"] if run["mode"] != "backtest" else None,
     )
     _history(selected)
+
+
+def _tone(value: float) -> str:
+    return "" if pd.isna(value) else ("up" if value >= 0 else "down")
+
+
+@st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
+def _summary(run_id: str, account_id: str, currency: str | None) -> None:
+    """The account's results in one row, each figure once and current.
+
+    Return, net P&L, drawdown, Sharpe and Sortino come from the equity curve, refreshed
+    with the charts; trade counts and rates only change when a trade closes, which is
+    when the stored summary is rewritten, so they are read from it.
+    """
+    equity = queries.oldest_first(
+        db.query(queries.EQUITY, (run_id, account_id, queries.HISTORY_ROWS))
+    )
+    result = queries.equity_result(
+        queries.with_drawdown(equity), common.first_equity(run_id, account_id)
+    )
+    risk = queries.period_risk(equity)
+    stored = db.query(queries.PERFORMANCE, (run_id, account_id))
+    kpi = stored.iloc[0] if not stored.empty else pd.Series(dtype=object)
+    ui.run_summary(
+        [
+            (
+                "Total Return",
+                _fmt(result["total_return"], "+.2%"),
+                _tone(result["total_return"]),
+                _TOTAL_RETURN,
+            ),
+            (
+                f"Net P&L ({currency})" if currency else "Net P&L",
+                _fmt(result["net_pnl"], "+,.0f"),
+                _tone(result["net_pnl"]),
+                _TOTAL_RETURN,
+            ),
+            ("Max Drawdown", _fmt(result["max_drawdown"], ".2%"), "", _MAX_DRAWDOWN),
+            (
+                "Period Sharpe",
+                _fmt(risk["period_sharpe"], ".2f"),
+                "",
+                "Sharpe of the equity curve's period returns. " + _PERIOD_RISK,
+            ),
+            (
+                "Period Sortino",
+                _fmt(risk["period_sortino"], ".2f"),
+                "",
+                "Sortino of the equity curve's period returns; measures downside variability. "
+                + _PERIOD_RISK,
+            ),
+            ("Trades", _fmt(kpi.get("trades"), "d"), "", _CLOSED_TRADES),
+            ("Win Rate", _fmt(kpi.get("win_rate"), ".1%"), "", _CLOSED_TRADES),
+            (
+                "Profit Factor",
+                _fmt(kpi.get("profit_factor"), ".2f"),
+                "",
+                "Gross profits over gross losses of closed trades. " + _CLOSED_TRADES,
+            ),
+        ]
+    )
 
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
@@ -59,12 +127,30 @@ def _account_now(
     denominator = latest_equity if latest_equity and latest_equity > 0 else float("nan")
     unit = f" {currency}" if currency else ""
     latest_ts = latest["ts"].iloc[0] if not latest.empty else None
-    common.refresh_toolbar(latest_ts, "performance", what="Newest equity point")
+    breakdown = None
+    if not positions.empty:
+        breakdown = queries.margin_breakdown(snapshot, latest_equity).sort_values(
+            "amount", ascending=False, na_position="last"
+        )
+    common.refresh_toolbar(
+        latest_ts,
+        "performance",
+        what="Equity",
+        extra=None
+        if breakdown is None
+        else lambda: ui.margin_breakdown(
+            [
+                (row.margin_mode, _fmt(row.amount, ",.2f"), _fmt(row.share, ".1%"))
+                for row in breakdown.itertuples()
+            ],
+            currency,
+        ),
+    )
     if poll_seconds is not None and queries.is_behind(
         latest_ts, timeframe, poll_seconds, common.now()
     ):
         st.warning(
-            "The latest equity point is older than two bars plus three poll cycles: "
+            "The latest equity point is older than two bars plus three check intervals: "
             "the run may have stalled (a market closure also explains it).",
             icon=":material/schedule:",
         )
@@ -89,18 +175,6 @@ def _account_now(
         delta_arrow="off",
         help="Capital locked by open positions, as a share of equity. Zero when flat.",
     )
-    if not positions.empty:
-        with st.container(horizontal=True, horizontal_alignment="right"):
-            breakdown = queries.margin_breakdown(snapshot, latest_equity).sort_values(
-                "amount", ascending=False, na_position="last"
-            )
-            ui.margin_breakdown(
-                [
-                    (row.margin_mode, _fmt(row.amount, ",.2f"), _fmt(row.share, ".1%"))
-                    for row in breakdown.itertuples()
-                ],
-                currency,
-            )
     if snapshot["mtm_pnl"].isna().any() or snapshot["margin_locked"].isna().any():
         st.caption("Some positions lack a price or margin value; incomplete totals show —.")
 
@@ -111,62 +185,9 @@ def _history(selected: common.Selection) -> None:
     equity = common.history(queries.EQUITY, (run_id, account_id))
     events = common.history(queries.POSITION_EVENTS, (run_id, account_id))
     financing = common.history(queries.FINANCING_CASH_FLOWS, (run_id, account_id))
-    performance = db.query(queries.PERFORMANCE, (run_id, account_id))
     curve = queries.with_drawdown(equity)
 
     _account_charts(curve, events, financing, run_id, account_id)
-    ui.section_header("Performance Details", "Full Run")
-    if performance.empty:
-        st.info("No stored performance summary for this account yet.")
-    kpi = performance.iloc[0] if not performance.empty else pd.Series(dtype=object)
-    worst = curve["drawdown"].min() if not curve.empty else None
-    worst_amount = curve["drawdown_amount"].min() if not curve.empty else None
-    unit = f" {selected.currency}" if selected.currency else ""
-    ui.result_table(
-        [
-            (
-                "Total Return",
-                _fmt(kpi.get("total_return"), ".2%"),
-                f"{_fmt(kpi.get('net_pnl'), ',.2f')}{unit}" if pd.notna(kpi.get("net_pnl")) else "",
-                _RECOMPUTED + " The amount is net P&L: final equity minus initial cash.",
-            ),
-            (
-                "Max Equity Drawdown",
-                _fmt(worst, ".2%"),
-                f"{_fmt(worst_amount, ',.2f')}{unit}" if pd.notna(worst_amount) else "",
-                "Largest fall from a previous equity peak over the equity rows loaded "
-                f"(the latest {queries.HISTORY_ROWS:,} at most), with open positions as "
-                "marked. The worst percentage and amount can occur at different times.",
-            ),
-            (
-                "Max Drawdown at Last Recompute",
-                _fmt(kpi.get("max_drawdown"), ".2%"),
-                "",
-                _RECOMPUTED,
-            ),
-            ("Trades", _fmt(kpi.get("trades"), "d"), "", _CLOSED_TRADES),
-            (
-                "Period Sharpe",
-                _fmt(kpi.get("period_sharpe"), ".2f"),
-                "",
-                "Sharpe of the equity curve's period returns; not annualized. " + _RECOMPUTED,
-            ),
-            (
-                "Period Sortino",
-                _fmt(kpi.get("period_sortino"), ".2f"),
-                "",
-                "Sortino of the equity curve's period returns; measures downside variability. "
-                "Not annualized. " + _RECOMPUTED,
-            ),
-            ("Win Rate", _fmt(kpi.get("win_rate"), ".1%"), "", _CLOSED_TRADES),
-            (
-                "Profit Factor",
-                _fmt(kpi.get("profit_factor"), ".2f"),
-                "",
-                "Gross profits over gross losses of closed trades. " + _CLOSED_TRADES,
-            ),
-        ]
-    )
 
 
 def _account_charts(
@@ -181,20 +202,20 @@ def _account_charts(
         st.info("No equity points for this account.")
         return
     ui.section_header("Account Equity")
-    st.plotly_chart(
+    charts.show(
         charts.equity_and_drawdown(equity),
         key=f"equity_{run_id}_{account_id}",
     )
     if len(equity) == queries.HISTORY_ROWS:
         st.caption(
-            "Drawdown, here and as Max Equity Drawdown below, is measured only within "
-            "the rows shown, from their own peak."
+            "Drawdown, here and in the results row, and Period Sharpe and Sortino are "
+            "measured only within the rows shown, from their own peak."
         )
 
     left, right = st.columns(2)
     with left:
         st.subheader("Exposure")
-        st.plotly_chart(
+        charts.show(
             charts.lines(
                 equity,
                 {"gross_exposure": "Gross", "net_exposure": "Net", "concentration": "Largest"},
@@ -215,5 +236,5 @@ def _account_charts(
             )
             st.caption(
                 "One value per exit, financing included; legs sharing a group_id and entry "
-                "time count as one trade, as in Performance Details."
+                "time count as one trade, as in the Trades figure."
             )

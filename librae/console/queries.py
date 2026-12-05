@@ -11,12 +11,14 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
+from librae.console import tz
 from librae.core.metrics import (
     SignalDirection,
     SignalPriceColumn,
     closed_trades,
     compute_performance_series,
     compute_signal_outcomes,
+    summarize_performance,
 )
 from librae.core.run_config import HEARTBEAT_STALE_AFTER_POLLS
 from librae.core.utils import interval_to_timedelta
@@ -27,14 +29,15 @@ HISTORY_ROWS = 50_000
 RECENT_EVENTS = 1_000
 
 RUNS = """
-    SELECT run_id, strategy_name, mode, timeframe, run_at, poll_seconds, last_heartbeat_at
+    SELECT run_id, strategy_name, mode, timeframe, run_at, started_at, poll_seconds,
+           last_heartbeat_at
     FROM backtest_runs
     ORDER BY run_at DESC, run_id
     LIMIT %s
 """
 
 SIGNAL_RUNS = """
-    SELECT br.run_id, br.strategy_name, br.mode, br.timeframe, br.run_at,
+    SELECT br.run_id, br.strategy_name, br.mode, br.timeframe, br.run_at, br.started_at,
            br.poll_seconds, br.last_heartbeat_at
     FROM backtest_runs br
     WHERE EXISTS (SELECT 1 FROM signal_events s WHERE s.run_id = br.run_id)
@@ -66,8 +69,8 @@ RUN_INFO = """
     WHERE run_id = %s
 """
 
-# The latest equity snapshot of each recent run's accounts and the positions
-# open at that snapshot. Every account takes its own latest row, so one that
+# The latest equity snapshot of each recent run's accounts, its first equity
+# point, and the positions open at that snapshot. Every account takes its own latest row, so one that
 # stopped writing still shows, with its older timestamp. The accounts of a run
 # are found by stepping through the (run_id, account_id, ts) index one account
 # at a time, and each latest row comes from the same index, so nothing scans
@@ -75,7 +78,8 @@ RUN_INFO = """
 # (length, text) of event_id, whose numeric suffix makes "-10" follow "-9".
 ACCOUNT_OVERVIEW = """
     WITH RECURSIVE recent_runs AS (
-      SELECT run_id, strategy_name, mode, timeframe, poll_seconds, last_heartbeat_at
+      SELECT run_id, strategy_name, mode, timeframe, poll_seconds, last_heartbeat_at,
+             run_at, started_at
       FROM backtest_runs
       ORDER BY run_at DESC, run_id
       LIMIT %s
@@ -93,7 +97,7 @@ ACCOUNT_OVERVIEW = """
     ),
     latest_equity AS (
       SELECT ec.run_id, ec.account_id, ec.currency, ec.ts, ec.equity,
-        ec.gross_exposure, ec.net_exposure, ec.concentration
+        ec.gross_exposure, ec.net_exposure, ec.concentration, fe.equity AS first_equity
       FROM run_accounts a
       JOIN LATERAL (
         SELECT * FROM equity_curve
@@ -101,6 +105,12 @@ ACCOUNT_OVERVIEW = """
         ORDER BY ts DESC
         LIMIT 1
       ) ec ON true
+      JOIN LATERAL (
+        SELECT equity FROM equity_curve
+        WHERE run_id = a.run_id AND account_id = a.account_id
+        ORDER BY ts
+        LIMIT 1
+      ) fe ON true
     ),
     position_counts AS (
       SELECT le.run_id, le.account_id,
@@ -117,9 +127,9 @@ ACCOUNT_OVERVIEW = """
       GROUP BY le.run_id, le.account_id
     )
     SELECT r.strategy_name, r.mode, r.timeframe, r.run_id, le.account_id, le.currency,
-           le.ts AS last_equity_at, le.equity, le.gross_exposure, le.net_exposure,
-           le.concentration, pc.open_positions, r.poll_seconds, r.last_heartbeat_at,
-           rs.halted
+           le.ts AS last_equity_at, le.equity, le.first_equity, le.gross_exposure,
+           le.net_exposure, le.concentration, pc.open_positions, r.poll_seconds, r.last_heartbeat_at,
+           r.run_at, r.started_at, rs.halted
     FROM recent_runs r
     LEFT JOIN latest_equity le ON le.run_id = r.run_id
     LEFT JOIN position_counts pc ON pc.run_id = le.run_id AND pc.account_id = le.account_id
@@ -151,6 +161,14 @@ EQUITY = """
     WHERE run_id = %s AND account_id = %s
     ORDER BY ts DESC
     LIMIT %s
+"""
+
+FIRST_EQUITY = """
+    SELECT equity
+    FROM equity_curve
+    WHERE run_id = %s AND account_id = %s
+    ORDER BY ts
+    LIMIT 1
 """
 
 LATEST_EQUITY = """
@@ -277,8 +295,31 @@ def _text(value: object) -> str:
     if isinstance(value, float) and value.is_integer():
         return f"{value:.0f}"
     if isinstance(value, pd.Timestamp | datetime):
-        return f"{value:%Y-%m-%d %H:%M:%S} UTC"
+        return tz.label(value)
     return str(value) if str(value) else EMPTY
+
+
+def _interval(seconds: object) -> str:
+    """A polling interval as ``every 30s``; a run that does not poll reads as a dash."""
+    text = _text(seconds)
+    return text if text == EMPTY else f"every {text}s"
+
+
+# A run's session_mode says which of a venue's sessions its bars cover.
+_BAR_SESSIONS = {
+    "extended": "All sessions",
+    "regular": "Regular hours only",
+    "overnight": "Overnight session only",
+}
+# Definitions shown beside run settings whose name alone misleads.
+RUN_INFO_HINTS = {
+    "Bar Sessions": "The sessions the run's bar data covers, not when the strategy "
+    "trades; the strategy description says when it enters and exits.",
+    "Check Interval": "The engine fetches market data at this interval; after "
+    f"{HEARTBEAT_STALE_AFTER_POLLS} missed updates ({HEARTBEAT_STALE_AFTER_POLLS}\u00d7 the "
+    "interval) the run is marked Stale. Set by runtime.poll_seconds in the run config "
+    "(--poll-seconds on the command line).",
+}
 
 
 def run_info_rows(row: pd.Series) -> list[tuple[str, str]]:
@@ -287,7 +328,7 @@ def run_info_rows(row: pd.Series) -> list[tuple[str, str]]:
         ("Mode", _text(row["mode"])),
         ("Symbols", _text(row["symbols"])),
         ("Timeframe", _text(row["timeframe"])),
-        ("Session Mode", _text(row["session_mode"])),
+        ("Bar Sessions", _BAR_SESSIONS.get(row["session_mode"], _text(row["session_mode"]))),
         ("Data Source", _text(row["data_source"])),
     ]
     by_symbol = row["data_source_by_symbol"]
@@ -295,7 +336,7 @@ def run_info_rows(row: pd.Series) -> list[tuple[str, str]]:
         rows.append(("Data Source By Symbol", _text([f"{k}: {v}" for k, v in by_symbol.items()])))
     rows += [
         ("Primary Subscriptions", _text(row["primary_subscriptions"])),
-        ("Poll Seconds", _text(row["poll_seconds"])),
+        ("Check Interval", _interval(row["poll_seconds"])),
         ("Started", _text(row["started_at"])),
         ("Ended", _text(row["ended_at"])),
         ("Run ID", _text(row["run_id"])),
@@ -327,17 +368,24 @@ def oldest_first(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.iloc[::-1].reset_index(drop=True)
 
 
-def trade_returns(events: pd.DataFrame, financing: pd.DataFrame) -> pd.Series:
-    """Net return per closed trade, financing included, as ``strategy_performance`` counts it.
+def trade_list(events: pd.DataFrame, financing: pd.DataFrame) -> pd.DataFrame:
+    """Closed trades, financing included, as ``strategy_performance`` counts them.
 
-    ``events`` and ``financing`` are a run's newest rows in time order. When
-    the events were cut at ``HISTORY_ROWS``, financing from before the oldest
-    event shown is left out: it accrued on quantity whose earlier events are
-    missing, so it cannot be attributed against them.
+    ``events`` and ``financing`` are a run's newest rows in time order; the
+    trades come back in exit order with ``cumulative_pnl`` running over them.
+    When the events were cut at ``HISTORY_ROWS``, financing from before the
+    oldest event shown is left out: it accrued on quantity whose earlier
+    events are missing, so it cannot be attributed against them.
     """
     if len(events) == HISTORY_ROWS and not financing.empty:
         financing = financing[financing["ts"] > events["ts"].min()]
-    return closed_trades(events, financing)["net_return"].astype(float)
+    trades = closed_trades(events, financing)
+    return trades.assign(cumulative_pnl=trades["net_pnl"].astype(float).cumsum())
+
+
+def trade_returns(events: pd.DataFrame, financing: pd.DataFrame) -> pd.Series:
+    """Net return per closed trade; see ``trade_list``."""
+    return trade_list(events, financing)["net_return"].astype(float)
 
 
 def run_status(
@@ -356,7 +404,7 @@ def is_behind(
     """Whether ``latest``, a bar's start, is older than the run should ever let it get.
 
     The next bar completes two bar lengths after the start of this one, and a
-    polling run notices it within three poll cycles. Market closures are not
+    polling run notices it within three check intervals. Market closures are not
     modelled, so a run on a session calendar reads as behind while closed.
     """
     if latest is None or pd.isna(latest):
@@ -405,6 +453,32 @@ def with_status(frame: pd.DataFrame, now: datetime) -> pd.DataFrame:
     return out
 
 
+def _started(table: pd.DataFrame) -> pd.Series:
+    """When each run started, its run time where none was recorded."""
+    return pd.to_datetime(table["started_at"], utc=True).fillna(
+        pd.to_datetime(table["run_at"], utc=True)
+    )
+
+
+def directory_order(table: pd.DataFrame) -> pd.DataFrame:
+    """Runs by mode (live, sim, backtest), then start newest first (run time if none).
+
+    The rows of one run, one per account, stay together.
+    """
+    rank = table["mode"].map(_MODE_ORDER).fillna(len(_MODE_ORDER))
+    order = (
+        table.assign(_rank=rank, _started=_started(table))
+        .sort_values(
+            ["_rank", "_started", "run_id", "account_id"],
+            ascending=[True, False, True, True],
+            na_position="last",
+            kind="stable",
+        )
+        .index
+    )
+    return table.loc[order].reset_index(drop=True)
+
+
 def with_drawdown(equity: pd.DataFrame) -> pd.DataFrame:
     """Add ``drawdown`` (a fraction) and ``drawdown_amount`` (in the account's currency).
 
@@ -431,6 +505,48 @@ def with_drawdown(equity: pd.DataFrame) -> pd.DataFrame:
     out["drawdown"] = drawdown
     out["drawdown_amount"] = values - values / (1.0 + drawdown)
     return out
+
+
+def period_risk(curve: pd.DataFrame) -> dict[str, float]:
+    """Period Sharpe and Sortino of an account's equity curve, as the stored summary computes them.
+
+    ``curve`` is the equity rows as loaded, in time order. The figures come from
+    ``summarize_performance``, which ``compute_all`` calls when it writes
+    ``strategy_performance``, over the same period returns, so they match it up to
+    the rows loaded. Equity that is missing or not positive, or fewer than two rows,
+    leaves NaN.
+    """
+    nan = {"period_sharpe": float("nan"), "period_sortino": float("nan")}
+    values = curve["equity"].astype(float).to_numpy()
+    if len(values) < 2 or not np.isfinite(values).all() or (values <= 0).any():
+        return nan
+    returns = pd.DataFrame(
+        {"equity": values[1:] / values[:-1] - 1.0}, index=pd.DatetimeIndex(curve["ts"].iloc[1:])
+    )
+    summary = summarize_performance(returns, metrics=("period_sharpe", "period_sortino"))
+    return {name: float(summary.loc[name, "equity"]) for name in nan}
+
+
+def equity_result(curve: pd.DataFrame, first_equity: float | None) -> dict[str, float]:
+    """Total return, net P&L and worst drawdown of an account, from its equity curve.
+
+    ``curve`` is the account's equity rows as loaded, in time order, with the
+    columns ``with_drawdown`` adds. Return and net P&L compare its latest point
+    with ``first_equity``, the account's first equity point, which stays the
+    account's own when the rows loaded were cut; the drawdown covers only the
+    rows loaded. Unknown inputs leave NaN.
+    """
+    nan = float("nan")
+    if curve.empty:
+        return dict.fromkeys(("total_return", "net_pnl", "max_drawdown"), nan)
+    latest = float(curve["equity"].iloc[-1])
+    base = float(first_equity) if first_equity is not None and pd.notna(first_equity) else nan
+    base = base if base > 0 else nan
+    return {
+        "total_return": latest / base - 1.0,
+        "net_pnl": latest - base,
+        "max_drawdown": float(curve["drawdown"].min()),
+    }
 
 
 def position_snapshot(
@@ -580,3 +696,78 @@ def signal_return(
         return None
     sign = 1.0 if direction == "long" else -1.0
     return sign * (float(latest_close) - float(reference)) / float(reference)
+
+
+_MODE_ORDER = {"live": 0, "sim": 1, "backtest": 2}
+
+
+def mode_counts(runs: pd.DataFrame) -> dict[str, int]:
+    """Strategies with at least one run of each mode, live, sim, then backtest.
+
+    A mode nobody ran is left out. A strategy with runs in two modes counts in both.
+    """
+    counts = runs.groupby("mode")["strategy_name"].nunique()
+    known = [mode for mode in _MODE_ORDER if counts.get(mode, 0) > 0]
+    return {mode: int(counts[mode]) for mode in known}
+
+
+def strategy_cards(
+    runs: pd.DataFrame, overview: pd.DataFrame, now: datetime, mode: str
+) -> pd.DataFrame:
+    """One row per strategy that has a run of ``mode``, describing its newest one.
+
+    The card stands for that run, which is also the run list's default, so a strategy
+    with live and sim runs has a card under each mode; ``runs`` counts the strategy's
+    runs of that mode among ``runs``. Cards run newest start first.
+    ``runs`` is ``RUNS`` (newest first) and ``overview`` is ``ACCOUNT_OVERVIEW``. The
+    figures are the run's most recently updated account's, and ``return`` is its
+    latest equity over its first equity point; ``accounts`` counts the accounts,
+    as balances in different accounts are never added up.
+    """
+    columns = [
+        "strategy_name",
+        "run_id",
+        "mode",
+        "status",
+        "equity",
+        "currency",
+        "return",
+        "open_positions",
+        "accounts",
+        "runs",
+    ]
+    of_mode = runs[runs["mode"] == mode]
+    chosen = of_mode.drop_duplicates("strategy_name")
+    if chosen.empty:
+        return pd.DataFrame(columns=columns)
+    cards = chosen.set_index("run_id")[["strategy_name", "mode", "started_at", "run_at"]]
+    states = with_status(overview, now)
+    by_run = states.groupby("run_id", sort=False)
+    per_run = pd.DataFrame(
+        {
+            "status": by_run["status"].first(),
+            "equity": by_run["equity"].first(),
+            "first_equity": by_run["first_equity"].first(),
+            "currency": by_run["currency"].first(),
+            "open_positions": by_run["open_positions"].sum(min_count=1),
+            "accounts": by_run["account_id"].nunique(),
+        }
+    )
+    out = cards.join(per_run).rename_axis("run_id").reset_index()
+    out["return"] = out["equity"] / out["first_equity"].where(out["first_equity"] > 0) - 1.0
+    out["accounts"] = out["accounts"].fillna(0).astype(int)
+    out["runs"] = out["strategy_name"].map(of_mode.groupby("strategy_name").size()).astype(int)
+    out["_started"] = _started(out)
+    out = out.sort_values("_started", ascending=False, na_position="last", kind="stable")
+    return out[columns].reset_index(drop=True)
+
+
+def settings_groups(row: pd.Series) -> list[tuple[str, list[tuple[str, str]]]]:
+    """A run's settings grouped as the run, its params and its two policies; empty ones left out."""
+    groups = [
+        ("Run", run_info_rows(row)),
+        ("Params", flatten_settings(row["params"])),
+        ("Execution Policy", flatten_settings(row["execution_policy"])),
+        ("Risk Policy", flatten_settings(row["risk_policy"])),
+    ]
+    return [(title, rows) for title, rows in groups if rows]

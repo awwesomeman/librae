@@ -62,7 +62,7 @@ def _body(selected: common.Selection) -> None:
 def _snapshot(run_id: str, signal_type: str, symbol: str, direction: str, price_col: str) -> None:
     summary = db.query(queries.SIGNAL_SUMMARY, (run_id, signal_type, symbol, queries.HISTORY_ROWS))
     if summary.empty or not summary.iloc[0]["signal_count"]:
-        common.refresh_toolbar(None, "signal", what="Latest stored price")
+        common.refresh_toolbar(None, "signal", what="Price")
         st.info("No signals recorded for this selection.")
         return
     last = summary.iloc[0]
@@ -72,7 +72,7 @@ def _snapshot(run_id: str, signal_type: str, symbol: str, direction: str, price_
     common.refresh_toolbar(
         mark["ts"].max() if not mark.empty else None,
         "signal",
-        what="Latest stored price",
+        what="Price",
     )
     ui.section_header("Latest Signals")
     value = None
@@ -120,7 +120,7 @@ def _analysis(
         return
     shown = common.recent(bars)
     in_view = signals[signals["ts"] >= shown["ts"].min()]
-    st.plotly_chart(
+    charts.show(
         charts.candles_with_markers(
             shown, queries.signal_markers(in_view, bars, f"{signal_type.title()} signal")
         ),
@@ -147,21 +147,23 @@ def _analysis(
     ui.section_header("Outcome Trends")
     left, right = st.columns(2)
     chart_key = f"signal_{run_id}_{signal_type}_{symbol}_{direction}_{price_col}_{n}_{k}"
-    left.subheader(
-        "Cumulative Return",
-        help="Sum of each signal's forward return. Each signal is counted independently.",
-    )
-    left.plotly_chart(
-        charts.lines(stats, {"cumulative_return": "Cumulative return"}, percent=True),
-        key=f"{chart_key}_cumulative",
-    )
-    right.subheader("Rolling Mean Return")
-    right.plotly_chart(
-        charts.lines(stats, {"rolling_mean_return": f"Rolling {k} mean return"}, percent=True),
-        key=f"{chart_key}_mean",
-    )
+    with left:
+        st.subheader(
+            "Cumulative Return",
+            help="Sum of each signal's forward return. Each signal is counted independently.",
+        )
+        charts.show(
+            charts.lines(stats, {"cumulative_return": "Cumulative return"}, percent=True),
+            key=f"{chart_key}_cumulative",
+        )
+    with right:
+        st.subheader("Rolling Mean Return")
+        charts.show(
+            charts.lines(stats, {"rolling_mean_return": f"Rolling {k} mean return"}, percent=True),
+            key=f"{chart_key}_mean",
+        )
     st.subheader("Rolling Edge Ratio")
-    st.plotly_chart(
+    charts.show(
         charts.lines(stats, {"rolling_edge_ratio": f"Rolling {k} edge ratio"}),
         key=f"{chart_key}_edge",
     )
