@@ -47,23 +47,26 @@ class CostModel:
         slippage_ticks: Number of ticks slippage per side.
         tick_size: Minimum price increment.
         tax_rate: Per-side tax rate (e.g. 0.00002 for TW futures). Applied symmetrically on both buy and sell.
-        long_margin_rate: Fraction of notional deducted from cash when opening a long.
-            Spot=1.0 (pay full notional), futures=initial_margin/notional (e.g. 0.067).
-        short_margin_rate: Fraction of notional deducted from cash when opening a short.
+        long_margin_rate: Initial margin of a long as a fraction of notional,
+            deducted from cash when it opens. Spot=1.0 (pay full notional; a
+            spot long is fully paid, so a lower rate is refused), futures=
+            initial_margin/notional (e.g. 0.067).
+        short_margin_rate: Initial margin of a short as a fraction of notional.
             US equity=0.5 (Reg T 50%), TW equity=0.9 (融券保證金 90%), futures same as long.
         volume_impact_ticks: Extra slippage_ticks-equivalent at 100% participation
             of the execution policy's causal reference volume, scaled linearly
             down to 0 at 0% participation.
             0 (default) disables market impact entirely.
-        maintenance_margin_rate: Fraction of entry notional required to keep
-            a leveraged position open. Single rate for both sides (unlike
-            long/short_margin_rate — maintenance-margin tiers on the venues
-            this matters for, crypto perps, aren't side-dependent). 0
-            (default) disables liquidation simulation entirely.
+        maintenance_margin_rate: Maintenance margin of a position held on
+            margin, as a fraction of its mark notional. Single rate for both
+            sides (the venues that set one, TAIFEX and crypto perps, are
+            side-symmetric). The account is in margin call when its equity
+            falls below the sum over its positions (librae.core.margin); 0
+            (default) leaves only a non-positive equity to end the run.
         long_margin_mode/short_margin_mode: who sets the corresponding
             margin_rate — 'unlevered' (always 1.0), 'fixed' (exchange/
             regulator-set, e.g. TAIFEX margin or Reg-T), 'dynamic'
-            (trader-chosen leverage, e.g. isolated-margin perps). Labels the
+            (trader-chosen leverage, e.g. perpetuals). Labels the
             rate for reporting; doesn't itself change PnL/margin math. See
             librae/config/market_config.py's MarginMode.
     """
@@ -108,6 +111,14 @@ class CostModel:
         for name in ("long_margin_rate", "short_margin_rate"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive")
+            # Equity between the two requirements would be below maintenance
+            # yet cover initial margin: in call with nothing to reduce.
+            if self.maintenance_margin_rate > getattr(self, name):
+                raise ValueError(
+                    f"maintenance_margin_rate={self.maintenance_margin_rate!r} exceeds "
+                    f"{name}={getattr(self, name)!r}; maintenance margin is at most the "
+                    "initial margin"
+                )
         for rate_name, mode_name in (
             ("long_margin_rate", "long_margin_mode"),
             ("short_margin_rate", "short_margin_mode"),
@@ -295,36 +306,17 @@ class CostModel:
         *,
         bar_volume: float | None = None,
     ) -> float:
-        """Estimate total cash outlay for entering a position (for sizing)."""
+        """Estimate the cash an entry takes: its initial margin plus costs.
+
+        It is also what the entry takes from available margin, so sizing and
+        admission compare it with that (librae.core.margin).
+        """
         notional = price * quantity * self.multiplier
         return notional * self.margin_rate(side) + self.total_cost(
             price,
             quantity,
             bar_volume=bar_volume,
         )
-
-    def liquidation_price(self, entry_price: float, side: PositionSide) -> float | None:
-        """Approximate isolated-margin liquidation price (ignores fees/
-        funding, same simplification level as the rest of this margin
-        model). None if maintenance_margin_rate is disabled (0, the
-        default) or the side's margin_rate doesn't leave a valid
-        maintenance buffer (misconfigured — fail safe, not a crash, since
-        this is a safety feature).
-
-        Derivation (long): liquidates when margin_locked + unrealized_pnl
-        <= maintenance_requirement, i.e.
-        entry_notional*margin_rate + (mark-entry)*qty*mult <= entry_notional*maintenance_margin_rate.
-        Solving for mark (entry_notional = entry_price*qty*mult cancels
-        qty*mult) gives the formula below; short is the mirror image.
-        """
-        if self.maintenance_margin_rate <= 0:
-            return None
-        margin_rate = self.margin_rate(side)
-        if margin_rate <= self.maintenance_margin_rate:
-            return None
-        if side == "long":
-            return entry_price * (1 + self.maintenance_margin_rate - margin_rate)
-        return entry_price * (1 - self.maintenance_margin_rate + margin_rate)
 
 
 def _cost_fields(

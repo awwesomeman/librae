@@ -43,7 +43,7 @@ from typing import Literal
 # - unlevered: rate is always 1.0, nothing to set (cash/spot).
 # - fixed: rate is set by the exchange/regulator (TAIFEX's published margin,
 #   Reg-T/融資 rules) — a position can't choose a different one.
-# - dynamic: rate is a trader-chosen leverage (isolated/cross-margin perps).
+# - dynamic: rate is a trader-chosen leverage (perpetuals).
 # See librae/core/cost_model.py's CostModel docstring for how this feeds
 # per-instrument margin_mode resolution.
 MarginMode = Literal["unlevered", "fixed", "dynamic"]
@@ -127,6 +127,12 @@ _BUILTIN_MARKETS: dict[str, MarketConfig] = {
         # https://www.taifex.com.tw/cht/5/indexMarging when it matters.
         long_margin_rate=0.075,
         short_margin_rate=0.075,
+        # TAIFEX publishes customer maintenance and initial margin as fixed
+        # multiples of the clearing margin; its 2026/08/12 table lists TX at
+        # 538,000 maintenance and 701,000 initial
+        # (https://www.taifex.com.tw/cht/5/indexMarging). The rate keeps that
+        # proportion of the initial rate above, so it drifts with it.
+        maintenance_margin_rate=0.075 * 538_000 / 701_000,
         # Exchange-published, not a leverage the trader picks — see MarginMode.
         long_margin_mode="fixed",
         short_margin_mode="fixed",

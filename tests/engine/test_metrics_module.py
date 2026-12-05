@@ -258,11 +258,42 @@ class TestComputeAllEmpty:
         assert m.period_volatility is not None
 
 
+class TestBankruptAccount:
+    """Equity at or below zero: the account is reported, not refused."""
+
+    def test_total_return_and_drawdown_come_from_the_raw_curve(self) -> None:
+        metrics = _call_compute_all([100.0, 120.0, 80.0, -20.0, -30.0])
+
+        assert metrics.bankrupt is True
+        assert metrics.total_return == pytest.approx(-1.3)
+        assert metrics.max_drawdown == pytest.approx(-150.0 / 120.0)
+
+    def test_period_statistics_stop_at_the_last_positive_point(self) -> None:
+        bankrupt = _call_compute_all([100.0, 120.0, 80.0, -20.0, -30.0])
+        solvent = _call_compute_all([100.0, 120.0, 80.0])
+
+        assert bankrupt.mean_period_return == pytest.approx(solvent.mean_period_return)
+        assert bankrupt.period_sharpe == pytest.approx(solvent.period_sharpe)
+        assert bankrupt.positive_period_rate == pytest.approx(solvent.positive_period_rate)
+
+    def test_a_point_at_zero_is_bankrupt(self) -> None:
+        metrics = _call_compute_all([100.0, 50.0, 0.0])
+
+        assert metrics.bankrupt is True
+        assert metrics.total_return == pytest.approx(-1.0)
+        assert _call_compute_all([100.0, 50.0, 60.0]).bankrupt is False
+
+
 class TestComputeAllValidation:
-    @pytest.mark.parametrize("invalid_equity", [0.0, -1.0, np.nan, np.inf])
-    def test_equity_must_be_finite_and_positive(self, invalid_equity: float) -> None:
+    @pytest.mark.parametrize("invalid_equity", [np.nan, np.inf])
+    def test_equity_must_be_finite(self, invalid_equity: float) -> None:
         with pytest.raises(ValueError, match="equity_values"):
             _call_compute_all([100.0, invalid_equity])
+
+    @pytest.mark.parametrize("first_equity", [0.0, -1.0])
+    def test_equity_must_start_positive(self, first_equity: float) -> None:
+        with pytest.raises(ValueError, match="equity_values"):
+            _call_compute_all([first_equity, 100.0])
 
     def test_equity_and_timestamp_lengths_must_match(self) -> None:
         with pytest.raises(ValueError, match="timestamps length"):

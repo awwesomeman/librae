@@ -258,12 +258,28 @@ class _LifecycleState:
     events: list[PositionEventRecord]
 
 
-def _as_positive_finite_array(values: Sequence[float], name: str) -> np.ndarray:
-    """Return a float64 value curve whose observations can safely be denominators."""
-    array = np.asarray(values, dtype=np.float64)
-    if not np.isfinite(array).all() or np.any(array <= 0):
-        raise ValueError(f"{name} must be finite and positive")
-    return array
+def solvent_length(equity_values: Sequence[float]) -> int:
+    """Number of leading equity points before the first one at or below zero.
+
+    A bankrupt account's curve reaches zero or below; its period returns and
+    every statistic built on them stop at the last positive point, since the
+    loss through zero is not a return.
+    """
+    array = np.asarray(equity_values, dtype=np.float64)
+    non_positive = np.flatnonzero(array <= 0)
+    return int(non_positive[0]) if len(non_positive) else len(array)
+
+
+def drawdown_from_peak(equity_values: Sequence[float]) -> np.ndarray:
+    """``(v - peak) / peak`` of each point against the curve's running peak.
+
+    The first point is the starting peak. Taken on the raw values, so a
+    bankrupt account's drawdown passes -1 rather than stopping at its last
+    positive point.
+    """
+    array = np.asarray(equity_values, dtype=np.float64)
+    peaks = np.maximum.accumulate(array)
+    return (array - peaks) / peaks
 
 
 _CLOSED_TRADE_COLUMNS = (
@@ -492,7 +508,10 @@ def compute_all(
     """Compute all metrics from equity curve + trades.
 
     Args:
-        equity_values: Finite, strictly positive equity values per bar.
+        equity_values: Finite equity values per bar, the first positive. A
+            point at or below zero makes the account bankrupt: total return
+            and max drawdown come from the raw curve, and the period
+            statistics from the points before it (``solvent_length``).
         timestamps: Corresponding timestamps used to index the return series.
         trades: The run's closed trades as ``closed_trades()`` returns them;
             every trade-level stat counts its rows, and ``avg_trade_return``
@@ -520,17 +539,22 @@ def compute_all(
         return StrategyMetrics(total_return=0.0, trades=0)
     if len(timestamps) != len(equity_values):
         raise ValueError("timestamps length must match equity_values")
-    eq_arr = _as_positive_finite_array(equity_values, "equity_values")
+    raw = np.asarray(equity_values, dtype=np.float64)
+    if not np.isfinite(raw).all() or raw[0] <= 0:
+        raise ValueError("equity_values must be finite and start positive")
+    solvent = solvent_length(raw)
+    bankrupt = solvent < len(raw)
+    eq_arr = raw[:solvent]
 
     with np.errstate(over="ignore", invalid="ignore"):
         returns = eq_arr[1:] / eq_arr[:-1] - 1.0
-        total_ret = float(eq_arr[-1] / eq_arr[0] - 1.0)
+        total_ret = float(raw[-1] / raw[0] - 1.0)
     if not np.isfinite(returns).all() or not np.isfinite(total_ret):
         raise ValueError("equity_values produce non-finite returns")
     if len(returns) > 0:
         return_frame = pd.DataFrame(
             {"strategy": returns},
-            index=pd.DatetimeIndex(timestamps[1:]),
+            index=pd.DatetimeIndex(timestamps[1:solvent]),
         )
         summary = summarize_performance(
             return_frame,
@@ -580,16 +604,17 @@ def compute_all(
         [abs(value) for value in net_exposure_values] if net_exposure_values is not None else None
     )
     max_concentration = _max_optional(concentration_values)
-    max_drawdown = optional_summary("max_drawdown")
+    max_drawdown = float(drawdown_from_peak(raw).min())
 
     return StrategyMetrics(
         total_return=total_ret,
+        bankrupt=bankrupt,
         mean_period_return=optional_summary("mean_period_return"),
         period_volatility=optional_summary("period_volatility"),
         period_downside_deviation=optional_summary("period_downside_deviation"),
         period_sharpe=optional_summary("period_sharpe"),
         period_sortino=optional_summary("period_sortino"),
-        max_drawdown=0.0 if max_drawdown is None else max_drawdown,
+        max_drawdown=max_drawdown,
         positive_period_rate=optional_summary("positive_period_rate"),
         trades=n_trades,
         win_rate=win_rate,

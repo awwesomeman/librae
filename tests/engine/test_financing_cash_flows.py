@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
@@ -42,6 +43,15 @@ def _cost_model(multiplier: float = 10.0) -> CostModel:
         long_margin_mode="dynamic",
         short_margin_mode="dynamic",
     )
+
+
+def _spot_cost_model() -> CostModel:
+    """A spot long is fully paid; only the short is held on margin."""
+    return replace(_cost_model(), long_margin_rate=1.0, long_margin_mode="unlevered")
+
+
+def _cost_model_for(data: pd.DataFrame) -> CostModel:
+    return _cost_model() if _instrument_type(data) == "contract_perpetual" else _spot_cost_model()
 
 
 def _position(side: str = "long") -> PositionState:
@@ -205,7 +215,7 @@ def test_backtest_applies_only_same_timestamp_observations() -> None:
         data,
         _OpenOnce(),
         initial_balance=10_000.0,
-        cost_model=_cost_model(),
+        cost_model=_cost_model_for(data),
         data_source="test",
         primary_subscriptions=_subscriptions(data),
         instrument_overrides=_instruments(data),
@@ -265,7 +275,7 @@ def test_funding_accrued_while_held_is_folded_into_the_closed_trade_stats() -> N
         data,
         _OpenThenClose(side="short", n_bars=5),
         initial_balance=10_000.0,
-        cost_model=_cost_model(),
+        cost_model=_cost_model_for(data),
         data_source="test",
         primary_subscriptions=_subscriptions(data),
         instrument_overrides=_instruments(data),
@@ -288,7 +298,7 @@ def test_backtest_metrics_assign_later_funding_only_to_remaining_quantity() -> N
         data,
         _OpenThenPartialClose(),
         initial_balance=10_000.0,
-        cost_model=_cost_model(),
+        cost_model=_cost_model_for(data),
         data_source="test",
         primary_subscriptions=_subscriptions(data),
         instrument_overrides=_instruments(data),
@@ -323,7 +333,7 @@ def test_financing_on_the_final_bar_reaches_the_end_of_run_forced_close(
         data,
         _OpenOnce(side="short"),
         initial_balance=10_000.0,
-        cost_model=_cost_model(),
+        cost_model=_cost_model_for(data),
         data_source="test",
         primary_subscriptions=_subscriptions(data),
         instrument_overrides=_instruments(data),
@@ -357,7 +367,7 @@ def test_a_liquidity_capped_terminal_close_releases_its_share_of_the_last_accrua
         data,
         _OpenOnce(side="short"),
         initial_balance=10_000.0,
-        cost_model=_cost_model(),
+        cost_model=_cost_model_for(data),
         data_source="test",
         primary_subscriptions=_subscriptions(data),
         instrument_overrides=_instruments(data),
@@ -738,7 +748,7 @@ def test_borrow_cost_is_charged_to_the_short_and_folded_into_the_closed_trade() 
         data,
         _OpenThenClose(side="short", n_bars=5),
         initial_balance=10_000.0,
-        cost_model=_cost_model(),
+        cost_model=_cost_model_for(data),
         data_source="test",
         primary_subscriptions=_subscriptions(data),
         instrument_overrides=_instruments(data),
@@ -761,7 +771,7 @@ def test_a_long_pays_no_borrow_interest_over_a_whole_backtest() -> None:
         data,
         _OpenThenClose(side="long", n_bars=5),
         initial_balance=10_000.0,
-        cost_model=_cost_model(),
+        cost_model=_cost_model_for(data),
         data_source="test",
         primary_subscriptions=_subscriptions(data),
         instrument_overrides=_instruments(data),
@@ -875,7 +885,7 @@ def test_backtest_refuses_a_forward_filled_funding_rate() -> None:
         Backtest(
             data,
             _OpenOnce(),
-            cost_model=_cost_model(),
+            cost_model=_cost_model_for(data),
             primary_subscriptions=_subscriptions(data),
             instrument_overrides=_instruments(data),
         ).run()
@@ -888,7 +898,7 @@ def test_backtest_refuses_a_rate_without_its_settlement_time() -> None:
         Backtest(
             data,
             _OpenOnce(),
-            cost_model=_cost_model(),
+            cost_model=_cost_model_for(data),
             primary_subscriptions=_subscriptions(data),
             instrument_overrides=_instruments(data),
         ).run()
@@ -901,7 +911,7 @@ def test_backtest_refuses_funding_on_a_non_perpetual() -> None:
         Backtest(
             data,
             _OpenOnce(),
-            cost_model=_cost_model(),
+            cost_model=_spot_cost_model(),
             primary_subscriptions=primary_subscriptions_for(data, "H1"),
             instrument_overrides=declare_instruments(data),
         ).run()
@@ -955,7 +965,7 @@ def test_backtest_refuses_a_settlement_placed_a_bar_late() -> None:
         Backtest(
             data,
             _OpenOnce(),
-            cost_model=_cost_model(),
+            cost_model=_cost_model_for(data),
             primary_subscriptions=_subscriptions(data),
             instrument_overrides=_instruments(data),
         ).run()

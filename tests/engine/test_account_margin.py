@@ -1,0 +1,1277 @@
+"""Account-level margin: admission on available margin, margin calls, bankruptcy.
+
+A run is one account whose positions share one margin pool. These tests pin
+the account-level rules end to end through the backtest and simulation
+runtimes; see docs/decisions/2026-12-05-account-level-margin.md.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, replace
+from datetime import UTC, datetime
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+import pandas as pd
+import pytest
+from librae.backtest.engine import Backtest
+from librae.core.cost_model import CostModel
+from librae.core.run_config import AccountConfig, ExecutionPolicy, RunConfig
+from librae.core.strategy import Context, OrderIntent, PortfolioWeights, Strategy
+
+from tests.conftest import declare_instruments
+from tests.engine.live_factories import _test_cfg
+
+INITIAL_RATE = 0.075
+# TAIFEX's maintenance-to-initial proportion (538,000 / 701,000).
+MAINTENANCE_RATE = INITIAL_RATE * 538_000 / 701_000
+MULTIPLIER = 200.0
+BALANCE = 1_500_000.0
+TXF_ROUTE = {
+    "instrument_type": "contract_monthly",
+    "contract_month": "202612",
+    "currency": "TWD",
+    "calendar_id": "24/7",
+    "quantity_step": 1.0,
+    "min_quantity": 1.0,
+}
+
+
+def _tx_costs(
+    maintenance: float = MAINTENANCE_RATE,
+    *,
+    commission_per_contract: float = 0.0,
+    tax_rate: float = 0.0,
+    initial: float = INITIAL_RATE,
+) -> CostModel:
+    return CostModel(
+        multiplier=MULTIPLIER,
+        commission_rate=0.0,
+        min_commission=0.0,
+        commission_per_contract=commission_per_contract,
+        slippage_ticks=0.0,
+        tick_size=1.0,
+        tax_rate=tax_rate,
+        long_margin_rate=initial,
+        short_margin_rate=initial,
+        maintenance_margin_rate=maintenance,
+        long_margin_mode="fixed",
+        short_margin_mode="fixed",
+    )
+
+
+def _frame(
+    bars: list[tuple[float, float, float, float]] | list[float],
+    *,
+    symbol: str = "TXF",
+    volume: float | list[float] = 1_000_000.0,
+    freq: str = "D",
+) -> pd.DataFrame:
+    """Bars as (open, high, low, close), or closes with open = high = low = close."""
+    rows = [bar if isinstance(bar, tuple) else (bar, bar, bar, bar) for bar in bars]
+    timestamps = pd.date_range("2026-01-01", periods=len(rows), freq=freq, tz="UTC")
+    data = pd.DataFrame(rows, columns=["open", "high", "low", "close"])
+    data["volume"] = volume
+    data.index = pd.MultiIndex.from_arrays(
+        [[symbol] * len(rows), timestamps], names=["symbol", "datetime"]
+    )
+    return data
+
+
+def _backtest(
+    data: pd.DataFrame,
+    strategy: Strategy,
+    cost_model: CostModel,
+    *,
+    balance: float = BALANCE,
+    execution: ExecutionPolicy | None = None,
+) -> Backtest:
+    return Backtest(
+        data,
+        strategy,
+        cost_model=cost_model,
+        currency="TWD",
+        initial_balance=balance,
+        instrument_overrides={"TXF": TXF_ROUTE},
+        execution=execution,
+    )
+
+
+class _Script(Strategy):
+    """Return the intents scripted for each decision index."""
+
+    def __init__(self, script: dict[int, list[OrderIntent]]) -> None:
+        self.script = script
+        self.contexts: list[Context] = []
+
+    def on_bar(self, ctx: Context) -> list[OrderIntent]:
+        self.contexts.append(ctx)
+        return list(self.script.get(ctx.period_index, []))
+
+
+def _long(quantity: float, symbol: str = "TXF", **kwargs) -> OrderIntent:
+    return OrderIntent(action="long", symbol=symbol, quantity=quantity, **kwargs)
+
+
+def _events(result, event_type: str) -> list:
+    return [event for event in result.runtime_events if event.event_type == event_type]
+
+
+def _skip_reasons(result) -> list[tuple[pd.Timestamp, str | None, str]]:
+    reasons = []
+    for event in result.runtime_events:
+        if event.event_type != "decision_skipped":
+            continue
+        for detail in [event.detail, *event.detail.get("related_events", [])]:
+            reasons.append((pd.Timestamp(event.ts), event.symbol, str(detail.get("reason"))))
+    return reasons
+
+
+def _liquidations(result) -> list[tuple[pd.Timestamp, str, str, float, float]]:
+    return [
+        (pd.Timestamp(event.ts), event.symbol, event.event_type, event.fill_quantity, event.price)
+        for event in result.position_events
+        if event.reason == "liquidation"
+    ]
+
+
+def _equity(result) -> dict[pd.Timestamp, float]:
+    return {pd.Timestamp(point.ts): point.equity for point in result.account.equity_curve}
+
+
+# ---------------------------------------------------------------------------
+# Admission
+# ---------------------------------------------------------------------------
+
+
+def test_scale_in_beyond_available_margin_is_refused() -> None:
+    """Three TX-like contracts at 20,000, then two more at 19,000 while equity
+    (900,000) is below the 1,425,000 initial margin five need."""
+    closes = [20_000.0, 20_000.0, 19_000.0, 19_000.0, 19_000.0]
+    strategy = _Script({0: [_long(3)], 2: [_long(2)]})
+    result = _backtest(_frame(closes), strategy, _tx_costs(0.0)).run()
+
+    assert [event.event_type for event in result.position_events] == ["open", "close"]
+    timestamps = sorted(_equity(result))
+    assert (timestamps[3], "TXF", "insufficient_margin") in _skip_reasons(result)
+    # The strategy saw what admission allows: equity less three contracts' initial margin.
+    account = strategy.contexts[2].account
+    assert account.equity == pytest.approx(900_000.0)
+    assert account.available_margin == pytest.approx(900_000.0 - 3 * 19_000.0 * 15.0)
+
+
+def test_grouped_entries_are_admitted_on_available_margin_after_their_exit_legs() -> None:
+    """An unrealized loss leaves less available margin than cash: a group whose
+    entries fit in cash but not in available margin fails whole, and one whose
+    exit leg releases the margin its entry needs succeeds."""
+    symbols = ["AAA", "BBB", "CCC", "DDD"]
+    costs = {
+        symbol: {
+            "multiplier": 1.0,
+            "commission_rate": 0.0,
+            "slippage_ticks": 0.0,
+            "long_margin_rate": 0.1,
+            "short_margin_rate": 0.1,
+            "long_margin_mode": "dynamic",
+            "short_margin_mode": "dynamic",
+        }
+        for symbol in symbols
+    }
+    config = _test_cfg(
+        symbols=symbols,
+        mode="backtest",
+        account=AccountConfig(currency="USDT", initial_cash=1_000.0),
+        instrument_overrides={
+            symbol: {"instrument_type": "contract_perpetual", "currency": "USDT"}
+            for symbol in symbols
+        },
+        symbol_cost_overrides=costs,
+    )
+    timestamps = pd.date_range("2026-01-01", periods=6, freq="h", tz="UTC")
+    # AAA falls from 100 to 95 after the entry; BBB and CCC stay at 100.
+    prices = {
+        "AAA": [100.0, 100.0, 95.0, 95.0, 95.0, 95.0],
+        **{symbol: [100.0] * 6 for symbol in ("BBB", "CCC", "DDD")},
+    }
+    rows = []
+    for symbol in symbols:
+        for ts, price in zip(timestamps, prices[symbol], strict=True):
+            rows.append(
+                {
+                    "symbol": symbol,
+                    "datetime": ts,
+                    "open": price,
+                    "high": price,
+                    "low": price,
+                    "close": price,
+                    "volume": 1e6,
+                    "funding_rate": 0.0,
+                    "funding_settled_at": ts,
+                }
+            )
+    data = pd.DataFrame(rows).set_index(["symbol", "datetime"]).sort_index()
+    script = {
+        0: [OrderIntent(action="long", symbol="AAA", quantity=60.0)],
+        # Cash is 400, the pair's initial margin; AAA's loss of 300 leaves
+        # equity 700 against AAA's 570, so 130 available.
+        2: [
+            OrderIntent(action="long", symbol="BBB", quantity=20.0, group_id="pair"),
+            OrderIntent(action="long", symbol="CCC", quantity=20.0, group_id="pair"),
+        ],
+        # Closing AAA releases its 570; DDD alone needs 200.
+        3: [
+            OrderIntent(action="close", symbol="AAA", group_id="rotation"),
+            OrderIntent(action="long", symbol="DDD", quantity=20.0, group_id="rotation"),
+        ],
+    }
+    result = Backtest(data, _Script(script), config=config).run()
+
+    opens = [
+        (pd.Timestamp(e.ts), e.symbol) for e in result.position_events if e.event_type == "open"
+    ]
+    assert opens == [(timestamps[1], "AAA"), (timestamps[4], "DDD")]
+    [failed] = [
+        event
+        for event in result.runtime_events
+        if event.event_type == "decision_skipped"
+        and event.detail.get("reason") == "group_unfillable"
+    ]
+    assert failed.detail["group_id"] == "pair"
+    assert failed.detail["failed_reasons"] == ["insufficient_margin"]
+
+
+def test_a_spot_long_rate_below_one_is_refused() -> None:
+    """A spot long is fully paid: a lower rate would lend the rest interest-free,
+    and a higher one would require more than its market value."""
+    data = _frame([100.0, 100.0, 100.0], symbol="SPOT")
+    levered = replace(CostModel.zero(), long_margin_rate=0.5, long_margin_mode="fixed")
+
+    for rate in (0.5, 1.5):
+        with pytest.raises(ValueError, match="fully paid"):
+            Backtest(
+                data,
+                _Script({}),
+                cost_model=replace(levered, long_margin_rate=rate),
+                instrument_overrides=declare_instruments(data),
+            )
+    with pytest.raises(ValueError, match="fully paid"):
+        Backtest(
+            data,
+            _Script({}),
+            config=_test_cfg(
+                symbols=["SPOT"],
+                mode="backtest",
+                instrument_overrides={"SPOT": {"instrument_type": "spot", "currency": "USDT"}},
+                symbol_cost_overrides={
+                    "SPOT": {
+                        "multiplier": 1.0,
+                        "long_margin_rate": 0.5,
+                        "long_margin_mode": "fixed",
+                    }
+                },
+            ),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Margin call
+# ---------------------------------------------------------------------------
+
+SLIDE = [
+    20_000.0,
+    20_000.0,
+    19_000.0,
+    19_000.0,
+    18_500.0,
+    18_500.0,
+    17_500.0,
+    17_500.0,
+    16_500.0,
+    16_500.0,
+    16_000.0,
+    16_000.0,
+]
+
+
+def test_a_slide_queues_a_call_that_restores_initial_margin_after_exit_costs() -> None:
+    """The scale-in run sliding to 16,000: the first equity point below
+    maintenance queues the smallest reduction that brings initial margin back
+    under equity after its exit costs, and the next open fills it."""
+    costs = _tx_costs(commission_per_contract=50.0, tax_rate=0.00002)
+    result = _backtest(_frame(SLIDE), _Script({0: [_long(3)], 2: [_long(2)]}), costs).run()
+    timestamps = sorted(_equity(result))
+    equity = _equity(result)
+
+    calls = _events(result, "margin_call")
+    assert calls, "a margin call is queued"
+    first = calls[0]
+    # 18,500 is the first close at which three contracts' equity is below maintenance.
+    assert pd.Timestamp(first.ts) == timestamps[4]
+    for ts, close in zip(timestamps[1:4], SLIDE[1:4], strict=True):
+        assert equity[ts] >= 3 * close * MULTIPLIER * MAINTENANCE_RATE
+    assert first.detail["equity"] == pytest.approx(equity[timestamps[4]])
+    assert first.detail["maintenance_margin"] == pytest.approx(
+        3 * 18_500.0 * MULTIPLIER * MAINTENANCE_RATE
+    )
+    assert first.detail["initial_margin"] == pytest.approx(3 * 18_500.0 * MULTIPLIER * INITIAL_RATE)
+    assert first.detail["reductions"] == [{"symbol": "TXF", "quantity": 1.0}]
+    assert first.detail["bankrupt"] is False
+
+    # One contract is the smallest reduction: the next open fills it, and the
+    # two left need no more initial margin than the equity its costs leave.
+    assert _liquidations(result)[0] == (timestamps[5], "TXF", "reduce", 1.0, 18_500.0)
+    exit_costs = costs.total_cost(18_500.0, 1.0)
+    assert equity[timestamps[5]] == pytest.approx(equity[timestamps[4]] - exit_costs)
+    assert equity[timestamps[5]] >= 2 * 18_500.0 * MULTIPLIER * INITIAL_RATE
+    assert equity[timestamps[5]] < 3 * 18_500.0 * MULTIPLIER * INITIAL_RATE
+    # Every reduction fills on the bar after the call that queued it, and the
+    # account never reaches zero.
+    call_bars = [timestamps.index(pd.Timestamp(call.ts)) for call in calls]
+    fill_bars = sorted({timestamps.index(fill[0]) for fill in _liquidations(result)})
+    assert fill_bars == [index + 1 for index in call_bars]
+    assert min(equity.values()) > 0
+
+
+def test_a_gap_below_zero_ends_in_a_bankrupt_account_that_is_reported_and_stored() -> None:
+    """A gap from 20,000 to 12,000 takes three contracts' equity to -3,300,000:
+    the account is closed out and halted, and its report says so."""
+    from librae.db.timescale_reader import load_backtest_output
+    from librae.db.timescale_writer import write_strategy_performance
+
+    closes = [20_000.0, 20_000.0, 20_000.0, 12_000.0, 12_000.0, 12_000.0]
+    strategy = _Script({0: [_long(3)], 3: [_long(1)], 4: [_long(1)]})
+    backtest = _backtest(_frame(closes), strategy, _tx_costs(0.0))
+    result = backtest.run()
+    output = backtest.build_output()
+    timestamps = sorted(_equity(result))
+
+    metrics = output.metrics
+    assert metrics.bankrupt is True
+    assert metrics.total_return == pytest.approx(-3_300_000.0 / BALANCE - 1.0)
+    assert metrics.max_drawdown == pytest.approx(-3_300_000.0 / BALANCE - 1.0)
+    assert metrics.total_return < -1.0
+    # The period statistics stop at the last positive point.
+    assert metrics.mean_period_return == pytest.approx(0.0)
+    # Every position is closed at the next open and the account trades no more.
+    assert _liquidations(result) == [(timestamps[4], "TXF", "close", 3.0, 12_000.0)]
+    assert [event.event_type for event in result.position_events] == ["open", "close"]
+    [call] = _events(result, "margin_call")
+    assert pd.Timestamp(call.ts) == timestamps[3]
+    assert call.detail["bankrupt"] is True
+
+    cursor = MagicMock()
+    account = output.account
+    write_strategy_performance(
+        output.run_metadata.run_id,
+        account.account_id,
+        account.currency,
+        account.initial_cash,
+        account.final_equity,
+        account.net_pnl,
+        metrics,
+        cur=cursor,
+    )
+    sql, values = cursor.execute.call_args.args
+    columns = [name.strip() for name in sql.split("(", 1)[1].split(")", 1)[0].split(",")]
+    stored = dict(zip(columns, values, strict=True))
+    assert stored["bankrupt"] is True
+    stored_row = pd.DataFrame([stored])
+    curve = pd.DataFrame([asdict(point) for point in account.equity_curve]).rename(
+        columns={"ts": "_time"}
+    )
+    with (
+        patch("librae.db.timescale_reader.get_run", return_value=output.run_metadata),
+        patch("librae.db.timescale_reader.load_performance", return_value=stored_row),
+        patch("librae.db.timescale_reader.load_equity_curve", return_value=curve),
+        patch("librae.db.timescale_reader.load_position_events", return_value=pd.DataFrame()),
+        patch("librae.db.timescale_reader.load_financing_cash_flows", return_value=pd.DataFrame()),
+    ):
+        loaded = load_backtest_output(output.run_metadata.run_id)
+    assert loaded.metrics == metrics
+    assert loaded.metrics.bankrupt is True
+
+
+def test_maintenance_alone_does_not_liquidate_a_position_the_account_can_carry() -> None:
+    """With maintenance set and ample free cash, a 3% adverse move leaves one
+    contract open: no position has a liquidation level of its own."""
+    bars = [
+        20_000.0,
+        20_000.0,
+        (20_000.0, 20_000.0, 19_400.0, 19_600.0),
+        19_600.0,
+        19_600.0,
+    ]
+    result = _backtest(_frame(bars), _Script({0: [_long(1)]}), _tx_costs(0.05)).run()
+
+    assert _liquidations(result) == []
+    assert _events(result, "margin_call") == []
+    assert [(event.event_type, event.reason) for event in result.position_events] == [
+        ("open", ""),
+        ("close", "force_close"),
+    ]
+
+
+def test_a_gap_through_the_call_fills_at_the_open_with_no_margin_refunded() -> None:
+    """The reduction a call queued at 18,500 fills at a gap open of 18,000:
+    equity falls by the whole book's loss to the fill price and the exit costs,
+    and nothing else comes back."""
+    bars = [20_000.0, 20_000.0, 19_000.0, 18_500.0, 18_000.0, 18_000.0]
+    costs = _tx_costs(commission_per_contract=50.0, tax_rate=0.00002)
+    result = _backtest(_frame(bars), _Script({0: [_long(3)]}), costs).run()
+    timestamps = sorted(_equity(result))
+    equity = _equity(result)
+
+    assert _liquidations(result)[:1] == [(timestamps[4], "TXF", "reduce", 1.0, 18_000.0)]
+    assert [pd.Timestamp(call.ts) for call in _events(result, "margin_call")][:1] == [timestamps[3]]
+    loss = 3 * (18_500.0 - 18_000.0) * MULTIPLIER
+    assert equity[timestamps[4]] == pytest.approx(
+        equity[timestamps[3]] - loss - costs.total_cost(18_000.0, 1.0)
+    )
+
+
+def test_a_perpetual_at_five_times_leverage_is_reduced_once_equity_falls_below_maintenance() -> (
+    None
+):
+    """Funding drains a 5x long whose price never moves: no level of its own is
+    ever crossed, but the account's equity falls below maintenance margin, and
+    the call cuts it to what the equity left can carry."""
+    timestamps = pd.date_range("2026-01-01", periods=9, freq="h", tz="UTC")
+    # 400 x 100 at 0.2 initial margin leaves 2,000 cash of 10,000; each
+    # settlement charges the long 2,470, so four leave 120 of equity against
+    # 160 of maintenance (0.004 of 40,000).
+    rates = [np.nan, np.nan, 0.06175, 0.06175, 0.06175, 0.06175, np.nan, np.nan, np.nan]
+    data = pd.DataFrame(
+        {
+            "open": 100.0,
+            "high": 100.0,
+            "low": 100.0,
+            "close": 100.0,
+            "volume": 1e6,
+            "funding_rate": rates,
+        },
+        index=pd.MultiIndex.from_arrays([["PERP"] * 9, timestamps], names=["symbol", "datetime"]),
+    )
+    data["funding_settled_at"] = timestamps.where(data["funding_rate"].notna().to_numpy())
+    perpetual = CostModel(
+        multiplier=1.0,
+        commission_rate=0.0,
+        min_commission=0.0,
+        slippage_ticks=0.0,
+        tick_size=0.01,
+        tax_rate=0.0,
+        long_margin_rate=0.2,
+        short_margin_rate=0.2,
+        maintenance_margin_rate=0.004,
+        long_margin_mode="dynamic",
+        short_margin_mode="dynamic",
+    )
+    result = Backtest(
+        data,
+        _Script({0: [_long(400.0, symbol="PERP")]}),
+        cost_model=perpetual,
+        currency="USDT",
+        initial_balance=10_000.0,
+        instrument_overrides=declare_instruments(
+            data, currency="USDT", instrument_type="contract_perpetual"
+        ),
+    ).run()
+
+    # Six units need 120 of initial margin, the equity left.
+    assert _liquidations(result) == [(timestamps[6], "PERP", "reduce", pytest.approx(394.0), 100.0)]
+    [call] = _events(result, "margin_call")
+    assert pd.Timestamp(call.ts) == timestamps[5]
+    assert call.detail["equity"] == pytest.approx(120.0)
+    assert call.detail["maintenance_margin"] == pytest.approx(160.0)
+
+
+_ZERO_COSTS = {"commission_rate": 0.0, "slippage_ticks": 0.0, "multiplier": 1.0}
+_PERPETUAL = {
+    **_ZERO_COSTS,
+    "long_margin_rate": 0.2,
+    "short_margin_rate": 0.2,
+    "maintenance_margin_rate": 0.004,
+    "long_margin_mode": "dynamic",
+    "short_margin_mode": "dynamic",
+}
+
+
+def _crypto_panel(prices: dict[str, list[float]], perpetuals: set[str]) -> pd.DataFrame:
+    """Hourly bars at the given prices; a perpetual's carry zero funding."""
+    rows = []
+    for symbol, closes in prices.items():
+        timestamps = pd.date_range("2026-01-01", periods=len(closes), freq="h", tz="UTC")
+        for ts, price in zip(timestamps, closes, strict=True):
+            row = {
+                "symbol": symbol,
+                "datetime": ts,
+                "open": price,
+                "high": price,
+                "low": price,
+                "close": price,
+                "volume": 1e6,
+            }
+            if symbol in perpetuals:
+                row.update(funding_rate=0.0, funding_settled_at=ts)
+            rows.append(row)
+    return pd.DataFrame(rows).set_index(["symbol", "datetime"]).sort_index()
+
+
+def _crypto_config(
+    costs: dict[str, dict[str, object]],
+    perpetuals: set[str],
+    *,
+    initial_cash: float = 100_000.0,
+    quantity_steps: dict[str, float] | None = None,
+) -> RunConfig:
+    routes = {
+        symbol: {
+            "instrument_type": "contract_perpetual" if symbol in perpetuals else "spot",
+            "currency": "USDT",
+            **(
+                {"quantity_step": quantity_steps[symbol]}
+                if quantity_steps and symbol in quantity_steps
+                else {}
+            ),
+        }
+        for symbol in costs
+    }
+    return _test_cfg(
+        symbols=list(costs),
+        mode="backtest",
+        account=AccountConfig(currency="USDT", initial_cash=initial_cash),
+        instrument_overrides=routes,
+        symbol_cost_overrides=costs,
+    )
+
+
+def test_a_hedge_reduces_its_perpetual_first_and_sells_spot_only_for_the_cash_left_short() -> None:
+    """Spot long 800 and a 5x perpetual short of 1,000, both at 100, use all
+    100,000 of cash. At 130 the short has lost 30,000: closing it is not
+    enough (cash would be -10,000), so spot is sold for that deficit only."""
+    prices = {"SPOT": [100.0, 100.0, 130.0, 130.0, 130.0, 130.0]}
+    prices["PERP"] = list(prices["SPOT"])
+    config = _crypto_config({"SPOT": _ZERO_COSTS, "PERP": _PERPETUAL}, {"PERP"})
+    strategy = _Script(
+        {
+            0: [
+                _long(800.0, symbol="SPOT"),
+                OrderIntent(action="short", symbol="PERP", quantity=1_000.0),
+            ],
+            3: [OrderIntent(action="close", symbol="SPOT", quantity=1.0)],
+        }
+    )
+    result = Backtest(_crypto_panel(prices, {"PERP"}), strategy, config=config).run()
+    timestamps = sorted(_equity(result))
+
+    assert sorted(_liquidations(result)) == [
+        (timestamps[3], "PERP", "close", 1_000.0, 130.0),
+        (timestamps[3], "SPOT", "reduce", pytest.approx(10_000.0 / 130.0), 130.0),
+    ]
+    [call] = _events(result, "margin_call")
+    assert pd.Timestamp(call.ts) == timestamps[2]
+    assert call.detail["equity"] == pytest.approx(94_000.0)
+    assert call.detail["maintenance_margin"] == pytest.approx(104_000.0 + 0.004 * 130_000.0)
+    # The next equity point is out of call: the decision made on it executes.
+    assert _equity(result)[timestamps[3]] == pytest.approx(94_000.0)
+    assert [
+        (pd.Timestamp(event.ts), event.reason)
+        for event in result.position_events
+        if event.symbol == "SPOT" and event.reason != "liquidation"
+    ][1] == (timestamps[4], "")
+
+
+@pytest.mark.parametrize(
+    ("perpetual_commission", "spot_sold"),
+    [(0.0, None), (0.0005, 1.0)],
+    ids=["exit-free", "exit-cost"],
+)
+def test_the_perpetual_exit_costs_decide_whether_spot_is_sold_worst_first(
+    perpetual_commission: float, spot_sold: float | None
+) -> None:
+    """Two spot longs and a perpetual short whose close leaves cash at zero
+    before its exit costs. With them (70 at 140), spot is sold for the
+    shortfall, one unit at 90, from the holding with the worse unrealized PnL."""
+    prices = {
+        "AAA": [100.0, 100.0, 90.0, 90.0, 90.0],
+        "BBB": [100.0, 100.0, 110.0, 110.0, 110.0],
+        "PERP": [100.0, 100.0, 140.0, 140.0, 140.0],
+    }
+    config = _crypto_config(
+        {
+            "AAA": _ZERO_COSTS,
+            "BBB": _ZERO_COSTS,
+            "PERP": {**_PERPETUAL, "commission_rate": perpetual_commission},
+        },
+        {"PERP"},
+        # The entry's commission is funded on top, so cash after the entries is 20,000.
+        initial_cash=100_000.0 + perpetual_commission * 100.0 * 1_000.0,
+        quantity_steps={"AAA": 1.0, "BBB": 1.0},
+    )
+    strategy = _Script(
+        {
+            0: [
+                _long(300.0, symbol="AAA"),
+                _long(300.0, symbol="BBB"),
+                OrderIntent(action="short", symbol="PERP", quantity=1_000.0),
+            ]
+        }
+    )
+    result = Backtest(_crypto_panel(prices, {"PERP"}), strategy, config=config).run()
+    timestamps = sorted(_equity(result))
+
+    expected = [(timestamps[3], "PERP", "close", 1_000.0, 140.0)]
+    if spot_sold is not None:
+        expected.append((timestamps[3], "AAA", "reduce", spot_sold, 90.0))
+    assert sorted(_liquidations(result), key=lambda fill: fill[1]) == sorted(
+        expected, key=lambda fill: fill[1]
+    )
+    [call] = _events(result, "margin_call")
+    assert pd.Timestamp(call.ts) == timestamps[2]
+
+
+# Three contracts at 20,000 fall to 18,100, where 360,000 of equity is below
+# both initial (814,500) and maintenance margin (~624,800); two contracts are
+# the smallest reduction that restores initial margin.
+CALL_PATH = [20_000.0, 20_000.0, 19_500.0, 18_100.0, 18_100.0, 18_100.0, 18_100.0]
+
+
+@pytest.mark.parametrize("pending", ["decision", "resting_limit", "rebalance_residual"])
+def test_a_call_discards_the_decisions_pending_on_its_bar(pending: str) -> None:
+    """While the account is in call only engine exits run: a decision made on
+    the call bar, a resting limit and a rebalance residual are skipped as
+    margin_call, so none meets the queued reduction on the next bar."""
+    bars: list = list(CALL_PATH)
+    execution = None
+    script: dict[int, object] = {0: [_long(3)]}
+    if pending == "decision":
+        script[3] = [_long(1)]
+    elif pending == "resting_limit":
+        # The next bar reaches the limit after the reduction's open fill.
+        script[2] = [_long(1, limit_price=15_000.0, time_in_force="gtc")]
+        bars[4] = (18_100.0, 18_100.0, 15_000.0, 18_100.0)
+    else:
+        # One contract a bar: the target of zero leaves two to reduce.
+        script[2] = PortfolioWeights({"TXF": 0.0})
+        execution = ExecutionPolicy(
+            max_bar_volume_participation_rate=0.1,
+            rebalance_residual_policy="defer_symbols",
+            max_rebalance_delay_bars=5,
+        )
+
+    class Scripted(Strategy):
+        def on_bar(self, ctx: Context):
+            decision = script.get(ctx.period_index, [])
+            return decision if isinstance(decision, PortfolioWeights) else list(decision)
+
+    volume = [100.0, 100.0, 10.0, 10.0, 100.0, 100.0, 100.0] if execution else 1e6
+    result = _backtest(
+        _frame(bars, volume=volume), Scripted(), _tx_costs(), execution=execution
+    ).run()
+    timestamps = sorted(_equity(result))
+
+    assert [pd.Timestamp(call.ts) for call in _events(result, "margin_call")] == [timestamps[3]]
+    assert (timestamps[3], "TXF", "margin_call") in _skip_reasons(result)
+    assert [fill[0] for fill in _liquidations(result)] == [timestamps[4]]
+    entries = [event for event in result.position_events if event.event_type in ("open", "add")]
+    assert [(pd.Timestamp(event.ts), event.fill_quantity) for event in entries] == [
+        (timestamps[1], 3.0)
+    ]
+
+
+def test_a_reduction_capped_by_participation_keeps_the_account_in_call_until_it_fills() -> None:
+    """The bar after the call has volume for one of the two contracts queued:
+    the account stays in call, its decisions skipped, until the next bar fills
+    the remainder; the decision made on that bar then executes."""
+    script = {0: [_long(3)]}
+    for index in (4, 5):
+        script[index] = [OrderIntent(action="close", symbol="TXF", quantity=1.0)]
+    result = _backtest(
+        _frame(
+            [*CALL_PATH, 18_100.0], volume=[100.0, 100.0, 100.0, 10.0, 10.0, 100.0, 100.0, 100.0]
+        ),
+        _Script(script),
+        _tx_costs(),
+        execution=ExecutionPolicy(max_bar_volume_participation_rate=0.1),
+    ).run()
+    timestamps = sorted(_equity(result))
+
+    assert _liquidations(result) == [
+        (timestamps[4], "TXF", "reduce", 1.0, 18_100.0),
+        (timestamps[5], "TXF", "reduce", 1.0, 18_100.0),
+    ]
+    assert (timestamps[4], "TXF", "margin_call") in _skip_reasons(result)
+    assert (timestamps[5], "TXF", "margin_call") not in _skip_reasons(result)
+    strategy_exits = [
+        (pd.Timestamp(event.ts), event.event_type)
+        for event in result.position_events
+        if event.reason == "" and event.event_type in ("reduce", "close")
+    ]
+    assert strategy_exits == [(timestamps[6], "close")]
+    assert len(_events(result, "margin_call")) == 1
+
+
+def test_a_queued_full_stop_is_not_shrunk_by_a_call() -> None:
+    """A stop that could not fill (its side untradable) stays a full exit: the
+    call counts it as closed and reduces only the other position."""
+    contract = {**TXF_ROUTE}
+    costs = {
+        "multiplier": MULTIPLIER,
+        "commission_rate": 0.0,
+        "slippage_ticks": 0.0,
+        "long_margin_rate": INITIAL_RATE,
+        "short_margin_rate": INITIAL_RATE,
+        "maintenance_margin_rate": MAINTENANCE_RATE,
+        "long_margin_mode": "fixed",
+        "short_margin_mode": "fixed",
+    }
+    config = _test_cfg(
+        symbols=["TXF", "MXF"],
+        mode="backtest",
+        account=AccountConfig(currency="TWD", initial_cash=BALANCE),
+        instrument_overrides={"TXF": contract, "MXF": contract},
+        symbol_cost_overrides={"TXF": costs, "MXF": costs},
+    )
+    closes = [20_000.0, 20_000.0, 18_500.0, 18_500.0, 18_500.0]
+    frames = []
+    for symbol in ("TXF", "MXF"):
+        frame = _frame(closes, symbol=symbol, freq="h")
+        frame["can_buy"] = True
+        frame["can_sell"] = True
+        frames.append(frame)
+    data = pd.concat(frames).sort_index()
+    # TXF's stop is crossed on the 18,500 bar, but nothing can be sold there.
+    data.loc[("TXF", data.loc["TXF"].index[2]), "can_sell"] = False
+    strategy = _Script({0: [_long(2, stop_price=19_000.0), _long(2, symbol="MXF")]})
+    result = Backtest(data, strategy, config=config).run()
+    timestamps = sorted(_equity(result))
+
+    calls = _events(result, "margin_call")
+    assert [(pd.Timestamp(call.ts), call.detail["reductions"]) for call in calls] == [
+        (timestamps[2], [{"symbol": "MXF", "quantity": 1.0}])
+    ]
+    exits = sorted(
+        (event.symbol, event.event_type, event.fill_quantity, event.reason)
+        for event in result.position_events
+        if pd.Timestamp(event.ts) == timestamps[3]
+    )
+    assert exits == [("MXF", "reduce", 1.0, "liquidation"), ("TXF", "close", 2.0, "stop_loss")]
+
+
+@pytest.mark.parametrize("ending", ["call_on_final_bar", "remainder_at_end"])
+def test_a_call_still_open_at_the_end_is_recorded_and_the_run_completes(ending: str) -> None:
+    """The end-of-run close takes a position whose queued reduction never filled."""
+    if ending == "call_on_final_bar":
+        bars = [20_000.0, 20_000.0, 19_500.0, 19_500.0, 18_100.0]
+        volume, execution, call_bar = 1e6, None, 4
+    else:
+        # One of the two contracts queued fills on the final bar.
+        bars = CALL_PATH[:5]
+        volume = [100.0, 100.0, 100.0, 10.0, 100.0]
+        execution = ExecutionPolicy(max_bar_volume_participation_rate=0.1)
+        call_bar = 3
+    backtest = _backtest(
+        _frame(bars, volume=volume), _Script({0: [_long(3)]}), _tx_costs(), execution=execution
+    )
+    result = backtest.run()
+    timestamps = sorted(_equity(result))
+
+    calls = _events(result, "margin_call")
+    assert [pd.Timestamp(call.ts) for call in calls] == [timestamps[call_bar]]
+    last = result.position_events[-1]
+    assert (pd.Timestamp(last.ts), last.event_type, last.reason) == (
+        timestamps[-1],
+        "close",
+        "force_close",
+    )
+    assert backtest.build_output().metrics.bankrupt is False
+
+
+def test_a_call_fills_no_earlier_than_the_bar_that_decided_it_was_published() -> None:
+    """The 18,100 bar starting at 03:00 is published at 05:30, so its call's
+    reduction waits for the 06:00 bar, not the 04:00 one."""
+    from librae.core.market_data import MarketDataSubscription
+
+    data = _frame([*CALL_PATH, 18_100.0, 18_100.0], freq="h")
+    timestamps = data.index.get_level_values("datetime")
+    available = pd.Series(timestamps + pd.Timedelta(hours=1))
+    available.iloc[3] = pd.Timestamp("2026-01-01 05:30Z")
+    data["available_at"] = pd.DatetimeIndex(available)
+    subscription = MarketDataSubscription(
+        symbol="TXF",
+        timeframe="H1",
+        calendar_id="24/7",
+        session_mode="extended",
+        data_source="fixture",
+        instrument_type="contract_monthly",
+    )
+    result = Backtest(
+        data,
+        _Script({0: [_long(3)]}),
+        cost_model=_tx_costs(),
+        currency="TWD",
+        initial_balance=BALANCE,
+        primary_subscriptions=(subscription,),
+        instrument_overrides={"TXF": TXF_ROUTE},
+    ).run()
+
+    assert [fill[0] for fill in _liquidations(result)] == [pd.Timestamp("2026-01-01 06:00Z")]
+    calls = _events(result, "margin_call")
+    assert [pd.Timestamp(call.ts) for call in calls] == [pd.Timestamp("2026-01-01 03:00Z")]
+
+
+# ---------------------------------------------------------------------------
+# Simulation
+# ---------------------------------------------------------------------------
+
+_SIM_STARTS = pd.date_range("2026-01-01", periods=9, freq="h", tz="UTC")
+# The call path, then a recovery that clears the call, on hourly bars.
+_SIM_CLOSES = [*CALL_PATH, 18_300.0, 18_300.0]
+_SIM_SCRIPT = {0: [_long(3)], 3: [_long(1)], 4: [OrderIntent(action="close", symbol="TXF")]}
+
+
+def _contract_config(mode: str) -> RunConfig:
+    return _test_cfg(
+        mode=mode,
+        symbols=["TXF"],
+        warmup_periods=1,
+        account=AccountConfig(currency="TWD", initial_cash=BALANCE),
+        instrument_overrides={"TXF": TXF_ROUTE},
+        symbol_cost_overrides={
+            "TXF": {
+                "multiplier": MULTIPLIER,
+                "commission_rate": 0.0,
+                "commission_per_contract": 50.0,
+                "slippage_ticks": 0.0,
+                "tax_rate": 0.00002,
+                "long_margin_rate": INITIAL_RATE,
+                "short_margin_rate": INITIAL_RATE,
+                "maintenance_margin_rate": MAINTENANCE_RATE,
+                "long_margin_mode": "fixed",
+                "short_margin_mode": "fixed",
+            }
+        },
+    )
+
+
+def _sim_bars(count: int, closes: list[float] = _SIM_CLOSES) -> pd.DataFrame:
+    closes = closes[:count]
+    return pd.DataFrame(
+        {
+            "ts": _SIM_STARTS[:count],
+            "open": closes,
+            "high": closes,
+            "low": closes,
+            "close": closes,
+            "volume": 1e6,
+        }
+    )
+
+
+class _Simulation:
+    """A simulated runtime on the contract config, served one more bar each poll."""
+
+    def __init__(
+        self,
+        strategy: Strategy,
+        *,
+        state_store=None,
+        visible: int = 1,
+        closes: list[float] = _SIM_CLOSES,
+    ) -> None:
+        from librae.live.engine import LiveTrader
+        from librae.live.state import MemoryLiveStateStore
+
+        from tests.engine.live_factories import _simple_feature_fn
+
+        self.visible = visible
+        self.position_events: list = []
+        self.runtime_events: list = []
+        self.store = state_store or MemoryLiveStateStore()
+        self.trader = LiveTrader(
+            strategy,
+            _simple_feature_fn,
+            config=_contract_config("sim"),
+            adapter=lambda _symbol, _tf, limit, **_kw: _sim_bars(self.visible, closes).iloc[
+                -limit:
+            ],
+            on_bar=None,
+            on_position_event=lambda event, _sequence: self.position_events.append(event),
+            on_heartbeat=None,
+            on_signal_outcome=None,
+            on_ohlcv=None,
+            on_runtime_event=self.runtime_events.append,
+            warmup_fetcher=None,
+            state_store=self.store,
+            clock=lambda: (_SIM_STARTS[-1] + pd.Timedelta(hours=1)).to_pydatetime(),
+        )
+        self.trader._sleep = lambda _seconds: None
+        self.trader.STALE_DATA_TOLERANCE_BARS = 100
+
+    def poll_through(self, bars: int) -> None:
+        for count in range(self.visible, bars + 1):
+            self.visible = count
+            self.trader._poll_cycle()
+
+
+def _margin_outcome(position_events, runtime_events) -> tuple[list, list, list]:
+    calls = [
+        (pd.Timestamp(event.ts), dict(event.detail))
+        for event in runtime_events
+        if event.event_type == "margin_call"
+    ]
+    fills = [
+        (pd.Timestamp(event.ts), event.event_type, event.fill_quantity, event.price, event.reason)
+        for event in position_events
+    ]
+    skips = sorted(
+        (pd.Timestamp(event.ts), event.symbol)
+        for event in runtime_events
+        if event.event_type == "decision_skipped" and event.detail.get("reason") == "margin_call"
+    )
+    return calls, fills, skips
+
+
+def test_backtest_and_simulation_run_one_margin_call_alike() -> None:
+    """One shared account function and one queue: the same calls, liquidation
+    fills and discarded decisions on the same bars in both runtimes."""
+    data = _sim_bars(len(_SIM_STARTS)).drop(columns="ts")
+    data.index = pd.MultiIndex.from_product([["TXF"], _SIM_STARTS], names=["symbol", "datetime"])
+    result = Backtest(data, _Script(_SIM_SCRIPT), config=_contract_config("backtest")).run()
+    backtest = _margin_outcome(result.position_events, result.runtime_events)
+    simulation = _Simulation(_Script(_SIM_SCRIPT))
+    simulation.poll_through(len(_SIM_STARTS))
+    simulated = _margin_outcome(simulation.position_events, simulation.runtime_events)
+
+    calls, fills, skips = backtest
+    assert [ts for ts, _ in calls] == [_SIM_STARTS[3]]
+    assert (_SIM_STARTS[4], "reduce", 2.0, 18_100.0, "liquidation") in fills
+    assert skips == [(_SIM_STARTS[3], "TXF")]
+    # The bar after the reduction is out of call: its decision closes the rest.
+    assert fills[-1] == (_SIM_STARTS[5], "close", 1.0, 18_100.0, "")
+    # The end-of-run close is backtest-only.
+    assert simulated == (calls, fills, skips)
+
+
+def test_a_restored_simulation_keeps_its_margin_call_and_fills_the_queued_reduction() -> None:
+    """Restarted between the call and its fill, the account is still in call,
+    not halted, and the reduction fills on the next bar."""
+    from librae.live.state import LiveRuntimeState, MemoryLiveStateStore
+
+    class SerializingStore(MemoryLiveStateStore):
+        """Keep each checkpoint as the document a durable store writes."""
+
+        def save(self, state, orders=()):
+            super().save(LiveRuntimeState.from_dict(state.to_dict()), orders)
+
+    first = _Simulation(_Script(_SIM_SCRIPT), state_store=SerializingStore())
+    first.poll_through(4)
+    calls = [event for event in first.runtime_events if event.event_type == "margin_call"]
+    assert [pd.Timestamp(call.ts) for call in calls] == [_SIM_STARTS[3]]
+
+    restarted = _Simulation(_Script({}), state_store=first.store, visible=4)
+    assert restarted.trader._margin_call_active is True
+    assert restarted.trader._positions["TXF"].pending_market_exit_quantity == 2.0
+    assert restarted.trader._halted is False
+    restarted.poll_through(5)
+
+    assert [
+        (pd.Timestamp(event.ts), event.event_type, event.fill_quantity, event.reason)
+        for event in restarted.position_events
+    ] == [(_SIM_STARTS[4], "reduce", 2.0, "liquidation")]
+    assert restarted.trader._margin_call_active is False
+    assert restarted.trader._halted is False
+    assert not [event for event in restarted.runtime_events if event.event_type == "halted"]
+
+
+# ---------------------------------------------------------------------------
+# Executable reductions
+# ---------------------------------------------------------------------------
+
+# 0.001 steps, 0.01 at least: a remainder below 0.01 cannot be ordered.
+_FINE_ROUTE = {**TXF_ROUTE, "quantity_step": 0.001, "min_quantity": 0.01}
+
+
+def _fine_costs() -> CostModel:
+    return replace(
+        CostModel.zero(),
+        long_margin_rate=0.1,
+        short_margin_rate=0.1,
+        maintenance_margin_rate=0.05,
+        long_margin_mode="dynamic",
+        short_margin_mode="dynamic",
+    )
+
+
+def _fine_backtest(balance: float, volume: list[float], script: dict) -> Backtest:
+    """0.1 contracts at 1,000 fall to 900, where equity is below maintenance (4.5)."""
+    closes = [1_000.0, 1_000.0, 900.0, 900.0, 900.0, 900.0, 900.0]
+    return Backtest(
+        _frame(closes, volume=volume),
+        _Script(script),
+        cost_model=_fine_costs(),
+        currency="TWD",
+        initial_balance=balance,
+        instrument_overrides={"TXF": _FINE_ROUTE},
+        execution=ExecutionPolicy(max_bar_volume_participation_rate=0.1),
+    )
+
+
+def test_a_capped_reduction_leaves_a_remainder_an_order_can_fill() -> None:
+    """Equity 4 needs 0.056 cut. The next bar's volume allows 0.05, which would
+    leave 0.006 queued, below the 0.01 minimum and so never filled: the fill
+    stops at 0.046 and the 0.01 left fills on the bar after, ending the call."""
+    volume = [10.0, 10.0, 0.5, 100.0, 100.0, 100.0, 100.0]
+    script = {0: [_long(0.1)], 5: [OrderIntent(action="close", symbol="TXF")]}
+    result = _fine_backtest(14.0, volume, script).run()
+    timestamps = sorted(_equity(result))
+
+    assert _liquidations(result) == [
+        (timestamps[3], "TXF", "reduce", pytest.approx(0.046), 900.0),
+        (timestamps[4], "TXF", "reduce", pytest.approx(0.01), 900.0),
+    ]
+    closes = [
+        (pd.Timestamp(event.ts), event.reason)
+        for event in result.position_events
+        if event.event_type == "close"
+    ]
+    assert closes == [(timestamps[6], "")]
+
+
+def test_a_reduction_that_would_leave_less_than_an_order_closes_the_position() -> None:
+    """Equity 0.4 needs 0.096 of 0.1 cut: the 0.004 left could never be closed,
+    so the whole position goes."""
+    volume = [10.0] * 7
+    result = _fine_backtest(10.4, volume, {0: [_long(0.1)]}).run()
+    timestamps = sorted(_equity(result))
+
+    assert _liquidations(result) == [(timestamps[3], "TXF", "close", 0.1, 900.0)]
+
+
+def test_a_capped_full_close_leaves_a_remainder_an_order_can_fill() -> None:
+    """The call closes all 0.1 (0.004 left would be too small to order), but
+    the next bar's volume allows 0.095, which would leave 0.005: the fill
+    stops at 0.09 and the last 0.01 fills on the bar after."""
+    volume = [10.0, 10.0, 0.95, 10.0, 10.0, 10.0, 10.0]
+    result = _fine_backtest(10.4, volume, {0: [_long(0.1)]}).run()
+    timestamps = sorted(_equity(result))
+
+    assert _liquidations(result) == [
+        (timestamps[3], "TXF", "reduce", pytest.approx(0.09), 900.0),
+        (timestamps[4], "TXF", "close", pytest.approx(0.01), 900.0),
+    ]
+
+
+def test_a_capped_stop_leaves_a_remainder_an_order_can_fill() -> None:
+    """A stop whose bar allows 0.095 of 0.1 would leave 0.005, below the 0.01
+    minimum: it fills 0.09 and the last 0.01 on the next bar."""
+    closes = [1_000.0, 1_000.0, (1_000.0, 1_000.0, 940.0, 950.0), 950.0, 950.0, 950.0]
+    result = Backtest(
+        _frame(closes, volume=[10.0, 0.95, 10.0, 10.0, 10.0, 10.0]),
+        _Script({0: [_long(0.1, stop_price=960.0)]}),
+        cost_model=_fine_costs(),
+        currency="TWD",
+        initial_balance=1_000.0,
+        instrument_overrides={"TXF": _FINE_ROUTE},
+        execution=ExecutionPolicy(max_bar_volume_participation_rate=0.1),
+    ).run()
+    timestamps = sorted(_equity(result))
+
+    stops = [
+        (pd.Timestamp(event.ts), event.event_type, event.fill_quantity)
+        for event in result.position_events
+        if event.reason == "stop_loss"
+    ]
+    assert stops == [
+        (timestamps[2], "reduce", pytest.approx(0.09)),
+        (timestamps[3], "close", pytest.approx(0.01)),
+    ]
+
+
+def test_a_tiny_deficit_still_queues_a_reduction_that_can_fill() -> None:
+    """A deficit worth less than the engine's quantity resolution in units
+    still reduces, by more than that resolution, rather than leaving the
+    account below maintenance with nothing queued."""
+    from librae.core.margin import evaluate_margin
+    from librae.core.strategy import PositionState
+
+    costs = replace(
+        CostModel.zero(),
+        long_margin_rate=0.2,
+        short_margin_rate=0.2,
+        maintenance_margin_rate=0.2,
+        long_margin_mode="dynamic",
+        short_margin_mode="dynamic",
+    )
+    price, quantity = 1e8, 0.001
+    position = PositionState(
+        symbol="BIG",
+        side="long",
+        entry_price=price,
+        quantity=quantity,
+        entry_at=datetime(2026, 1, 1, tzinfo=UTC),
+        periods_held=1,
+        entry_commission=0.0,
+        entry_slippage=0.0,
+        entry_tax=0.0,
+        total_entry_cost=price * quantity,
+    )
+    # Equity is 0.001 below both requirements (20,000): a cut of 5e-11 units.
+    evaluation = evaluate_margin(
+        -0.001,
+        {"BIG": position},
+        prices={"BIG": price},
+        get_cost_model=lambda _symbol: costs,
+        is_spot=lambda _symbol: False,
+        round_up_quantity=lambda _symbol, value: value,
+        in_margin_call=False,
+    )
+
+    assert evaluation.account.below_maintenance
+    assert evaluation.reductions.get("BIG", 0.0) > 1e-9
+    assert evaluation.in_margin_call
+
+
+def test_a_pure_price_drop_reduces_a_five_times_perpetual_long() -> None:
+    """500 at 100 on 10,000 uses all cash. At 80.3 equity (150) is below
+    maintenance (0.004 of 40,150): the long is cut to what 150 margins, not
+    closed at a level of its own."""
+    timestamps = pd.date_range("2026-01-01", periods=6, freq="h", tz="UTC")
+    closes = [100.0, 100.0, 80.3, 80.3, 80.3, 80.3]
+    data = pd.DataFrame(
+        {
+            "open": closes,
+            "high": closes,
+            "low": closes,
+            "close": closes,
+            "volume": 1e6,
+            "funding_rate": 0.0,
+            "funding_settled_at": timestamps,
+        },
+        index=pd.MultiIndex.from_arrays([["PERP"] * 6, timestamps], names=["symbol", "datetime"]),
+    )
+    perpetual = replace(
+        CostModel.zero(),
+        long_margin_rate=0.2,
+        short_margin_rate=0.2,
+        maintenance_margin_rate=0.004,
+        long_margin_mode="dynamic",
+        short_margin_mode="dynamic",
+    )
+    result = Backtest(
+        data,
+        _Script({0: [_long(500.0, symbol="PERP")]}),
+        cost_model=perpetual,
+        currency="USDT",
+        initial_balance=10_000.0,
+        instrument_overrides=declare_instruments(
+            data, currency="USDT", instrument_type="contract_perpetual"
+        ),
+    ).run()
+
+    remaining = 150.0 / (0.2 * 80.3)
+    assert _liquidations(result) == [
+        (timestamps[3], "PERP", "reduce", pytest.approx(500.0 - remaining), 80.3)
+    ]
+    [call] = _events(result, "margin_call")
+    assert pd.Timestamp(call.ts) == timestamps[2]
+    assert call.detail["equity"] == pytest.approx(150.0)
+
+
+# ---------------------------------------------------------------------------
+# Simulated account states
+# ---------------------------------------------------------------------------
+
+
+def test_a_simulated_bankruptcy_flattens_halts_and_stores_the_bankrupt_kpis() -> None:
+    """A gap from 20,000 to 12,000 takes three contracts' equity below zero on
+    a bar with no fill: the account is halted with every position queued, the
+    stored KPIs are refreshed on that bar, and the exits fill at the next open."""
+    simulation = _Simulation(
+        _Script({0: [_long(3)], 3: [_long(1)]}),
+        closes=[20_000.0, 20_000.0, 20_000.0, 12_000.0, 12_000.0],
+    )
+    refreshed: list = []
+    simulation.trader._on_performance = lambda *_args: refreshed.append(
+        simulation.trader._prev_equity_ts
+    )
+    simulation.poll_through(4)
+
+    assert simulation.trader._halted is True
+    assert simulation.trader._positions["TXF"].pending_market_exit_reason == "liquidation"
+    assert refreshed[-1:] == [_SIM_STARTS[3]]
+    calls = [e for e in simulation.runtime_events if e.event_type == "margin_call"]
+    assert [(pd.Timestamp(e.ts), e.detail["bankrupt"]) for e in calls] == [(_SIM_STARTS[3], True)]
+    simulation.poll_through(5)
+    assert [
+        (pd.Timestamp(event.ts), event.event_type, event.fill_quantity, event.reason)
+        for event in simulation.position_events
+    ][-1] == (_SIM_STARTS[4], "close", 3.0, "liquidation")
+
+
+def test_a_failing_event_sink_does_not_undo_a_simulated_margin_call() -> None:
+    """The call's state lands before its events, and a sink that raises is
+    logged rather than failing the cycle."""
+    simulation = _Simulation(_Script(_SIM_SCRIPT))
+
+    def refuse(event) -> None:
+        if event.event_type in ("margin_call", "decision_skipped"):
+            raise RuntimeError("sink down")
+        simulation.runtime_events.append(event)
+
+    simulation.trader._on_runtime_event = refuse
+    simulation.poll_through(4)
+
+    assert simulation.trader._margin_call_active is True
+    assert simulation.trader._positions["TXF"].pending_market_exit_quantity == 2.0
+    assert simulation.trader._pending_decision == []
+
+
+def test_a_halt_ends_a_simulated_margin_call() -> None:
+    """A halt's exits take every position, as a backtest's drawdown halt does,
+    so the account is no longer in call, nor after a reset."""
+    simulation = _Simulation(_Script(_SIM_SCRIPT))
+    simulation.poll_through(4)
+    assert simulation.trader._margin_call_active is True
+
+    simulation.trader._flatten_account_and_halt(
+        _SIM_STARTS[3].to_pydatetime(),
+        reason="drawdown_breach",
+        title="Max Drawdown Breach",
+        detail="drawdown",
+    )
+
+    assert simulation.trader._halted is True
+    assert simulation.trader._margin_call_active is False
+    assert simulation.trader._snapshot_state().margin_call_active is False
+
+
+def test_a_reset_halt_keeps_the_margin_call_whose_reduction_is_still_queued() -> None:
+    """An operator halt queues no exits of its own, so a margin call's
+    reduction is still queued when the halt is reset: the account is still
+    in that call, not free to trade around it."""
+    from tests.engine.live_factories import with_run_leases
+
+    simulation = _Simulation(_Script(_SIM_SCRIPT))
+    simulation.poll_through(4)
+    trader = with_run_leases(simulation.trader)
+
+    trader.halt("operator review")
+    assert trader._margin_call_active is False
+    trader.reset_halt()
+
+    assert trader._halted is False
+    assert trader._positions["TXF"].pending_market_exit_reason == "liquidation"
+    assert trader._margin_call_active is True
+
+
+def test_a_filled_reduction_leaves_no_exit_decision_time_behind() -> None:
+    """Once the queued reduction fills, the position keeps no record of when
+    an exit it no longer owes was decided."""
+    simulation = _Simulation(_Script(_SIM_SCRIPT))
+    simulation.poll_through(4)
+    assert set(simulation.trader._market_exit_decided_at) == {"TXF"}
+
+    simulation.poll_through(5)
+
+    assert simulation.trader._positions["TXF"].pending_market_exit_reason is None
+    assert simulation.trader._market_exit_decided_at == {}

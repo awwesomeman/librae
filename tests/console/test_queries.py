@@ -135,6 +135,36 @@ def test_drawdown_matches_the_stored_summary_definition() -> None:
     assert curve["drawdown"].min() == pytest.approx(stored.max_drawdown)
 
 
+def test_a_bankrupt_accounts_drawdown_and_period_risk_follow_the_stored_summary() -> None:
+    """Equity through zero: drawdown runs from the raw running peak past -100%,
+    and period risk stops at the last positive point, as compute_all does."""
+    from librae.core.metrics import closed_trades, compute_all
+
+    ts = pd.date_range("2026-03-01", periods=6, freq="1h", tz="UTC")
+    values = [100.0, 110.0, 95.0, 105.0, -20.0, -30.0]
+    equity = pd.DataFrame({"ts": ts, "equity": values})
+
+    curve = queries.with_drawdown(equity)
+    risk = queries.period_risk(equity)
+
+    assert curve["drawdown"].tolist() == pytest.approx(
+        [0.0, 0.0, -15 / 110, -5 / 110, -130 / 110, -140 / 110]
+    )
+    assert curve["drawdown_amount"].tolist() == pytest.approx(
+        [0.0, 0.0, -15.0, -5.0, -130.0, -140.0]
+    )
+    stored = compute_all(
+        values,
+        list(ts),
+        trades=closed_trades(pd.DataFrame(), pd.DataFrame()),
+        total_periods=len(values),
+    )
+    assert stored.bankrupt is True
+    assert curve["drawdown"].min() == pytest.approx(stored.max_drawdown)
+    assert risk["period_sharpe"] == pytest.approx(stored.period_sharpe)
+    assert risk["period_sortino"] == pytest.approx(stored.period_sortino)
+
+
 def test_drawdown_is_left_empty_for_unusable_equity() -> None:
     ts = pd.date_range("2026-03-01", periods=2, freq="1h", tz="UTC")
 
@@ -186,6 +216,32 @@ def test_position_snapshot_marks_to_the_latest_bar_with_the_multiplier() -> None
     assert fut["liquidation_buffer"] == pytest.approx(30 / 90)
     unmarked = snapshot.iloc[1]
     assert pd.isna(unmarked["market_price"]) and pd.isna(unmarked["mtm_pnl"])
+
+
+def test_position_snapshot_leaves_weights_empty_without_positive_equity() -> None:
+    """A bankrupt account's equity is negative: a weight against it would flip sign."""
+    positions = pd.DataFrame(
+        [
+            {
+                "symbol": "FUT",
+                "side": "long",
+                "remaining_quantity": 1.0,
+                "entry_price": 100.0,
+                "price": 100.0,
+                "fill_quantity": 1.0,
+                "notional": 100.0,
+                "margin_locked": 10.0,
+                "leverage": 10.0,
+                "liquidation_price": None,
+                "entry_at": NOW,
+            }
+        ]
+    )
+    marks = pd.DataFrame({"symbol": ["FUT"], "ts": [NOW], "close": [50.0]})
+
+    for equity in (-40.0, 0.0):
+        snapshot = queries.position_snapshot(positions, marks, equity=equity)
+        assert pd.isna(snapshot.iloc[0]["weight"])
 
 
 def _exit_event(ts, symbol: str, realized_pnl: float, group_id: str | None = None) -> dict:

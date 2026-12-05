@@ -160,9 +160,11 @@ def test_runtime_state_round_trip_preserves_restart_fields():
 @pytest.mark.parametrize(
     ("versions_back", "missing"),
     [
+        (1, ("margin_call_active",)),
         (
-            1,
+            2,
             (
+                "margin_call_active",
                 "prev_equity_ts",
                 "prev_equity_base",
                 "prev_equity_traded_notional",
@@ -170,8 +172,9 @@ def test_runtime_state_round_trip_preserves_restart_fields():
             ),
         ),
         (
-            2,
+            3,
             (
+                "margin_call_active",
                 "prev_equity_ts",
                 "prev_equity_base",
                 "prev_equity_traded_notional",
@@ -200,8 +203,34 @@ def test_an_additive_previous_schema_loads_with_its_missing_fields_empty(version
     raw["schema_version"] -= versions_back
     for name in missing:
         del raw[name]
+    # Only a margin call queues part of a position, which no previous build did.
+    for position in raw["positions"].values():
+        del position["pending_market_exit_quantity"]
 
     assert LiveRuntimeState.from_dict(raw) == state
+
+
+@pytest.mark.parametrize(
+    ("reason", "quantity"),
+    [(None, 1.0), ("liquidation", -1.0), ("liquidation", 0.0), ("liquidation", 3.0)],
+    ids=["without-reason", "negative", "zero", "above-position"],
+)
+def test_a_checkpoint_refuses_a_queued_exit_quantity_no_engine_writes(reason, quantity):
+    """A queued quantity belongs to a queued exit and is part of the position."""
+    raw = LiveRuntimeState(
+        state_key="sim:abc",
+        run_id="run-1",
+        config_hash="abc",
+        mode="sim",
+        account_id="default",
+        cash=1_000.0,
+        positions={"BTC/USDT": _position()},
+    ).to_dict()
+    raw["positions"]["BTC/USDT"]["pending_market_exit_reason"] = reason
+    raw["positions"]["BTC/USDT"]["pending_market_exit_quantity"] = quantity
+
+    with pytest.raises(ValueError, match="BTC/USDT"):
+        LiveRuntimeState.from_dict(raw)
 
 
 @pytest.mark.parametrize("runtime_revision", [None, "", "   "])
@@ -508,7 +537,7 @@ def test_memory_store_lease_is_exclusive_until_release():
     assert store.acquire_lease("live:abc") is True
 
 
-@pytest.mark.parametrize("version_delta", [-3, 1])
+@pytest.mark.parametrize("version_delta", [-4, 1])
 def test_runtime_state_rejects_non_current_schema(version_delta):
     raw = LiveRuntimeState(
         state_key="sim:abc",

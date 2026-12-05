@@ -207,12 +207,16 @@ class StrategyMetrics:
       is absent or zero
     - trades: count
     - avg_trade_return: notional-weighted mean net return per realized exit
+    - bankrupt: the equity curve reached zero or below; total_return and
+      max_drawdown then come from the raw curve and can pass -1, while the
+      period statistics stop at the last positive point
     """
 
     # Universal (all strategies produce these)
     total_return: float
     max_drawdown: float = 0.0
     trades: int = 0
+    bankrupt: bool = False
 
     # Full-sample period-return summary (never annualized)
     mean_period_return: float | None = None

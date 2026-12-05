@@ -34,7 +34,7 @@ class TestOlderCheckpointsAreStillRejected:
 
     @pytest.mark.parametrize(
         "version",
-        [_STATE_SCHEMA_VERSION - 3, _STATE_SCHEMA_VERSION + 1, None, "26"],
+        [_STATE_SCHEMA_VERSION - 4, _STATE_SCHEMA_VERSION + 1, None, "26"],
     )
     def test_anything_but_a_loadable_version_is_refused(self, version: object) -> None:
         with pytest.raises(ValueError):
@@ -45,12 +45,12 @@ class TestTheRefusalIsActionable:
     @pytest.fixture
     def message(self) -> str:
         with pytest.raises(ValueError) as excinfo:
-            LiveRuntimeState.from_dict(_document(_STATE_SCHEMA_VERSION - 3))
+            LiveRuntimeState.from_dict(_document(_STATE_SCHEMA_VERSION - 4))
         return str(excinfo.value)
 
     def test_it_still_reports_both_versions(self, message: str) -> None:
         assert str(_STATE_SCHEMA_VERSION) in message
-        assert str(_STATE_SCHEMA_VERSION - 3) in message
+        assert str(_STATE_SCHEMA_VERSION - 4) in message
 
     def test_it_says_why_no_automatic_migration_happens(self, message: str) -> None:
         """Otherwise this reads as a missing feature rather than a decision."""
@@ -72,5 +72,5 @@ class TestTheRefusalIsActionable:
         """A per-version changelog in an error string is drift-prone: it would
         need editing on every bump and would silently go stale when it was
         not. The procedure is the same whatever the stored version is."""
-        for version in range(_STATE_SCHEMA_VERSION - 8, _STATE_SCHEMA_VERSION - 3):
+        for version in range(_STATE_SCHEMA_VERSION - 9, _STATE_SCHEMA_VERSION - 4):
             assert str(version) not in message

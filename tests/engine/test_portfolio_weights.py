@@ -272,7 +272,7 @@ class TestRebalanceExecution:
         assert positions["A"].quantity < 5.0
         assert positions["B"].quantity < 10.0
 
-    def test_insufficient_cash_reports_a_runtime_event_and_skips_additions(self) -> None:
+    def test_insufficient_margin_reports_a_runtime_event_and_skips_additions(self) -> None:
         """A minimum-commission floor that dwarfs available cash makes any
         nonzero scale unaffordable — additions are dropped entirely, and the
         drop must be reported as a RuntimeEvent, not just a log line."""
@@ -299,10 +299,10 @@ class TestRebalanceExecution:
         assert len(result.runtime_events) == 1
         event = result.runtime_events[0]
         assert event.event_type == "decision_skipped"
-        assert event.detail["reason"] == "insufficient_cash"
+        assert event.detail["reason"] == "insufficient_margin"
         assert event.detail["symbols"] == ["A"]
 
-    def test_zero_cash_additions_report_insufficient_cash(self) -> None:
+    def test_zero_margin_additions_report_insufficient_margin(self) -> None:
         positions: dict[str, PositionState] = {}
         initial = _process(
             PortfolioWeights(weights={"A": 1.0}),
@@ -326,9 +326,9 @@ class TestRebalanceExecution:
         event = result.runtime_events[0]
         assert event.event_type == "decision_skipped"
         assert event.detail == {
-            "reason": "insufficient_cash",
+            "reason": "insufficient_margin",
             "symbols": ["B"],
-            "available_cash": pytest.approx(0.0),
+            "available_margin": pytest.approx(0.0),
         }
 
     def test_runtime_events_preserve_reduction_then_addition_order(self) -> None:
@@ -357,7 +357,7 @@ class TestRebalanceExecution:
             "volume_capped",
         ]
 
-    def test_reduction_runtime_event_precedes_cash_event(self) -> None:
+    def test_reduction_runtime_event_precedes_margin_event(self) -> None:
         positions: dict[str, PositionState] = {}
         initial = _process(
             PortfolioWeights(weights={"A": 1.0}),
@@ -380,7 +380,7 @@ class TestRebalanceExecution:
         assert [event.symbol for event in result.runtime_events] == ["A", None]
         assert [event.detail["reason"] for event in result.runtime_events] == [
             "volume_capped",
-            "insufficient_cash",
+            "insufficient_margin",
         ]
         assert result.runtime_events[1].detail["symbols"] == ["B"]
 
@@ -700,7 +700,7 @@ class TestBacktestRebalance:
             pytest.approx(2.5),
         )
 
-    def test_cash_scaled_tail_is_final_when_no_reduction_is_pending(self) -> None:
+    def test_margin_scaled_tail_is_final_when_no_reduction_is_pending(self) -> None:
         frame = _multi_asset_frame(opens={"A": [100.0] * 5})
         cost_model = replace(CostModel.zero(), commission_rate=0.01)
 
@@ -735,14 +735,14 @@ class TestBacktestRebalance:
         constrained = next(
             event
             for event in result.runtime_events
-            if event.detail.get("reason") == "rebalance_constrained_by_cash"
+            if event.detail.get("reason") == "rebalance_constrained_by_margin"
         )
         assert constrained.detail["requested_quantity"] == pytest.approx(10.0)
         assert constrained.detail["filled_quantity"] == pytest.approx(1_000.0 / 101.0)
         assert constrained.detail["cancelled_quantity"] == pytest.approx(10.0 - 1_000.0 / 101.0)
         assert constrained.detail["remaining_quantity"] == 0.0
 
-    def test_unresolved_new_symbol_does_not_keep_cash_tail_alive(self) -> None:
+    def test_unresolved_new_symbol_does_not_keep_margin_tail_alive(self) -> None:
         frame = _multi_asset_frame(opens={"A": [100.0] * 5, "B": [100.0] * 5})
         timestamps = frame.index.get_level_values("datetime").unique()
         frame = frame.drop(index=("B", timestamps[1]))
@@ -779,7 +779,8 @@ class TestBacktestRebalance:
         b_cancellation = next(
             event
             for event in result.runtime_events
-            if event.symbol == "B" and event.detail.get("reason") == "rebalance_constrained_by_cash"
+            if event.symbol == "B"
+            and event.detail.get("reason") == "rebalance_constrained_by_margin"
         )
         assert b_cancellation.detail["requested_quantity"] == pytest.approx(5.0)
         assert b_cancellation.detail["filled_quantity"] == 0.0
