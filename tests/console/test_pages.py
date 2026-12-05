@@ -235,7 +235,7 @@ def test_the_mode_filter_scopes_cards_and_the_header_follows_it(monkeypatch) -> 
     head = app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY)
     assert head.options == ["Sim", "Backtest"] and head.value == "sim"
     run = app.selectbox(key=common.RUN_KEY)
-    assert run.options == [run.options[0]] and run.value == "run-trend"
+    assert len(run.options) == 2 and run.value == "run-trend"  # run-trend and an earlier sim run
 
     app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("live").run()
     assert not app.exception
@@ -573,7 +573,7 @@ def test_run_options_list_one_mode_newest_first_and_each_mode_has_its_default(mo
     assert [o for o in app.selectbox(key=common.RUN_KEY).options] == sorted(
         app.selectbox(key=common.RUN_KEY).options, reverse=True
     )
-    assert len(app.selectbox(key=common.RUN_KEY).options) == 2
+    assert len(app.selectbox(key=common.RUN_KEY).options) == 3
     head = app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY)
     assert head.options == ["Live", "Sim", "Backtest"]
     head.set_value("live").run()
@@ -597,9 +597,12 @@ def test_identical_run_labels_still_expose_distinct_ids(monkeypatch) -> None:
     monkeypatch.setattr(db, "query", same_time)
     app = _strategy_app().run()
     labels = app.selectbox(key=common.RUN_KEY).options
-    assert len(set(labels)) == 2
-    assert labels[0].endswith("run-trend")
-    assert labels[1].endswith("run-trend-backtest")
+    assert len(set(labels)) == 3
+    assert sorted(label.split(" · ")[1] for label in labels) == [
+        "run-trend",
+        "run-trend-2",
+        "run-trend-backtest",
+    ]
 
 
 def test_requesting_signal_analysis_sets_its_run_without_an_account(monkeypatch) -> None:
@@ -850,7 +853,8 @@ def test_a_card_counts_the_strategys_runs_of_its_mode() -> None:
 
     sim = queries.strategy_cards(runs, overview, now, "sim").set_index("strategy_name")
     backtest = queries.strategy_cards(runs, overview, now, "backtest").set_index("strategy_name")
-    assert sim.loc["Momentum Trend", "runs"] == 2 and sim.loc["Opening Range", "runs"] == 1
+    # The sample has run-trend and run-trend-2; run-trend-older is the third.
+    assert sim.loc["Momentum Trend", "runs"] == 3 and sim.loc["Opening Range", "runs"] == 1
     assert backtest.loc["Momentum Trend", "runs"] == 1  # a sim run is not a backtest run
 
     def footer(frame: pd.DataFrame, name: str, **override: int) -> str:
@@ -862,10 +866,10 @@ def test_a_card_counts_the_strategys_runs_of_its_mode() -> None:
         html = ui.strategy_card(card, selected=False).split('<div class="card-foot">')[1]
         return re.sub(r"<[^>]+>", "|", html).strip("|").replace("||", "|").strip("|")
 
-    assert footer(sim, "Momentum Trend") == "Sim|2 open positions · 2 runs"
+    assert footer(sim, "Momentum Trend") == "Sim|2 open positions · 3 runs"
     assert footer(sim, "Opening Range") == "Sim|No position"
-    assert footer(backtest, "Mean Reversion") == "Backtest"
-    assert footer(backtest, "Mean Reversion", runs=3) == "Backtest|3 runs"
+    assert footer(backtest, "Pairs Rotation") == "Backtest"
+    assert footer(backtest, "Mean Reversion") == "Backtest|3 runs"
 
 
 def test_a_strategy_with_live_and_sim_runs_has_a_card_under_each_mode() -> None:
@@ -1069,7 +1073,7 @@ def test_cards_note_positions_only_where_they_are_monitored(monkeypatch) -> None
 
     assert "No position" in card("Opening Range") and "2 open positions" in card("Momentum Trend")
     assert "1 open position<" in card("Basis Spread")
-    assert "runs" not in card("Momentum Trend")
+    assert "· 2 runs" in card("Momentum Trend") and "runs" not in card("Opening Range")
     app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("backtest").run()
     assert "Flat" not in card("Mean Reversion") and " open" not in card("Mean Reversion")
 

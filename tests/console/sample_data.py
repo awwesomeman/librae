@@ -40,6 +40,14 @@ EXTRA_RUNS = [
 ]
 FINAL_EQUITY |= {key: 100000.0 + 1500.0 * (i - 4) for i, (key, *_) in enumerate(EXTRA_RUNS)}
 
+# Earlier runs of strategies above, so a card has more than one run of its mode to count.
+EARLIER_RUNS = [
+    ("run-backtest-2", "Mean Reversion", "backtest", 20, None, 0),
+    ("run-backtest-3", "Mean Reversion", "backtest", 30, None, 0),
+    ("run-trend-2", "Momentum Trend", "sim", 9, 30, 10),
+]
+FINAL_EQUITY |= {"run-backtest-2": 117300.0, "run-backtest-3": 109800.0, "run-trend-2": 102600.0}
+
 # Descriptions as runs store them (backtest_runs.description); runs not listed have none.
 DESCRIPTIONS = {
     "run-trend": """Entry: long when the close breaks above the 20-bar upper band (2 sigma) \
@@ -91,6 +99,7 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
                 ("run-backtest", "Mean Reversion", "backtest", 10, None, 0),
                 ("run-trend-backtest", "Momentum Trend", "backtest", 12, None, 0),
                 *EXTRA_RUNS,
+                *EARLIER_RUNS,
             ]
         ]
     )
