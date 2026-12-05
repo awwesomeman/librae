@@ -195,8 +195,8 @@ Times display in `LIBRAE_CONSOLE_TIMEZONE` (an IANA name such as
 UTC.
 
 Use **Overview** for the recent run directory; clicking a strategy name opens
-**Strategy** with that run and account. A strategy run opens with its header (name, timeframe, status, when it last
-updated and which bar its signals were last checked on) and, when the run
+**Strategy** with that run and account. A strategy run opens with its header (name, timeframe, one status chip,
+when it last updated, its newest stored bar and the bar its signals were last checked on) and, when the run
 stores a description, that text as written; then come Performance, Positions,
 Runtime Events and Settings. Performance and Positions use the account
 selection. Performance leads with one row of the account's results: return, net
@@ -212,8 +212,19 @@ first. A card shows the mode, run state and open positions of a polling run, its
 equity and return; it stands for the strategy's newest run of the chosen mode, so
 a strategy with live and sim runs has a card under each, and choosing it opens
 that run. The header's Mode control (the strategy's own modes) and Run list narrow
-to any other run of the strategy. Lists cover the most recent runs, bounded by
-`queries.RECENT_RUNS`.
+to any other run of the strategy; a run is named by when it started, not by its last
+restart. A control with a single choice (the mode, the account, the symbol, the run) reads
+as plain text. Lists cover the most recent runs, bounded by `queries.RECENT_RUNS`.
+
+The chip is Running, Market closed (with the next open), Stalled, Halted or
+Bankrupt, and its hover text says why. A closed market comes from the trading
+calendar of the symbols' stored bars, so a weekend or holiday is neither a stall nor a
+delayed bar; an
+engine that stopped reporting is Stalled whether the market is open or not. Positions
+draws an open position as a dashed line at its entry price, titled with its size and
+unrealized P&L, and opens the price chart from the bar it was entered on. Fills are
+marked ▲ below (buys) and ▼ above (sells) their price with their quantity.
+Performance shows a bankrupt account, and Runtime Events spell out each margin call.
 
 Time-series charts use TradingView Lightweight Charts, bundled in the package
 with its license and notice, so the browser loads no chart code from the
@@ -236,13 +247,13 @@ without a run ID are not selectable in the console.
 - Status panels (run status, equity, open positions, runtime events and latest
   signals) rerun every `LIBRAE_CONSOLE_REFRESH_SECONDS` (default 30) as
   Streamlit fragments. Performance, fills and signal analysis refresh every
-  five minutes. Each financial or signal view groups data age and a whole-page
-  Refresh button above its content; check times and cadence appear on hover.
+  five minutes. Each financial or signal view has a whole-page Refresh button
+  above its content; the data's age and check time are in the header's hover text.
   Queries are cached for a few seconds so open tabs share database reads.
-- A status panel shows how old its newest row is and warns when it is older
-  than two bars plus three poll cycles. Market closures are not modelled, so
-  a run on a session calendar shows the warning while its market is closed.
-  Alerting stays with the notifier and health checks, not the console.
+- A run's state (Running, Market closed, Stalled, Halted, Bankrupt) comes from one
+  function, `queries.run_health`, so the header chip, the strategy cards and the
+  Overview's Status and Data Freshness columns always agree. Alerting stays
+  with the notifier and health checks, not the console.
 - The halt flag and last decided event come from the run's checkpoint in
   `execution_runtime_state`; a backtest has none.
 - Query results are bounded: recent runs and the newest history rows (a

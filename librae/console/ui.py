@@ -84,7 +84,36 @@ def hint(label: str, explanation: str) -> str:
     )
 
 
-_STATE_LABELS = {"running": "Running", "stale": "Stale", "halted": "Halted"}
+# One word per run state, on a strategy card, in the run directory and in the
+# header's chip: the states of ``queries.RunHealth``.
+STATE_LABELS = {
+    "running": "Running",
+    "closed": "Market closed",
+    "stalled": "Stalled",
+    "halted": "Halted",
+    "bankrupt": "Bankrupt",
+}
+
+
+def status_chip(state: str, label: str, detail: str) -> str:
+    """A run's state as a dot and its words, with what it means on hover or focus."""
+    return f'<span class="run-state state-{state}">{hint(label, detail)}</span>'
+
+
+def state_note(chip: str, text: str) -> None:
+    """A state chip with one line beside it, for a state that holds on the page's data."""
+    st.html(f'<div class="state-note">{chip}<span>{escape(text)}</span></div>')
+
+
+def field(label: str, value: str, *, stacked: bool = False) -> None:
+    """A control with a single choice, as plain text: its label, then the one value.
+
+    ``stacked`` puts the label above the value, as a form control's label sits.
+    """
+    st.html(
+        f'<div class="field{" stacked" if stacked else ""}"><span class="field-label">{escape(label)}</span>'
+        f'<span class="field-value">{escape(value)}</span></div>'
+    )
 
 
 def card_notes(card: pd.Series) -> list[str]:
@@ -117,8 +146,8 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
     Total Return, the only coloured figure, and Equity are labelled rows, a dash where there
     is no equity yet. The footer holds the mode tag and, muted, ``card_notes``.
     """
-    status = card["status"] if isinstance(card["status"], str) else "unknown"
-    state = _STATE_LABELS.get(status, "") if card["mode"] != "backtest" else ""
+    state = card["status"] if card["mode"] != "backtest" else None
+    state = state if state in STATE_LABELS else None
     if pd.notna(card["return"]):
         sign = "up" if card["return"] >= 0 else "down"
         total_return = f'<span class="card-return {sign}">{card["return"]:+.2%}</span>'
@@ -140,11 +169,7 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
         f'<div class="strategy-card{" is-selected" if selected else ""}">'
         '<div class="card-top">'
         f'<div class="card-name"><span>{name}</span></div>'
-        + (
-            f'<span class="run-state state-{status.replace(" ", "-")}">{state}</span>'
-            if state
-            else ""
-        )
+        + (f'<span class="run-state state-{state}">{STATE_LABELS[state]}</span>' if state else "")
         + "</div>"
         f'<div class="card-figures">{figures}</div>'
         f'<div class="card-foot"><span class="mode-badge mode-{escape(str(card["mode"]))}">'

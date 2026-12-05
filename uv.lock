@@ -712,6 +712,7 @@ cli = [
     { name = "pyyaml" },
 ]
 console = [
+    { name = "exchange-calendars" },
     { name = "plotly" },
     { name = "psycopg2-binary" },
     { name = "streamlit" },
@@ -752,6 +753,7 @@ us-live = [
 requires-dist = [
     { name = "ccxt", marker = "extra == 'crypto-live'", specifier = ">=4.5.66,<5" },
     { name = "exchange-calendars", marker = "extra == 'calendars'", specifier = ">=4.5" },
+    { name = "exchange-calendars", marker = "extra == 'console'", specifier = ">=4.5" },
     { name = "exchange-calendars", marker = "extra == 'db'", specifier = ">=4.5" },
     { name = "exchange-calendars", marker = "extra == 'test'", specifier = ">=4.5" },
     { name = "exchange-calendars", marker = "extra == 'tw-live'", specifier = ">=4.5" },

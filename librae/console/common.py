@@ -140,9 +140,7 @@ def run_selectors(*, signal: bool = False) -> DeltaGenerator | None:
         if not match.empty:
             _remember(match.iloc[0]["strategy_name"], match.iloc[0]["mode"])
         else:
-            st.warning(
-                "The selected run is no longer in the recent run list. Showing the latest run."
-            )
+            st.info("The selected run is no longer in the recent run list. Showing the latest run.")
         st.session_state[run_key] = pending
         if not signal:
             st.session_state[SECTION_KEY] = None
@@ -155,35 +153,48 @@ def run_selectors(*, signal: bool = False) -> DeltaGenerator | None:
     # The shared choice applies where this page offers it; otherwise the page shows its
     # first mode and leaves the choice for the page that does.
     chosen_mode = st.session_state.get(MODE_KEY)
-    st.session_state[widget] = chosen_mode if chosen_mode in modes else modes[0]
-    mode = st.segmented_control(
-        "Mode",
-        modes,
-        key=widget,
-        format_func=lambda value: f"{value.title()} {counts[value]}",
-        required=True,
-        label_visibility="collapsed",
-        on_change=_choose_mode,
-        args=(widget,),
-    )
+    if len(modes) == 1:
+        # One mode is not a choice to offer: it reads as text.
+        mode = modes[0]
+        ui.field("Mode", f"{mode.title()} {counts[mode]}")
+    else:
+        st.session_state[widget] = chosen_mode if chosen_mode in modes else modes[0]
+        mode = st.segmented_control(
+            "Mode",
+            modes,
+            key=widget,
+            format_func=lambda value: f"{value.title()} {counts[value]}",
+            required=True,
+            label_visibility="collapsed",
+            on_change=_choose_mode,
+            args=(widget,),
+        )
     cards = queries.strategy_cards(
-        runs, db.query(queries.ACCOUNT_OVERVIEW, (queries.RECENT_RUNS,)), now(), mode
+        runs,
+        db.query(queries.ACCOUNT_OVERVIEW, (queries.RECENT_RUNS,)),
+        db.query(queries.RECENT_MARKS, (queries.RECENT_RUNS,)),
+        now(),
+        mode,
     )
     keep_valid(name_key, cards["strategy_name"].tolist())
     strategy = st.session_state[name_key]
     _strategy_cards(cards, strategy, run_key)
     preferred = cards.set_index("strategy_name")["run_id"].get(strategy)
     shown = runs[(runs["strategy_name"] == strategy) & (runs["mode"] == mode)]
+    # A run's own start, not its run time, which each restart updates.
+    shown = shown.assign(start=queries.started(shown)).sort_values(
+        "start", ascending=False, kind="stable"
+    )
     run_ids = shown["run_id"].tolist()
     with_timeframe = shown["timeframe"].nunique() > 1
     labels = {
-        row.run_id: f"{tz.local(row.run_at):%Y-%m-%d %H:%M:%S}"
-        + (f" · {row.timeframe}" if with_timeframe else "")
+        row.run_id: f"started {tz.local(row.start):%Y-%m-%d %H:%M}"
+        + (f" \u00b7 {row.timeframe}" if with_timeframe else "")
         for row in shown.itertuples()
     }
     duplicate_labels = pd.Series(labels, dtype=str).duplicated(keep=False)
     for run_id in duplicate_labels[duplicate_labels].index:
-        labels[run_id] += f" · {run_id}"
+        labels[run_id] += f" \u00b7 {run_id}"
     if st.session_state.get(run_key) not in run_ids:
         st.session_state[run_key] = preferred if preferred in run_ids else next(iter(run_ids), None)
     strategy_modes = [
@@ -213,15 +224,18 @@ def run_selectors(*, signal: bool = False) -> DeltaGenerator | None:
                     on_change=_choose_mode,
                     args=(head_widget,),
                 )
-            st.selectbox(
-                "Run",
-                run_ids,
-                key=run_key,
-                format_func=labels.get,
-                placeholder="No runs recorded",
-                label_visibility="collapsed",
-                width=240,
-            )
+            if len(run_ids) == 1:
+                ui.field("Run", labels[run_ids[0]])
+            else:
+                st.selectbox(
+                    "Run",
+                    run_ids,
+                    key=run_key,
+                    format_func=lambda run_id: f"Run \u00b7 {labels[run_id]}",
+                    placeholder="No runs recorded",
+                    label_visibility="collapsed",
+                    width=280,
+                )
     return header
 
 
@@ -290,13 +304,16 @@ def account_selector(selected: Selection) -> Selection:
     if accounts.empty:
         return selected
     labels = {row.account_id: f"{row.account_id} · {row.currency}" for row in accounts.itertuples()}
+    if len(accounts) == 1:
+        account_id = accounts["account_id"].iloc[0]
+        ui.field("Account", labels[account_id])
+        return Selection(selected.run, account_id, str(accounts["currency"].iloc[0]))
     account_id = st.segmented_control(
         "Account",
         accounts["account_id"].tolist(),
         key=ACCOUNT_KEY,
         format_func=labels.get,
         required=True,
-        disabled=len(accounts) == 1,
         help="Performance and positions for this account only; balances are never combined.",
     )
     currency = accounts.loc[accounts["account_id"] == account_id, "currency"].iloc[0]
@@ -307,8 +324,8 @@ def now() -> pd.Timestamp:
     return pd.Timestamp.now(tz="UTC")
 
 
-def as_of(ts: object, *, behind: bool = False, what: str = "The newest data") -> None:
-    """Caption a panel with the time of its newest data, warning when that is late."""
+def as_of(ts: object) -> None:
+    """Caption a page with the time of its newest data; only the overview, which has no header."""
     if ts is None or pd.isna(ts):
         st.caption("No data yet.")
         return
@@ -322,16 +339,10 @@ def as_of(ts: object, *, behind: bool = False, what: str = "The newest data") ->
         )
         + f"<span>Checked {tz.label(current, '%H:%M:%S')}</span></div>"
     )
-    if behind:
-        st.warning(
-            f"{what} is older than two bars plus three check intervals: the run may have "
-            "stalled (a market closure also explains it).",
-            icon=":material/schedule:",
-        )
 
 
 def _explain_status(row: pd.Series, status: str) -> str:
-    """What a run's status means, with the run's own check interval and Stale limit."""
+    """What a run's status means, with the run's own check interval and Stalled limit."""
     poll = row["poll_seconds"]
     valid_poll = pd.notna(poll) and poll > 0
     limit = (
@@ -341,7 +352,7 @@ def _explain_status(row: pd.Series, status: str) -> str:
     )
     cadence = (
         f" The engine fetches market data every {float(poll):g} seconds; after "
-        f"{HEARTBEAT_STALE_AFTER_POLLS} missed updates ({limit}) the run is marked Stale."
+        f"{HEARTBEAT_STALE_AFTER_POLLS} missed updates ({limit}) the run is marked Stalled."
         if valid_poll
         else ""
     )
@@ -355,12 +366,59 @@ def _explain_status(row: pd.Series, status: str) -> str:
     return explanation
 
 
+def _health_label(health: queries.RunHealth) -> str:
+    if health.state == "closed":
+        return f"{ui.STATE_LABELS['closed']} \u00b7 next open {tz.local(health.next_open):%a %m-%d %H:%M}"
+    return ui.STATE_LABELS[health.state]
+
+
+def _health_detail(
+    health: queries.RunHealth, row: pd.Series, marks: pd.DataFrame, current: pd.Timestamp
+) -> str:
+    """What a run's state means, with the run's own check interval and the market's schedule."""
+    detail = {
+        "bankrupt": "The account's equity reached zero or below; the run has stopped trading.",
+        "halted": "The checkpoint is halted; no new entries are placed until an operator "
+        "resets it.",
+    }.get(health.state)
+    if detail is None:
+        match (health.state, health.cause):
+            case ("closed", _):
+                detail = (
+                    f"The market is closed until {tz.label(health.next_open)}, so no new bar is "
+                    f"due before then. {_explain_status(row, 'running')}"
+                )
+            case ("stalled", "data"):
+                late = marks[marks["symbol"] == health.symbol]
+                detail = (
+                    f"The market is open but the next bar of {health.symbol} is overdue: the "
+                    f"newest stored one starts at {tz.label(late['ts'].iloc[0])}, and none "
+                    f"arrived within {HEARTBEAT_STALE_AFTER_POLLS} check intervals of its "
+                    "close."
+                )
+            case ("stalled", "unplaced"):
+                detail = (
+                    "The newest bar is older than two bars plus "
+                    f"{HEARTBEAT_STALE_AFTER_POLLS} check intervals. No trading calendar could "
+                    "place it (or no bar is stored), so a market closure cannot be ruled out."
+                )
+            case ("stalled", cause):
+                detail = _explain_status(row, "stale" if cause == "heartbeat" else "not polling")
+            case _:
+                detail = _explain_status(row, "running")
+    if health.state not in ("halted", "bankrupt") and pd.isna(row["halted"]):
+        detail += " No halt flag is recorded in the latest checkpoint."
+    return f"{detail} Checked {tz.label(current, '%H:%M:%S')}."
+
+
 @st.fragment(run_every=REFRESH_SECONDS)
 def title_line(run_id: str, name: str, mode: str, timeframe: str) -> None:
-    """Strategy name and timeframe tag, with the run state and when it last reported below.
+    """Strategy name, timeframe tag and the run's one status chip, then when it last reported.
 
-    The run id is the name's hover text. A backtest has no runtime, so it shows only the
-    name and tag.
+    The chip is the run's only status: ``queries.run_health`` decides it and its hover text
+    says why. Below it, how long ago the run updated, its newest stored bar and the bar its
+    signals were last checked on. The run id is the name's hover text. A backtest has no
+    runtime, so it shows only the name and tag.
     """
     tags = f'<span class="mode-badge">{escape(str(timeframe))}</span>'
     title = f'<h1 class="strategy-title">{ui.hint(name, f"Run ID: {run_id}")}</h1>'
@@ -371,39 +429,43 @@ def title_line(run_id: str, name: str, mode: str, timeframe: str) -> None:
         )
         return
     row = state.iloc[0]
+    marks = db.query(queries.LATEST_MARKS, (run_id,))
     current = now()
-    status = queries.run_status(row["last_heartbeat_at"], row["poll_seconds"], current)
-    halted = None if pd.isna(row["halted"]) else bool(row["halted"])
+    health = queries.run_health(row, marks, current)
+    chip = ui.status_chip(
+        health.state, _health_label(health), _health_detail(health, row, marks, current)
+    )
     heartbeat = row["last_heartbeat_at"]
     decision = row["last_decision_bar"]
-    explanation = _explain_status(row, status)
+    newest = marks["ts"].max() if not marks.empty else None
     updated = (
         "No updates yet"
         if pd.isna(heartbeat)
         else f"Updated {queries.format_age(current - heartbeat)} ago"
+    )
+    latest_bar = (
+        "No bars stored" if newest is None else f"Latest bar {tz.local(newest):%m-%d %H:%M}"
     )
     last_check = (
         "No signal check yet"
         if pd.isna(decision)
         else f"Signals checked on the {tz.local(decision):%m-%d %H:%M} bar"
     )
-    state_class = "halted" if halted else status.replace(" ", "-")
-    state_hint = (
-        "The checkpoint is halted; no new entries are placed." if halted else explanation
-    ) + (" No halt flag is recorded in the latest checkpoint." if halted is None else "")
-    pill = (
-        f'<span class="run-state state-{state_class}">'
-        + ui.hint("Halted" if halted else status.title(), state_hint)
-        + "</span>"
-    )
     meta = (
-        pill
-        + '<span class="sep" aria-hidden="true">\u00b7</span>'
-        + ui.hint(
+        ui.hint(
             updated,
-            explanation
+            _explain_status(row, queries.run_status(heartbeat, row["poll_seconds"], current))
             + (f" Last updated: {tz.label(heartbeat)}." if pd.notna(heartbeat) else "")
             + f" Checked {tz.label(current, '%H:%M:%S')}.",
+        )
+        + '<span class="sep" aria-hidden="true">\u00b7</span>'
+        + ui.hint(
+            latest_bar,
+            missing_bars(mode)
+            if newest is None
+            else "Start time of the newest bar stored for this run; bars are written when "
+            f"they close. Equity, positions and prices are as of this bar. Checked "
+            f"{tz.label(current, '%H:%M:%S')}.",
         )
         + '<span class="sep" aria-hidden="true">\u00b7</span>'
         + ui.hint(
@@ -416,26 +478,9 @@ def title_line(run_id: str, name: str, mode: str, timeframe: str) -> None:
         )
     )
     st.html(
-        f'<div class="strategy-head"><div class="strategy-head-main">{title}{tags}</div>'
+        f'<div class="strategy-head"><div class="strategy-head-main">{title}{tags}{chip}</div>'
         f'<div class="strategy-head-meta">{meta}</div></div>'
     )
-
-
-@st.fragment(run_every=REFRESH_SECONDS)
-def status_alerts(run_id: str) -> None:
-    """The halt and overdue-bar warnings of a run, refreshed with its status."""
-    state = db.query(queries.RUN_STATE, (run_id,))
-    if state.empty or state.iloc[0]["mode"] == "backtest":
-        return
-    row = state.iloc[0]
-    if row["halted"] is True or (pd.notna(row["halted"]) and bool(row["halted"])):
-        st.error("The run is halted: it places no new entries until an operator resets it.")
-    if queries.is_behind(row["last_decision_bar"], row["timeframe"], row["poll_seconds"], now()):
-        st.warning(
-            "The newest bar the strategy has evaluated is older than two bars plus three "
-            "check intervals. The run may have stalled, or its market may be closed.",
-            icon=":material/schedule:",
-        )
 
 
 def missing_bars(mode: str) -> str:
@@ -445,38 +490,9 @@ def missing_bars(mode: str) -> str:
     return "A sim or live run stores the bars behind its decisions; none are recorded here."
 
 
-def refresh_toolbar(
-    ts: object,
-    page: Literal["performance", "positions", "signal"],
-    *,
-    what: str,
-) -> None:
-    """Keep freshness and whole-page refresh together without resetting selections."""
-    checked = now()
-    has_data = ts is not None and pd.notna(ts)
-    freshness = (
-        f"{what} as of the {tz.local(pd.Timestamp(ts)):%m-%d %H:%M} bar"
-        if has_data
-        else "No Data Yet"
-    )
-    timestamp = (
-        "Start time of the newest bar stored for this run; bars are written when they "
-        f"close. {what} as of the bar starting {tz.label(ts)}. "
-        if has_data
-        else f"{what}: not recorded. "
-    )
-    with st.container(
-        horizontal=True,
-        horizontal_alignment="distribute",
-        vertical_alignment="center",
-        key=f"librae_{page}_toolbar",
-    ):
-        st.html(
-            '<div class="data-timestamp">'
-            + ui.hint(freshness, timestamp + f"Snapshot checked {tz.label(checked, '%H:%M:%S')}.")
-            + "</div>",
-            width="content",
-        )
+def refresh_button(page: Literal["performance", "positions", "signal"]) -> None:
+    """Refresh the whole page now, without resetting selections."""
+    with st.container(horizontal=True, horizontal_alignment="right", key=f"librae_{page}_toolbar"):
         if st.button(
             "Refresh",
             icon=":material/refresh:",

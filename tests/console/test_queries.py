@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import re
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -11,7 +14,12 @@ from tests.signal_outcome_contract import (
     SIGNAL_OUTCOME_LONG_FRACTIONS,
     make_signal_outcome_contract_ohlcv,
 )
-from tests.sql_schema_check import columns_by_table, single_table, unknown_columns
+from tests.sql_schema_check import (
+    columns_by_table,
+    single_table,
+    strip_non_columns,
+    unknown_columns,
+)
 
 NOW = pd.Timestamp("2026-03-01 12:00", tz="UTC")
 STATEMENTS = {
@@ -62,21 +70,39 @@ def test_run_status_allows_three_missed_polls(heartbeat, poll, expected) -> None
     assert queries.run_status(heartbeat, poll, NOW) == expected
 
 
-def test_with_status_flags_halted_and_behind_runs_only_while_polling() -> None:
+def test_with_health_gives_every_run_the_state_its_header_shows() -> None:
+    friday_night = pd.Timestamp("2026-12-04 20:00", tz="UTC")
+    saturday = pd.Timestamp("2026-12-05 06:00", tz="UTC")
     frame = pd.DataFrame(
         {
-            "last_heartbeat_at": [NOW, NOW, pd.NaT],
-            "poll_seconds": [60.0, 60.0, float("nan")],
-            "halted": [True, None, True],
-            "last_equity_at": [NOW, NOW - pd.Timedelta(minutes=14), NOW - pd.Timedelta(days=9)],
-            "timeframe": ["M5", "M5", "M5"],
+            "run_id": ["halted", "weekend", "overdue", "backtest", "weekend"],
+            "mode": ["live", "sim", "sim", "backtest", "sim"],
+            "last_heartbeat_at": [saturday, saturday, saturday, pd.NaT, saturday],
+            "poll_seconds": [60.0, 60.0, 60.0, float("nan"), 60.0],
+            "halted": [True, False, False, None, False],
+            "bankrupt": [False] * 5,
+            "last_decision_bar": [saturday] * 5,
+            "last_equity_at": [saturday, friday_night, saturday - pd.Timedelta(days=2)] * 1
+            + [saturday, friday_night],
+            "timeframe": ["H1"] * 5,
+        }
+    )
+    marks = pd.DataFrame(
+        {
+            "run_id": ["weekend", "overdue"],
+            "symbol": ["TXF", "TXF"],
+            "ts": [friday_night, pd.Timestamp("2026-12-03 06:00", tz="UTC")],
+            "calendar_id": ["XTAIFEX", "24/7"],
+            "session_mode": ["extended", "extended"],
         }
     )
 
-    out = queries.with_status(frame, NOW)
+    out = queries.with_health(frame, marks, saturday + pd.Timedelta(seconds=10))
 
-    assert out["status"].tolist() == ["halted", "running", "not polling"]
-    assert out["behind"].tolist() == [False, True, False]
+    # A weekend is not overdue; a 24/7 feed that stopped for two days is; a backtest is
+    # not polled; both account rows of one run agree.
+    assert out["status"].tolist() == ["halted", "closed", "stalled", "not polling", "closed"]
+    assert out["behind"].tolist() == [False, False, True, False, False]
 
 
 @pytest.mark.parametrize(
@@ -569,3 +595,306 @@ def test_equity_result_measures_return_against_the_accounts_first_equity() -> No
     empty = queries.equity_result(curve.iloc[0:0], 100.0)
     assert set(empty) == {"total_return", "net_pnl", "max_drawdown"}
     assert all(np.isnan(value) for value in empty.values())
+
+
+def test_the_bar_window_reaches_back_to_a_position_still_open() -> None:
+    latest = pd.Timestamp("2026-12-05 12:00", tz="UTC")
+    default = queries.bar_window("H1", latest)
+    assert default == (latest - pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS), latest)
+
+    recent = latest - pd.Timedelta(hours=30)
+    assert queries.bar_window("H1", latest, held_since=recent) == default
+    old = latest - pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS + 400)
+    start, end = queries.bar_window("H1", latest, held_since=old)
+    assert (start, end) == (old - pd.Timedelta(hours=queries.TRADE_PAD_BARS), latest)
+    # A chosen trade is the subject: the open position does not widen its window.
+    trade = (latest - pd.Timedelta(hours=60), latest - pd.Timedelta(hours=50))
+    assert queries.bar_window("H1", latest, trade, held_since=old) == queries.bar_window(
+        "H1", latest, trade
+    )
+
+
+def _health(
+    *,
+    now,
+    last_bar,
+    heartbeat_age=10,
+    halted=False,
+    bankrupt=False,
+    calendar="XTAIFEX",
+    mode="extended",
+):
+    now = pd.Timestamp(now, tz="UTC")
+    row = pd.Series(
+        {
+            "timeframe": "H1",
+            "poll_seconds": 30,
+            "last_heartbeat_at": now - pd.Timedelta(seconds=heartbeat_age),
+            "halted": halted,
+            "bankrupt": bankrupt,
+            "last_decision_bar": pd.Timestamp(last_bar, tz="UTC"),
+        }
+    )
+    marks = pd.DataFrame(
+        {
+            "symbol": ["TXF"],
+            "ts": [pd.Timestamp(last_bar, tz="UTC")],
+            "calendar_id": [calendar],
+            "session_mode": [mode],
+        }
+    )
+    return queries.run_health(row, marks, now)
+
+
+def test_a_weekend_is_a_closed_market_not_a_stall() -> None:
+    # TAIFEX's last bar of the week starts Friday 20:00 UTC (04:00 Saturday in Taipei).
+    health = _health(now="2026-12-05 06:00", last_bar="2026-12-04 20:00")
+
+    assert health.state == "closed"
+    assert health.next_open == pd.Timestamp("2026-12-07 00:45", tz="UTC")
+
+
+def test_the_same_gap_during_a_session_is_a_stall() -> None:
+    # Monday 03:10 UTC is mid-session, and the first bar of the week closed over an hour ago.
+    health = _health(now="2026-12-07 03:10", last_bar="2026-12-04 20:00")
+
+    assert (health.state, health.cause, health.symbol) == ("stalled", "data", "TXF")
+    # The bar before the one in progress is current.
+    assert _health(now="2026-12-07 03:10", last_bar="2026-12-07 01:45").state == "running"
+
+
+def test_a_silent_engine_is_stalled_even_while_the_market_is_closed() -> None:
+    health = _health(now="2026-12-05 06:00", last_bar="2026-12-04 20:00", heartbeat_age=600)
+
+    assert (health.state, health.cause) == ("stalled", "heartbeat")
+
+
+def test_bankruptcy_and_a_halt_outrank_every_other_state() -> None:
+    quiet = {"now": "2026-12-05 06:00", "last_bar": "2026-12-04 20:00"}
+
+    assert _health(**quiet, halted=True).state == "halted"
+    assert _health(**quiet, halted=True, bankrupt=True).state == "bankrupt"
+    assert _health(**quiet, heartbeat_age=600, halted=True).state == "halted"
+
+
+def test_a_run_whose_calendar_is_unknown_falls_back_to_the_bar_age(caplog) -> None:
+    row = pd.Series(
+        {
+            "timeframe": "H1",
+            "poll_seconds": 30,
+            "last_heartbeat_at": pd.Timestamp("2026-12-05 06:00", tz="UTC"),
+            "halted": False,
+            "bankrupt": False,
+            "last_decision_bar": pd.Timestamp("2026-12-04 20:00", tz="UTC"),
+        }
+    )
+    now = pd.Timestamp("2026-12-05 06:00:10", tz="UTC")
+    marks = pd.DataFrame(
+        {
+            "symbol": ["TXF"],
+            "ts": [row["last_decision_bar"]],
+            "calendar_id": ["NOPE"],
+            "session_mode": ["extended"],
+        }
+    )
+
+    queries._WARNED.clear()
+    with caplog.at_level("WARNING", logger=queries.logger.name):
+        health = queries.run_health(row, marks, now)
+        queries.run_health(row, marks, now)
+    # It cannot claim the market is open: the bar is old and nothing says why.
+    assert (health.state, health.cause, health.symbol) == ("stalled", "unplaced", None)
+    # The degradation is logged, once for the calendar rather than at every refresh.
+    assert [r.getMessage() for r in caplog.records].count(caplog.records[0].getMessage()) == 1
+    assert len(caplog.records) == 1 and "'NOPE'" in caplog.records[0].getMessage()
+    # With no stored bar at all, the last decision bar stands in.
+    empty = marks.iloc[:0]
+    assert queries.run_health(row, empty, now).cause == "unplaced"
+    row["last_decision_bar"] = now
+    assert queries.run_health(row, empty, now).state == "running"
+
+
+def test_a_margin_call_reads_as_a_sentence() -> None:
+    called = {
+        "equity": 9400.0,
+        "initial_margin": 11200.0,
+        "maintenance_margin": 9800.0,
+        "reductions": [
+            {"symbol": "BTCUSDT", "quantity": 0.2},
+            {"symbol": "ETHUSDT", "quantity": 1},
+        ],
+        "bankrupt": False,
+    }
+    events = pd.DataFrame(
+        {
+            "ts": pd.date_range("2026-12-05", periods=4, freq="h", tz="UTC"),
+            "event_type": ["margin_call", "margin_call", "margin_call", "halted"],
+            "symbol": ["", "", "", ""],
+            "reason": [None, None, None, "Operator review"],
+            "detail": [
+                json.dumps(called),
+                json.dumps({**called, "equity": -5.0, "reductions": [], "bankrupt": True}),
+                "not json",
+                '{"source": "x"}',
+            ],
+        }
+    )
+
+    out = queries.readable_events(events)
+
+    assert out.loc[0, "reason"] == "Equity below maintenance margin"
+    assert out.loc[0, "detail"] == (
+        "Equity 9,400.00, maintenance margin 9,800.00, initial margin 11,200.00. "
+        "Reducing BTCUSDT 0.2, ETHUSDT 1."
+    )
+    assert (
+        out.loc[1, "reason"] == "Bankrupt"
+        and "every position is closed out" in out.loc[1, "detail"]
+    )
+    # What it cannot read, and every other event, stays as stored.
+    assert out.loc[2:, ["reason", "detail"]].equals(events.loc[2:, ["reason", "detail"]])
+
+
+def test_the_header_and_the_run_directory_read_marks_for_the_same_symbols() -> None:
+    # Both step through the symbols run_bars holds, so one run cannot be judged on
+    # different symbols in its header and in the directory.
+    for sql in (queries.LATEST_MARKS, queries.RECENT_MARKS):
+        assert "MIN(symbol) FROM run_bars" in sql and "symbols" not in sql.replace(
+            "run_symbols", ""
+        )
+
+
+def _health_of(marks, now, *, timeframe="D1", heartbeat_age=10):
+    now = pd.Timestamp(now, tz="UTC")
+    row = pd.Series(
+        {
+            "timeframe": timeframe,
+            "poll_seconds": 30,
+            "last_heartbeat_at": now - pd.Timedelta(seconds=heartbeat_age),
+            "halted": False,
+            "bankrupt": False,
+            "last_decision_bar": pd.NaT,
+        }
+    )
+    frame = pd.DataFrame(
+        [
+            {
+                "symbol": symbol,
+                "ts": pd.Timestamp(ts, tz="UTC"),
+                "calendar_id": cal,
+                "session_mode": mode,
+            }
+            for symbol, ts, cal, mode in marks
+        ]
+    )
+    return queries.run_health(row, frame, now)
+
+
+# TAIFEX's extended daily bar of Friday 2026-12-04 starts at that day's night open
+# (07:00 UTC) and spans the day session too; the next one closes Tuesday 05:45 UTC.
+FRIDAY_D1 = ("TXF", "2026-12-04 07:00", "XTAIFEX", "extended")
+
+
+def test_a_bar_that_spans_sessions_follows_the_calendar_not_its_own_start() -> None:
+    # The weekend, the next bar's own start (Monday 07:00 UTC) still ahead: closed.
+    weekend = _health_of([FRIDAY_D1], "2026-12-05 12:00")
+    assert (weekend.state, weekend.next_open) == (
+        "closed",
+        pd.Timestamp("2026-12-07 00:45", tz="UTC"),
+    )
+    # Monday's day session is open although that bar has not started: not closed.
+    assert _health_of([FRIDAY_D1], "2026-12-07 03:00").state == "running"
+    # Between the day session's close and the night's open the market is closed again, and
+    # its next open comes from the calendar, not from the bar.
+    gap = _health_of([FRIDAY_D1], "2026-12-07 06:30")
+    assert (gap.state, gap.next_open) == ("closed", pd.Timestamp("2026-12-07 07:00", tz="UTC"))
+    # A bar overdue by the engine's own rule is stalled whatever the calendar says.
+    overdue = _health_of([FRIDAY_D1], "2026-12-09 03:00")
+    assert (overdue.state, overdue.cause, overdue.symbol) == ("stalled", "data", "TXF")
+
+
+def test_a_lunch_break_is_a_closed_market() -> None:
+    # Tokyo's regular session pauses 11:30 to 12:30 local (02:30 to 03:30 UTC); the bar
+    # before the pause starts at 02:00 UTC.
+    lunch = _health_of(
+        [("N225", "2026-12-07 02:00", "XTKS", "regular")], "2026-12-07 03:00", timeframe="H1"
+    )
+    assert (lunch.state, lunch.next_open) == ("closed", pd.Timestamp("2026-12-07 03:30", tz="UTC"))
+    morning = _health_of(
+        [("N225", "2026-12-07 00:00", "XTKS", "regular")], "2026-12-07 02:00", timeframe="H1"
+    )
+    assert morning.state == "running"
+
+
+def test_a_24_7_market_is_never_closed_even_when_the_clock_is_a_second_slow() -> None:
+    bar = ("BTC", "2026-12-07 06:00", "24/7", "extended")
+
+    # The bar closes at 07:00; a console clock one second behind the writer's still reads
+    # inside it, and it is neither closed nor late.
+    assert _health_of([bar], "2026-12-07 06:59:59", timeframe="H1").state == "running"
+    assert _health_of([bar], "2026-12-07 07:00:30", timeframe="H1").state == "running"
+    assert _health_of([bar], "2026-12-07 07:02:00", timeframe="H1").state == "running"
+    assert _health_of([bar], "2026-12-07 08:05:00", timeframe="H1").state == "stalled"
+
+
+def test_a_run_is_closed_only_when_every_symbol_is_and_waits_for_the_first_to_open() -> None:
+    taifex = ("TXF", "2026-12-04 20:00", "XTAIFEX", "extended")
+    # Both symbols closed: the soonest open is the TAIFEX one (Monday 00:45 UTC); NYSE opens at 14:30.
+    nyse = ("SPY", "2026-12-04 20:00", "XNYS", "regular")
+    both = _health_of([nyse, taifex], "2026-12-05 12:00", timeframe="H1")
+    assert (both.state, both.next_open) == ("closed", pd.Timestamp("2026-12-07 00:45", tz="UTC"))
+    # One open, one closed: the run is running.
+    mixed = _health_of(
+        [taifex, ("BTC", "2026-12-05 10:00", "24/7", "extended")],
+        "2026-12-05 12:00",
+        timeframe="H1",
+    )
+    assert mixed.state == "running" and mixed.next_open is None
+    # One closed and one overdue: the overdue one decides.
+    late = _health_of(
+        [taifex, ("BTC", "2026-12-04 10:00", "24/7", "extended")],
+        "2026-12-05 12:00",
+        timeframe="H1",
+    )
+    assert (late.state, late.symbol) == ("stalled", "BTC")
+
+
+def test_the_mark_statements_name_columns_that_exist() -> None:
+    """LATEST_MARKS and RECENT_MARKS are CTEs, which the single-table check skips: check
+    each read of one table on its own."""
+    schema = columns_by_table()
+    read = re.compile(
+        r"SELECT\s+(?:MIN\(\w+\)|[\w\s,]+?)\s+FROM\s+(run_bars|backtest_runs)\b[^()]*"
+    )
+    found = 0
+    for sql in (queries.LATEST_MARKS, queries.RECENT_MARKS):
+        for match in read.finditer(sql):
+            table = match.group(1)
+            stripped = strip_non_columns(match.group(0))
+            assert unknown_columns(table, stripped, schema) == [], match.group(0)
+            found += 1
+    assert found >= 7
+
+
+def test_the_directory_and_the_header_fall_back_on_the_same_decision_bar() -> None:
+    now = pd.Timestamp("2026-12-07 03:00", tz="UTC")
+    bar = now - pd.Timedelta(days=2)
+    fields = {
+        "timeframe": "H1",
+        "poll_seconds": 30,
+        "last_heartbeat_at": now,
+        "halted": False,
+        "bankrupt": False,
+        "last_decision_bar": bar,
+    }
+    no_marks = pd.DataFrame(columns=["run_id", "symbol", "ts", "calendar_id", "session_mode"])
+
+    header = queries.run_health(pd.Series(fields), no_marks.drop(columns="run_id"), now)
+    directory = queries.with_health(
+        pd.DataFrame([{"run_id": "r", "mode": "sim", "last_equity_at": now, **fields}]),
+        no_marks,
+        now,
+    )
+
+    assert (header.state, header.cause) == ("stalled", "unplaced")
+    assert directory["status"].tolist() == ["stalled"] and directory["behind"].tolist() == [True]
