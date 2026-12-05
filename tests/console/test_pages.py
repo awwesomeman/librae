@@ -839,6 +839,32 @@ def test_cards_survive_an_empty_overview_and_order_by_run_time_when_start_is_mis
     assert first["strategy_name"].iloc[0] == "Basis Spread"
 
 
+def test_a_card_with_no_equity_or_a_long_name_keeps_its_rows() -> None:
+    from librae.console import ui
+
+    name = 'A Strategy Name Of Sixty Characters, Escaped & Quoted "x" <b>ok</b>'[:60]
+    card = pd.Series(
+        {
+            "strategy_name": name,
+            "run_id": "r",
+            "mode": "backtest",
+            "status": float("nan"),
+            "equity": float("nan"),
+            "currency": float("nan"),
+            "return": float("nan"),
+            "open_positions": float("nan"),
+            "accounts": 0,
+            "runs": 1,
+        }
+    )
+    html = ui.strategy_card(card, selected=True)
+    assert "is-selected" in html and "run-state" not in html
+    assert f'title="{ui.escape(name)}"' in html and "<b>" not in html
+    assert 'class="card-return none">\u2014<' in html and 'class="card-equity none">\u2014<' in html
+    assert ">Total Return<" in html and ">Equity<" in html and "No equity yet" not in html
+    assert html.count("card-foot") == 1 and "Backtest" in html
+
+
 def test_a_card_counts_the_strategys_runs_of_its_mode() -> None:
     from librae.console import ui
 
@@ -908,7 +934,8 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     def cards() -> dict[str, str]:
         bodies = [e.proto.body for e in app.get("html") if 'class="strategy-card' in e.proto.body]
         return {
-            re.search(r'card-name">.*?<span>([^<]*)</span></div>', b).group(1): b for b in bodies
+            re.search(r'card-name" title="[^"]*"><span>([^<]*)</span></div>', b).group(1): b
+            for b in bodies
         }
 
     live = cards()
@@ -916,7 +943,13 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     # Row 1 is the name and, at its right, the state as one dot-and-word unit; the mode tag
     # sits in the footer, below the figures.
     halted = live["Funding Carry"]
-    assert re.search(r'card-name"><span>Funding Carry</span></div>', halted)
+    # The full name is in a tooltip, so a clipped name stays readable on a desktop.
+    assert re.search(r'card-name" title="Funding Carry"><span>Funding Carry</span></div>', halted)
+    # Two labelled rows, only the return coloured; the footer holds the mode tag.
+    figures = halted.split('<div class="card-figures">')[1].split('<div class="card-foot">')[0]
+    assert figures.index("Total Return") < figures.index('class="card-return up">+')
+    assert figures.index("Equity") < figures.index("105,400 USD")
+    assert figures.count('class="card-row"') == 2
     top = halted.split('<div class="card-figures">')[0]
     assert 'class="run-state state-halted">Halted<' in top and "mode-badge" not in top
     assert halted.split('<div class="card-foot">')[1].startswith('<span class="mode-badge')

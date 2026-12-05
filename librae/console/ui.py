@@ -117,27 +117,31 @@ _STATE_LABELS = {"running": "Running", "stale": "Stale", "halted": "Halted"}
 
 
 def strategy_card(card: pd.Series, *, selected: bool) -> str:
-    """One strategy's card: name and run state, equity and return, then a small footer.
+    """One strategy's card: name and run state, return and equity, then a footer.
 
-    ``card`` is one row of ``queries.strategy_cards``. The state is a dot with its word,
-    shown only for a polling run (a backtest's mode already says it has none). The footer
-    holds the mode tag and, muted, the open positions, the account count when there is
-    more than one account and the run count when there is more than one run.
+    ``card`` is one row of ``queries.strategy_cards``. The name is one line, its full text
+    in a ``title``; the state is a dot with its word, shown only for a polling run (a
+    backtest's mode already says it has none). Total Return, the only coloured figure, and
+    Equity are labelled rows, a dash where there is no equity yet. The footer holds the mode tag and, muted, the open
+    positions, the account count when there is more than one account and the run count when
+    there is more than one run.
     """
     status = card["status"] if isinstance(card["status"], str) else "unknown"
     state = _STATE_LABELS.get(status, "") if card["mode"] != "backtest" else ""
-    if pd.notna(card["equity"]):
-        currency = (
-            f' <span class="card-currency">{escape(card["currency"])}</span>'
-            if (pd.notna(card["currency"]) and card["currency"])
-            else ""
-        )
-        figures = f'<span class="card-equity">{card["equity"]:,.0f}{currency}</span>'
-    else:
-        figures = '<span class="card-empty">No equity yet</span>'
     if pd.notna(card["return"]):
         sign = "up" if card["return"] >= 0 else "down"
-        figures += f'<span class="card-return {sign}">{card["return"]:+.2%}</span>'
+        total_return = f'<span class="card-return {sign}">{card["return"]:+.2%}</span>'
+    else:
+        total_return = '<span class="card-return none">\u2014</span>'
+    if pd.notna(card["equity"]):
+        currency = f" {escape(card['currency'])}" if pd.notna(card["currency"]) else ""
+        equity = f'<span class="card-equity">{card["equity"]:,.0f}{currency}</span>'
+    else:
+        equity = '<span class="card-equity none">\u2014</span>'
+    figures = (
+        f'<div class="card-row"><span class="card-label">Total Return</span>{total_return}</div>'
+        f'<div class="card-row"><span class="card-label">Equity</span>{equity}</div>'
+    )
     # Positions left at a backtest's end are not monitored, so its card omits them.
     notes = []
     if card["mode"] != "backtest" and pd.notna(card["open_positions"]):
@@ -150,10 +154,11 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
     if card["runs"] > 1:
         notes.append(f"{int(card['runs'])} runs")
     footer = f"<span>{escape(' · '.join(notes))}</span>" if notes else ""
+    name = escape(str(card["strategy_name"]))
     return (
         f'<div class="strategy-card{" is-selected" if selected else ""}">'
         '<div class="card-top">'
-        f'<div class="card-name"><span>{escape(str(card["strategy_name"]))}</span></div>'
+        f'<div class="card-name" title="{name}"><span>{name}</span></div>'
         + (
             f'<span class="run-state state-{status.replace(" ", "-")}">{state}</span>'
             if state
