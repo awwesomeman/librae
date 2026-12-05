@@ -153,7 +153,8 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
         notes.append(f"{int(card['accounts'])} accounts")
     if card["runs"] > 1:
         notes.append(f"{int(card['runs'])} runs")
-    footer = f"<span>{escape(' · '.join(notes))}</span>" if notes else ""
+    text = escape(" · ".join(notes))
+    footer = f'<span title="{text}">{text}</span>' if notes else ""
     name = escape(str(card["strategy_name"]))
     return (
         f'<div class="strategy-card{" is-selected" if selected else ""}">'
