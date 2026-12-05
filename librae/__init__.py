@@ -111,7 +111,7 @@ from .core.utils import (
     to_canonical,
 )
 from .config.market_config import MarketConfig, get_market
-from .core.margin import MarginSpec, MarginTerms
+from .core.margin import MarginBracket, MarginSpec, MarginTerms
 from .config.symbols import AvailableSymbol, resolve_symbol
 
 __all__ = [
@@ -131,6 +131,7 @@ __all__ = [
     "AccountConfig",
     "AccountSnapshot",
     "MarketConfig",
+    "MarginBracket",
     "MarginSpec",
     "MarginTerms",
     "MarketDataSubscription",

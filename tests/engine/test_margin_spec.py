@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from itertools import pairwise
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -20,6 +21,7 @@ from librae.config.taifex_margin import _REVISIONS, taifex_index_margin
 from librae.core.cost_model import CostModel
 from librae.core.margin import (
     START_OF_TIME,
+    MarginBracket,
     MarginSpec,
     MarginTerms,
     calc_account_margin,
@@ -35,6 +37,7 @@ from librae.core.trading_calendar import (
 )
 
 from tests.conftest import make_test_cfg
+from tests.margin_terms import BTC_BRACKETS, bracket
 
 pytest.importorskip("exchange_calendars")
 
@@ -291,11 +294,13 @@ def test_a_revision_effective_on_a_closure_applies_after_the_next_regular_sessio
 # ---------------------------------------------------------------------------
 
 
-def _contract_config(symbol: str = "PERP", **route: object) -> RunConfig:
+def _contract_config(
+    symbol: str = "PERP", *, balance: float = 10_000.0, **route: object
+) -> RunConfig:
     return make_test_cfg(
         mode="backtest",
         symbols=[symbol],
-        account=AccountConfig(currency="USDT", initial_cash=10_000.0),
+        account=AccountConfig(currency="USDT", initial_cash=balance),
         instrument_overrides={
             symbol: {
                 "instrument_type": "contract_perpetual",
@@ -317,6 +322,8 @@ def _perp_frame(n: int = 6, price: float = 100.0) -> pd.DataFrame:
 
 
 _PERP_TERMS = {"basis": "rate", "initial": 0.01, "maintenance": 0.005}
+# The same rates as one bracket that holds up to 50,000 of notional.
+_PERP_BRACKET = {"basis": "rate", "brackets": [bracket(50_000.0, 100.0, 0.005, 0.0)]}
 
 
 def test_an_unregistered_contract_must_declare_its_margin() -> None:
@@ -413,9 +420,9 @@ def test_leverage_is_refused_where_it_cannot_apply(route: dict, message: str) ->
 
 
 def test_an_entry_past_the_bracket_cap_is_refused() -> None:
-    """The rates hold up to 50,000 of notional: 400 at 100 fits, adding 200
-    more would pass the cap and is refused whole."""
-    config = _contract_config(margin={**_PERP_TERMS, "max_notional": 50_000.0})
+    """The one bracket holds up to 50,000 of notional: 400 at 100 fits, adding
+    200 more would pass the cap and is refused whole."""
+    config = _contract_config(margin=_PERP_BRACKET)
     result = Backtest(
         _perp_frame(),
         _Script({0: [_long("PERP", 400.0)], 1: [_long("PERP", 200.0)]}),
@@ -425,6 +432,175 @@ def test_an_entry_past_the_bracket_cap_is_refused() -> None:
     assert [event.event_type for event in result.position_events][:1] == ["open"]
     assert "add" not in [event.event_type for event in result.position_events]
     assert _skip_reasons(result) == ["margin_bracket_exceeded"]
+
+
+# ---------------------------------------------------------------------------
+# Notional brackets
+# ---------------------------------------------------------------------------
+
+
+def _maintenance(spec: MarginSpec, quantity: float, price: float) -> float:
+    """Maintenance margin of one long of ``quantity`` at ``price``."""
+    position = PositionState(
+        symbol="PERP",
+        side="long",
+        entry_price=price,
+        quantity=quantity,
+        entry_at=START_OF_TIME,
+        periods_held=0,
+        entry_commission=0.0,
+        entry_slippage=0.0,
+        entry_tax=0.0,
+        total_entry_cost=price * quantity,
+    )
+    return calc_account_margin(
+        0.0,
+        {"PERP": position},
+        get_price=lambda _symbol, _position: price,
+        get_cost_model=lambda _symbol: CostModel.zero(),
+        is_spot=lambda _symbol: False,
+        get_margin=lambda _symbol: spec,
+        at=START_OF_TIME,
+    ).maintenance_margin
+
+
+def test_maintenance_follows_the_bracket_of_the_position_s_notional() -> None:
+    """Binance's maintenance is the notional times its bracket's rate less that
+    bracket's amount: 10 BTC at 26,000 hold 1,300 and 3,500,032.458 of notional
+    71,200.81144 (its examples), a 10,000 position 40 (0.4%, not the 10% of the
+    bracket 5x reaches), and the amounts keep it continuous at every cap."""
+    spec = MarginSpec.declared(BTC_BRACKETS)
+    brackets: list[dict[str, float]] = BTC_BRACKETS["brackets"]  # type: ignore[assignment]
+
+    assert _maintenance(spec, 10.0, 26_000.0) == pytest.approx(1_300.0)
+    assert _maintenance(spec, 1.0, 3_500_032.458) == pytest.approx(71_200.81144)
+    assert _maintenance(spec, 0.1, 100_000.0) == pytest.approx(40.0)
+    for below, above in pairwise(brackets):
+        cap = below["notional_cap"]
+        held = cap * below["maintenance"] - below["maintenance_amount"]
+        assert cap * above["maintenance"] - above["maintenance_amount"] == pytest.approx(held)
+        for notional in (cap * (1 - 1e-9), cap, cap * (1 + 1e-9)):
+            assert _maintenance(spec, 1.0, notional) == pytest.approx(held)
+    # A position grown past the last cap by price stays on the last bracket.
+    assert _maintenance(spec, 1.0, 6e8) == pytest.approx(6e8 * 0.5 - 100_016_300)
+
+
+@pytest.mark.parametrize(
+    ("leverage", "opened", "added", "refused"),
+    [
+        (None, 0.5, 0.1, True),
+        (50.0, 10.0, 0.5, True),
+        (20.0, 10.0, 0.5, False),
+    ],
+    ids=["125x_up_to_50000", "50x_up_to_1000000", "20x_up_to_10000000"],
+)
+def test_an_entry_is_refused_only_past_the_cap_its_leverage_allows(
+    leverage: float | None, opened: float, added: float, refused: bool
+) -> None:
+    """At 100,000 a BTC position may grow to the cap of the last bracket whose
+    maximum leverage reaches the run's: the first bracket's highest without a
+    setting. At 125x and at 50x the open lands on that cap, so the add passes
+    it and is refused whole; at 20x the same add is admitted."""
+    route: dict[str, object] = {"margin": BTC_BRACKETS}
+    if leverage is not None:
+        route["leverage"] = leverage
+    result = Backtest(
+        _perp_frame(price=100_000.0),
+        _Script({0: [_long("PERP", opened)], 1: [_long("PERP", added)]}),
+        config=_contract_config(balance=100_000.0, **route),
+    ).run()
+
+    fills = [(event.event_type, event.fill_quantity) for event in result.position_events]
+    assert fills[0] == ("open", opened)
+    assert (fills[1] == ("add", added)) is not refused
+    assert _skip_reasons(result) == (["margin_bracket_exceeded"] if refused else [])
+
+
+@pytest.mark.parametrize(
+    ("leverage", "cap"),
+    [
+        (None, 50_000),
+        (125.0, 50_000),
+        (100.0, 250_000),
+        (50.0, 1_000_000),
+        (20.0, 10_000_000),
+        (7.0, 20_000_000),
+        (5.0, 50_000_000),
+        (1.0, 500_000_000),
+    ],
+)
+def test_a_leverage_s_cap_is_the_last_bracket_whose_maximum_reaches_it(
+    leverage: float | None, cap: float
+) -> None:
+    """7x lies between the 10x and 5x brackets, so it reaches the 10x one."""
+    spec = MarginSpec.declared(BTC_BRACKETS)
+    if leverage is not None:
+        spec = spec.with_leverage(leverage)
+
+    assert spec.terms[0].notional_cap() == cap
+
+
+def test_an_initial_rate_validation_admits_has_a_cap() -> None:
+    """Validation admits an initial rate a hair below the first bracket's; the
+    cap still finds that bracket, the two judged by one inequality (at 107x
+    the two forms disagree in floating point)."""
+    first = MarginBracket(
+        notional_cap=100_000.0, max_leverage=107.0, maintenance=0.005, maintenance_amount=0.0
+    )
+    terms = MarginTerms(
+        effective_at=START_OF_TIME,
+        initial=first.initial * (1 - 1e-9),
+        maintenance=0.005,
+        brackets=(first,),
+    )
+
+    assert terms.notional_cap() == 100_000.0
+
+
+@pytest.mark.parametrize(("quantity", "placed"), [(10.0, True), (10.5, False)])
+def test_live_planning_holds_an_entry_to_its_leverage_s_cap(quantity: float, placed: bool) -> None:
+    """Live plans an order on the same admission: at 50x a BTC position may
+    reach 1,000,000, so 10 at 100,000 goes out and 10.5 is never sent."""
+    from tests.engine.live_factories import _HoldStrategy, _test_cfg, make_live_trader
+    from tests.engine.test_live_runner import _broker_report, _mock_order_adapter
+
+    adapter = _mock_order_adapter()
+    adapter.place_order.side_effect = lambda signal: _broker_report(
+        order_id=signal["client_order_id"], quantity=signal["quantity"], average=100_000.0
+    )
+    config = _test_cfg(
+        mode="live",
+        symbols=["PERP"],
+        instrument_overrides={
+            "PERP": {
+                "instrument_type": "contract_perpetual",
+                "currency": "USDT",
+                "margin": BTC_BRACKETS,
+                "leverage": 50,
+            }
+        },
+    )
+    bar_start = datetime(2026, 1, 1, tzinfo=UTC)
+    events: list = []
+    runner = make_live_trader(
+        _HoldStrategy(),
+        adapter,
+        config=config,
+        clock=lambda: bar_start + timedelta(hours=1, seconds=5),
+        cost_model=CostModel.zero(),
+        on_runtime_event=events.append,
+    )
+    runner._cash = 100_000.0
+    runner._last_prices = {"PERP": 100_000.0}
+    runner._last_bar_ts = {"PERP": bar_start}
+
+    runner._execute_live_decision(
+        [_long("PERP", quantity)], {"PERP": {"close": 100_000.0, "volume": 1e4}}, bar_start
+    )
+
+    assert adapter.place_order.call_count == (1 if placed else 0)
+    reasons = [event.detail.get("reason") for event in events]
+    assert ("margin_bracket_exceeded" in reasons) is not placed
 
 
 # ---------------------------------------------------------------------------
@@ -475,9 +651,37 @@ def test_a_us_equity_short_is_called_at_finra_maintenance() -> None:
         ({"basis": "rate", "initial": 0.1, "maintenance": 0.2}, "between 0 and"),
         ({"basis": "rate", "initial": 0.0, "maintenance": 0.0}, "positive"),
         ({"basis": "notional", "initial": 0.1, "maintenance": 0.05}, "basis"),
+        ({**_PERP_BRACKET, "basis": "per_contract"}, "rate basis only"),
+        ({**_PERP_TERMS, "max_notional": 50_000.0}, "unknown keys"),
+        ({**_PERP_BRACKET, "initial": 0.01}, "the first bracket sets them"),
+        ({"basis": "rate", "brackets": []}, "non-empty list"),
         (
-            {"basis": "per_contract", "initial": 1.0, "maintenance": 0.5, "max_notional": 1.0},
-            "rate basis only",
+            {"basis": "rate", "brackets": [{**bracket(1e5, 100, 0.005, 0), "cum": 0}]},
+            "unknown keys",
+        ),
+        (
+            {"basis": "rate", "brackets": [bracket(1e5, 100, 0.005, 0), bracket(5e4, 50, 0.01, 0)]},
+            "ascend",
+        ),
+        (
+            {"basis": "rate", "brackets": [bracket(1e5, 50, 0.005, 0), bracket(2e5, 100, 0.01, 0)]},
+            "max_leverage must not rise",
+        ),
+        (
+            {"basis": "rate", "brackets": [bracket(1e5, 100, 0.01, 0), bracket(2e5, 50, 0.005, 0)]},
+            "must not fall",
+        ),
+        ({"basis": "rate", "brackets": [bracket(1e5, 100, 0.02, 0)]}, "between 0 and"),
+        # Maintenance must start at zero and not jump at 100,000: 500 there
+        # under either bracket needs an amount of 500, not 400.
+        ({"basis": "rate", "brackets": [bracket(1e5, 100, 0.005, 10)]}, "jump at 0"),
+        ({"basis": "rate", "brackets": [bracket(1e5, 100, 0.005, 1e-7)]}, "jump at 0"),
+        (
+            {
+                "basis": "rate",
+                "brackets": [bracket(1e5, 100, 0.005, 0), bracket(2e5, 50, 0.01, 400)],
+            },
+            "jump at 100000 of notional; 500 keeps it continuous",
         ),
         ({"basis": "rate", "initial": 0.1, "maintenance": 0.05, "rate": 1}, "unknown keys"),
     ],
@@ -650,7 +854,7 @@ def test_a_fully_paid_spot_long_is_not_held_to_the_short_sale_bracket() -> None:
     """A spot symbol's declared terms, bracket included, govern its shorts: a
     long of 5,000 is paid in full and fills although it passes the 1,000 cap."""
     stamps = pd.date_range("2026-01-01", periods=6, freq="h", tz="UTC")
-    terms = {"basis": "rate", "initial": 0.5, "maintenance": 0.3, "max_notional": 1_000.0}
+    terms = {"basis": "rate", "brackets": [bracket(1_000.0, 2.0, 0.3, 0.0)]}
     result = Backtest(
         _frame("XYZ", stamps, 100.0),
         _Script({0: [_long("XYZ", 50.0)]}),
@@ -678,7 +882,7 @@ def test_a_rebalance_addition_past_the_bracket_is_cancelled_not_deferred() -> No
             return PortfolioWeights({"PERP": 10.0}) if ctx.period_index == 0 else []
 
     config = replace(
-        _contract_config(margin={**_PERP_TERMS, "max_notional": 50_000.0}),
+        _contract_config(margin=_PERP_BRACKET),
         execution=ExecutionPolicy(
             max_bar_volume_participation_rate=None,
             max_rebalance_delay_bars=2,

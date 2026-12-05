@@ -21,7 +21,7 @@ from librae.core.strategy import Context, OrderIntent, PortfolioWeights, Strateg
 
 from tests.conftest import declare_instruments
 from tests.engine.live_factories import _test_cfg
-from tests.margin_terms import margin_of, rate_margin
+from tests.margin_terms import BTC_BRACKETS, bracket, margin_of, rate_margin
 
 INITIAL_RATE = 0.075
 # TAIFEX's maintenance-to-initial proportion (538,000 / 701,000).
@@ -474,6 +474,245 @@ def test_a_perpetual_at_five_times_leverage_is_reduced_once_equity_falls_below_m
     assert call.detail["maintenance_margin"] == pytest.approx(160.0)
 
 
+def _perpetual_frame(closes: list[float]) -> pd.DataFrame:
+    timestamps = pd.date_range("2026-01-01", periods=len(closes), freq="h", tz="UTC")
+    return pd.DataFrame(
+        {
+            "open": closes,
+            "high": closes,
+            "low": closes,
+            "close": closes,
+            "volume": 1e6,
+            "funding_rate": 0.0,
+            "funding_settled_at": timestamps,
+        },
+        index=pd.MultiIndex.from_arrays(
+            [["PERP"] * len(closes), timestamps], names=["symbol", "datetime"]
+        ),
+    )
+
+
+def test_a_five_times_btc_long_is_called_where_its_bracket_maintenance_says() -> None:
+    """2 BTC bought at 100,000 at 5x on 160,000, then 6 more: the add takes the
+    position from the second bracket into the one whose maintenance is 1% less
+    1,300 (800,000 of notional). At 85,000 equity (40,000) covers it (5,500),
+    though the 10% of the bracket 5x reaches (68,000) would call; at 80,500
+    equity (4,000) falls below it (5,140), though the first bracket's 0.4%
+    (2,576) would not. The call cuts the long to what 4,000 margins at 5x."""
+    closes = [100_000.0] * 3 + [85_000.0] * 2 + [80_500.0] * 3
+    data = _perpetual_frame(closes)
+    timestamps = data.index.get_level_values("datetime").unique()
+    result = Backtest(
+        data,
+        _Script({0: [_long(2.0, symbol="PERP")], 1: [_long(6.0, symbol="PERP")]}),
+        cost_model=CostModel.zero(),
+        currency="USDT",
+        initial_balance=160_000.0,
+        instrument_overrides={
+            "PERP": {
+                "instrument_type": "contract_perpetual",
+                "currency": "USDT",
+                "margin": BTC_BRACKETS,
+                "leverage": 5,
+            }
+        },
+    ).run()
+
+    fills = [(event.event_type, event.fill_quantity) for event in result.position_events]
+    assert fills[:2] == [("open", 2.0), ("add", 6.0)]
+    [call] = _events(result, "margin_call")
+    assert pd.Timestamp(call.ts) == timestamps[5]
+    assert call.detail["equity"] == pytest.approx(4_000.0)
+    assert call.detail["maintenance_margin"] == pytest.approx(8 * 80_500.0 * 0.01 - 1_300.0)
+    remaining = 4_000.0 / (0.2 * 80_500.0)
+    assert _liquidations(result) == [
+        (timestamps[6], "PERP", "reduce", pytest.approx(8.0 - remaining), 80_500.0)
+    ]
+
+
+# 10x up to 1,000 of notional; past it maintenance is 50% less 450, more than
+# a 10x position's initial margin once its notional passes 1,125.
+_PAST_CAP_BRACKETS = {
+    "basis": "rate",
+    "brackets": [bracket(1_000, 10, 0.05, 0), bracket(1e9, 2, 0.5, 450)],
+}
+
+
+def _past_cap_run(perp_closes: list[float], script: dict, balance: float):
+    """A 10x PERP on _PAST_CAP_BRACKETS beside a fully paid SPOT at 10."""
+    prices = {"PERP": perp_closes, "SPOT": [10.0] * len(perp_closes)}
+    config = _test_cfg(
+        symbols=list(prices),
+        mode="backtest",
+        account=AccountConfig(currency="USDT", initial_cash=balance),
+        instrument_overrides={
+            "PERP": {
+                "instrument_type": "contract_perpetual",
+                "currency": "USDT",
+                "margin": _PAST_CAP_BRACKETS,
+                "leverage": 10,
+            },
+            "SPOT": {"instrument_type": "spot", "currency": "USDT"},
+        },
+        symbol_cost_overrides={"PERP": _ZERO_COSTS, "SPOT": _ZERO_COSTS},
+    )
+    strategy = _Script(script)
+    result = Backtest(_crypto_panel(prices, {"PERP"}), strategy, config=config).run()
+    return result, strategy, sorted(_equity(result))
+
+
+def test_an_account_below_its_bracket_maintenance_opens_nothing_and_is_restored_to_it() -> None:
+    """A 10x short of 10 at 100 on 12,000 whose price gaps from 600 to 1,000:
+    10,000 of notional needs 4,550 of maintenance against 1,000 of initial
+    margin, and equity is 3,000. The SPOT buy decided at 600 fills at that open
+    and is refused, though equity covers initial margin; the close calls the
+    account, and the cut leaves what 3,000 maintains (6,900 of notional), after
+    which the account is out of call."""
+    result, _strategy, timestamps = _past_cap_run(
+        [100.0, 100.0, 600.0, 1_000.0, 1_000.0, 1_000.0, 1_000.0],
+        {
+            0: [OrderIntent(action="short", symbol="PERP", quantity=10.0)],
+            2: [_long(1.0, symbol="SPOT")],
+        },
+        12_000.0,
+    )
+
+    assert (timestamps[3], "SPOT", "insufficient_margin") in _skip_reasons(result)
+    assert not [event for event in result.position_events if event.symbol == "SPOT"]
+    [call] = _events(result, "margin_call")
+    assert pd.Timestamp(call.ts) == timestamps[3]
+    assert call.detail["equity"] == pytest.approx(3_000.0)
+    assert call.detail["initial_margin"] == pytest.approx(1_000.0)
+    assert call.detail["maintenance_margin"] == pytest.approx(4_550.0)
+    assert _liquidations(result) == [
+        (timestamps[4], "PERP", "reduce", pytest.approx(10.0 - 6.9), 1_000.0)
+    ]
+
+
+def test_margin_a_position_past_its_cap_needs_is_not_available_to_an_entry() -> None:
+    """The same short at 1,000 on 14,000: equity 5,000 covers its 4,550 of
+    maintenance, so the strategy sees 450 available, not the 4,000 equity
+    leaves over initial margin. An add to the short is past its cap and
+    refused; an unsized SPOT buy takes the 450 and, at unchanged prices, does
+    not call the account."""
+    result, strategy, timestamps = _past_cap_run(
+        [100.0, 100.0, 1_000.0, 1_000.0, 1_000.0, 1_000.0],
+        {
+            0: [OrderIntent(action="short", symbol="PERP", quantity=10.0)],
+            2: [
+                OrderIntent(action="short", symbol="PERP", quantity=1.0),
+                OrderIntent(action="long", symbol="SPOT"),
+            ],
+        },
+        14_000.0,
+    )
+
+    [decided] = [ctx for ctx in strategy.contexts if ctx.period_index == 2]
+    assert decided.account.available_margin == pytest.approx(450.0)
+    assert (timestamps[3], "PERP", "margin_bracket_exceeded") in _skip_reasons(result)
+    [bought] = [event for event in result.position_events if event.symbol == "SPOT"][:1]
+    assert (bought.event_type, bought.fill_quantity) == ("open", pytest.approx(45.0))
+    assert _events(result, "margin_call") == []
+
+
+def test_a_position_grown_past_its_cap_is_cut_to_what_its_bracket_maintenance_allows() -> None:
+    """A 10x short of 10 at 100 (1,000, the first bracket's cap) whose price
+    reaches 1,000: 10,000 of notional needs 4,550 of maintenance under the
+    second bracket (50% less 450), more than its 1,000 of initial margin. With
+    3,000 of equity the account is called although equity covers initial
+    margin, and the cut leaves what 3,000 maintains: 6,900 of notional."""
+    from librae.core.margin import MarginSpec, evaluate_margin
+    from librae.core.strategy import PositionState
+
+    spec = MarginSpec.declared(
+        {"basis": "rate", "brackets": [bracket(1_000, 10, 0.05, 0), bracket(1e9, 2, 0.5, 450)]}
+    )
+    position = PositionState(
+        symbol="PERP",
+        side="short",
+        entry_price=100.0,
+        quantity=10.0,
+        entry_at=datetime(2026, 1, 1, tzinfo=UTC),
+        periods_held=1,
+        entry_commission=0.0,
+        entry_slippage=0.0,
+        entry_tax=0.0,
+        total_entry_cost=1_000.0,
+    )
+    evaluation = evaluate_margin(
+        12_000.0,
+        {"PERP": position},
+        prices={"PERP": 1_000.0},
+        get_cost_model=lambda _symbol: CostModel.zero(),
+        is_spot=lambda _symbol: False,
+        get_margin=margin_of(spec),
+        at=datetime(2026, 1, 1, tzinfo=UTC),
+        round_up_quantity=lambda _symbol, value: value,
+        in_margin_call=False,
+    )
+
+    assert evaluation.account.equity == pytest.approx(3_000.0)
+    assert evaluation.account.initial_margin == pytest.approx(1_000.0)
+    assert evaluation.account.maintenance_margin == pytest.approx(4_550.0)
+    assert evaluation.in_margin_call
+    assert evaluation.reductions == {"PERP": pytest.approx(10.0 - 6.9)}
+
+
+def test_a_call_stops_cutting_where_lower_brackets_would_cost_more_than_they_release() -> None:
+    """Two 10x longs of 10 at 1,000, both past their 1,000 cap, on 4,595 of
+    equity against 9,002 of maintenance; exits cost 1% while the first
+    bracket keeps only 0.1%. Cutting A to its cap restores maintenance, but
+    closing it whole would cost more than its last bracket releases and fall
+    6 short: the call cuts A by the 8.99 that suffices, not all of it and some
+    of B."""
+    from librae.core.margin import MarginSpec, evaluate_margin
+    from librae.core.strategy import PositionState
+
+    spec = MarginSpec.declared(
+        {"basis": "rate", "brackets": [bracket(1_000, 10, 0.001, 0), bracket(1e9, 2, 0.5, 499)]}
+    )
+    costs = CostModel(
+        multiplier=1.0,
+        commission_rate=0.01,
+        min_commission=0.0,
+        slippage_ticks=0.0,
+        tick_size=0.01,
+        tax_rate=0.0,
+    )
+
+    def long(symbol: str, entry: float) -> PositionState:
+        return PositionState(
+            symbol=symbol,
+            side="long",
+            entry_price=entry,
+            quantity=10.0,
+            entry_at=datetime(2026, 1, 1, tzinfo=UTC),
+            periods_held=1,
+            entry_commission=0.0,
+            entry_slippage=0.0,
+            entry_tax=0.0,
+            total_entry_cost=10.0 * entry,
+        )
+
+    # A has lost 1,000 and B gained it, so equity is the 4,595 of cash and A
+    # is cut first.
+    evaluation = evaluate_margin(
+        4_595.0,
+        {"A": long("A", 1_100.0), "B": long("B", 900.0)},
+        prices={"A": 1_000.0, "B": 1_000.0},
+        get_cost_model=lambda _symbol: costs,
+        is_spot=lambda _symbol: False,
+        get_margin=margin_of(spec),
+        at=datetime(2026, 1, 1, tzinfo=UTC),
+        round_up_quantity=lambda _symbol, value: value,
+        in_margin_call=False,
+    )
+
+    assert evaluation.account.maintenance_margin == pytest.approx(9_002.0)
+    # 4,595 - 10q (costs) covers 4,501 + 500 (10 - q) - 499 from q = 4,407 / 490.
+    assert evaluation.reductions == {"A": pytest.approx(4_407.0 / 490.0)}
+
+
 _ZERO_COSTS = {"commission_rate": 0.0, "slippage_ticks": 0.0, "multiplier": 1.0}
 _PERPETUAL = _ZERO_COSTS
 
@@ -805,13 +1044,14 @@ _SIM_CLOSES = [*CALL_PATH, 18_300.0, 18_300.0]
 _SIM_SCRIPT = {0: [_long(3)], 3: [_long(1)], 4: [OrderIntent(action="close", symbol="TXF")]}
 
 
-def _contract_config(mode: str) -> RunConfig:
+def _contract_config(mode: str, margin: dict[str, object] | None = None) -> RunConfig:
+    route = TXF_ROUTE if margin is None else {**TXF_ROUTE, "margin": margin}
     return _test_cfg(
         mode=mode,
         symbols=["TXF"],
         warmup_periods=1,
         account=AccountConfig(currency="TWD", initial_cash=BALANCE),
-        instrument_overrides={"TXF": TXF_ROUTE},
+        instrument_overrides={"TXF": route},
         symbol_cost_overrides={
             "TXF": {
                 "multiplier": MULTIPLIER,
@@ -848,6 +1088,7 @@ class _Simulation:
         state_store=None,
         visible: int = 1,
         closes: list[float] = _SIM_CLOSES,
+        margin: dict[str, object] | None = None,
     ) -> None:
         from librae.live.engine import LiveTrader
         from librae.live.state import MemoryLiveStateStore
@@ -861,7 +1102,7 @@ class _Simulation:
         self.trader = LiveTrader(
             strategy,
             _simple_feature_fn,
-            config=_contract_config("sim"),
+            config=_contract_config("sim", margin),
             adapter=lambda _symbol, _tf, limit, **_kw: _sim_bars(self.visible, closes).iloc[
                 -limit:
             ],
@@ -921,6 +1162,42 @@ def test_backtest_and_simulation_run_one_margin_call_alike() -> None:
     assert fills[-1] == (_SIM_STARTS[5], "close", 1.0, 18_100.0, "")
     # The end-of-run close is backtest-only.
     assert simulated == (calls, fills, skips)
+
+
+# A TX-like contract whose maintenance rises past 3,000,000 of notional: 3%
+# below, 6% less 90,000 above, continuous at the cap; initial 8% (12.5x).
+_TXF_BRACKETS = {
+    "basis": "rate",
+    "brackets": [bracket(3_000_000, 12.5, 0.03, 0), bracket(30_000_000, 12.5, 0.06, 90_000)],
+}
+_BRACKET_CLOSES = [20_000.0, 20_000.0, 18_500.0, *[18_400.0] * 6]
+_BRACKET_SCRIPT = {0: [_long(3)], 4: [OrderIntent(action="close", symbol="TXF")]}
+
+
+def test_backtest_and_simulation_call_a_bracketed_contract_alike() -> None:
+    """Three contracts (12,000,000 at 20,000) sit in the second bracket. At
+    18,400 equity is below its maintenance (6% less 90,000, 572,400), which the
+    first bracket's 3% (331,200) would not reach: both runtimes call on that
+    bar and cut two contracts at the next open."""
+    data = _sim_bars(len(_SIM_STARTS), _BRACKET_CLOSES).drop(columns="ts")
+    data.index = pd.MultiIndex.from_product([["TXF"], _SIM_STARTS], names=["symbol", "datetime"])
+    result = Backtest(
+        data, _Script(_BRACKET_SCRIPT), config=_contract_config("backtest", _TXF_BRACKETS)
+    ).run()
+    backtest = _margin_outcome(result.position_events, result.runtime_events)
+    simulation = _Simulation(_Script(_BRACKET_SCRIPT), closes=_BRACKET_CLOSES, margin=_TXF_BRACKETS)
+    simulation.poll_through(len(_SIM_STARTS))
+    simulated = _margin_outcome(simulation.position_events, simulation.runtime_events)
+
+    calls, fills, _skips = backtest
+    assert [ts for ts, _ in calls] == [_SIM_STARTS[3]]
+    assert calls[0][1]["maintenance_margin"] == pytest.approx(
+        3 * 18_400.0 * MULTIPLIER * 0.06 - 90_000.0
+    )
+    assert calls[0][1]["reductions"] == [{"symbol": "TXF", "quantity": 2.0}]
+    assert (_SIM_STARTS[4], "reduce", 2.0, 18_400.0, "liquidation") in fills
+    assert fills[-1] == (_SIM_STARTS[5], "close", 1.0, 18_400.0, "")
+    assert simulated == backtest
 
 
 def test_a_restored_simulation_keeps_its_margin_call_and_fills_the_queued_reduction() -> None:

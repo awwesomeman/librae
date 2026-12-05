@@ -60,9 +60,11 @@ class AccountSnapshot:
 
     ``cash`` is the wallet balance: margin never moves through it, so a
     contract position leaves it unchanged but for costs, realized PnL and
-    financing. ``available_margin`` is equity less the initial margin of the
-    open positions at the same marks: what an entry's initial margin and
-    costs may use (see ``librae.core.margin``).
+    financing. ``available_margin`` is equity less the margin the open
+    positions require at the same marks (their initial margin, or their
+    maintenance margin should a position grown past its bracket cap need
+    more): what an entry's initial margin and costs may use (see
+    ``librae.core.margin``).
     """
 
     currency: str

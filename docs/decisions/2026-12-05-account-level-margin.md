@@ -156,7 +156,9 @@ planning share:
 - `equity` = cash + spot market value (signed) + contract unrealized PnL
 - `initial_margin` = sum of initial requirements
 - `maintenance_margin` = sum of maintenance requirements
-- `available_margin` = `equity - initial_margin`
+- `available_margin` = `equity - initial_margin` (*amended 2026-12-06*: less
+  maintenance margin when that is larger, see
+  [Amendment: notional brackets](#amendment-2026-12-06-notional-brackets))
 - margin call when `equity < maintenance_margin`
 
 Because a fully paid spot long adds its value to both equity and the
@@ -184,18 +186,19 @@ class MarginTerms:
     effective_at: datetime        # first instant (UTC) these terms apply
     initial: float                # rate of mark notional, or currency per contract
     maintenance: float
+    brackets: tuple[MarginBracket, ...] = ()   # rate basis: the venue's notional brackets
 
 @dataclass(frozen=True)
 class MarginSpec:
     basis: Literal["rate", "per_contract"]
     terms: tuple[MarginTerms, ...]       # ascending effective_at; one entry when constant
-    max_notional: float | None = None    # rate basis: the bracket the rates hold for
 ```
 
-For a rate-basis contract `initial` is `1 / max leverage` of the bracket and
-`maintenance` its maintenance rate. Binance's first bracket has no
-maintenance amount (`cum` is zero there, *unverified* beyond [10]'s field
-list), so the spec has no amount field; `max_notional` is that bracket's cap.
+For a rate-basis contract `initial` is `1 / max leverage` and `maintenance`
+the maintenance rate. *Amended 2026-12-06*: the spec first held one bracket,
+with a `max_notional` cap; rate-basis terms now carry the venue's whole
+bracket table instead, see
+[Amendment: notional brackets](#amendment-2026-12-06-notional-brackets).
 
 Where it lives and how it is declared:
 
@@ -205,8 +208,9 @@ Where it lives and how it is declared:
   found through a broker's symbol discovery, a direct `Backtest` symbol):
   declared in `instrument_overrides[symbol]["margin"]` as JSON, exactly as
   its multiplier is declared today, for example
-  `{"basis": "rate", "initial": 0.008, "maintenance": 0.004, "max_notional": 50000}`
-  or `{"basis": "per_contract", "initial": ..., "maintenance": ...}`.
+  `{"basis": "rate", "initial": 0.008, "maintenance": 0.004}`, the venue's
+  brackets as `{"basis": "rate", "brackets": [...]}` (see the amendment), or
+  `{"basis": "per_contract", "initial": ..., "maintenance": ...}`.
   `RunConfig` already freezes JSON values only, and direct `Backtest`
   already takes `instrument_overrides`, so no new parameter is needed. A
   declared spec is constant (one entry from the start of time); a schedule
@@ -260,7 +264,9 @@ since brackets, maximum leverage and maintenance rates differ per symbol.
   grows past it through price alone keeps the first-bracket rates, which
   understates maintenance at that size; single-asset research sizes stay
   inside the first bracket, and the full bracket table is the extension if
-  one does not.
+  one does not. *Amended 2026-12-06*: they do not; the bracket table replaced
+  this cap, see
+  [Amendment: notional brackets](#amendment-2026-12-06-notional-brackets).
 - **Reg T short initial** is 50% because section 7 credits the short's
   proceeds to cash; with them, the account holds the 150% of [14].
 - **FINRA short maintenance** is modelled as 30% of market value; the $5 per
@@ -587,7 +593,11 @@ The backtest/sim equivalence test follows the pattern in
   cannot occur together.
 - **Model margin-loan interest now.** No strategy borrows to buy spot.
 - **Full maintenance bracket tables for perps.** Single-asset research stays
-  in the first bracket.
+  in the first bracket. *Amended 2026-12-06: adopted.* Strategies run perps at
+  5x or 2x, far past the notional of the first bracket (75x to 150x), so the
+  first bracket either refused their positions or, declared at the bracket
+  their leverage reaches, overstated maintenance many times over; see
+  [Amendment: notional brackets](#amendment-2026-12-06-notional-brackets).
 
 ## Consequences
 
@@ -625,6 +635,82 @@ The maintainer accepted all seven recommendations:
 7. **`liquidation_price`, `margin_mode` and `margin_roi` are dropped** from
    `position_events`.
 
+## Amendment 2026-12-06: notional brackets
+
+The first-bracket spec was wrong for how strategies use perpetuals. They run
+them at 5x or 2x, where the venue allows far more notional than its first
+bracket (75x to 150x) does, at a higher maintenance rate less an amount. With
+one bracket a run either refused those positions (`max_notional`) or declared
+the bracket its leverage reaches as a flat rate, which overstates maintenance
+many times over. With brackets of that shape (0.4% first, 10% at 5x;
+illustrative figures, not read from Binance's current table), a 10,000 BTC
+position at 5x holds 40 of maintenance under the brackets and 1,000 under the
+flat rate, and a fully used 5x long is called after an 11% fall instead of
+about 20% (a short after a 9% rise instead of about 19.5%).
+
+Binance's rules, read in [9, 10, 24, 25] and in ccxt's implementation [26]:
+
+- Each symbol has brackets by notional (`notionalFloor`, `notionalCap`), each
+  with a "Max initial leverage" (`initialLeverage`), a maintenance rate
+  (`maintMarginRatio`) and an amount (`cum`, "Auxiliary number for quick
+  calculation"; zero in the first bracket of every example) [10, 26].
+- Maintenance margin = position notional x the rate of the bracket the
+  notional is in - that bracket's maintenance amount [24]; it "is always
+  calculated in the same way, regardless of what leverage you select" [9].
+  Binance's examples: 10 BTCUSDT at 26,000 hold 260,000 x 1% - 1,300 = 1,300;
+  3,500,032.458 of notional holds 2.5% less 16,300 [24].
+- Initial margin "is determined by the leverage you select", and "Higher
+  leverage allows for a smaller notional position size, while lower leverage
+  allows for a larger one" [9]; setting a leverage returns the
+  `maxNotionalValue` it allows [25]. That the cap at a leverage is the cap of
+  the last bracket whose maximum leverage reaches it is inferred from these
+  fields; Binance states no formula.
+- ccxt takes a notional's bracket as the last whose floor it reaches [26].
+
+Decision:
+
+- Rate-basis terms may carry the venue's bracket table
+  (`MarginTerms.brackets` of `MarginBracket`: `notional_cap`, `max_leverage`,
+  `maintenance`, `maintenance_amount`; a bracket's floor is the previous
+  cap), declared as `instrument_overrides[symbol]["margin"] = {"basis":
+  "rate", "brackets": [...]}`. It replaces `max_notional`, which is removed
+  with every reader. Terms without brackets keep the flat `initial` and
+  `maintenance` rates.
+- Maintenance per position: its notional x its bracket's rate - its bracket's
+  amount. A position grown past the last cap by price stays on the last
+  bracket.
+- Initial: notional / leverage, with the configured `leverage`, else the first
+  bracket's maximum. An entry is refused (`margin_bracket_exceeded`) only
+  when the position's notional would pass the cap of the last bracket whose
+  `max_leverage` reaches that leverage. A lower leverage raises the initial
+  rate and reaches later brackets, as on the venue; it still never loosens
+  the rates (section 2).
+- The amounts must keep maintenance continuous at every cap (zero at zero
+  notional), or the declaration is refused. Binance publishes no formula for
+  its amounts nor which bracket a notional exactly at a cap falls in;
+  continuity makes that question moot, and the two brackets of its worked
+  examples meet continuously at 1,000,000 of notional
+  (1,000,000 x 1% - 1,300 = 1,000,000 x 2.5% - 16,300; that 1,000,000 is
+  the floor is *unverified*). A typo in an amount is refused instead of
+  moving the call level.
+- One function serves every stage, as section 2 requires: admission and
+  sizing, the margin call, `ctx.account.available_margin`, live planning and
+  its free-balance check, and the venue's leverage check.
+- `available_margin` is equity less the larger of initial and maintenance
+  margin, and a margin call restores it to zero. They differ only when a
+  position grown past its cap by price needs more maintenance under its
+  bracket than its leverage's initial rate asks. Measured against initial
+  margin alone, that account would admit entries while below maintenance, an
+  entry could put it in call at unchanged prices, and a call would reduce
+  nothing.
+- Under brackets the surplus a reduction leaves is concave in its size, not
+  monotone: once a position shrinks into brackets whose maintenance rate is
+  below the exit cost rate, closing more costs more than it releases. The
+  call's sizing climbs to the peak before searching, so it does not close a
+  whole position (and then cut the next) where part of it suffices.
+- Live preflight still compares only the venue's leverage with the run's; it
+  does not compare the declared brackets with the venue's.
+
 ## Sources
 
 Pages fetched 2026-12; engine source read at each project's default branch.
@@ -652,8 +738,14 @@ Pages fetched 2026-12; engine source read at each project's default branch.
 21. NautilusTrader, `crates/backtest/src/config.rs`, `crates/backtest/src/exchange.rs`, the risk engine, and `docs/concepts/accounting.md`, https://github.com/nautechsystems/nautilus_trader
 22. backtrader, `backtrader/comminfo.py` and `backtrader/brokers/bbroker.py`, https://github.com/mementum/backtrader
 23. TAIFEX, default handling page, https://www.taifex.com.tw/cht/4/defaultPage
+24. Binance, How to calculate liquidation price of USDⓈ-M futures contracts, https://www.binance.com/en/support/faq/b3c689c1f50a44cabb3a84e663b81d93
+25. Binance API, Change UM initial leverage (portfolio margin; the USDⓈ-M page would not render), https://developers.binance.com/docs/derivatives/portfolio-margin/account/Change-UM-Initial-Leverage
+26. ccxt, `python/ccxt/binance.py` (`parse_market_leverage_tiers`, `parse_account_position`, `load_leverage_brackets`), https://github.com/ccxt/ccxt
 
 Not obtained (待取得): IBKR's margin, margin-rate and liquidation pages on
 interactivebrokers.com (HTTP 403); the full text of TAIFEX business rule
 article 57-1; a TAIFEX historical margin table (none found; likely does not
-exist); Binance's current clearance-fee rates.
+exist); Binance's current clearance-fee rates; Binance's current BTCUSDT
+bracket table (the endpoint needs an API key, the web table is drawn by
+script); Binance's USDⓈ-M Change Initial Leverage page (served truncated); a
+Binance statement of how its maintenance amounts are derived.

@@ -1429,7 +1429,8 @@ def _resolve_margin(
         raise ValueError(
             f"{symbol!r} is a {instrument_type} with no margin spec; declare the venue's terms "
             f"in instrument_overrides[{symbol!r}]['margin'], for example "
-            "{'basis': 'rate', 'initial': 0.008, 'maintenance': 0.004, 'max_notional': 50000} "
+            "{'basis': 'rate', 'initial': 0.008, 'maintenance': 0.004}, the venue's notional "
+            "brackets as {'basis': 'rate', 'brackets': [...]}, "
             "or {'basis': 'per_contract', 'initial': ..., 'maintenance': ...}"
         )
     if leverage is None:

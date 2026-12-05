@@ -1802,8 +1802,8 @@ def _try_fill(
     """Attempt a fill and check that its initial margin and costs fit in available margin.
 
     ``initial_per_unit`` is one unit's initial requirement at ``price``, and
-    ``bracket_quantity`` the most the position may add before passing its
-    margin spec's ``max_notional`` (None when it sets none).
+    ``bracket_quantity`` the most the position may add before passing the
+    notional cap its leverage allows (None when its terms have no brackets).
 
     Returns (fill, None), or (None, skip_reason) when rejected.
     """
@@ -2047,7 +2047,8 @@ def execute_order_intents(
     entry's fill price for its own symbol and at ``marks`` for the others,
     under the margin terms in force at ``ts``; a position without a mark is
     valued at its entry price. An entry that would take a rate-basis position
-    past its spec's ``max_notional`` is refused. Closes are never blocked.
+    past the notional cap its leverage allows under its brackets is refused.
+    Closes are never blocked.
 
     max_position_notional, when set, caps every symbol's post-fill notional
     (existing + added) to this value — applied identically to new entries
@@ -2129,13 +2130,13 @@ def execute_order_intents(
     def entry_terms(
         symbol: str, side: PositionSide, price: float, held: float
     ) -> tuple[float, float | None]:
-        """One entry's per-unit initial requirement and its room under the margin bracket."""
+        """One entry's per-unit initial requirement and its room under its notional cap."""
         cost_model = get_cost_model(symbol)
         margin = get_margin(symbol)
         spot = is_spot(symbol)
         return (
             initial_requirement(side, 1.0, price, cost_model, margin, spot=spot, at=ts),
-            bracket_room(side, margin, price, cost_model, spot=spot, held_quantity=held),
+            bracket_room(side, margin, price, cost_model, spot=spot, held_quantity=held, at=ts),
         )
 
     # Resolve every intent's price once so grouped intents can be checked for

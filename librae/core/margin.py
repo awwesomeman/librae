@@ -3,8 +3,9 @@
 A run is one account, and its positions share one margin pool (cross
 margin). Each position requires an initial and a maintenance amount at a
 mark price; the account compares their sums with its equity. Admission
-spends ``available_margin`` (equity less initial margin), and a margin call
-starts when equity falls below maintenance margin. Backtest, simulation and
+spends ``available_margin`` (equity less ``required_margin``, initial margin
+unless a position has grown past its bracket cap), and a margin call starts
+when equity falls below maintenance margin. Backtest, simulation and
 live planning share these functions so the three cannot disagree on what an
 account can hold. See docs/decisions/2026-12-05-account-level-margin.md.
 
@@ -14,7 +15,10 @@ position left, ``equity < maintenance_margin`` reduces to negative cash,
 which the call repays by selling spot.
 
 Every other position is margined by a ``MarginSpec``: a contract's comes from
-its instrument, a spot short's from its market's short-sale terms. Terms are
+its instrument, a spot short's from its market's short-sale terms. A
+rate-basis spec may carry the venue's notional brackets: maintenance then
+follows the bracket of the position's notional, and the leverage caps the
+notional an entry may reach (``MarginTerms``). Terms are
 looked up at the time the requirement is judged, so a requirement before the
 spec's first terms raises rather than borrowing terms from another period.
 Which time that is depends on the stage, never on whether the run's bars
@@ -30,8 +34,8 @@ share one grid:
 
 from __future__ import annotations
 
-from bisect import bisect_right
-from collections.abc import Callable, Mapping
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -47,7 +51,7 @@ from .strategy import PositionSide, PositionState
 # The reason engine-owned margin-call and bankruptcy exits carry.
 REASON_LIQUIDATION = "liquidation"
 # The skip reason of an entry that would take a rate-basis position past the
-# notional its rates hold for.
+# notional its leverage allows.
 REASON_BRACKET_EXCEEDED = "margin_bracket_exceeded"
 
 MarginBasis = Literal["rate", "per_contract"]
@@ -55,7 +59,13 @@ MarginBasis = Literal["rate", "per_contract"]
 TermsTime = datetime | Mapping[str, datetime]
 # A declared spec is constant: its one entry applies from the start of time.
 START_OF_TIME = datetime.min.replace(tzinfo=UTC)
-_DECLARED_MARGIN_KEYS = frozenset({"basis", "initial", "maintenance", "max_notional"})
+_DECLARED_MARGIN_KEYS = frozenset({"basis", "initial", "maintenance", "brackets"})
+_DECLARED_BRACKET_KEYS = frozenset(
+    {"notional_cap", "max_leverage", "maintenance", "maintenance_amount"}
+)
+# Bracket amounts are venue figures; a declared amount within this share of
+# the maintenance at a cap counts as continuous there.
+_CONTINUITY_TOLERANCE = 1e-6
 
 
 def _finite_number(value: object, context: str) -> float:
@@ -65,16 +75,73 @@ def _finite_number(value: object, context: str) -> float:
 
 
 @dataclass(frozen=True)
+class MarginBracket:
+    """One notional bracket of a rate-basis venue's terms.
+
+    It covers a position notional above the previous bracket's
+    ``notional_cap`` (zero for the first) up to its own. ``max_leverage`` is
+    the highest leverage a position in it may be opened at, and its
+    maintenance margin is the notional times ``maintenance`` less
+    ``maintenance_amount`` (Binance's ``cum``).
+    """
+
+    notional_cap: float
+    max_leverage: float
+    maintenance: float
+    maintenance_amount: float
+
+    def __post_init__(self) -> None:
+        if _finite_number(self.notional_cap, "MarginBracket.notional_cap") <= 0:
+            raise ValueError("MarginBracket.notional_cap must be positive")
+        if _finite_number(self.max_leverage, "MarginBracket.max_leverage") < 1:
+            raise ValueError(
+                f"MarginBracket.max_leverage must be at least 1, got {self.max_leverage!r}"
+            )
+        maintenance = _finite_number(self.maintenance, "MarginBracket.maintenance")
+        # With it, a position within the cap its leverage allows never needs
+        # more maintenance than initial margin, as MarginTerms requires of
+        # flat rates.
+        if not 0 <= maintenance <= self.initial:
+            raise ValueError(
+                f"MarginBracket.maintenance={maintenance!r} must be between 0 and the initial "
+                f"rate {self.initial:g} (one over max_leverage)"
+            )
+        if _finite_number(self.maintenance_amount, "MarginBracket.maintenance_amount") < 0:
+            raise ValueError("MarginBracket.maintenance_amount must not be negative")
+
+    @property
+    def initial(self) -> float:
+        """The lowest initial rate a position in this bracket may hold, one over its leverage."""
+        return 1.0 / self.max_leverage
+
+    def maintenance_of(self, notional: float) -> float:
+        """Maintenance margin of a position of ``notional`` under this bracket's terms."""
+        return notional * self.maintenance - self.maintenance_amount
+
+
+@dataclass(frozen=True)
 class MarginTerms:
     """The initial and maintenance margin in force from ``effective_at`` (UTC) on.
 
     Under the rate basis both are rates of mark notional; under the
     per-contract basis, amounts of the instrument's currency per contract.
+
+    ``brackets`` (rate basis only) are the venue's notional brackets by
+    ascending cap. With them a position's maintenance margin follows the
+    bracket its notional is in, and ``maintenance`` is the first bracket's
+    rate. ``initial`` stays the rate of the whole position's notional (one
+    over its leverage; the first bracket's highest unless a leverage is set),
+    and a position may be opened only up to the cap of the last bracket that
+    allows that leverage. The amounts must keep maintenance continuous at
+    every cap, so which bracket a notional exactly at a cap falls in never
+    matters.
     """
 
     effective_at: datetime
     initial: float
     maintenance: float
+    brackets: tuple[MarginBracket, ...] = ()
+    _caps: tuple[float, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.effective_at, datetime) or self.effective_at.tzinfo is None:
@@ -89,6 +156,102 @@ class MarginTerms:
             raise ValueError(
                 f"MarginTerms.maintenance={maintenance!r} must be between 0 and initial={initial!r}"
             )
+        if not isinstance(self.brackets, tuple):
+            raise TypeError("MarginTerms.brackets must be a tuple of MarginBracket")
+        if self.brackets:
+            _validate_brackets(self.brackets, initial=initial, maintenance=maintenance)
+        object.__setattr__(self, "_caps", tuple(bracket.notional_cap for bracket in self.brackets))
+
+    def notional_cap(self) -> float | None:
+        """The largest notional a position may be opened to at ``initial``; None without brackets.
+
+        It is the cap of the last bracket whose ``max_leverage`` reaches the
+        leverage ``initial`` stands for.
+        """
+        if not self.brackets:
+            return None
+        # The inequality validation admits ``initial`` by, so the first
+        # bracket always qualifies.
+        return [
+            bracket.notional_cap
+            for bracket in self.brackets
+            if self.initial >= bracket.initial * (1 - EPSILON)
+        ][-1]
+
+    def rate_maintenance(self, notional: float) -> float:
+        """Rate-basis maintenance margin of a position of ``notional``.
+
+        With brackets, under the bracket the notional is in; a position grown
+        past the last cap by price stays on the last bracket's terms.
+        """
+        if not self.brackets:
+            return notional * self.maintenance
+        index = bisect_left(self._caps, notional)
+        return self.brackets[min(index, len(self.brackets) - 1)].maintenance_of(notional)
+
+
+def _validate_brackets(
+    brackets: tuple[MarginBracket, ...], *, initial: float, maintenance: float
+) -> None:
+    """Refuse a bracket table the engine could not apply as the venue does."""
+    if not all(isinstance(bracket, MarginBracket) for bracket in brackets):
+        raise TypeError("MarginTerms.brackets must contain MarginBracket")
+    first = brackets[0]
+    if maintenance != first.maintenance:
+        raise ValueError(
+            f"MarginTerms.maintenance={maintenance!r} must be the first bracket's rate "
+            f"{first.maintenance!r}"
+        )
+    if initial < first.initial * (1 - EPSILON):
+        raise ValueError(
+            f"MarginTerms.initial={initial!r} is below the first bracket's {first.initial:g} "
+            "(one over its max_leverage)"
+        )
+    floor = 0.0
+    previous: MarginBracket | None = None
+    for index, bracket in enumerate(brackets):
+        context = f"brackets[{index}]"
+        if bracket.notional_cap <= floor:
+            raise ValueError(f"{context}: notional caps must ascend strictly")
+        if previous is not None and bracket.max_leverage > previous.max_leverage:
+            raise ValueError(f"{context}: max_leverage must not rise with notional")
+        if previous is not None and bracket.maintenance < previous.maintenance:
+            raise ValueError(f"{context}: the maintenance rate must not fall with notional")
+        # Maintenance is exactly zero at zero notional and continuous at each
+        # later floor, within the rounding of the venue's figures.
+        held = previous.maintenance_of(floor) if previous is not None else 0.0
+        tolerance = _CONTINUITY_TOLERANCE * max(1.0, held) if previous is not None else 0.0
+        if abs(bracket.maintenance_of(floor) - held) > tolerance:
+            raise ValueError(
+                f"{context}: maintenance_amount={bracket.maintenance_amount!r} makes maintenance "
+                f"jump at {floor:g} of notional; {floor * bracket.maintenance - held:g} keeps it "
+                "continuous"
+            )
+        floor = bracket.notional_cap
+        previous = bracket
+
+
+def _declared_brackets(raw: object, *, context: str) -> tuple[MarginBracket, ...]:
+    """Brackets from their JSON declaration: a non-empty list of bracket mappings."""
+    if isinstance(raw, str | bytes) or not isinstance(raw, Sequence) or not raw:
+        raise ValueError(f"{context} must be a non-empty list of brackets")
+    brackets: list[MarginBracket] = []
+    for index, entry in enumerate(raw):
+        where = f"{context}[{index}]"
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"{where} must be a mapping")
+        unknown = sorted(repr(key) for key in entry if key not in _DECLARED_BRACKET_KEYS)
+        if unknown:
+            raise ValueError(f"{where} contains unknown keys {unknown}")
+        missing = sorted(_DECLARED_BRACKET_KEYS - set(entry))
+        if missing:
+            raise ValueError(f"{where} is missing {missing}")
+        values = {key: _finite_number(entry[key], f"{where}[{key!r}]") for key in entry}
+        try:
+            brackets.append(MarginBracket(**values))
+        except ValueError as exc:
+            raise ValueError(f"{where}: {exc}") from exc
+    return tuple(brackets)
 
 
 @dataclass(frozen=True)
@@ -96,14 +259,12 @@ class MarginSpec:
     """How an instrument's positions are margined, as a schedule of terms.
 
     ``terms`` ascend by ``effective_at``; the terms at a time are the last
-    entry in force by then. ``max_notional`` caps the rate-basis position the
-    rates hold for (the venue's first notional bracket): an entry past it is
-    refused.
+    entry in force by then. Rate-basis terms may carry the venue's notional
+    brackets (``MarginTerms.brackets``).
     """
 
     basis: MarginBasis
     terms: tuple[MarginTerms, ...]
-    max_notional: float | None = None
     _starts: tuple[datetime, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -121,11 +282,8 @@ class MarginSpec:
                     "MarginSpec.terms must ascend strictly by effective_at; "
                     f"{later.effective_at.isoformat()} follows {earlier.effective_at.isoformat()}"
                 )
-        if self.max_notional is not None:
-            if self.basis != "rate":
-                raise ValueError("MarginSpec.max_notional applies to the rate basis only")
-            if _finite_number(self.max_notional, "MarginSpec.max_notional") <= 0:
-                raise ValueError("MarginSpec.max_notional must be positive")
+        if self.basis != "rate" and any(entry.brackets for entry in self.terms):
+            raise ValueError("MarginSpec brackets apply to the rate basis only")
         object.__setattr__(self, "_starts", tuple(entry.effective_at for entry in self.terms))
 
     @classmethod
@@ -133,17 +291,43 @@ class MarginSpec:
         """A constant spec from its JSON declaration, as ``instrument_overrides`` carries it.
 
         ``{"basis": "rate" | "per_contract", "initial": ..., "maintenance": ...}``,
-        plus ``max_notional`` for the rate basis.
+        or for the rate basis ``{"basis": "rate", "brackets": [...]}``, each
+        bracket ``{"notional_cap", "max_leverage", "maintenance",
+        "maintenance_amount"}``; the first bracket then sets ``initial`` and
+        ``maintenance``.
         """
         if not isinstance(raw, Mapping):
             raise TypeError(f"{context} must be a mapping")
         unknown = sorted(repr(key) for key in raw if key not in _DECLARED_MARGIN_KEYS)
         if unknown:
             raise ValueError(f"{context} contains unknown keys {unknown}")
+        if "brackets" in raw:
+            if raw.get("basis") != "rate":
+                raise ValueError(f"{context}: brackets apply to the rate basis only")
+            given = sorted(repr(key) for key in ("initial", "maintenance") if key in raw)
+            if given:
+                raise ValueError(
+                    f"{context} sets {given} beside brackets; the first bracket sets them"
+                )
+            try:
+                brackets = _declared_brackets(raw["brackets"], context=f"{context}['brackets']")
+                first = brackets[0]
+                return cls(
+                    basis="rate",
+                    terms=(
+                        MarginTerms(
+                            effective_at=START_OF_TIME,
+                            initial=first.initial,
+                            maintenance=first.maintenance,
+                            brackets=brackets,
+                        ),
+                    ),
+                )
+            except ValueError as exc:
+                raise ValueError(f"{context}: {exc}") from exc
         missing = sorted({"basis", "initial", "maintenance"} - set(raw))
         if missing:
             raise ValueError(f"{context} is missing {missing}")
-        max_notional = raw.get("max_notional")
         try:
             return cls(
                 basis=raw["basis"],  # type: ignore[arg-type]
@@ -153,11 +337,6 @@ class MarginSpec:
                         initial=_finite_number(raw["initial"], f"{context}['initial']"),
                         maintenance=_finite_number(raw["maintenance"], f"{context}['maintenance']"),
                     ),
-                ),
-                max_notional=(
-                    None
-                    if max_notional is None
-                    else _finite_number(max_notional, f"{context}['max_notional']")
                 ),
             )
         except ValueError as exc:
@@ -191,9 +370,11 @@ class MarginSpec:
     def with_leverage(self, leverage: float) -> MarginSpec:
         """This spec with each initial rate raised to ``1 / leverage``.
 
-        Leverage only tightens: one above ``max_leverage`` would loosen the
-        venue's terms and is refused. Maintenance stays the spec's, so no
-        setting can leave a position without a liquidation level.
+        Leverage only tightens the rate: one above ``max_leverage`` would
+        loosen the venue's terms and is refused. Maintenance stays the spec's,
+        so no setting can leave a position without a liquidation level. Under
+        brackets a lower leverage reaches later brackets, so it raises the
+        notional a position may be opened to (``MarginTerms.notional_cap``).
         """
         maximum = self.max_leverage()
         if (
@@ -229,9 +410,20 @@ class AccountMargin:
     maintenance_margin: float
 
     @property
+    def required_margin(self) -> float:
+        """What equity must cover: initial margin, or maintenance margin when larger.
+
+        Initial margin is the larger while every position stays within the
+        cap its leverage allows. A position grown past it by price can need
+        more maintenance under its bracket than its initial rate asks; equity
+        between the two then neither admits an entry nor escapes a call.
+        """
+        return max(self.initial_margin, self.maintenance_margin)
+
+    @property
     def available_margin(self) -> float:
-        """Equity left after the initial requirement: what an entry may use."""
-        return self.equity - self.initial_margin
+        """Equity left over ``required_margin``: what an entry may use."""
+        return self.equity - self.required_margin
 
     @property
     def below_maintenance(self) -> bool:
@@ -328,12 +520,16 @@ def _maintenance_requirement(
     spot: bool,
     at: datetime,
 ) -> float:
-    """Maintenance margin of ``quantity`` at ``price`` under the terms in force at ``at``."""
+    """Maintenance margin of a position of ``quantity`` at ``price`` under the terms at ``at``.
+
+    Under notional brackets it is not additive: ``quantity`` is the whole
+    position, whose notional picks the bracket.
+    """
     notional = price * quantity * cost_model.multiplier
     if _backed_in_full(side, spec, spot=spot):
         return notional
     basis, terms = _terms(spec, at)
-    return notional * terms.maintenance if basis == "rate" else quantity * terms.maintenance
+    return terms.rate_maintenance(notional) if basis == "rate" else quantity * terms.maintenance
 
 
 def entry_requirement(
@@ -365,16 +561,22 @@ def bracket_room(
     *,
     spot: bool,
     held_quantity: float,
+    at: datetime,
 ) -> float | None:
-    """Quantity a rate-basis position may still add before passing ``max_notional``.
+    """Quantity a rate-basis position may still add before passing its notional cap.
 
-    None when the spec sets no bracket, or for a fully paid spot long, which
-    borrows nothing the bracket could limit. ``held_quantity`` is the
-    same-side quantity the position already holds.
+    The cap is the one its leverage allows under the terms in force at
+    ``at`` (``MarginTerms.notional_cap``). None when the terms have no
+    brackets, or for a fully paid spot long, which borrows nothing a bracket
+    could limit. ``held_quantity`` is the same-side quantity the position
+    already holds.
     """
-    if _is_fully_paid(side, spot=spot) or spec is None or spec.max_notional is None:
+    if _is_fully_paid(side, spot=spot) or spec is None:
         return None
-    return spec.max_notional / (price * cost_model.multiplier) - held_quantity
+    cap = spec.terms_at(at).notional_cap()
+    if cap is None:
+        return None
+    return cap / (price * cost_model.multiplier) - held_quantity
 
 
 def calc_account_margin(
@@ -465,7 +667,7 @@ def _project_close(
 
 
 def _smallest_sufficient_quantity(
-    surplus: float,
+    state: AccountMargin,
     held: float,
     price: float,
     side: PositionSide,
@@ -475,20 +677,45 @@ def _smallest_sufficient_quantity(
     spot: bool,
     at: datetime,
 ) -> float:
-    """Smallest quantity whose close at ``price`` lifts ``surplus`` (equity less initial) to zero.
+    """Smallest quantity whose close at ``price`` lets equity cover ``state``'s required margin.
 
-    Closing at the mark releases the quantity's initial requirement and
-    costs its exit costs; the result is ``held`` when no smaller close
-    suffices.
+    Closing at the mark costs the quantity's exit costs, releases its
+    initial requirement, and leaves the rest of the position's maintenance;
+    the result is ``held`` when no close of this position suffices.
+
+    The surplus this leaves is concave in the quantity, not monotone: under
+    brackets each unit closed releases its bracket's maintenance rate, which
+    falls as the position shrinks, so past some point exit costs outweigh
+    what a close releases. The search climbs to that peak before bisecting,
+    so a close that would suffice part way is not mistaken for none.
     """
+    held_maintenance = _maintenance_requirement(
+        side, held, price, cost_model, spec, spot=spot, at=at
+    )
 
     def surplus_after(quantity: float) -> float:
         released = initial_requirement(side, quantity, price, cost_model, spec, spot=spot, at=at)
-        return surplus + released - cost_model.total_cost(price, quantity)
+        left = _maintenance_requirement(
+            side, held - quantity, price, cost_model, spec, spot=spot, at=at
+        )
+        equity = state.equity - cost_model.total_cost(price, quantity)
+        return equity - max(
+            state.initial_margin - released,
+            state.maintenance_margin - held_maintenance + left,
+        )
 
+    high = held
     if surplus_after(held) < 0.0:
-        return held
-    low, high = 0.0, held
+        low = 0.0
+        for _ in range(_BISECTION_STEPS):
+            left, right = low + (high - low) / 3.0, high - (high - low) / 3.0
+            if surplus_after(left) < surplus_after(right):
+                low = left
+            else:
+                high = right
+        if surplus_after(high) < 0.0:
+            return held
+    low = 0.0
     for _ in range(_BISECTION_STEPS):
         middle = (low + high) / 2.0
         if surplus_after(middle) >= 0.0:
@@ -514,8 +741,9 @@ def evaluate_margin(
 
     ``prices`` are the marks the equity point records and ``at`` the time
     whose margin terms apply, or each symbol's. A call is met by
-    reductions that restore ``initial_margin <= equity`` on a projected copy
-    of the account, each close at its mark less estimated exit costs. Exits
+    reductions that restore equity to ``AccountMargin.required_margin``
+    (initial margin, maintenance when larger) on a projected copy of the
+    account, each close at its mark less estimated exit costs. Exits
     already queued count as closed (a queued full exit is never shrunk).
     Margin positions go first, worst unrealized PnL first, each by the
     smallest executable quantity that suffices; fully paid spot longs are
@@ -622,15 +850,14 @@ def evaluate_margin(
         state = projected_account()
         if state.bankrupt:
             break
-        surplus = state.available_margin
-        if surplus >= -_tolerance(state.initial_margin):
+        if state.available_margin >= -_tolerance(state.required_margin):
             break
         position = projected[symbol]
         cost_model = get_cost_model(symbol)
         if position.quantity <= EPSILON:
             continue
         quantity = _smallest_sufficient_quantity(
-            surplus,
+            state,
             position.quantity,
             prices[symbol],
             position.side,
