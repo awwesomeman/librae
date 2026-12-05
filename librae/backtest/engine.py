@@ -87,11 +87,11 @@ from librae.core.financing import (
 from librae.core.liquidity import calculate_lagged_adv
 from librae.core.margin import (
     REASON_LIQUIDATION,
+    MarginSpec,
     calc_available_margin,
     evaluate_margin,
     margin_call_detail,
     queue_margin_reductions,
-    validate_fully_paid_spot,
 )
 from librae.core.market_data import (
     AVAILABLE_AT_COLUMN,
@@ -1661,10 +1661,6 @@ class Backtest:
             for sym in self._symbols:
                 if sym != config.symbol:
                     self._cost_models[sym] = CostModel.from_config(config, symbol=sym)
-        for symbol, instrument in self._instruments.items():
-            validate_fully_paid_spot(
-                symbol, instrument.instrument_type, self._get_cost_model(symbol)
-            )
         resolved_execution = config.execution if config else execution or ExecutionPolicy()
         self._max_bar_volume_participation_rate = (
             resolved_execution.max_bar_volume_participation_rate
@@ -1745,6 +1741,7 @@ class Backtest:
                 ts,
                 get_cost_model=self._get_cost_model,
                 is_spot=self._is_spot,
+                get_margin=self._get_margin,
                 max_bar_volume_participation_rate=self._max_bar_volume_participation_rate,
                 max_adv_participation_rate=self._max_adv_participation_rate,
                 get_volume=get_previous_volume,
@@ -1775,6 +1772,7 @@ class Backtest:
             bars,
             get_cost_model=self._get_cost_model,
             is_spot=self._is_spot,
+            get_margin=self._get_margin,
             primary_symbol=primary_symbol,
             max_position_notional=max_position_notional,
             max_order_notional=self._risk_policy.max_order_notional,
@@ -1818,6 +1816,29 @@ class Backtest:
 
     def _is_spot(self, symbol: str) -> bool:
         return self._instruments[symbol].instrument_type == "spot"
+
+    def _get_margin(self, symbol: str) -> MarginSpec | None:
+        return self._instruments[symbol].margin
+
+    def _refuse_bars_outside_margin_coverage(self) -> None:
+        """Refuse a run whose bars start before a symbol's margin terms do.
+
+        Terms are looked up at each bar's time, and a run outside a spec's
+        coverage is refused up front rather than priced with terms from
+        another period, even on bars where nothing is held.
+        """
+        starts = (
+            self._data.index.to_frame(index=False).groupby("symbol", sort=False)["datetime"].min()
+        )
+        for symbol, first in starts.items():
+            margin = self._instruments[symbol].margin
+            if margin is None or first >= margin.terms[0].effective_at:
+                continue
+            raise ValueError(
+                f"{symbol!r} has bars from {first.isoformat()}, but its margin terms take effect "
+                f"at {margin.terms[0].effective_at.isoformat()}; a run outside the spec's "
+                "coverage is refused, so start the bars at or after it"
+            )
 
     def _round_up_quantity(self, symbol: str, quantity: float) -> float:
         return self._instruments[symbol].round_up_quantity(quantity)
@@ -1887,6 +1908,7 @@ class Backtest:
                 )
             for calendar_id in self._calendar_ids.values():
                 validate_calendar_id(calendar_id)
+        self._refuse_bars_outside_margin_coverage()
         self._run_id = generate_run_id(self._strategy_name, self._symbols[0], self._timeframe)
         logger.info("Backtest started: run_id=%s", self._run_id)
 
@@ -1898,6 +1920,10 @@ class Backtest:
 
         cash = self._initial_cash
         positions: dict[str, PositionState] = {}
+        # Each symbol's latest bar start: an equity point values a position
+        # under the margin terms in force when its own latest bar began,
+        # whether or not the run's bars share one grid.
+        latest_bar_starts: dict[str, pd.Timestamp] = {}
         trades: list[TradeResult] = []
         all_events: list[PositionEvent] = []
         equity_curve: list[EquitySnapshot] = []
@@ -1958,6 +1984,7 @@ class Backtest:
                     bars = {symbol: bars[symbol] for symbol in step_symbols}
                 step_bars.append(bars)
                 bar_ts_by_symbol.update(dict.fromkeys(bars, ts))
+                latest_bar_starts.update(dict.fromkeys(bars, ts))
                 roll_guard.before_fills(ts, bars, positions)
                 lagged_adv = all_lagged_adv.get(ts, {})
                 current_session_labels = all_session_labels.get(ts, {})
@@ -2216,6 +2243,8 @@ class Backtest:
                     get_price=lambda symbol, _position: last_prices[symbol],
                     get_cost_model=self._get_cost_model,
                     is_spot=self._is_spot,
+                    get_margin=self._get_margin,
+                    at=latest_bar_starts,
                 ),
             )
 
@@ -2246,6 +2275,8 @@ class Backtest:
                     prices=last_prices,
                     get_cost_model=self._get_cost_model,
                     is_spot=self._is_spot,
+                    get_margin=self._get_margin,
+                    at=latest_bar_starts,
                     round_up_quantity=self._round_up_quantity,
                     in_margin_call=margin_call_active,
                 )
@@ -2508,6 +2539,7 @@ class Backtest:
                     close_ts,
                     get_cost_model=self._get_cost_model,
                     is_spot=self._is_spot,
+                    get_margin=self._get_margin,
                     reason=REASON_FORCE_CLOSE,
                     max_bar_volume_participation_rate=self._max_bar_volume_participation_rate,
                     max_adv_participation_rate=self._max_adv_participation_rate,
@@ -2733,13 +2765,8 @@ class Backtest:
                 reason=e.reason,
                 group_id=e.group_id,
                 time_in_force=e.time_in_force,
-                margin_locked=(float(e.margin_locked) if e.margin_locked is not None else None),
+                initial_margin=(float(e.initial_margin) if e.initial_margin is not None else None),
                 leverage=float(e.leverage) if e.leverage is not None else None,
-                liquidation_price=(
-                    float(e.liquidation_price) if e.liquidation_price is not None else None
-                ),
-                margin_roi=float(e.margin_roi) if e.margin_roi is not None else None,
-                margin_mode=e.margin_mode,
                 cash_flow=float(e.cash_flow) if e.cash_flow is not None else None,
             )
             for i, e in enumerate(result.position_events)

@@ -2,10 +2,11 @@
 
 A small built-in registry, one entry per market type (crypto, tw_futures,
 us_equity), each holding cost parameters shared across every instrument
-traded in that market — commission rate and floor, tax, slippage, margin
-rate structure (the per-contract commission is per product, in symbols.py), plus
+traded in that market — commission rate and floor, tax, slippage, and the
+short-sale margin terms a regulator sets for its spot (the per-contract
+commission is per product, in symbols.py), plus
 tick_size as a low-stakes approximate default (it only feeds a backtest
-slippage-cost estimate, not PnL/margin sizing, so a market-wide value is an
+slippage-cost estimate, not PnL or margin, so a market-wide value is an
 acceptable default for large, homogeneous universes like equities/crypto
 spot pairs — override per-symbol in librae/config/symbols.py when precision
 matters).
@@ -24,12 +25,13 @@ take a caller-built registry that bypasses this one entirely.
 multiplier is NOT here — mirrors mainstream frameworks (e.g. QuantConnect
 LEAN's symbol-properties-database.csv, which uses a market-wide wildcard
 row for equities but an explicit row per futures root): it directly scales
-PnL/notional/margin, and for a market with heterogeneous products (e.g.
+PnL and notional, and for a market with heterogeneous products (e.g.
 tw_futures: TX=200 vs MTX=50 vs TMF=10) a single market-level number is
 actively wrong for most of them. See librae/config/symbols.py — spot
 instruments default to 1.0 automatically (a mathematical invariant, not a
 guess); contract_* instruments require it from their product or symbol, no
-fallback.
+fallback. A contract's margin is the instrument's for the same reason: an
+exchange sets it per product, so it lives with the product or symbol.
 
 Per-instrument details (symbol, min_qty, exchange) belong to the broker layer.
 """
@@ -37,16 +39,8 @@ Per-instrument details (symbol, min_qty, exchange) belong to the broker layer.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
 
-# Who sets margin_rate, not how big it is:
-# - unlevered: rate is always 1.0, nothing to set (cash/spot).
-# - fixed: rate is set by the exchange/regulator (TAIFEX's published margin,
-#   Reg-T/融資 rules) — a position can't choose a different one.
-# - dynamic: rate is a trader-chosen leverage (perpetuals).
-# See librae/core/cost_model.py's CostModel docstring for how this feeds
-# per-instrument margin_mode resolution.
-MarginMode = Literal["unlevered", "fixed", "dynamic"]
+from librae.core.margin import START_OF_TIME, MarginSpec, MarginTerms
 
 
 @dataclass(frozen=True)
@@ -57,6 +51,9 @@ class MarketConfig:
     per-symbol multiplier (always) and tick_size (when overridden) from
     librae/config/symbols.py's SymbolInfo, and the per-product
     commission_per_contract from its ProductInfo.
+
+    ``short_sale_margin`` is the rate-basis margin of a spot short, a
+    regulation and so market-wide; None means spot cannot be sold short there.
     """
 
     name: str
@@ -65,24 +62,12 @@ class MarketConfig:
     tax_rate: float
     slippage_ticks: float
     tick_size: float
-    long_margin_rate: float
-    short_margin_rate: float
     volume_impact_ticks: float = 0.0
-    maintenance_margin_rate: float = 0.0
-    long_margin_mode: MarginMode = "unlevered"
-    short_margin_mode: MarginMode = "unlevered"
+    short_sale_margin: MarginSpec | None = None
 
     def __post_init__(self) -> None:
-        for rate_name, mode_name in (
-            ("long_margin_rate", "long_margin_mode"),
-            ("short_margin_rate", "short_margin_mode"),
-        ):
-            if getattr(self, mode_name) == "unlevered" and getattr(self, rate_name) != 1.0:
-                raise ValueError(
-                    f"{mode_name}='unlevered' requires {rate_name}=1.0, "
-                    f"got {getattr(self, rate_name)}; set {mode_name}='fixed' (a rate the "
-                    "exchange or regulator sets) or 'dynamic' (leverage the trader chooses)"
-                )
+        if self.short_sale_margin is not None and self.short_sale_margin.basis != "rate":
+            raise ValueError(f"market {self.name!r} short_sale_margin must be rate-basis")
 
 
 # Built-in reference markets — see this module's docstring for why these
@@ -95,8 +80,8 @@ _BUILTIN_MARKETS: dict[str, MarketConfig] = {
         tax_rate=0.0,
         slippage_ticks=2,
         tick_size=0.01,
-        long_margin_rate=1.0,
-        short_margin_rate=1.0,
+        # Crypto spot sells owned inventory with no borrow (CryptoAdapter
+        # refuses a spot short open), so it has no short-sale terms.
     ),
     "tw_futures": MarketConfig(
         name="tw_futures",
@@ -112,30 +97,8 @@ _BUILTIN_MARKETS: dict[str, MarketConfig] = {
         tax_rate=0.00002,
         slippage_ticks=1,
         tick_size=1.0,
-        # long_margin_rate/short_margin_rate verified safe to share across
-        # TXF/MXF/TMF (2026-07-20, via taifex.com.tw's 保證金 + 契約規格
-        # pages): TAIFEX's published 原始保證金 for TX/MXF/TMF was
-        # 636,000/159,000/31,800 TWD (2026-07-06 revision) — an exact
-        # 20:5:1 ratio, matching the 200:50:10 multiplier ratio. Margin
-        # scales proportionally with contract size, so a single
-        # market-level rate (margin / notional) is structurally correct
-        # for all three, not an approximation that happens to work for
-        # TXF alone. 0.075 reflects that revision at TAIEX ~42,671
-        # (636,000 / (42,671 * 200)); TAIFEX revises the absolute NTD
-        # figure periodically independent of index level, so this will
-        # drift and is not meant to be exact — re-derive from
-        # https://www.taifex.com.tw/cht/5/indexMarging when it matters.
-        long_margin_rate=0.075,
-        short_margin_rate=0.075,
-        # TAIFEX publishes customer maintenance and initial margin as fixed
-        # multiples of the clearing margin; its 2026/08/12 table lists TX at
-        # 538,000 maintenance and 701,000 initial
-        # (https://www.taifex.com.tw/cht/5/indexMarging). The rate keeps that
-        # proportion of the initial rate above, so it drifts with it.
-        maintenance_margin_rate=0.075 * 538_000 / 701_000,
-        # Exchange-published, not a leverage the trader picks — see MarginMode.
-        long_margin_mode="fixed",
-        short_margin_mode="fixed",
+        # TAIFEX margin is per contract and per product: see the products in
+        # symbols.py.
     ),
     "us_equity": MarketConfig(
         name="us_equity",
@@ -144,9 +107,18 @@ _BUILTIN_MARKETS: dict[str, MarketConfig] = {
         tax_rate=0.0,
         slippage_ticks=2,
         tick_size=0.01,
-        long_margin_rate=1.0,
-        short_margin_rate=0.5,  # Reg T 50% initial margin for short selling
-        short_margin_mode="fixed",  # Reg T sets the 50%, not the trader
+        # Reg T requires 150% of a short's market value at initial margin,
+        # its proceeds plus 50% (12 CFR 220.12,
+        # https://www.law.cornell.edu/cfr/text/12/220.12); the proceeds are
+        # credited to cash, so the requirement on equity is 50%. FINRA Rule
+        # 4210 (https://www.finra.org/rules-guidance/rulebooks/finra-rules/4210)
+        # sets maintenance on a short at $5 or more at the greater of $5 per
+        # share and 30% of market value; the per-share floor binds only below
+        # about $16.67 and is not modelled.
+        short_sale_margin=MarginSpec(
+            basis="rate",
+            terms=(MarginTerms(effective_at=START_OF_TIME, initial=0.5, maintenance=0.3),),
+        ),
     ),
 }
 

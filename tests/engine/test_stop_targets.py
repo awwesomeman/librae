@@ -23,6 +23,7 @@ from librae.core.run_config import ExecutionPolicy
 from librae.core.strategy import Context, OrderIntent, PortfolioWeights, PositionState, Strategy
 
 from tests.conftest import declare_instruments, primary_subscriptions_for
+from tests.margin_terms import margin_of
 
 # ---------------------------------------------------------------------------
 # Helpers — naming mirrors tests/engine/test_position_scaling.py and
@@ -168,6 +169,7 @@ class TestResolveStopExit:
             datetime(2026, 1, 2, tzinfo=UTC),
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             max_bar_volume_participation_rate=0.25,
         )
 
@@ -190,6 +192,7 @@ class TestResolveStopExit:
             datetime(2026, 1, 3, tzinfo=UTC),
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             max_bar_volume_participation_rate=0.25,
         )
 
@@ -213,6 +216,7 @@ class TestResolveStopExit:
             datetime(2026, 1, 2, tzinfo=UTC),
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             max_bar_volume_participation_rate=0.25,
         )
 
@@ -229,6 +233,7 @@ class TestResolveStopExit:
             datetime(2026, 1, 3, tzinfo=UTC),
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             max_bar_volume_participation_rate=0.25,
         )
 
@@ -274,6 +279,7 @@ class TestResolveStopExit:
                 datetime(2026, 1, day, tzinfo=UTC),
                 get_cost_model=lambda _symbol: cost_model,
                 is_spot=lambda _symbol: True,
+                get_margin=margin_of(),
                 max_bar_volume_participation_rate=0.25,
             )
 
@@ -315,6 +321,7 @@ class TestResolveStopExit:
             datetime(2026, 1, 2, tzinfo=UTC),
             get_cost_model=lambda _symbol: cost_model,
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             max_bar_volume_participation_rate=participation_rate,
         )
 
@@ -333,6 +340,7 @@ class TestResolveStopExit:
             datetime(2026, 1, 2, tzinfo=UTC),
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             max_bar_volume_participation_rate=0.25,
         )
 
@@ -350,6 +358,7 @@ class TestResolveStopExit:
             datetime(2026, 1, 2, tzinfo=UTC),
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             max_bar_volume_participation_rate=0.25,
         )
 
@@ -376,6 +385,7 @@ class TestResolveStopExit:
             datetime(2026, 1, 2, tzinfo=UTC),
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
         )
 
         assert result.events == []
@@ -397,6 +407,7 @@ class TestResolveStopExit:
             datetime(2026, 1, 3, tzinfo=UTC),
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
         )
 
         assert remainder.events[0].price == pytest.approx(85.0)
@@ -434,6 +445,7 @@ class TestPendingFillStopOrdering:
                 {"TEST": bar},
                 get_cost_model=lambda _symbol: _zero_cost(),
                 is_spot=lambda _symbol: True,
+                get_margin=margin_of(),
                 primary_symbol="TEST",
                 max_adv_participation_rate=0.1,
                 get_lagged_adv=lambda _symbol: 100.0,
@@ -490,6 +502,7 @@ class TestPendingFillStopOrdering:
                 bars,
                 get_cost_model=lambda _symbol: _zero_cost(),
                 is_spot=lambda _symbol: True,
+                get_margin=margin_of(),
                 primary_symbol="TEST",
                 max_adv_participation_rate=0.1,
                 get_lagged_adv=lambda _symbol: 100.0,
@@ -543,6 +556,7 @@ class TestPendingFillStopOrdering:
                 {"TEST": bar},
                 get_cost_model=lambda _symbol: _zero_cost(),
                 is_spot=lambda _symbol: True,
+                get_margin=margin_of(),
                 primary_symbol="TEST",
                 max_adv_participation_rate=0.1,
                 get_lagged_adv=lambda _symbol: 100.0,
@@ -602,6 +616,7 @@ class TestPendingFillStopOrdering:
                 bars,
                 get_cost_model=lambda _symbol: _zero_cost(),
                 is_spot=lambda _symbol: True,
+                get_margin=margin_of(),
                 primary_symbol="TEST",
                 max_adv_participation_rate=0.1,
                 get_lagged_adv=lambda _symbol: 100.0,
@@ -650,6 +665,7 @@ class TestPendingFillStopOrdering:
                 },
                 get_cost_model=lambda _symbol: _zero_cost(),
                 is_spot=lambda _symbol: True,
+                get_margin=margin_of(),
                 primary_symbol="TEST",
                 rebalance_state=state,
                 rebalance_residual_policy="defer_symbols",
@@ -683,6 +699,7 @@ class TestPendingFillStopOrdering:
             {"TEST": bar},
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
         )
 
@@ -714,6 +731,7 @@ class TestPendingFillStopOrdering:
             {"TEST": bar},
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
         )
 
@@ -773,6 +791,7 @@ class TestPendingFillStopOrdering:
             {"TEST": bar},
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
         )
 
@@ -826,6 +845,7 @@ class TestPendingFillStopOrdering:
             },
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
             used_adv_quantity_by_symbol=adv_usage,
             **kwargs,
@@ -879,6 +899,7 @@ class TestPendingFillStopOrdering:
                 },
                 get_cost_model=lambda _symbol: _zero_cost(),
                 is_spot=lambda _symbol: True,
+                get_margin=margin_of(),
                 primary_symbol="TEST",
                 used_adv_quantity_by_symbol=adv_usage,
                 **kwargs,
@@ -907,6 +928,7 @@ class TestPendingFillStopOrdering:
             {"TEST": bar},
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
         )
 
@@ -958,6 +980,7 @@ class TestPendingFillStopOrdering:
                 },
                 get_cost_model=lambda _symbol: _zero_cost(),
                 is_spot=lambda _symbol: True,
+                get_margin=margin_of(),
                 primary_symbol="TEST",
                 max_bar_volume_participation_rate=0.1,
                 max_adv_participation_rate=0.1,
@@ -993,6 +1016,7 @@ class TestPendingFillStopOrdering:
             },
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
         )
 
@@ -1026,6 +1050,7 @@ class TestPendingFillStopOrdering:
             {"TEST": bar, "OTHER": bar},
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
         )
 
@@ -1049,6 +1074,7 @@ class TestPendingFillStopOrdering:
             {"TEST": bar},
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
         )
 

@@ -10,6 +10,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
+from librae.config.market_config import get_market
 from librae.core.cost_model import CostModel
 from librae.core.executor import (
     ExecutionResult,
@@ -18,7 +19,10 @@ from librae.core.executor import (
     reduce_position,
     scale_into_position,
 )
+from librae.core.margin import MarginSpec, entry_requirement
 from librae.core.strategy import Fill, OrderIntent, PositionState
+
+from tests.margin_terms import FULL_MARGIN, margin_of, rate_margin
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -104,6 +108,7 @@ def _run_actions(
     prices: dict[str, float] | None = None,
     cm: CostModel | None = None,
     spot: bool = True,
+    margin: MarginSpec = FULL_MARGIN,
 ) -> ExecutionResult:
     if positions is None:
         positions = {}
@@ -118,8 +123,22 @@ def _run_actions(
         get_price=lambda s, action: prices.get(s),
         get_cost_model=lambda s: cm,
         is_spot=lambda _symbol: spot,
+        get_margin=margin_of(margin),
         primary_symbol="TEST",
     )
+
+
+def _outlay(
+    cm: CostModel,
+    price: float,
+    quantity: float,
+    side: str,
+    *,
+    margin: MarginSpec = FULL_MARGIN,
+    spot: bool = True,
+) -> float:
+    """What an entry takes from available margin: initial margin plus costs."""
+    return entry_requirement(side, quantity, price, cm, margin, spot=spot, at=TS)
 
 
 # ===========================================================================
@@ -546,43 +565,28 @@ class TestEdgeCases:
 
 
 # ===========================================================================
-# Margin rate tests
+# Margin terms
 # ===========================================================================
 
 
+# US equity spot shorts on Reg T initial and FINRA maintenance terms.
+_REG_T = get_market("us_equity").short_sale_margin
+# A futures contract at a 10% initial rate.
+_FUTURES_MARGIN = rate_margin(0.1, 0.05)
+
+
 def _us_equity_cost() -> CostModel:
-    """US equity: short_margin_rate=0.5 (Reg T)."""
-    return CostModel(
-        multiplier=1.0,
-        commission_rate=0.0,
-        min_commission=0.0,
-        slippage_ticks=0.0,
-        tick_size=0.01,
-        tax_rate=0.0,
-        long_margin_rate=1.0,
-        short_margin_rate=0.5,
-        short_margin_mode="fixed",
-    )
+    """US equity spot, no costs."""
+    return CostModel.zero()
 
 
 def _futures_cost() -> CostModel:
-    """Futures: margin_rate=0.1 both sides, multiplier=50."""
-    return CostModel(
-        multiplier=50.0,
-        commission_rate=0.0,
-        min_commission=0.0,
-        slippage_ticks=0.0,
-        tick_size=1.0,
-        tax_rate=0.0,
-        long_margin_rate=0.1,
-        short_margin_rate=0.1,
-        long_margin_mode="fixed",
-        short_margin_mode="fixed",
-    )
+    """Futures: multiplier=50, no costs."""
+    return replace(CostModel.zero(), multiplier=50.0, tick_size=1.0)
 
 
 class TestMarginRate:
-    """Margin rate sets what an entry takes from available margin, not cash.
+    """Margin terms set what an entry takes from available margin, not cash.
 
     Cash is the wallet balance: spot exchanges its notional (a short sale
     credits it, covering pays the buyback), a contract moves only costs and
@@ -592,19 +596,19 @@ class TestMarginRate:
     def test_us_short_outlay_is_half_notional(self):
         """Reg T: a short takes 50% of notional from available margin."""
         cm = _us_equity_cost()
-        outlay = cm.estimate_entry_outlay(200.0, 100.0, side="short")
+        outlay = _outlay(cm, 200.0, 100.0, "short", margin=_REG_T)
         # notional=20000, margin=20000*0.5=10000, costs=0
         assert outlay == pytest.approx(10_000.0)
 
     def test_us_long_outlay_is_full_notional(self):
         cm = _us_equity_cost()
-        outlay = cm.estimate_entry_outlay(200.0, 100.0, side="long")
+        outlay = _outlay(cm, 200.0, 100.0, "long", margin=_REG_T)
         assert outlay == pytest.approx(20_000.0)
 
     def test_futures_outlay_is_margin_only(self):
         cm = _futures_cost()
         # price=20000, qty=1, multiplier=50 → notional=1,000,000
-        outlay = cm.estimate_entry_outlay(20_000.0, 1.0, side="long")
+        outlay = _outlay(cm, 20_000.0, 1.0, "long", margin=_FUTURES_MARGIN, spot=False)
         assert outlay == pytest.approx(100_000.0)  # 10% of 1M
 
     def test_us_short_sale_credits_its_proceeds(self):
@@ -612,6 +616,7 @@ class TestMarginRate:
             [OrderIntent(action="short", symbol="TEST", quantity=100.0)],
             prices={"TEST": 200.0},
             cm=_us_equity_cost(),
+            margin=_REG_T,
         )
 
         assert result.cash_delta == pytest.approx(20_000.0)
@@ -644,6 +649,7 @@ class TestMarginRate:
             positions,
             prices={"TEST": 200.0},
             cm=cm,
+            margin=_REG_T,
         )
         _, proceeds, _ = close_position(positions["TEST"], 200.0, cm, spot=True)
 
@@ -657,6 +663,7 @@ class TestMarginRate:
             prices={"TEST": 20_000.0},
             cm=cm,
             spot=False,
+            margin=_FUTURES_MARGIN,
         )
 
         assert result.cash_delta == pytest.approx(-40.0)
@@ -673,6 +680,7 @@ class TestMarginRate:
             prices={"TEST": 20_000.0},
             cm=cm,
             spot=False,
+            margin=_FUTURES_MARGIN,
         )
         _, proceeds, _ = close_position(positions["TEST"], 20_000.0, cm, spot=False)
 
@@ -708,7 +716,7 @@ class TestMarginRate:
         assert mtm == pytest.approx(102_000.0)
 
     def test_sizing_respects_margin(self):
-        """Position sizing uses margin_rate, allowing larger futures positions."""
+        """Position sizing uses the initial rate, allowing larger futures positions."""
         cm = _futures_cost()
         positions: dict[str, PositionState] = {}
         _run_actions(
@@ -718,6 +726,7 @@ class TestMarginRate:
             prices={"TEST": 20_000.0},
             cm=cm,
             spot=False,
+            margin=_FUTURES_MARGIN,
         )
         # outlay_per_unit = 20000 * 50 * 0.1 = 100000
         # qty = 100000 / 100000 = 1.0
@@ -747,7 +756,7 @@ class TestSizePosition:
             prices={"TEST": 100.0},
             cm=cm,
         )
-        outlay = cm.estimate_entry_outlay(100.0, positions["TEST"].quantity, side="long")
+        outlay = _outlay(cm, 100.0, positions["TEST"].quantity, "long")
         assert outlay == pytest.approx(100_000.0)
 
     def test_flat_only_commission_uses_full_cash(self):
@@ -769,7 +778,7 @@ class TestSizePosition:
             prices={"TEST": 50.0},
             cm=cm,
         )
-        outlay = cm.estimate_entry_outlay(50.0, positions["TEST"].quantity, side="long")
+        outlay = _outlay(cm, 50.0, positions["TEST"].quantity, "long")
         assert outlay == pytest.approx(10_000.0)
 
     def test_per_contract_fee_is_charged_on_every_unit_when_sizing(self):
@@ -794,4 +803,4 @@ class TestSizePosition:
         )
         quantity = positions["TEST"].quantity
         assert quantity == pytest.approx(10_000.0 / 52.0)
-        assert cm.estimate_entry_outlay(50.0, quantity, side="long") == pytest.approx(10_000.0)
+        assert _outlay(cm, 50.0, quantity, "long") == pytest.approx(10_000.0)

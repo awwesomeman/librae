@@ -18,7 +18,9 @@ import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from math import isfinite
+from numbers import Real
 from typing import Any, Concatenate
 
 import pandas as pd
@@ -28,6 +30,7 @@ from librae.config.symbols import (
     SymbolInfo,
     canonicalize_price_to_increment,
 )
+from librae.core import EPSILON
 from librae.core.utils import interval_to_timedelta, validate_contract_month
 from librae.live.execution_identity import ExecutionIdentity, account_fingerprint
 from librae.live.executor import (
@@ -412,10 +415,16 @@ class CryptoAdapter:
         takes it from the CCXT market, so a mismatch applies two rules to one
         symbol. The engine holds one net position per instrument and never
         sends ``positionSide``, so a hedge-mode derivatives account is refused
-        here rather than at its first ``reduceOnly`` exit.
+        here rather than at its first ``reduceOnly`` exit. The engine margins
+        the run as one cross-margin account and admits an entry on its
+        instrument's initial rate, so an isolated-margin contract is refused,
+        and so is one the venue holds at another leverage than the run sets,
+        or, with none set, at a leverage whose initial rate exceeds the
+        engine's: the venue would refuse entries the engine admits.
         """
         self._exchange.load_markets()
         contract_symbols: list[str] = []
+        contracts: dict[str, SymbolInfo] = {}
         for symbol, instrument in instruments.items():
             venue_symbol = instrument.venue_symbol
             try:
@@ -433,8 +442,14 @@ class CryptoAdapter:
                 )
             if listed_contract:
                 contract_symbols.append(venue_symbol)
+                contracts[venue_symbol] = instrument
         if not contract_symbols:
             return
+        self._verify_position_mode(contract_symbols)
+        self._verify_cross_margin(contract_symbols)
+        self._verify_leverage(contracts)
+
+    def _verify_position_mode(self, contract_symbols: list[str]) -> None:
         if not self._exchange.has.get("fetchPositionMode"):
             logger.warning(
                 "%s does not report its position mode through ccxt; the account "
@@ -458,6 +473,82 @@ class CryptoAdapter:
                     f"{self._exchange_id} account is in hedge position mode for "
                     f"{venue_symbol}; Librae supports only one-way (net) mode. "
                     "Switch the account to one-way mode; trading did not start"
+                )
+
+    def _verify_cross_margin(self, contract_symbols: list[str]) -> None:
+        if not self._exchange.has.get("fetchMarginMode"):
+            logger.warning(
+                "%s does not report its margin mode through ccxt; each contract must "
+                "be in cross margin mode, which was not verified",
+                self._exchange_id,
+            )
+            return
+        for venue_symbol in contract_symbols:
+            try:
+                mode = (self._exchange.fetch_margin_mode(venue_symbol) or {}).get("marginMode")
+            except Exception as exc:
+                exc.add_note(f"{venue_symbol}: margin mode not verified at startup")
+                raise
+            if mode != "cross":
+                raise ValueError(
+                    f"{self._exchange_id} reports margin mode {mode!r} for {venue_symbol}; "
+                    "Librae margins the run as one cross-margin account. Switch the "
+                    "contract to cross margin; trading did not start"
+                )
+
+    def _verify_leverage(self, contracts: Mapping[str, SymbolInfo]) -> None:
+        rated = {
+            venue_symbol: instrument
+            for venue_symbol, instrument in contracts.items()
+            if instrument.margin is not None and instrument.margin.basis == "rate"
+        }
+        if not rated:
+            return
+        if not self._exchange.has.get("fetchLeverage"):
+            logger.warning(
+                "%s does not report leverage through ccxt; the leverage of %s was not verified",
+                self._exchange_id,
+                sorted(rated),
+            )
+            return
+        now = datetime.now(UTC)
+        for venue_symbol, instrument in rated.items():
+            try:
+                reported = self._exchange.fetch_leverage(venue_symbol) or {}
+            except Exception as exc:
+                exc.add_note(f"{venue_symbol}: leverage not verified at startup")
+                raise
+            venue = {reported.get("longLeverage"), reported.get("shortLeverage")}
+            if not all(
+                not isinstance(level, bool)
+                and isinstance(level, Real)
+                and isfinite(level)
+                and level > 0
+                for level in venue
+            ):
+                raise ValueError(
+                    f"{self._exchange_id} reported leverage {sorted(venue, key=str)} for "
+                    f"{venue_symbol}, not a positive number; trading did not start"
+                )
+            configured = instrument.leverage
+            if configured is not None:
+                if venue != {configured}:
+                    raise ValueError(
+                        f"{self._exchange_id} holds {venue_symbol} at leverage "
+                        f"{sorted(venue, key=str)}, but the run configures {configured:g}; set "
+                        "the venue's leverage to match instrument_overrides[symbol]['leverage'], "
+                        "or change the setting; trading did not start"
+                    )
+                continue
+            assert instrument.margin is not None
+            initial = instrument.margin.terms_at(now).initial
+            if any(1.0 / level > initial * (1 + EPSILON) for level in venue):
+                raise ValueError(
+                    f"{self._exchange_id} holds {venue_symbol} at leverage "
+                    f"{sorted(venue, key=str)}, whose initial margin exceeds the {initial:g} "
+                    "rate the engine admits entries on; set the venue's leverage to at least "
+                    f"{1.0 / initial:g}, or set instrument_overrides[symbol]['leverage'] to the "
+                    "venue's; trading did not start"
                 )
 
     # ------------------------------------------------------------------

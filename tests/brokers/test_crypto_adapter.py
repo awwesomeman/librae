@@ -14,6 +14,7 @@ import pytest
 from librae.brokers.crypto_adapter import CryptoAdapter, CryptoCredentials, _require_ccxt
 from librae.config.symbols import SymbolInfo
 from librae.core.cost_model import CostModel
+from librae.core.margin import MarginSpec
 from librae.live.executor import (
     BrokerUnavailableError,
     LiveExecutor,
@@ -1635,7 +1636,10 @@ class TestVerifyVenueSetup:
     """A live start is refused when the venue contradicts what the engine assumes."""
 
     @staticmethod
-    def _instrument(instrument_type: str, venue_symbol: str) -> SymbolInfo:
+    def _instrument(
+        instrument_type: str, venue_symbol: str, *, leverage: float | None = None
+    ) -> SymbolInfo:
+        margin = MarginSpec.declared({"basis": "rate", "initial": 0.01, "maintenance": 0.005})
         return SymbolInfo(
             symbol="BTC",
             market="crypto",
@@ -1645,14 +1649,121 @@ class TestVerifyVenueSetup:
             data_adapter="crypto",
             venue_symbol=venue_symbol,
             currency="USDT",
+            margin=None if instrument_type == "spot" else margin,
+            leverage=leverage,
         )
 
-    def _adapter(self, market: dict, *, hedged: object = False, reports_mode: bool = True):
+    def _adapter(
+        self,
+        market: dict,
+        *,
+        hedged: object = False,
+        reports_mode: bool = True,
+        margin_mode: str | None = None,
+        leverage: int | None = None,
+    ):
         exchange = MagicMock()
         exchange.market.return_value = market
-        exchange.has = {"fetchPositionMode": reports_mode}
+        exchange.has = {
+            "fetchPositionMode": reports_mode,
+            "fetchMarginMode": margin_mode is not None,
+            "fetchLeverage": leverage is not None,
+        }
         exchange.fetch_position_mode.return_value = {"info": {}, "hedged": hedged}
+        exchange.fetch_margin_mode.return_value = {"info": {}, "marginMode": margin_mode}
+        exchange.fetch_leverage.return_value = {
+            "info": {},
+            "marginMode": margin_mode,
+            "longLeverage": leverage,
+            "shortLeverage": leverage,
+        }
         return build_crypto_adapter(exchange, api_key="k", api_secret="s"), exchange
+
+    def test_an_isolated_margin_contract_is_refused(self):
+        adapter, exchange = self._adapter(PERP_MARKET, margin_mode="isolated")
+
+        with pytest.raises(ValueError, match=r"margin mode 'isolated' for BTC/USDT:USDT.*cross"):
+            adapter.verify_venue_setup(
+                {"BTC": self._instrument("contract_perpetual", "BTC/USDT:USDT")}
+            )
+        exchange.fetch_margin_mode.assert_called_once_with("BTC/USDT:USDT")
+
+    def test_a_venue_leverage_other_than_the_configured_one_is_refused(self):
+        adapter, exchange = self._adapter(PERP_MARKET, margin_mode="cross", leverage=20)
+
+        with pytest.raises(ValueError, match=r"leverage \[20\], but the run configures 5"):
+            adapter.verify_venue_setup(
+                {"BTC": self._instrument("contract_perpetual", "BTC/USDT:USDT", leverage=5.0)}
+            )
+        exchange.fetch_leverage.assert_called_once_with("BTC/USDT:USDT")
+
+    def test_a_cross_margin_contract_at_its_configured_leverage_passes(self):
+        adapter, exchange = self._adapter(PERP_MARKET, margin_mode="cross", leverage=5)
+
+        adapter.verify_venue_setup(
+            {"BTC": self._instrument("contract_perpetual", "BTC/USDT:USDT", leverage=5.0)}
+        )
+
+        exchange.fetch_margin_mode.assert_called_once_with("BTC/USDT:USDT")
+        exchange.fetch_leverage.assert_called_once_with("BTC/USDT:USDT")
+
+    @pytest.mark.parametrize("venue_leverage", [100, 125])
+    def test_without_a_configured_leverage_the_venue_may_not_ask_more_margin(self, venue_leverage):
+        """The spec's 1% initial rate admits entries the venue holds at 100x or
+        more; at 20x the venue would refuse them."""
+        adapter, exchange = self._adapter(PERP_MARKET, margin_mode="cross", leverage=venue_leverage)
+
+        adapter.verify_venue_setup({"BTC": self._instrument("contract_perpetual", "BTC/USDT:USDT")})
+
+        exchange.fetch_leverage.assert_called_once_with("BTC/USDT:USDT")
+
+    def test_without_a_configured_leverage_a_stricter_venue_is_refused(self):
+        adapter, _ = self._adapter(PERP_MARKET, margin_mode="cross", leverage=20)
+
+        with pytest.raises(ValueError, match=r"leverage \[20\].*at least 100"):
+            adapter.verify_venue_setup(
+                {"BTC": self._instrument("contract_perpetual", "BTC/USDT:USDT")}
+            )
+
+    @pytest.mark.parametrize("reported", [0, -5, float("nan"), "20", True, None])
+    @pytest.mark.parametrize("configured", [None, 5.0])
+    def test_a_leverage_the_venue_reports_that_is_no_positive_number_is_refused(
+        self, reported, configured
+    ):
+        adapter, exchange = self._adapter(PERP_MARKET, margin_mode="cross", leverage=20)
+        exchange.fetch_leverage.return_value = {
+            "longLeverage": reported,
+            "shortLeverage": reported,
+        }
+
+        with pytest.raises(ValueError, match="not a positive number"):
+            adapter.verify_venue_setup(
+                {
+                    "BTC": self._instrument(
+                        "contract_perpetual", "BTC/USDT:USDT", leverage=configured
+                    )
+                }
+            )
+
+    def test_an_unreported_margin_mode_is_refused(self):
+        adapter, exchange = self._adapter(PERP_MARKET, margin_mode="cross")
+        exchange.fetch_margin_mode.return_value = None
+
+        with pytest.raises(ValueError, match="margin mode None"):
+            adapter.verify_venue_setup(
+                {"BTC": self._instrument("contract_perpetual", "BTC/USDT:USDT")}
+            )
+
+    def test_venue_without_margin_mode_starts_and_warns(self, caplog):
+        adapter, exchange = self._adapter(PERP_MARKET)
+
+        with caplog.at_level("WARNING"):
+            adapter.verify_venue_setup(
+                {"BTC": self._instrument("contract_perpetual", "BTC/USDT:USDT")}
+            )
+
+        exchange.fetch_margin_mode.assert_not_called()
+        assert "margin mode" in caplog.text
 
     def test_declared_spot_listed_as_contract_is_refused(self):
         adapter, _ = self._adapter(PERP_MARKET)

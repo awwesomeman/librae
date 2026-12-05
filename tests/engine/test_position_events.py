@@ -18,9 +18,11 @@ from librae.core.executor import (
     apply_execution_fill,
     execute_order_intents,
 )
+from librae.core.margin import MarginSpec
 from librae.core.strategy import Fill, OrderIntent, PositionState, Strategy
 
 from tests.conftest import declare_instruments
+from tests.margin_terms import FULL_MARGIN, margin_of, rate_margin
 
 TS = datetime(2024, 1, 1, 0, 0, tzinfo=UTC)
 ZERO_COST = CostModel.zero()
@@ -32,6 +34,7 @@ def _run(
     positions: dict[str, PositionState] | None = None,
     cash: float = 100_000.0,
     spot: bool = True,
+    margin: MarginSpec = FULL_MARGIN,
 ):
     """Run execute_order_intents and return (events, trades, positions)."""
     if positions is None:
@@ -44,6 +47,7 @@ def _run(
         get_price=lambda sym, action: 100.0,
         get_cost_model=lambda sym: cost_model,
         is_spot=lambda _symbol: spot,
+        get_margin=margin_of(margin),
         primary_symbol="TEST",
     )
     return result.events, result.trades, positions
@@ -68,6 +72,7 @@ class TestConfirmedFillGroupMetadata:
             order_side="buy",
             cost_model=ZERO_COST,
             spot=True,
+            margin=None,
             group_id="pair-1",
             time_in_force="gtc",
         )
@@ -92,6 +97,7 @@ class TestConfirmedFillGroupMetadata:
             order_side="buy",
             cost_model=ZERO_COST,
             spot=True,
+            margin=None,
             group_id="pair-1",
             time_in_force="ioc",
         )
@@ -115,6 +121,7 @@ class TestConfirmedFillGroupMetadata:
             order_side="sell",
             cost_model=ZERO_COST,
             spot=True,
+            margin=None,
             group_id="pair-1",
             time_in_force="day",
         )
@@ -159,6 +166,7 @@ class TestConfirmedFillGroupMetadata:
             order_side="buy",
             cost_model=ZERO_COST,
             spot=True,
+            margin=None,
             group_id=group_id,
         )
         return result
@@ -380,6 +388,7 @@ class TestReduceCloseEvents:
             order_side="sell",
             cost_model=ZERO_COST,
             spot=True,
+            margin=None,
         )
 
         assert result.events[0].commission == 2.0
@@ -442,63 +451,48 @@ class TestReduceCloseEvents:
         assert events[0].reason == "stop loss"
 
 
-LEVERAGED = CostModel(
-    multiplier=1.0,
-    commission_rate=0.0,
-    min_commission=0.0,
-    slippage_ticks=0.0,
-    tick_size=0.01,
-    tax_rate=0.0,
-    long_margin_rate=0.1,
-    short_margin_rate=0.1,
-    maintenance_margin_rate=0.05,
-    long_margin_mode="dynamic",
-    short_margin_mode="dynamic",
-)
+# A 10x contract: initial rate 0.1, maintenance 0.05.
+LEVERAGED = rate_margin(0.1, 0.05)
 
 
 class TestMarginFields:
-    """margin_locked/leverage/margin_roi — computed via _margin_fields()/
-    _margin_roi() at every fill site, so backtest and live share the same
-    math. No position has a liquidation price of its own: a margin call is
-    judged across the account."""
+    """initial_margin/leverage of the position a fill leaves, computed by
+    _margin_fields() at every fill site, so backtest and live share the same
+    math: the requirement at the fill's price under the terms in force then.
+    No position has a liquidation price of its own: a margin call is judged
+    across the account."""
 
     def test_spot_open_margin_equals_notional_and_leverage_is_one(self):
         events, _, _ = _run([OrderIntent(action="long", symbol="TEST", quantity=2.0)])
         e = events[0]
-        assert e.margin_locked == 200.0  # 2 * 100 price, margin_rate=1.0
+        assert e.initial_margin == 200.0  # 2 * 100, a spot long is fully paid
         assert e.leverage == 1.0
-        assert e.liquidation_price is None
-        assert e.margin_mode == "unlevered"
 
     def test_leveraged_open_margin_and_leverage(self):
         events, _, _ = _run(
             [OrderIntent(action="long", symbol="TEST", quantity=2.0)],
-            cost_model=LEVERAGED,
+            margin=LEVERAGED,
             spot=False,
         )
         e = events[0]
-        assert np.isclose(e.margin_locked, 20.0)  # 200 notional * 0.1
+        assert np.isclose(e.initial_margin, 20.0)  # 200 notional * 0.1
         assert np.isclose(e.leverage, 10.0)
-        assert e.liquidation_price is None
-        assert e.margin_mode == "dynamic"
 
-    def test_scale_in_margin_locked_tracks_combined_position(self):
+    def test_scale_in_margin_tracks_combined_position(self):
         events, _, positions = _run(
             [
                 OrderIntent(action="long", symbol="TEST", quantity=2.0),
                 OrderIntent(action="long", symbol="TEST", quantity=1.0),
             ],
-            cost_model=LEVERAGED,
+            margin=LEVERAGED,
             spot=False,
         )
         add_event = events[1]
-        pos = positions["TEST"]
-        assert add_event.remaining_quantity == pos.quantity == 3.0
-        assert np.isclose(add_event.margin_locked, pos.entry_price * 3.0 * 0.1)
+        assert add_event.remaining_quantity == positions["TEST"].quantity == 3.0
+        assert np.isclose(add_event.initial_margin, 100.0 * 3.0 * 0.1)
         assert np.isclose(add_event.leverage, 10.0)
 
-    def test_full_close_zeroes_margin_locked_and_leverage(self):
+    def test_full_close_zeroes_margin_and_leverage(self):
         positions = {
             "TEST": PositionState(
                 symbol="TEST",
@@ -515,17 +509,15 @@ class TestMarginFields:
         }
         events, _, _ = _run(
             [OrderIntent(action="close", symbol="TEST")],
-            cost_model=LEVERAGED,
+            margin=LEVERAGED,
             positions=positions,
             spot=False,
         )
         e = events[0]
-        assert e.margin_locked == 0.0
+        assert e.initial_margin == 0.0
         assert e.leverage is None
-        assert e.liquidation_price is None
-        assert e.margin_mode == "dynamic"  # still labels how it was financed
 
-    def test_partial_reduce_keeps_remaining_margin_locked(self):
+    def test_partial_reduce_values_the_rest_at_the_fill_price(self):
         positions = {
             "TEST": PositionState(
                 symbol="TEST",
@@ -542,61 +534,16 @@ class TestMarginFields:
         }
         events, _, _ = _run(
             [OrderIntent(action="close", symbol="TEST", quantity=4.0)],
-            cost_model=LEVERAGED,
+            margin=LEVERAGED,
             positions=positions,
             spot=False,
         )
         e = events[0]
         assert e.event_type == "reduce"
         assert e.remaining_quantity == 6.0
-        assert np.isclose(e.margin_locked, 80.0 * 6.0 * 0.1)
+        # The six left, at the fill's 100 rather than the 80 entry.
+        assert np.isclose(e.initial_margin, 100.0 * 6.0 * 0.1)
         assert np.isclose(e.leverage, 10.0)
-
-    def test_spot_full_close_margin_roi_equals_price_return(self):
-        """margin_rate=1.0 makes margin ROI and price return identical."""
-        positions = {
-            "TEST": PositionState(
-                symbol="TEST",
-                side="long",
-                entry_price=80.0,
-                quantity=2.0,
-                entry_at=TS,
-                periods_held=1,
-                entry_commission=0,
-                entry_slippage=0,
-                entry_tax=0,
-                total_entry_cost=160.0,
-            )
-        }
-        events, _, _ = _run([OrderIntent(action="close", symbol="TEST")], positions=positions)
-        e = events[0]
-        assert np.isclose(e.margin_roi, e.net_return)
-
-    def test_leveraged_full_close_margin_roi_is_amplified_by_margin_rate(self):
-        positions = {
-            "TEST": PositionState(
-                symbol="TEST",
-                side="long",
-                entry_price=80.0,
-                quantity=2.0,
-                entry_at=TS,
-                periods_held=1,
-                entry_commission=0,
-                entry_slippage=0,
-                entry_tax=0,
-                total_entry_cost=160.0,
-            )
-        }
-        events, _, _ = _run(
-            [OrderIntent(action="close", symbol="TEST")],
-            cost_model=LEVERAGED,
-            positions=positions,
-            spot=False,
-        )
-        e = events[0]
-        # gross_pnl = (100-80)*2 = 40; closed_margin = 80*2*0.1 = 16
-        assert np.isclose(e.margin_roi, 40.0 / 16.0 * 100)
-        assert np.isclose(e.margin_roi, e.net_return / 0.1)
 
     def test_confirmed_fill_open_and_close_produce_same_margin_fields_as_backtest(self):
         """apply_execution_fill (live path) must compute margin fields
@@ -617,13 +564,13 @@ class TestMarginFields:
             ),
             TS,
             order_side="buy",
-            cost_model=LEVERAGED,
+            cost_model=ZERO_COST,
             spot=False,
+            margin=LEVERAGED,
         )
         open_event = open_result.events[0]
-        assert np.isclose(open_event.margin_locked, 16.0)  # 80*2*0.1
+        assert np.isclose(open_event.initial_margin, 16.0)  # 80*2*0.1
         assert np.isclose(open_event.leverage, 10.0)
-        assert open_event.liquidation_price is None
 
         _, close_result = apply_execution_fill(
             positions,
@@ -639,13 +586,13 @@ class TestMarginFields:
             ),
             TS,
             order_side="sell",
-            cost_model=LEVERAGED,
+            cost_model=ZERO_COST,
             spot=False,
+            margin=LEVERAGED,
         )
         close_event = close_result.events[0]
-        assert close_event.margin_locked == 0.0
+        assert close_event.initial_margin == 0.0
         assert close_event.leverage is None
-        assert np.isclose(close_event.margin_roi, 40.0 / 16.0 * 100)
 
 
 class TestComplexLifecycle:
@@ -666,6 +613,7 @@ class TestComplexLifecycle:
                 get_price=lambda sym, action: price,
                 get_cost_model=lambda sym: ZERO_COST,
                 is_spot=lambda _symbol: True,
+                get_margin=margin_of(),
                 primary_symbol="TEST",
             )
             all_events.extend(result.events)
@@ -717,6 +665,7 @@ class TestShortLifecycle:
                 get_price=lambda sym, action: price,
                 get_cost_model=lambda sym: ZERO_COST,
                 is_spot=lambda _symbol: True,
+                get_margin=margin_of(),
                 primary_symbol="TEST",
             )
             all_events.extend(result.events)

@@ -196,7 +196,10 @@ in `config.yaml`, resolved from three separate sources:
    `quantity_step`/`min_quantity`/`price_increment`/`min_notional`. Unknown
    keys and invalid values are rejected when `RunConfig` is built. Accounting
    fields such as `multiplier` and cost-model `tick_size` belong in
-   `symbol_cost_overrides`. Instrument metadata is defined by `SymbolInfo`; the
+   `symbol_cost_overrides`; a contract with no product declares its venue's
+   margin terms in `margin` (see
+   [Account margin](guides/engine-usage.md#account-margin)). Instrument
+   metadata is defined by `SymbolInfo`; the
    broker request boundary is
    `PositionRequest`/`OrderRequest` in
    [`librae/live/executor.py`](../librae/live/executor.py), and both are walked

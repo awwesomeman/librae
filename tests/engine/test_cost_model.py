@@ -65,18 +65,6 @@ class TestFromMarket:
         cm = CostModel.from_market(market, multiplier=1.0)
         assert np.isclose(cm.tick_size, 0.01)
 
-    def test_futures_margin_rate(self) -> None:
-        market = get_market("tw_futures")
-        cm = CostModel.from_market(market, multiplier=200.0, tick_size=1.0)
-        assert np.isclose(cm.long_margin_rate, 0.075)
-        assert np.isclose(cm.short_margin_rate, 0.075)
-
-    def test_us_equity_margin_rate(self) -> None:
-        market = get_market("us_equity")
-        cm = CostModel.from_market(market, multiplier=1.0, tick_size=0.01)
-        assert np.isclose(cm.long_margin_rate, 1.0)
-        assert np.isclose(cm.short_margin_rate, 0.5)
-
 
 # ── PnL calculation ──────────────────────────────────────────────────────
 
@@ -173,29 +161,6 @@ class TestDynamicSlippage:
         base = cm.calc_slippage(10.0)
         assert cm.calc_slippage(10.0, bar_volume=0.0) == base
         assert cm.calc_slippage(10.0, bar_volume=None) == base
-
-
-# ── Liquidation ───────────────────────────────────────────────────────────
-
-
-class TestMarginRates:
-    def test_maintenance_above_an_initial_rate_is_refused(self) -> None:
-        """Equity between the two would be below maintenance yet cover initial
-        margin: an account in call with nothing to reduce."""
-        with pytest.raises(ValueError, match="maintenance_margin_rate"):
-            CostModel(
-                multiplier=1.0,
-                commission_rate=0.0,
-                min_commission=0.0,
-                slippage_ticks=0.0,
-                tick_size=0.01,
-                tax_rate=0.0,
-                long_margin_rate=0.1,
-                short_margin_rate=0.05,
-                maintenance_margin_rate=0.08,
-                long_margin_mode="dynamic",
-                short_margin_mode="dynamic",
-            )
 
 
 # ── Tax ───────────────────────────────────────────────────────────────────
@@ -314,7 +279,7 @@ class TestFromConfig:
 
     def test_symbol_param_resolves_its_own_market_costs(self) -> None:
         """A mixed-market run must not apply cfg.market or the first
-        symbol's commission/margin schedule to every asset."""
+        symbol's commission schedule to every asset."""
         from librae.core.run_config import AccountConfig, RunConfig
 
         cfg = RunConfig(
@@ -331,11 +296,10 @@ class TestFromConfig:
         equity = CostModel.from_config(cfg, symbol="MU")
 
         assert futures.commission_per_contract == 40.0
-        assert futures.long_margin_rate == 0.075
+        assert futures.tax_rate == 0.00002
         assert equity.min_commission == 0.0
         assert equity.commission_per_contract == 0.0
-        assert equity.long_margin_rate == 1.0
-        assert equity.short_margin_rate == 0.5
+        assert equity.tax_rate == 0.0
 
     def test_symbol_cost_overrides_unregistered_symbol_without_touching_symbols_yaml(self) -> None:
         cm = CostModel.from_config(
@@ -607,6 +571,7 @@ class TestPerContractCommission:
                     "currency": "TWD",
                     "contract_month": "202612",
                     "calendar_id": "XTAIFEX",
+                    "margin": {"basis": "per_contract", "initial": 1.0, "maintenance": 0.5},
                 }
             },
         )
@@ -752,7 +717,6 @@ class TestPerContractCommission:
         ("tick_size", 0.0),
         ("commission_rate", -0.001),
         ("slippage_ticks", -1.0),
-        ("long_margin_rate", 0.0),
     ],
 )
 def test_invalid_cost_inputs_fail_fast(field: str, value: float) -> None:
@@ -763,25 +727,7 @@ def test_invalid_cost_inputs_fail_fast(field: str, value: float) -> None:
         "slippage_ticks": 0.0,
         "tick_size": 0.01,
         "tax_rate": 0.0,
-        "long_margin_rate": 1.0,
-        "short_margin_rate": 1.0,
     }
     values[field] = value
     with pytest.raises(ValueError):
         CostModel(**values)
-
-
-@pytest.mark.parametrize("side", ["long", "short"])
-def test_unlevered_margin_error_names_the_modes_that_allow_a_rate(side: str) -> None:
-    with pytest.raises(ValueError, match=rf"{side}_margin_mode='unlevered' requires") as raised:
-        CostModel(
-            multiplier=200.0,
-            commission_rate=0.0,
-            min_commission=0.0,
-            slippage_ticks=0.0,
-            tick_size=1.0,
-            tax_rate=0.0,
-            **{f"{side}_margin_rate": 0.075},
-        )
-    assert f"set {side}_margin_mode='fixed'" in str(raised.value)
-    assert "'dynamic'" in str(raised.value)

@@ -11,7 +11,7 @@ from librae.core.cost_model import CostModel
 from librae.core.metrics import summarize_performance
 from librae.core.strategy import OrderIntent, Strategy
 
-from tests.conftest import make_test_cfg
+from tests.conftest import FULL_MARGIN_DECLARATION, make_test_cfg
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -321,6 +321,7 @@ class TestRuntimeEvents:
             data_source="test",
             cost_model=CostModel.zero(),
             currency="USDT",
+            instrument_overrides={"BTCUSDT_QUARTERLY": {"margin": FULL_MARGIN_DECLARATION}},
         )
         bt.run()
         output = bt.build_output()

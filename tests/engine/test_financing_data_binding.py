@@ -13,7 +13,7 @@ from librae.core.run_config import ExecutionPolicy
 from librae.live.engine import LiveTrader, _bind_market_data_source
 
 from tests.ccxt_standin import build_crypto_adapter
-from tests.conftest import make_test_cfg
+from tests.conftest import FULL_MARGIN_DECLARATION, make_test_cfg
 from tests.crypto_venue import NOW, PAGE, PagedVenue
 
 
@@ -306,6 +306,7 @@ def test_long_perpetual_warmup_fills_and_carries_every_settlement(monkeypatch):
         instrument_overrides={
             "BTCUSDTPERP": {
                 "instrument_type": "contract_perpetual",
+                "margin": FULL_MARGIN_DECLARATION,
                 "venue_symbol": "BTC/USDT:USDT",
                 "currency": "USDT",
                 "calendar_id": "24/7",

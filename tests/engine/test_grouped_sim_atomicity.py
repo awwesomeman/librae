@@ -9,6 +9,8 @@ from librae.core.cost_model import CostModel
 from librae.core.executor import execute_pending_decision_and_stops
 from librae.core.strategy import OrderIntent, PortfolioWeights, PositionState
 
+from tests.margin_terms import margin_of
+
 TS = datetime(2026, 1, 10, tzinfo=UTC)
 
 
@@ -62,6 +64,7 @@ def _execute(
         bars,
         get_cost_model=lambda _symbol: CostModel.zero(),
         is_spot=lambda _symbol: True,
+        get_margin=margin_of(),
         primary_symbol="A",
         max_bar_volume_participation_rate=max_bar_volume_participation_rate,
         get_previous_volume=lambda symbol: bars.get(symbol, {}).get("volume"),

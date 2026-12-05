@@ -22,7 +22,7 @@ from librae.live.execution_identity import ExecutionIdentity
 from librae.live.executor import LiveExecutor
 from librae.live.state import MemoryLiveStateStore
 
-from tests.conftest import make_test_cfg
+from tests.conftest import FULL_MARGIN_DECLARATION, make_test_cfg
 
 _HALT_DIRECTORY = tempfile.TemporaryDirectory(prefix="librae-halt-")
 _HALT_FILES: weakref.WeakKeyDictionary[object, Path] = weakref.WeakKeyDictionary()
@@ -104,6 +104,9 @@ def _test_cfg(**overrides) -> RunConfig:
             route.setdefault("currency", "USDT")
             if route.get("data_adapter") != "ibkr":
                 route.setdefault("calendar_id", "24/7")
+            # A contract of no product declares its margin.
+            if route["instrument_type"] != "spot" and "product" not in route:
+                route.setdefault("margin", dict(FULL_MARGIN_DECLARATION))
     if "account" not in overrides:
         currencies = {
             routes.get(symbol, {}).get("currency") or registry[symbol].currency

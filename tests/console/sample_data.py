@@ -156,7 +156,6 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
             "cash_flow": -entry * 0.2 * sign,
             "realized_pnl": 0.0,
             "net_return": np.nan,
-            "margin_roi": np.nan,
             "remaining_quantity": 0.2,
             "entry_commission": 0.0,
             "entry_slippage": 0.0,
@@ -172,7 +171,6 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
             "cash_flow": exit_ * 0.2 * sign,
             "realized_pnl": (exit_ - entry) * 0.2 * sign,
             "net_return": (exit_ / entry - 1) * 100 * sign,
-            "margin_roi": 2.0,
             "remaining_quantity": 0.0,
             "entry_commission": 2.0,
             "entry_slippage": 1.0,
@@ -327,9 +325,8 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
                     "price": price,
                     "fill_quantity": quantity,
                     "notional": price * quantity,
-                    "margin_locked": price * quantity / 2,
+                    "initial_margin": price * quantity / 2,
                     "leverage": 2.0,
-                    "liquidation_price": price * (0.55 if side == "long" else 1.45),
                 }
                 for symbol, side, quantity, price in [
                     ("BTCUSDT", "long", 0.4, 62000.0),

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import Event, get_ident
 from time import perf_counter
@@ -18,6 +19,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from librae import FeatureBatch
+from librae.config.market_config import get_market
 from librae.core.cost_model import CostModel
 from librae.core.executor import (
     REASON_DRAWDOWN_BREACH,
@@ -60,6 +62,7 @@ from tests.engine.live_factories import (
     make_live_trader,
     with_run_leases,
 )
+from tests.margin_terms import margin_of
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -126,12 +129,17 @@ def _broker_report(
     }
 
 
-def _perpetual_cfg() -> RunConfig:
-    """A live run on one perpetual, ``PERP``: margin products are contracts, not spot."""
+def _perpetual_cfg(initial: float = 1.0) -> RunConfig:
+    """A live run on one perpetual, ``PERP``, at ``initial`` margin and no maintenance."""
     return _test_cfg(
         mode="live",
         symbols=["PERP"],
-        instrument_overrides={"PERP": {"instrument_type": "contract_perpetual"}},
+        instrument_overrides={
+            "PERP": {
+                "instrument_type": "contract_perpetual",
+                "margin": {"basis": "rate", "initial": initial, "maintenance": 0.0},
+            }
+        },
     )
 
 
@@ -5388,30 +5396,19 @@ class TestLiveExecutionLifecycle:
         """A perpetual at 10x needs a tenth of its notional, not all of it."""
         adapter = _mock_order_adapter()
         adapter.place_order.return_value = _broker_report(quantity=10.0, average=100.0)
-        perpetual = CostModel(
-            multiplier=1.0,
-            commission_rate=0.001,
-            min_commission=0.0,
-            slippage_ticks=0.0,
-            tick_size=0.01,
-            tax_rate=0.0,
-            long_margin_rate=0.1,
-            short_margin_rate=0.1,
-            long_margin_mode="dynamic",
-            short_margin_mode="dynamic",
-        )
+        perpetual = replace(CostModel.zero(), commission_rate=0.001)
         runtime_events = []
         runner = make_live_trader(
             _HoldStrategy(),
             adapter,
-            config=_perpetual_cfg(),
+            config=_perpetual_cfg(0.1),
             cost_model=perpetual,
             on_runtime_event=runtime_events.append,
         )
         runner._last_prices = {"PERP": 100.0}
         entry = [OrderIntent(action="long", symbol="PERP", quantity=10.0)]
 
-        # 10 x 100 notional at a 0.1 margin rate, plus 0.1% commission.
+        # 10 x 100 notional at a 0.1 initial rate, plus 0.1% commission.
         adapter.get_balance.return_value = self._broker_free(101.0)
         runner._execute_live_decision(entry, self._bars("PERP"), TEST_CLOCK_NOW)
         adapter.get_balance.return_value = self._broker_free(100.9)
@@ -5425,26 +5422,14 @@ class TestLiveExecutionLifecycle:
         assert skip.detail["reason"] == "insufficient_free_balance"
         assert skip.detail["required"] == pytest.approx(101.0)
 
-    def test_short_entry_requirement_uses_the_short_margin_rate(self):
+    def test_short_entry_requirement_uses_the_initial_rate(self):
         adapter = _mock_order_adapter()
         adapter.get_balance.return_value = self._broker_free(40.0)
-        asymmetric = CostModel(
-            multiplier=1.0,
-            commission_rate=0.0,
-            min_commission=0.0,
-            slippage_ticks=0.0,
-            tick_size=0.01,
-            tax_rate=0.0,
-            long_margin_rate=0.1,
-            short_margin_rate=0.5,
-            long_margin_mode="dynamic",
-            short_margin_mode="dynamic",
-        )
         runner = make_live_trader(
             _HoldStrategy(),
             adapter,
-            config=_perpetual_cfg(),
-            cost_model=asymmetric,
+            config=_perpetual_cfg(0.5),
+            cost_model=CostModel.zero(),
         )
         alerts = self._send_alerts(runner)
         runner._last_prices = {"PERP": 100.0}
@@ -5691,18 +5676,7 @@ class TestLiveExecutionLifecycle:
         """An exit releases its initial margin, not its proceeds: the free
         balance already counts the position's unrealized gain."""
         symbols = ["AAA", "BBB", "CCC"]
-        perpetual = CostModel(
-            multiplier=1.0,
-            commission_rate=0.0,
-            min_commission=0.0,
-            slippage_ticks=0.0,
-            tick_size=0.01,
-            tax_rate=0.0,
-            long_margin_rate=0.1,
-            short_margin_rate=0.1,
-            long_margin_mode="dynamic",
-            short_margin_mode="dynamic",
-        )
+        perpetual = CostModel.zero()
         adapter = _mock_order_adapter()
         adapter.get_balance.return_value = self._broker_free(5.0)
         runtime_events = []
@@ -5713,7 +5687,11 @@ class TestLiveExecutionLifecycle:
                 mode="live",
                 symbols=symbols,
                 instrument_overrides={
-                    symbol: {"instrument_type": "contract_perpetual"} for symbol in symbols
+                    symbol: {
+                        "instrument_type": "contract_perpetual",
+                        "margin": {"basis": "rate", "initial": 0.1, "maintenance": 0.0},
+                    }
+                    for symbol in symbols
                 },
             ),
             cost_model=perpetual,
@@ -5916,6 +5894,7 @@ class TestLiveExecutionLifecycle:
             get_price=lambda _symbol, _intent: 100.0,
             get_cost_model=lambda _symbol: CostModel.zero(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="LONG",
             atomic_groups=True,
         )
@@ -8265,8 +8244,8 @@ class TestMultiAdapterRouting:
         )
 
         assert trader._get_cost_model("BTCUSDT").commission_rate == 0.001
-        assert trader._get_cost_model("MU").long_margin_rate == 1.0
-        assert trader._get_cost_model("MU").short_margin_rate == 0.5
+        assert trader._instruments["MU"].margin == get_market("us_equity").short_sale_margin
+        assert trader._instruments["BTCUSDT"].margin is None
 
 
 class TestIBKRLiveFactory:
@@ -8355,6 +8334,12 @@ class TestShioajiLiveFactory:
             patch("librae.orchestration.live._TimescaleCallbacks"),
         ):
             mock_shioaji = _mock_order_adapter()
+            # One TX contract's per-contract initial margin is 322,000 at these bars.
+            mock_shioaji.get_balance.return_value = {
+                "free": 1_000_000.0,
+                "used": 0.0,
+                "total": 1_000_000.0,
+            }
             mock_shioaji.place_order.side_effect = lambda signal: _broker_report(
                 quantity=signal["quantity"],
                 average=104.25,
@@ -8369,7 +8354,10 @@ class TestShioajiLiveFactory:
             trader = build_live_trader(
                 _AlwaysBuyStrategy(),
                 _simple_feature_fn,
-                config=self._shioaji_cfg(mode="live"),
+                config=self._shioaji_cfg(
+                    mode="live",
+                    account=AccountConfig(currency="TWD", initial_cash=1_000_000.0),
+                ),
                 runtime_revision="test-runtime",
             )
             trader._clock = lambda: TEST_CLOCK_NOW

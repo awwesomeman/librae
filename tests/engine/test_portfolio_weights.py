@@ -26,6 +26,7 @@ from librae.core.strategy import (
 )
 
 from tests.conftest import declare_instruments, primary_subscriptions_for
+from tests.margin_terms import margin_of
 
 TS = datetime(2026, 7, 27, tzinfo=UTC)
 
@@ -51,6 +52,7 @@ def _process(
         get_reference_price=prices.get,
         get_cost_model=lambda _symbol: model,
         is_spot=lambda _symbol: True,
+        get_margin=margin_of(),
         primary_symbol="A",
         max_bar_volume_participation_rate=max_bar_volume_participation_rate,
         get_volume=(lambda symbol: volumes.get(symbol)) if volumes is not None else None,
@@ -428,6 +430,7 @@ class TestRebalanceExecution:
             get_reference_price=lambda _symbol: 100.0,
             get_cost_model=lambda _symbol: CostModel.zero(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="A",
         )
 
@@ -457,6 +460,7 @@ class TestRebalanceExecution:
                 bars,
                 get_cost_model=lambda _symbol: CostModel.zero(),
                 is_spot=lambda _symbol: True,
+                get_margin=margin_of(),
                 primary_symbol="A",
                 max_bar_volume_participation_rate=0.1,
                 used_adv_quantity_by_symbol=used_adv_quantity,
@@ -487,6 +491,7 @@ class TestRebalanceExecution:
                 bars,
                 get_cost_model=lambda _symbol: CostModel.zero(),
                 is_spot=lambda _symbol: True,
+                get_margin=margin_of(),
                 primary_symbol="A",
                 max_bar_volume_participation_rate=None,
                 exposure_prices={"A": 100.0, "B": 100.0},
@@ -525,6 +530,7 @@ class TestRebalanceExecution:
                 bars,
                 get_cost_model=lambda _symbol: CostModel.zero(),
                 is_spot=lambda _symbol: True,
+                get_margin=margin_of(),
                 primary_symbol="A",
                 max_order_notional=500.0,
                 max_bar_volume_participation_rate=None,
@@ -558,6 +564,7 @@ class TestRebalanceExecution:
                 bars,
                 get_cost_model=lambda _symbol: CostModel.zero(),
                 is_spot=lambda _symbol: True,
+                get_margin=margin_of(),
                 primary_symbol="A",
                 max_position_notional=200.0,
                 max_bar_volume_participation_rate=None,
@@ -587,6 +594,7 @@ class TestRebalanceExecution:
             bars,
             get_cost_model=lambda _symbol: CostModel.zero(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="A",
             max_position_notional=200.0,
             max_bar_volume_participation_rate=None,

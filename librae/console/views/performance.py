@@ -123,7 +123,7 @@ def _account_now(
     latest_equity = float(latest["equity"].iloc[0]) if not latest.empty else None
     snapshot = queries.position_snapshot(positions, marks, latest_equity)
     unrealized = queries.complete_total(snapshot["mtm_pnl"])
-    margin = queries.complete_total(snapshot["margin_locked"])
+    margin = queries.complete_total(snapshot["initial_margin"])
     denominator = latest_equity if latest_equity and latest_equity > 0 else float("nan")
     unit = f" {currency}" if currency else ""
     latest_ts = latest["ts"].iloc[0] if not latest.empty else None
@@ -150,15 +150,15 @@ def _account_now(
         "Unavailable if any position lacks a mark.",
     )
     cols[3].metric(
-        "Margin Locked",
+        "Initial Margin",
         _fmt(margin / denominator, ".1%"),
         delta=f"{_fmt(margin, ',.2f')}{unit}",
         delta_color="off",
         delta_arrow="off",
-        help="Initial margin of the open positions at their entry prices, as a share "
-        "of equity: what equity must cover, not cash set aside. Zero when flat.",
+        help="Initial margin of the open positions at their last fills' prices, as a "
+        "share of equity: what equity must cover, not cash set aside. Zero when flat.",
     )
-    if snapshot["mtm_pnl"].isna().any() or snapshot["margin_locked"].isna().any():
+    if snapshot["mtm_pnl"].isna().any() or snapshot["initial_margin"].isna().any():
         st.caption("Some positions lack a price or margin value; incomplete totals show —.")
 
 

@@ -31,12 +31,12 @@ CREATE TABLE IF NOT EXISTS librae_schema_revision (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 INSERT INTO librae_schema_revision (singleton, revision)
-VALUES (TRUE, 12)
+VALUES (TRUE, 13)
 ON CONFLICT (singleton) DO NOTHING;
 DO $$
 BEGIN
-    IF (SELECT revision FROM librae_schema_revision WHERE singleton = TRUE) <> 12 THEN
-        RAISE EXCEPTION 'database schema revision does not match bootstrap revision 12';
+    IF (SELECT revision FROM librae_schema_revision WHERE singleton = TRUE) <> 13 THEN
+        RAISE EXCEPTION 'database schema revision does not match bootstrap revision 13';
     END IF;
 END
 $$;
@@ -272,16 +272,11 @@ CREATE TABLE IF NOT EXISTS position_events (
     reason          TEXT,
     group_id        TEXT,
     time_in_force   TEXT,
-    margin_locked   DOUBLE PRECISION,
+    -- Initial margin of the position left after this fill, at the fill's
+    -- price under the margin terms in force then (a spot long: its value);
+    -- leverage is that position's notional over it. 0 and NULL once closed.
+    initial_margin  DOUBLE PRECISION,
     leverage        DOUBLE PRECISION,
-    liquidation_price DOUBLE PRECISION,
-    margin_roi      DOUBLE PRECISION,
-    -- Who set margin_rate for this fill's side, not how big it is: unlevered
-    -- (spot/cash, rate always 1.0), fixed (exchange/regulator-set, e.g.
-    -- TAIFEX margin or Reg-T/融資), dynamic (trader-chosen leverage, e.g.
-    -- isolated-margin perps). Same leverage number means different things
-    -- under each mode — see librae/config/market_config.py's MarginMode.
-    margin_mode     TEXT,
     -- What this fill moved in the account's wallet balance, net of this row's
     -- commission+slippage+tax (the total after them, not a second copy).
     -- Spot: buying pays the notional, selling or selling short receives it.
@@ -291,8 +286,7 @@ CREATE TABLE IF NOT EXISTS position_events (
     CONSTRAINT chk_event_side CHECK (side IN ('long', 'short')),
     CONSTRAINT chk_event_type CHECK (event_type IN ('open', 'add', 'reduce', 'close')),
     CONSTRAINT chk_event_mode CHECK (mode IN ('backtest', 'sim', 'live')),
-    CONSTRAINT chk_event_time_in_force CHECK (time_in_force IN ('day', 'gtc', 'ioc', 'fok')),
-    CONSTRAINT chk_event_margin_mode CHECK (margin_mode IN ('unlevered', 'fixed', 'dynamic'))
+    CONSTRAINT chk_event_time_in_force CHECK (time_in_force IN ('day', 'gtc', 'ioc', 'fok'))
 );
 SELECT create_hypertable('position_events', 'ts', chunk_time_interval => INTERVAL '365 days', if_not_exists => TRUE);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_position_events_pk ON position_events(event_id, ts);
@@ -521,6 +515,20 @@ BEGIN
        )
        OR NOT EXISTS (
            SELECT 1
+           FROM information_schema.columns
+           WHERE table_schema = current_schema()
+             AND table_name = 'position_events'
+             AND column_name = 'initial_margin'
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM information_schema.columns
+           WHERE table_schema = current_schema()
+             AND table_name = 'position_events'
+             AND column_name IN ('margin_locked', 'liquidation_price', 'margin_roi', 'margin_mode')
+       )
+       OR NOT EXISTS (
+           SELECT 1
            FROM pg_constraint
            WHERE conrelid = to_regclass(target || '.runtime_events')
              AND conname = 'chk_runtime_event_type'
@@ -532,7 +540,7 @@ BEGIN
            WHERE indexrelid = to_regclass(target || '.idx_run_bars_unique')
              AND indnullsnotdistinct
        ) THEN
-        RAISE EXCEPTION 'bootstrap did not produce the complete Librae schema revision 12';
+        RAISE EXCEPTION 'bootstrap did not produce the complete Librae schema revision 13';
     END IF;
 END
 $$;

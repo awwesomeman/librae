@@ -31,6 +31,7 @@ from librae.core.strategy import (
 )
 
 from tests.conftest import declare_instruments, make_test_cfg, primary_subscriptions_for
+from tests.margin_terms import margin_of, rate_margin
 
 # ---------------------------------------------------------------------------
 # Helpers — mirrors tests/engine/test_stop_targets.py / test_position_scaling.py
@@ -41,19 +42,8 @@ def _zero_cost() -> CostModel:
     return CostModel.zero()
 
 
-def _leveraged_zero_cost() -> CostModel:
-    return CostModel(
-        multiplier=1.0,
-        commission_rate=0.0,
-        min_commission=0.0,
-        slippage_ticks=0.0,
-        tick_size=0.01,
-        tax_rate=0.0,
-        long_margin_rate=0.5,
-        short_margin_rate=0.5,
-        long_margin_mode="fixed",
-        short_margin_mode="fixed",
-    )
+# Initial margin of half the notional: room to hold twice the equity.
+_HALF_MARGIN = rate_margin(0.5)
 
 
 def _make_pos(
@@ -181,6 +171,7 @@ class TestLiquidateAll:
             TS,
             get_cost_model=lambda s: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             reason=REASON_DRAWDOWN_BREACH,
         )
         assert positions == {}
@@ -189,7 +180,7 @@ class TestLiquidateAll:
         # Selling the long receives 110; covering the short pays 90.
         assert result.cash_delta == pytest.approx(20.0)
 
-    def test_missing_bar_does_not_invent_a_liquidation_price(self):
+    def test_missing_bar_does_not_invent_a_forced_exit_price(self):
         positions = {"A": _make_pos(symbol="A", entry_price=100.0, quantity=1.0)}
         result = liquidate_all(
             positions,
@@ -197,6 +188,7 @@ class TestLiquidateAll:
             TS,
             get_cost_model=lambda s: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             reason=REASON_FORCE_CLOSE,
         )
         assert set(positions) == {"A"}
@@ -227,6 +219,7 @@ class TestLiquidateAll:
             TS,
             get_cost_model=lambda _symbol: cost_model(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             reason=REASON_FORCE_CLOSE,
         )
 
@@ -247,6 +240,7 @@ class TestLiquidateAll:
             TS,
             get_cost_model=lambda s: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             reason=REASON_FORCE_CLOSE,
             max_bar_volume_participation_rate=0.25,
         )
@@ -272,6 +266,7 @@ class TestProcessActionsPositionCap:
             get_price=lambda s, a: 100.0,
             get_cost_model=lambda s: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
             max_position_notional=300.0,
         )
@@ -290,6 +285,7 @@ class TestProcessActionsPositionCap:
             get_price=lambda s, a: 100.0,
             get_cost_model=lambda s: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
             max_position_notional=0.0,
         )
@@ -314,6 +310,7 @@ class TestSilentlyDroppedDecisionsAreReported:
             get_price=lambda s, a: 100.0,
             get_cost_model=lambda s: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
         )
 
@@ -332,6 +329,7 @@ class TestSilentlyDroppedDecisionsAreReported:
             get_price=lambda s, a: 100.0,
             get_cost_model=lambda s: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
         )
 
@@ -350,6 +348,7 @@ class TestSilentlyDroppedDecisionsAreReported:
             get_price=lambda s, a: 100.0,
             get_cost_model=lambda s: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
             max_bar_volume_participation_rate=0.1,
             get_volume=lambda s: 0.0,
@@ -373,6 +372,7 @@ class TestMaxOrderNotional:
                 get_price=lambda s, a: 100.0,
                 get_cost_model=lambda s: _zero_cost(),
                 is_spot=lambda _symbol: True,
+                get_margin=margin_of(),
                 primary_symbol="TEST",
                 max_order_notional=300.0,
             )
@@ -390,6 +390,7 @@ class TestMaxOrderNotional:
             get_price=lambda s, a: 100.0,
             get_cost_model=lambda s: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
             max_order_notional=300.0,
         )
@@ -409,6 +410,7 @@ class TestMaxOrderNotional:
                 get_price=lambda s, a: 100.0,
                 get_cost_model=lambda s: _zero_cost(),
                 is_spot=lambda _symbol: True,
+                get_margin=margin_of(),
                 primary_symbol="TEST",
                 max_order_notional=300.0,
             )
@@ -449,8 +451,9 @@ class TestPortfolioExposureLimits:
                     OrderIntent(action="long", symbol="BBB", quantity=1.5),
                 ],
                 bars,
-                get_cost_model=lambda _symbol: _leveraged_zero_cost(),
+                get_cost_model=lambda _symbol: _zero_cost(),
                 is_spot=lambda _symbol: False,
+                get_margin=margin_of(_HALF_MARGIN),
                 primary_symbol="AAA",
                 max_gross_exposure=1.0,
                 exposure_prices={"AAA": 100.0, "BBB": 100.0},
@@ -478,8 +481,9 @@ class TestPortfolioExposureLimits:
                 200.0,
                 [OrderIntent(action="long", symbol="AAA", quantity=1.5)],
                 bars,
-                get_cost_model=lambda _symbol: _leveraged_zero_cost(),
+                get_cost_model=lambda _symbol: _zero_cost(),
                 is_spot=lambda _symbol: False,
+                get_margin=margin_of(_HALF_MARGIN),
                 primary_symbol="AAA",
                 max_adv_participation_rate=1.0,
                 get_lagged_adv=lambda _symbol: 100.0,
@@ -504,8 +508,9 @@ class TestPortfolioExposureLimits:
                 200.0,
                 [OrderIntent(action="long", symbol="AAA", quantity=1.5)],
                 bars,
-                get_cost_model=lambda _symbol: _leveraged_zero_cost(),
+                get_cost_model=lambda _symbol: _zero_cost(),
                 is_spot=lambda _symbol: False,
+                get_margin=margin_of(_HALF_MARGIN),
                 primary_symbol="AAA",
                 max_net_exposure=0.5,
                 exposure_prices={"AAA": 100.0},
@@ -531,8 +536,9 @@ class TestPortfolioExposureLimits:
                 200.0,
                 decision,
                 bars,
-                get_cost_model=lambda _symbol: _leveraged_zero_cost(),
+                get_cost_model=lambda _symbol: _zero_cost(),
                 is_spot=lambda _symbol: False,
+                get_margin=margin_of(_HALF_MARGIN),
                 primary_symbol="AAA",
                 max_gross_exposure=1.0,
                 exposure_prices={"AAA": 100.0, "BBB": 100.0},
@@ -554,6 +560,7 @@ class TestPortfolioExposureLimits:
             bars,
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
             max_gross_exposure=0.5,
             exposure_prices={"TEST": 100.0},
@@ -576,6 +583,7 @@ class TestPortfolioExposureLimits:
             bars,
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
             max_gross_exposure=0.5,
             exposure_prices={"TEST": 100.0},
@@ -598,6 +606,7 @@ class TestPortfolioExposureLimits:
             bars,
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
             max_gross_exposure=0.5,
             exposure_prices={"TEST": 100.0},
@@ -619,6 +628,7 @@ class TestProcessActionsVolumeCap:
             get_price=lambda s, a: 100.0,
             get_cost_model=lambda s: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
             max_bar_volume_participation_rate=0.1,
             get_volume=lambda s: 50.0,
@@ -640,6 +650,7 @@ class TestProcessActionsVolumeCap:
             get_price=lambda s, a: 100.0,
             get_cost_model=lambda s: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
             max_bar_volume_participation_rate=0.1,
             get_volume=lambda s: 0.0,
@@ -660,6 +671,7 @@ class TestProcessActionsVolumeCap:
             get_price=lambda s, a: 100.0,
             get_cost_model=lambda s: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
             max_bar_volume_participation_rate=0.1,
             get_volume=lambda s: None,
@@ -687,6 +699,7 @@ class TestProcessActionsVolumeCap:
             get_price=lambda s, a: 110.0,
             get_cost_model=lambda s: cost_model,
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
             max_bar_volume_participation_rate=0.25,
             get_volume=lambda s: 20.0,
@@ -709,6 +722,7 @@ class TestProcessActionsVolumeCap:
             get_price=lambda s, a: 100.0,
             get_cost_model=lambda s: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
             max_bar_volume_participation_rate=0.25,
             get_volume=lambda s: 20.0,
@@ -984,6 +998,7 @@ class TestMaxVolumeParticipation:
             },
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
             max_bar_volume_participation_rate=0.5,
             get_previous_volume=lambda _symbol: 20.0,
@@ -1010,6 +1025,7 @@ class TestMaxVolumeParticipation:
             },
             get_cost_model=lambda _symbol: _zero_cost(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
             max_bar_volume_participation_rate=0.5,
             get_previous_volume=lambda _symbol: None,
@@ -1046,6 +1062,7 @@ class TestMaxVolumeParticipation:
             },
             get_cost_model=lambda _symbol: cost_model,
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
             max_bar_volume_participation_rate=None,
             get_previous_volume=lambda _symbol: None,
@@ -1076,6 +1093,7 @@ class TestDynamicSlippage:
             get_price=lambda _symbol, _intent: 100.0,
             get_cost_model=lambda _symbol: cost_model,
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="TEST",
             get_volume=lambda _symbol: 10.0,
         )

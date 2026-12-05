@@ -16,6 +16,8 @@ from librae.config.symbols import (
 from librae.core.run_config import AccountConfig, RunConfig
 from librae.core.strategy import OrderIntent
 
+from tests.conftest import FULL_MARGIN_DECLARATION
+
 
 @pytest.fixture
 def registry() -> dict[str, SymbolInfo]:
@@ -672,6 +674,7 @@ class TestResolveSymbol:
                         "exchange": "CME",
                         "venue_symbol": "ES",
                         "contract_month": "202609",
+                        "margin": FULL_MARGIN_DECLARATION,
                     }
                 },
                 symbol_cost_overrides={"ES_202609": {"multiplier": 50.0}},
@@ -850,6 +853,7 @@ class TestDataSourceRoute:
                     "data_source": "binance_perp",
                     "instrument_type": "contract_perpetual",
                     "venue_symbol": "BTC/USDT:USDT",
+                    "margin": FULL_MARGIN_DECLARATION,
                 }
             },
         )
@@ -873,6 +877,7 @@ class TestDataSourceRoute:
         config = self._cfg(
             ("BTCUSDT", "BTCUSDT_QUARTERLY"),
             data_source="multi",
+            overrides={"BTCUSDT_QUARTERLY": {"margin": FULL_MARGIN_DECLARATION}},
         )
 
         assert resolve_symbol(config, "BTCUSDT_QUARTERLY").data_source == (
@@ -889,6 +894,7 @@ class TestDataSourceRoute:
                     "venue_symbol": "BTC/USDT:USDT",
                     "currency": "USDT",
                     "data_adapter": "crypto",
+                    "margin": FULL_MARGIN_DECLARATION,
                 }
             },
             symbol_cost_overrides={"BTCUSDTPERP": {"multiplier": 1.0}},
@@ -909,6 +915,7 @@ class TestDataSourceRoute:
                     "instrument_type": "contract_perpetual",
                     "currency": "USDT",
                     "data_adapter": "crypto",
+                    "margin": FULL_MARGIN_DECLARATION,
                 }
             },
             symbol_cost_overrides={"BTCUSDTPERP": {"multiplier": 1.0}},
@@ -946,6 +953,7 @@ class TestDataSourceRoute:
                     "data_source": "binance_spot",
                     "instrument_type": "contract_perpetual",
                     "venue_symbol": "BTC/USDT:USDT",
+                    "margin": FULL_MARGIN_DECLARATION,
                 }
             },
         )

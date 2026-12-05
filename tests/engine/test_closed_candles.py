@@ -17,7 +17,7 @@ from librae.core.strategy import Context, OrderIntent, Strategy
 from librae.live.engine import LiveTrader
 
 from tests.ccxt_standin import build_crypto_adapter
-from tests.conftest import make_test_cfg
+from tests.conftest import FULL_MARGIN_DECLARATION, make_test_cfg
 
 CLOSE = datetime(2026, 9, 21, 0, 15, tzinfo=UTC)
 FINAL_VOLUME = 100.0
@@ -73,6 +73,7 @@ def test_a_candle_the_venue_is_still_filling_is_neither_decided_nor_recorded(mon
             instrument_overrides={
                 "BTCUSDTPERP": {
                     "instrument_type": "contract_perpetual",
+                    "margin": FULL_MARGIN_DECLARATION,
                     "venue_symbol": "BTC/USDT:USDT",
                     "currency": "USDT",
                     "calendar_id": "24/7",

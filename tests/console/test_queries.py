@@ -184,9 +184,8 @@ def test_position_snapshot_marks_to_the_latest_bar_with_the_multiplier() -> None
                 "price": 100.0,
                 "fill_quantity": 2.0,
                 "notional": 10_000.0,  # multiplier 50
-                "margin_locked": 1_000.0,
+                "initial_margin": 1_000.0,
                 "leverage": 10.0,
-                "liquidation_price": 120.0,
                 "entry_at": NOW,
             },
             {
@@ -197,9 +196,8 @@ def test_position_snapshot_marks_to_the_latest_bar_with_the_multiplier() -> None
                 "price": 10.0,
                 "fill_quantity": 1.0,
                 "notional": 10.0,
-                "margin_locked": 10.0,
+                "initial_margin": 10.0,
                 "leverage": 1.0,
-                "liquidation_price": None,
                 "entry_at": NOW,
             },
         ]
@@ -213,7 +211,7 @@ def test_position_snapshot_marks_to_the_latest_bar_with_the_multiplier() -> None
     assert fut["mtm_pnl"] == pytest.approx(1_000.0)  # (100 - 90) * 2 * 50
     assert fut["mtm_return"] == pytest.approx(0.10)
     assert fut["weight"] == pytest.approx(-0.45)  # -(2 * 90 * 50) / 20_000
-    assert fut["liquidation_buffer"] == pytest.approx(30 / 90)
+    assert fut["initial_margin"] == pytest.approx(1_000.0)
     unmarked = snapshot.iloc[1]
     assert pd.isna(unmarked["market_price"]) and pd.isna(unmarked["mtm_pnl"])
 
@@ -230,9 +228,8 @@ def test_position_snapshot_leaves_weights_empty_without_positive_equity() -> Non
                 "price": 100.0,
                 "fill_quantity": 1.0,
                 "notional": 100.0,
-                "margin_locked": 10.0,
+                "initial_margin": 10.0,
                 "leverage": 10.0,
-                "liquidation_price": None,
                 "entry_at": NOW,
             }
         ]
@@ -314,10 +311,10 @@ def test_trade_returns_drop_financing_older_than_cut_events(
 def test_margin_total_is_unknown_when_any_position_lacks_it() -> None:
     snapshot = pd.DataFrame(
         {
-            "margin_locked": [100.0, 20.0, None, 40.0, 10.0],
+            "initial_margin": [100.0, 20.0, None, 40.0, 10.0],
         }
     )
-    assert pd.isna(queries.complete_total(snapshot["margin_locked"]))
+    assert pd.isna(queries.complete_total(snapshot["initial_margin"]))
     assert queries.complete_total(pd.Series(dtype=float)) == 0
 
 
