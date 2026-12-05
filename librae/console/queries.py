@@ -27,6 +27,10 @@ from librae.core.utils import interval_to_timedelta
 RECENT_RUNS = 200
 HISTORY_ROWS = 50_000
 RECENT_EVENTS = 1_000
+# The Price And Fills chart loads bars by time, not by count: the newest
+# DEFAULT_WINDOW_BARS bar lengths, or a trade with TRADE_PAD_BARS either side.
+DEFAULT_WINDOW_BARS = 1_000
+TRADE_PAD_BARS = 50
 
 RUNS = """
     SELECT run_id, strategy_name, mode, timeframe, run_at, started_at, poll_seconds,
@@ -229,11 +233,13 @@ RUN_BARS = """
     LIMIT %s
 """
 
-BAR_SYMBOLS = """
-    SELECT DISTINCT symbol
+# The bars of one symbol between two times, newest first; see RUN_BARS.
+RUN_BARS_BETWEEN = """
+    SELECT DISTINCT ON (ts) ts, open, high, low, close
     FROM run_bars
-    WHERE run_id = %s
-    ORDER BY symbol
+    WHERE run_id = %s AND symbol = %s AND ts BETWEEN %s AND %s
+    ORDER BY ts DESC, observed_at DESC NULLS LAST, available_at DESC
+    LIMIT %s
 """
 
 SIGNAL_SYMBOLS = """
@@ -613,18 +619,47 @@ def margin_breakdown(snapshot: pd.DataFrame, equity: float | None) -> pd.DataFra
     return grouped
 
 
+def bar_window(
+    timeframe: str,
+    latest: pd.Timestamp,
+    trade: tuple[pd.Timestamp, pd.Timestamp] | None = None,
+) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """The time range of bars to load: the newest ``DEFAULT_WINDOW_BARS``, or around a trade.
+
+    ``trade`` is its ``(entry_at, exit_at)``; the range then runs
+    ``TRADE_PAD_BARS`` bar lengths beyond each end. Bar lengths are wall-clock,
+    so a market with closures holds fewer bars than the count.
+    """
+    step = interval_to_timedelta(timeframe)
+    if trade is None:
+        return latest - DEFAULT_WINDOW_BARS * step, latest
+    entry_at, exit_at = trade
+    return entry_at - TRADE_PAD_BARS * step, exit_at + TRADE_PAD_BARS * step
+
+
 def fill_markers(events: pd.DataFrame) -> pd.DataFrame:
     """Fills as chart markers at their execution time and price, labelled by the trade.
 
     A fill that opens or adds to a long buys and one that reduces or closes it
-    sells; a short is the other way round.
+    sells; a short is the other way round. The quantity, realized P&L, net
+    return (percent) and reason ride along for the chart's tooltip.
     """
     labels = []
     for kind, side in zip(events["event_type"], events["side"], strict=True):
         opens = kind in ("open", "add")
         buys = opens == (side == "long")
         labels.append(f"{'Buy' if buys else 'Sell'} to {'open' if opens else 'close'}")
-    return pd.DataFrame({"ts": events["ts"], "price": events["price"], "label": labels})
+    return pd.DataFrame(
+        {
+            "ts": events["ts"],
+            "price": events["price"],
+            "label": labels,
+            "quantity": events["fill_quantity"],
+            "realized_pnl": events["realized_pnl"],
+            "net_return": events["net_return"],
+            "reason": events["reason"],
+        }
+    )
 
 
 def signal_markers(signals: pd.DataFrame, bars: pd.DataFrame, label: str) -> pd.DataFrame:

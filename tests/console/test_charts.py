@@ -29,6 +29,10 @@ def test_fill_markers_stand_apart_from_the_candles() -> None:
             "price": [1.0, 1.2, 1.4, 1.6],
             "event_type": ["open", "close", "open", "close"],
             "side": ["long", "long", "short", "short"],
+            "fill_quantity": [1.0] * 4,
+            "realized_pnl": [0.0, 5.0, 0.0, -5.0],
+            "net_return": [np.nan, 1.5, np.nan, -1.5],
+            "reason": [None, "Signal exit", None, "Stop loss"],
         }
     )
 
@@ -43,6 +47,62 @@ def test_fill_markers_stand_apart_from_the_candles() -> None:
     assert markers["Buy to open"]["color"] == markers["Buy to close"]["color"]
     assert markers["Buy to open"]["color"] != markers["Sell to open"]["color"]
     assert [marker["price"] for marker in spec["markers"]] == [1.0, 1.2, 1.4, 1.6]
+
+
+def test_a_fill_marker_carries_what_its_tooltip_shows() -> None:
+    bars = _bars(3)
+    fill_at = bars["ts"][1] + pd.Timedelta(minutes=20)
+    events = pd.DataFrame(
+        {
+            "ts": [fill_at, fill_at + pd.Timedelta(minutes=5)],
+            "price": [101.0, 102.5],
+            "event_type": ["open", "close"],
+            "side": ["long", "long"],
+            "fill_quantity": [0.25, 0.25],
+            "realized_pnl": [0.0, 12.5],
+            "net_return": [np.nan, 1.25],
+            "reason": [None, "Take profit"],
+        }
+    )
+
+    spec = charts.candles_with_markers(bars, queries.fill_markers(events))
+    json.dumps(spec, allow_nan=False)
+    opened, closed = spec["markers"]
+
+    bar_time = int(bars["ts"][1].timestamp())
+    assert opened["time"] == closed["time"] == bar_time
+    # The tooltip names the fill's own time, not the bar's.
+    assert opened["at"] == bar_time + 20 * 60
+    assert (opened["quantity"], closed["quantity"]) == (0.25, 0.25)
+    assert not {"pnl", "net_return", "reason"} & opened.keys()
+    assert (closed["pnl"], closed["net_return"], closed["reason"]) == (12.5, 1.25, "Take profit")
+
+
+def test_a_fill_marker_leaves_out_numbers_that_are_not_finite() -> None:
+    bars = _bars(3)
+    events = pd.DataFrame(
+        {
+            "ts": [bars["ts"][1]],
+            "price": [102.5],
+            "event_type": ["close"],
+            "side": ["long"],
+            "fill_quantity": [np.nan],
+            "realized_pnl": [np.inf],
+            "net_return": [-np.inf],
+            "reason": [None],
+        }
+    )
+
+    spec = charts.candles_with_markers(bars, queries.fill_markers(events))
+
+    json.dumps(spec, allow_nan=False)
+    assert not {"quantity", "pnl", "net_return"} & spec["markers"][0].keys()
+
+
+def test_a_chart_can_open_on_every_bar_loaded() -> None:
+    no_fills = pd.DataFrame(columns=["ts", "price", "label"])
+
+    assert charts.candles_with_markers(_bars(500), no_fills, fit_all=True)["fit_all"]
 
 
 def test_a_marker_sits_on_the_bar_that_holds_its_time() -> None:

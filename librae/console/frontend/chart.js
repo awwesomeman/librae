@@ -19,11 +19,13 @@
   const plot = document.getElementById("plot");
   const readout = document.getElementById("readout");
   const legend = document.getElementById("legend");
+  const tip = document.getElementById("tip");
 
   let chart = null;
   let layout = null;
   let current = null;
   let handles = [];
+  let markersByTime = new Map();
 
   function post(type, fields) {
     window.parent.postMessage({ isStreamlitMessage: true, type, ...fields }, "*");
@@ -149,7 +151,66 @@
       .join("");
   }
 
+  function signed(value, digits, suffix) {
+    const text = Math.abs(value).toLocaleString("en-US", {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+    });
+    return `${value < 0 ? "-" : "+"}${text}${suffix}`;
+  }
+
+  // One fill, as the tooltip lists it: what it was, when and at what price,
+  // and for a close what the trade realized.
+  function fillHtml(marker) {
+    const row = (label, value) => `<div><span>${label}</span><b>${value}</b></div>`;
+    const rows = [
+      `<div class="tip-title"><span class="mark" style="color:${marker.color}">` +
+        `${GLYPHS[marker.shape]}</span>${escape(marker.label)}</div>`,
+      row("Time", `${formatTime(marker.at ?? marker.time)} ${escape(current.timezone)}`),
+      row("Price", format(current.series[0], marker.price)),
+    ];
+    if (marker.quantity !== undefined) {
+      const quantity = marker.quantity.toLocaleString("en-US", { maximumFractionDigits: 8 });
+      rows.push(row("Quantity", quantity));
+    }
+    if (marker.pnl !== undefined) rows.push(row("Realized P&L", signed(marker.pnl, 2, "")));
+    if (marker.net_return !== undefined) rows.push(row("Net return", signed(marker.net_return, 2, "%")));
+    if (marker.reason !== undefined) rows.push(row("Reason", escape(marker.reason)));
+    return rows.join("");
+  }
+
+  // Markers have no tooltip of their own: the crosshair snaps to the bar a
+  // marker sits on, so the fills of the bar under it are listed beside it.
+  function hideTip() {
+    tip.style.display = "none";
+  }
+
+  function showTip(param) {
+    const point = param.point;
+    const inside =
+      point && point.x >= 0 && point.y >= 0 && point.x <= plot.clientWidth && point.y <= plot.clientHeight;
+    const hits = param.time === undefined || !inside ? undefined : markersByTime.get(param.time);
+    if (!hits) {
+      hideTip();
+      return;
+    }
+    tip.innerHTML = hits.map(fillHtml).join('<hr class="tip-rule">');
+    tip.style.display = "block";
+    const gap = 14;
+    const room = plot.clientWidth - tip.offsetWidth;
+    const left = param.point.x + gap <= room ? param.point.x + gap : param.point.x - gap - tip.offsetWidth;
+    const top = param.point.y - tip.offsetHeight / 2;
+    tip.style.left = `${Math.max(0, Math.min(room, left))}px`;
+    tip.style.top = `${Math.max(0, Math.min(plot.clientHeight - tip.offsetHeight, top))}px`;
+  }
+
   function setMarkers(markers) {
+    hideTip();
+    markersByTime = new Map();
+    for (const marker of markers) {
+      if (!markersByTime.has(marker.time)) markersByTime.set(marker.time, []);
+      markersByTime.get(marker.time).push(marker);
+    }
     if (!handles.length) return;
     const target = handles[0];
     const points = markers.map((marker) => ({
@@ -177,6 +238,7 @@
   }
 
   function build(spec) {
+    hideTip();
     if (chart) chart.remove();
     handles = [];
     frame.style.height = `${spec.height}px`;
@@ -210,6 +272,7 @@
       handles.push({ api, data: [] });
     }
     chart.subscribeCrosshairMove((param) => {
+      showTip(param);
       if (param.time === undefined) {
         lastReadout();
         return;

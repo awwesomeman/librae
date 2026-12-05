@@ -1073,6 +1073,163 @@ def test_closed_trades_list_newest_first_with_a_running_total(monkeypatch) -> No
     assert trades["cumulative_pnl"].iloc[0] == pytest.approx(trades["net_pnl"].sum())
 
 
+def _price_chart(monkeypatch, reshape=lambda sql, frame: frame):
+    """Run the Positions page; the bar ranges asked for and the chart specs drawn."""
+    from librae.console import charts
+
+    from tests.console.sample_data import query
+
+    ranges, specs = [], []
+
+    def read(sql, params=()):
+        if sql == queries.RUN_BARS_BETWEEN:
+            ranges.append(params[2:4])
+        return reshape(sql, query(sql, params))
+
+    monkeypatch.setattr(db, "query", read)
+    monkeypatch.setattr(charts, "show", lambda spec, key: specs.append(spec))
+    return _strategy_app("Positions"), ranges, specs
+
+
+def test_the_price_chart_opens_on_the_latest_window_and_loads_only_that_range(monkeypatch) -> None:
+    app, ranges, specs = _price_chart(monkeypatch)
+    app.run()
+
+    assert not app.exception
+    (start, end) = ranges[-1]
+    assert end - start == pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS)
+    spec = specs[-1]
+    assert not spec["fit_all"]
+    bar_times = {row[0] for row in spec["series"][0]["data"]}
+    assert len(bar_times) == queries.DEFAULT_WINDOW_BARS + 1
+    # Every fill drawn sits on a loaded bar; the older trades fall outside the window.
+    assert spec["markers"] and {m["time"] for m in spec["markers"]} <= bar_times
+    trades = app.dataframe[1].value
+    assert len(spec["markers"]) < 2 * len(trades)
+
+
+def _select_trade(app, row: int | None, symbol: str = "BTCUSDT") -> None:
+    """Select a row of the closed-trades table now on the page, as a click would."""
+    # The key ends with the number of trades shown.
+    key = f"librae_positions_trades_run-trend_USD-main_{symbol}_{len(app.dataframe[1].value)}"
+    app.session_state[key] = {"selection": {"rows": [] if row is None else [row], "columns": []}}
+    app.run()
+
+
+def test_selecting_a_closed_trade_shows_the_bars_around_it(monkeypatch) -> None:
+    from librae.console import tz
+
+    app, ranges, specs = _price_chart(monkeypatch)
+    app.run()
+    assert not [s for s in app.selectbox if s.label == "Trade"]
+    assert not specs[-1]["fit_all"]
+
+    # Newest first, so the last row is the oldest trade, before the latest window.
+    _select_trade(app, len(app.dataframe[1].value) - 1)
+
+    assert not app.exception
+    start, end = ranges[-1]
+    spec = specs[-1]
+    assert spec["fit_all"]
+    assert [m["label"] for m in spec["markers"]] == ["Buy to open", "Sell to close"]
+    entry, exit_ = (
+        pd.Timestamp(m["at"], unit="s").tz_localize(tz.NAME).tz_convert("UTC")
+        for m in spec["markers"]
+    )
+    pad = pd.Timedelta(hours=queries.TRADE_PAD_BARS)
+    assert (start, end) == (entry - pad, exit_ + pad)
+    assert len(spec["series"][0]["data"]) == (end - start) // pd.Timedelta(hours=1) + 1
+
+    _select_trade(app, None)
+    assert not specs[-1]["fit_all"]
+
+
+def _only_bitcoin_has_bars(sql, frame):
+    """The sample run's marks name ETHUSDT too; here only BTCUSDT stored bars."""
+    return frame[frame["symbol"] == "BTCUSDT"] if sql == queries.LATEST_MARKS else frame
+
+
+def test_a_single_symbol_run_has_no_symbol_selector_and_no_events_filter(monkeypatch) -> None:
+    app, _, _ = _price_chart(monkeypatch, _only_bitcoin_has_bars)
+    app.run()
+
+    assert not app.exception
+    assert not [s for s in app.selectbox if s.label == "Symbol"]
+    assert not [m for m in app.multiselect if m.label == "Symbols"]
+
+
+def test_a_new_closed_trade_clears_the_selection_instead_of_moving_it(monkeypatch) -> None:
+    arrived = []
+
+    def reshape(sql, frame):
+        if sql != queries.POSITION_EVENTS or not arrived:
+            return frame
+        # The newest trade again, an hour later: a trade closed since the last refresh.
+        later = frame.iloc[:2].assign(ts=lambda f: f["ts"] + pd.Timedelta(hours=1))
+        later["entry_at"] = later["entry_at"] + pd.Timedelta(hours=1)
+        return pd.concat([later, frame], ignore_index=True)
+
+    app, ranges, specs = _price_chart(monkeypatch, reshape)
+    app.run()
+    shown = len(app.dataframe[1].value)
+    _select_trade(app, shown - 1)
+    assert specs[-1]["fit_all"]
+
+    arrived.append(True)
+    app.run()
+
+    assert not app.exception
+    assert len(app.dataframe[1].value) == shown + 1
+    assert not specs[-1]["fit_all"]
+    (start, end) = ranges[-1]
+    assert end - start == pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS)
+
+
+def _two_symbols(monkeypatch):
+    """The Positions page of a run that also traded ETHUSDT, which has no stored bars."""
+
+    def reshape(sql, frame):
+        frame = _only_bitcoin_has_bars(sql, frame)
+        if sql != queries.POSITION_EVENTS:
+            return frame
+        return pd.concat([frame, frame.iloc[:6].assign(symbol="ETHUSDT")], ignore_index=True)
+
+    return _price_chart(monkeypatch, reshape)
+
+
+def test_the_symbol_selector_filters_the_chart_and_both_tables(monkeypatch) -> None:
+    app, ranges, specs = _two_symbols(monkeypatch)
+    app.run()
+
+    assert not app.exception
+    (symbol,) = [s for s in app.selectbox if s.label == "Symbol"]
+    assert symbol.options == ["BTCUSDT", "ETHUSDT"]
+    assert not [m for m in app.multiselect if m.label == "Symbols"]
+    trades, events = app.dataframe[1].value, app.dataframe[2].value
+    assert set(trades["symbol"]) == set(events["symbol"]) == {"BTCUSDT"}
+    assert specs and ranges
+
+    # ETHUSDT has fills but no stored bars: the chart says so, the tables still filter.
+    n_specs = len(specs)
+    symbol.set_value("ETHUSDT").run()
+    assert not app.exception
+    assert len(specs) == n_specs
+    assert any("ETHUSDT has no stored bars" in i.value for i in app.info)
+    assert not [i for i in app.info if "No fills recorded" in i.value]
+    trades, events = app.dataframe[1].value, app.dataframe[2].value
+    assert set(trades["symbol"]) == set(events["symbol"]) == {"ETHUSDT"}
+    assert len(trades) == 3 and len(events) == 6
+    assert trades["cumulative_pnl"].iloc[0] == pytest.approx(trades["net_pnl"].sum())
+
+    # A selected trade does not survive switching the symbol away and back.
+    symbol.set_value("BTCUSDT").run()
+    _select_trade(app, 0)
+    assert specs[-1]["fit_all"]
+    app.selectbox(key=symbol.key).set_value("ETHUSDT").run()
+    app.selectbox(key=symbol.key).set_value("BTCUSDT").run()
+    assert not specs[-1]["fit_all"]
+
+
 def test_times_show_in_the_configured_zone_and_name_it(monkeypatch) -> None:
     from librae.console import tz
 
@@ -1147,3 +1304,93 @@ def test_bar_sessions_name_the_data_not_the_trading_hours(monkeypatch) -> None:
     assert _settings(app)["Run"]["Bar Sessions"] == "All sessions"
     settings = _html(app, 'class="settings"')
     assert "strategy description" in settings
+
+
+def _record_chart_keys(monkeypatch) -> list[str]:
+    from librae.console import charts
+
+    keys: list[str] = []
+    monkeypatch.setattr(charts, "show", lambda spec, key: keys.append(key))
+    return keys
+
+
+def test_trades_sharing_an_entry_time_each_get_their_own_chart(monkeypatch) -> None:
+    def reshape(sql, frame):
+        if sql != queries.POSITION_EVENTS:
+            return frame
+        # A reduce three bars before the newest close of the same position.
+        reduce = frame.iloc[[0]].assign(
+            event_type="reduce", ts=frame["ts"].iloc[0] - pd.Timedelta(hours=3)
+        )
+        return pd.concat([reduce, frame], ignore_index=True)
+
+    app, _, _ = _price_chart(monkeypatch, reshape)
+    keys = _record_chart_keys(monkeypatch)
+    app.run()
+    trades = app.dataframe[1].value
+    assert trades["entry_at"].iloc[0] == trades["entry_at"].iloc[1]
+    assert trades["exit_at"].iloc[0] != trades["exit_at"].iloc[1]
+
+    _select_trade(app, 0)
+    first = keys[-1]
+    _select_trade(app, 1)
+
+    assert not app.exception
+    assert keys[-1] != first
+
+
+def test_a_hedge_trade_is_listed_and_charted_under_each_of_its_symbols(monkeypatch) -> None:
+    def reshape(sql, frame):
+        frame = _only_bitcoin_has_bars(sql, frame)
+        if sql != queries.POSITION_EVENTS:
+            return frame
+        # The newest round trip, as the two legs of one hedge.
+        legs = frame.iloc[:2].assign(group_id="hedge")
+        other = legs.assign(symbol="ETHUSDT")
+        return pd.concat([legs, other, frame.iloc[2:]], ignore_index=True)
+
+    app, ranges, specs = _price_chart(monkeypatch, reshape)
+    app.run()
+    assert not app.exception
+    trades = app.dataframe[1].value
+    assert trades["symbol"].iloc[0] == "BTCUSDT / ETHUSDT"
+    assert (trades["symbol"].iloc[1:] == "BTCUSDT").all()
+
+    _select_trade(app, 0)
+    start, end = ranges[-1]
+    pad = pd.Timedelta(hours=queries.TRADE_PAD_BARS)
+    assert specs[-1]["fit_all"]
+    assert (start, end) == (trades["entry_at"].iloc[0] - pad, trades["exit_at"].iloc[0] + pad)
+
+    (symbol,) = [s for s in app.selectbox if s.label == "Symbol"]
+    symbol.set_value("ETHUSDT").run()
+    assert not app.exception
+    assert list(app.dataframe[1].value["symbol"]) == ["BTCUSDT / ETHUSDT"]
+    assert len(app.dataframe[2].value) == 2
+
+
+def test_a_fill_is_marked_on_the_last_bar_and_not_beyond_it(monkeypatch) -> None:
+    from librae.console import charts
+
+    from tests.console.sample_data import query
+
+    last = query(queries.LATEST_MARKS, ("run-trend",))["ts"].max()
+
+    def reshape(sql, frame):
+        if sql != queries.POSITION_EVENTS:
+            return frame
+        # The newest round trip again: opened on the newest bar, closed on the bar after it.
+        step = pd.Timedelta(hours=1)
+        extra = frame.iloc[:2].assign(entry_at=last)
+        extra["ts"] = [last + step, last]
+        return pd.concat([extra, frame], ignore_index=True)
+
+    app, _, specs = _price_chart(monkeypatch, reshape)
+    app.run()
+
+    assert not app.exception
+    times = [m["at"] for m in specs[-1]["markers"]]
+    on_last, after = (
+        int(charts._seconds(pd.Series([t])).iloc[0]) for t in (last, last + pd.Timedelta(hours=1))
+    )
+    assert times.count(on_last) == 1 and after not in times
