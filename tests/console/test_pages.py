@@ -1034,7 +1034,8 @@ def test_cards_note_positions_only_where_they_are_monitored(monkeypatch) -> None
         bodies = [e.proto.body for e in app.get("html") if 'class="strategy-card' in e.proto.body]
         return next(c for c in bodies if f"<span>{name}</span>" in c)
 
-    assert "No position" in card("Opening Range") and "2 open" in card("Momentum Trend")
+    assert "No position" in card("Opening Range") and "2 open positions" in card("Momentum Trend")
+    assert "1 open position<" in card("Basis Spread")
     app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("backtest").run()
     assert "Flat" not in card("Mean Reversion") and " open" not in card("Mean Reversion")
 

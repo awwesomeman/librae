@@ -139,7 +139,9 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
     notes = []
     if card["mode"] != "backtest" and pd.notna(card["open_positions"]):
         count = int(card["open_positions"])
-        notes.append(f"{count} open" if count else "No position")
+        notes.append(
+            f"{count} open position{'s' if count != 1 else ''}" if count else "No position"
+        )
     if card["accounts"] > 1:
         notes.append(f"{int(card['accounts'])} accounts")
     positions = " · ".join(notes)
