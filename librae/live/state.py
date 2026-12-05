@@ -47,19 +47,16 @@ def _timestamps_from_dict(raw: dict, *, field: str) -> dict[str, datetime]:
     return timestamps
 
 
-# Bump whenever this document or a persisted nested dataclass changes shape.
-# Old checkpoints are deliberately rejected instead of silently defaulted.
-_STATE_SCHEMA_VERSION = 35
+# Bump whenever this document or a persisted nested dataclass changes shape
+# or meaning. Old checkpoints are deliberately rejected instead of silently
+# defaulted.
+_STATE_SCHEMA_VERSION = 36
 # The one exception: previous versions that lack only fields no build writing
-# them recorded, which load empty, as that build's own restart would. Version
-# 34 lacks ``margin_call_active`` and a position's
-# ``pending_market_exit_quantity``; version 33 lacks ``prev_equity_ts``,
-# ``prev_equity_base``, ``prev_equity_traded_notional`` and
-# ``pending_traded_notional`` too; version 32 lacks ``pending_decided_at``,
-# ``pending_decided_on`` and ``market_exit_decided_at`` as well. A later bump
+# them recorded, which load empty, as that build's own restart would. Each bump
 # decides afresh which of its previous versions are additive in the same way;
-# most are not.
-_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS = (32, 33, 34)
+# none of version 36's is, since their cash is net of the margin their open
+# positions locked rather than the wallet balance.
+_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS: tuple[int, ...] = ()
 
 
 def normalize_runtime_revision(
@@ -575,20 +572,14 @@ class LiveRuntimeState:
             pending_resting_since=_timestamps_from_dict(
                 raw["pending_resting_since"], field="pending_resting_since"
             ),
-            pending_decided_at=(
-                _timestamps_from_dict(raw["pending_decided_at"], field="pending_decided_at")
-                if schema_version >= 33
-                else {}
+            pending_decided_at=_timestamps_from_dict(
+                raw["pending_decided_at"], field="pending_decided_at"
             ),
-            pending_decided_on=(
-                _timestamps_from_dict(raw["pending_decided_on"], field="pending_decided_on")
-                if schema_version >= 33
-                else {}
+            pending_decided_on=_timestamps_from_dict(
+                raw["pending_decided_on"], field="pending_decided_on"
             ),
-            market_exit_decided_at=(
-                _timestamps_from_dict(raw["market_exit_decided_at"], field="market_exit_decided_at")
-                if schema_version >= 33
-                else {}
+            market_exit_decided_at=_timestamps_from_dict(
+                raw["market_exit_decided_at"], field="market_exit_decided_at"
             ),
             active_orders=[TrackedOrder.from_dict(item) for item in raw["active_orders"]],
             live_rebalance=(
@@ -598,29 +589,19 @@ class LiveRuntimeState:
             ),
             equity_peak=float(raw["equity_peak"]),
             prev_equity=float(raw["prev_equity"]),
-            prev_equity_ts=(_to_utc(raw["prev_equity_ts"]) if schema_version >= 34 else None),
+            prev_equity_ts=_to_utc(raw["prev_equity_ts"]),
             prev_equity_base=(
-                float(raw["prev_equity_base"])
-                if schema_version >= 34 and raw["prev_equity_base"] is not None
-                else None
+                float(raw["prev_equity_base"]) if raw["prev_equity_base"] is not None else None
             ),
-            prev_equity_traded_notional=(
-                float(raw["prev_equity_traded_notional"]) if schema_version >= 34 else 0.0
-            ),
-            pending_traded_notional=(
-                float(raw["pending_traded_notional"]) if schema_version >= 34 else 0.0
-            ),
+            prev_equity_traded_notional=float(raw["prev_equity_traded_notional"]),
+            pending_traded_notional=float(raw["pending_traded_notional"]),
             status_window_equity=float(raw["status_window_equity"]),
             trade_count=int(raw["trade_count"]),
             event_sequence=int(raw["event_sequence"]),
             period_index=int(raw["period_index"]),
             status_period_count=int(raw["status_period_count"]),
             halted=bool(raw["halted"]),
-            margin_call_active=(
-                bool(raw["margin_call_active"])
-                if schema_version == _STATE_SCHEMA_VERSION
-                else False
-            ),
+            margin_call_active=bool(raw["margin_call_active"]),
             pending_flatten=(
                 PendingFlatten.from_dict(raw["pending_flatten"])
                 if raw["pending_flatten"] is not None

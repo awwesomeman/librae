@@ -61,6 +61,7 @@ def _execute(
         decision,
         bars,
         get_cost_model=lambda _symbol: CostModel.zero(),
+        is_spot=lambda _symbol: True,
         primary_symbol="A",
         max_bar_volume_participation_rate=max_bar_volume_participation_rate,
         get_previous_volume=lambda symbol: bars.get(symbol, {}).get("volume"),
@@ -122,7 +123,8 @@ def test_partial_volume_rejects_one_group_without_blocking_another_group() -> No
     assert set(positions) == {"C", "D"}
     assert positions["C"].quantity == pytest.approx(1.0)
     assert positions["D"].quantity == pytest.approx(1.0)
-    assert cash == pytest.approx(9_900.0)
+    # The long's payment and the short sale's proceeds cancel.
+    assert cash == pytest.approx(10_000.0)
     assert {event.group_id for event in result.events} == {"liquid"}
     assert adv_usage == {"C": pytest.approx(1.0), "D": pytest.approx(1.0)}
     assert result.runtime_events[0].detail["group_id"] == "thin"

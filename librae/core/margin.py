@@ -129,36 +129,6 @@ def validate_fully_paid_spot(symbol: str, instrument_type: str, cost_model: Cost
         )
 
 
-def _equity_and_requirements(
-    cash: float,
-    positions: Mapping[str, PositionState],
-    *,
-    get_price: Callable[[str, PositionState], float],
-    get_cost_model: Callable[[str], CostModel],
-    is_spot: Callable[[str], bool] | None,
-) -> AccountMargin:
-    from .executor import calc_equity
-
-    equity, _ = calc_equity(
-        cash, dict(positions), get_price=get_price, get_cost_model=get_cost_model
-    )
-    initial = 0.0
-    maintenance = 0.0
-    for symbol, position in positions.items():
-        price = get_price(symbol, position)
-        cost_model = get_cost_model(symbol)
-        initial += initial_requirement(position.side, position.quantity, price, cost_model)
-        if is_spot is not None:
-            maintenance += _maintenance_requirement(
-                position.side,
-                position.quantity,
-                price,
-                cost_model,
-                spot=is_spot(symbol),
-            )
-    return AccountMargin(equity=equity, initial_margin=initial, maintenance_margin=maintenance)
-
-
 def calc_account_margin(
     cash: float,
     positions: Mapping[str, PositionState],
@@ -168,13 +138,29 @@ def calc_account_margin(
     is_spot: Callable[[str], bool],
 ) -> AccountMargin:
     """Equity, initial and maintenance margin of an account at the given marks."""
-    return _equity_and_requirements(
+    from .executor import calc_equity
+
+    equity, _ = calc_equity(
         cash,
-        positions,
+        dict(positions),
         get_price=get_price,
         get_cost_model=get_cost_model,
         is_spot=is_spot,
     )
+    initial = 0.0
+    maintenance = 0.0
+    for symbol, position in positions.items():
+        price = get_price(symbol, position)
+        cost_model = get_cost_model(symbol)
+        initial += initial_requirement(position.side, position.quantity, price, cost_model)
+        maintenance += _maintenance_requirement(
+            position.side,
+            position.quantity,
+            price,
+            cost_model,
+            spot=is_spot(symbol),
+        )
+    return AccountMargin(equity=equity, initial_margin=initial, maintenance_margin=maintenance)
 
 
 def calc_available_margin(
@@ -183,14 +169,15 @@ def calc_available_margin(
     *,
     get_price: Callable[[str, PositionState], float],
     get_cost_model: Callable[[str], CostModel],
+    is_spot: Callable[[str], bool],
 ) -> float:
-    """``calc_account_margin(...).available_margin``, which needs no maintenance terms."""
-    return _equity_and_requirements(
+    """``calc_account_margin(...).available_margin``."""
+    return calc_account_margin(
         cash,
         positions,
         get_price=get_price,
         get_cost_model=get_cost_model,
-        is_spot=None,
+        is_spot=is_spot,
     ).available_margin
 
 
@@ -201,12 +188,16 @@ def _project_close(
     quantity: float,
     price: float,
     cost_model: CostModel,
+    *,
+    spot: bool,
 ) -> float:
     """Close ``quantity`` of ``symbol`` at ``price`` on a projected book; return its cash."""
     from .executor import close_position, reduce_position
 
     position = positions[symbol]
-    _, proceeds, fully_closed = close_position(position, price, cost_model, quantity=quantity)
+    _, proceeds, fully_closed = close_position(
+        position, price, cost_model, spot=spot, quantity=quantity
+    )
     if fully_closed:
         del positions[symbol]
     else:
@@ -304,11 +295,18 @@ def evaluate_margin(
                 position.quantity,
                 prices[symbol],
                 get_cost_model(symbol),
+                spot=is_spot(symbol),
             )
             continue
         if reason is not None and queued is not None and queued > EPSILON:
             projected_cash = _project_close(
-                projected_cash, projected, symbol, queued, prices[symbol], get_cost_model(symbol)
+                projected_cash,
+                projected,
+                symbol,
+                queued,
+                prices[symbol],
+                get_cost_model(symbol),
+                spot=is_spot(symbol),
             )
         closable.append(symbol)
 
@@ -368,7 +366,13 @@ def evaluate_margin(
         if quantity <= EPSILON:
             continue
         projected_cash = _project_close(
-            projected_cash, projected, symbol, quantity, prices[symbol], cost_model
+            projected_cash,
+            projected,
+            symbol,
+            quantity,
+            prices[symbol],
+            cost_model,
+            spot=is_spot(symbol),
         )
         reductions[symbol] = quantity
     if projected_account().bankrupt:

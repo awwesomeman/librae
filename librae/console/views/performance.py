@@ -155,7 +155,8 @@ def _account_now(
         delta=f"{_fmt(margin, ',.2f')}{unit}",
         delta_color="off",
         delta_arrow="off",
-        help="Capital locked by open positions, as a share of equity. Zero when flat.",
+        help="Initial margin of the open positions at their entry prices, as a share "
+        "of equity: what equity must cover, not cash set aside. Zero when flat.",
     )
     if snapshot["mtm_pnl"].isna().any() or snapshot["margin_locked"].isna().any():
         st.caption("Some positions lack a price or margin value; incomplete totals show —.")

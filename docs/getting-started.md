@@ -218,7 +218,7 @@ A registered symbol can still override select routing fields per run via
 
 Set `quantity_step`, `min_quantity`, and `min_notional` only when they are stable
 constraints shared by research and live execution. The engine rounds quantity
-down before cash, liquidity, and risk checks, then applies the minimum notional
+down before margin, liquidity, and risk checks, then applies the minimum notional
 to exposure-increasing orders; exits are never blocked by an entry minimum.
 Set `price_increment` from authoritative venue metadata when strategies submit
 explicit limit or protective prices. It is deliberately separate from the

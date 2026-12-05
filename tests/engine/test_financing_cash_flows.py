@@ -1092,13 +1092,14 @@ def test_shadow_simulation_applies_and_checkpoints_funding_once() -> None:
     for hour in ("01", "02", "03"):
         _poll_at(runner, now, f"2026-01-01T{hour}:00Z")
 
-    assert runner._cash == pytest.approx(99_790.0)
+    # The perpetual's entry takes no cash; only the funding moves it.
+    assert runner._cash == pytest.approx(99_990.0)
     assert [item.cash_flow for item in recorded] == pytest.approx([-20.0, 10.0])
 
     restored = _funded_sim(venue, lambda: now["now"], store, recorded, timeframe="H1")
     _poll_at(restored, now, "2026-01-01T03:00Z")
 
-    assert restored._cash == pytest.approx(99_790.0)
+    assert restored._cash == pytest.approx(99_990.0)
     assert [item.cash_flow for item in recorded] == pytest.approx([-20.0, 10.0])
 
 
@@ -1257,7 +1258,7 @@ def test_a_late_second_settlement_in_one_bar_is_paid_once(restart_after: str | N
     assert [pd.Timestamp(item.ts) for item in recorded] == pd.to_datetime(
         ["2026-01-01T04:00Z", "2026-01-01T08:00Z", "2026-01-01T12:00Z"], utc=True
     ).tolist()
-    assert runner._cash == pytest.approx(100_000.0 - 200.0 - 20.0 - 4.0 + 10.0)
+    assert runner._cash == pytest.approx(100_000.0 - 20.0 - 4.0 + 10.0)
 
 
 def test_a_bar_shows_every_settlement_known_for_it() -> None:

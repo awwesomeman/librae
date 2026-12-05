@@ -167,6 +167,7 @@ class TestResolveStopExit:
             },
             datetime(2026, 1, 2, tzinfo=UTC),
             get_cost_model=lambda _symbol: _zero_cost(),
+            is_spot=lambda _symbol: True,
             max_bar_volume_participation_rate=0.25,
         )
 
@@ -188,6 +189,7 @@ class TestResolveStopExit:
             },
             datetime(2026, 1, 3, tzinfo=UTC),
             get_cost_model=lambda _symbol: _zero_cost(),
+            is_spot=lambda _symbol: True,
             max_bar_volume_participation_rate=0.25,
         )
 
@@ -210,6 +212,7 @@ class TestResolveStopExit:
             {"TEST": {"open": 98.0, "high": 99.0, "low": 94.0, "close": 96.0, "volume": 0.0}},
             datetime(2026, 1, 2, tzinfo=UTC),
             get_cost_model=lambda _symbol: _zero_cost(),
+            is_spot=lambda _symbol: True,
             max_bar_volume_participation_rate=0.25,
         )
 
@@ -225,6 +228,7 @@ class TestResolveStopExit:
             {"TEST": {"open": 97.0, "high": 99.0, "low": 96.0, "close": 98.0, "volume": 20.0}},
             datetime(2026, 1, 3, tzinfo=UTC),
             get_cost_model=lambda _symbol: _zero_cost(),
+            is_spot=lambda _symbol: True,
             max_bar_volume_participation_rate=0.25,
         )
 
@@ -269,6 +273,7 @@ class TestResolveStopExit:
                 {"TEST": {**bar, "volume": 20.0}},
                 datetime(2026, 1, day, tzinfo=UTC),
                 get_cost_model=lambda _symbol: cost_model,
+                is_spot=lambda _symbol: True,
                 max_bar_volume_participation_rate=0.25,
             )
 
@@ -309,6 +314,7 @@ class TestResolveStopExit:
             {"TEST": bar},
             datetime(2026, 1, 2, tzinfo=UTC),
             get_cost_model=lambda _symbol: cost_model,
+            is_spot=lambda _symbol: True,
             max_bar_volume_participation_rate=participation_rate,
         )
 
@@ -326,6 +332,7 @@ class TestResolveStopExit:
             {"TEST": {"open": 98.0, "high": 99.0, "low": 94.0, "close": 96.0, "volume": 20.0}},
             datetime(2026, 1, 2, tzinfo=UTC),
             get_cost_model=lambda _symbol: _zero_cost(),
+            is_spot=lambda _symbol: True,
             max_bar_volume_participation_rate=0.25,
         )
 
@@ -342,6 +349,7 @@ class TestResolveStopExit:
             {"TEST": {"open": 115.0, "high": 116.0, "low": 112.0, "close": 113.0, "volume": 20.0}},
             datetime(2026, 1, 2, tzinfo=UTC),
             get_cost_model=lambda _symbol: _zero_cost(),
+            is_spot=lambda _symbol: True,
             max_bar_volume_participation_rate=0.25,
         )
 
@@ -367,6 +375,7 @@ class TestResolveStopExit:
             },
             datetime(2026, 1, 2, tzinfo=UTC),
             get_cost_model=lambda _symbol: _zero_cost(),
+            is_spot=lambda _symbol: True,
         )
 
         assert result.events == []
@@ -387,6 +396,7 @@ class TestResolveStopExit:
             },
             datetime(2026, 1, 3, tzinfo=UTC),
             get_cost_model=lambda _symbol: _zero_cost(),
+            is_spot=lambda _symbol: True,
         )
 
         assert remainder.events[0].price == pytest.approx(85.0)
@@ -423,6 +433,7 @@ class TestPendingFillStopOrdering:
                 [intent],
                 {"TEST": bar},
                 get_cost_model=lambda _symbol: _zero_cost(),
+                is_spot=lambda _symbol: True,
                 primary_symbol="TEST",
                 max_adv_participation_rate=0.1,
                 get_lagged_adv=lambda _symbol: 100.0,
@@ -478,6 +489,7 @@ class TestPendingFillStopOrdering:
                 ],
                 bars,
                 get_cost_model=lambda _symbol: _zero_cost(),
+                is_spot=lambda _symbol: True,
                 primary_symbol="TEST",
                 max_adv_participation_rate=0.1,
                 get_lagged_adv=lambda _symbol: 100.0,
@@ -530,6 +542,7 @@ class TestPendingFillStopOrdering:
                 ],
                 {"TEST": bar},
                 get_cost_model=lambda _symbol: _zero_cost(),
+                is_spot=lambda _symbol: True,
                 primary_symbol="TEST",
                 max_adv_participation_rate=0.1,
                 get_lagged_adv=lambda _symbol: 100.0,
@@ -588,6 +601,7 @@ class TestPendingFillStopOrdering:
                 ],
                 bars,
                 get_cost_model=lambda _symbol: _zero_cost(),
+                is_spot=lambda _symbol: True,
                 primary_symbol="TEST",
                 max_adv_participation_rate=0.1,
                 get_lagged_adv=lambda _symbol: 100.0,
@@ -635,6 +649,7 @@ class TestPendingFillStopOrdering:
                     }
                 },
                 get_cost_model=lambda _symbol: _zero_cost(),
+                is_spot=lambda _symbol: True,
                 primary_symbol="TEST",
                 rebalance_state=state,
                 rebalance_residual_policy="defer_symbols",
@@ -667,6 +682,7 @@ class TestPendingFillStopOrdering:
             [intent],
             {"TEST": bar},
             get_cost_model=lambda _symbol: _zero_cost(),
+            is_spot=lambda _symbol: True,
             primary_symbol="TEST",
         )
 
@@ -697,6 +713,7 @@ class TestPendingFillStopOrdering:
             [intent],
             {"TEST": bar},
             get_cost_model=lambda _symbol: _zero_cost(),
+            is_spot=lambda _symbol: True,
             primary_symbol="TEST",
         )
 
@@ -755,6 +772,7 @@ class TestPendingFillStopOrdering:
             [intent],
             {"TEST": bar},
             get_cost_model=lambda _symbol: _zero_cost(),
+            is_spot=lambda _symbol: True,
             primary_symbol="TEST",
         )
 
@@ -807,6 +825,7 @@ class TestPendingFillStopOrdering:
                 }
             },
             get_cost_model=lambda _symbol: _zero_cost(),
+            is_spot=lambda _symbol: True,
             primary_symbol="TEST",
             used_adv_quantity_by_symbol=adv_usage,
             **kwargs,
@@ -859,6 +878,7 @@ class TestPendingFillStopOrdering:
                     }
                 },
                 get_cost_model=lambda _symbol: _zero_cost(),
+                is_spot=lambda _symbol: True,
                 primary_symbol="TEST",
                 used_adv_quantity_by_symbol=adv_usage,
                 **kwargs,
@@ -886,6 +906,7 @@ class TestPendingFillStopOrdering:
             PortfolioWeights(weights={"TEST": 0.0}),
             {"TEST": bar},
             get_cost_model=lambda _symbol: _zero_cost(),
+            is_spot=lambda _symbol: True,
             primary_symbol="TEST",
         )
 
@@ -936,6 +957,7 @@ class TestPendingFillStopOrdering:
                     }
                 },
                 get_cost_model=lambda _symbol: _zero_cost(),
+                is_spot=lambda _symbol: True,
                 primary_symbol="TEST",
                 max_bar_volume_participation_rate=0.1,
                 max_adv_participation_rate=0.1,
@@ -970,6 +992,7 @@ class TestPendingFillStopOrdering:
                 }
             },
             get_cost_model=lambda _symbol: _zero_cost(),
+            is_spot=lambda _symbol: True,
             primary_symbol="TEST",
         )
 
@@ -1002,6 +1025,7 @@ class TestPendingFillStopOrdering:
             PortfolioWeights(weights={"OTHER": 1.0}),
             {"TEST": bar, "OTHER": bar},
             get_cost_model=lambda _symbol: _zero_cost(),
+            is_spot=lambda _symbol: True,
             primary_symbol="TEST",
         )
 
@@ -1024,6 +1048,7 @@ class TestPendingFillStopOrdering:
             [OrderIntent(action="close", symbol="TEST")],
             {"TEST": bar},
             get_cost_model=lambda _symbol: _zero_cost(),
+            is_spot=lambda _symbol: True,
             primary_symbol="TEST",
         )
 

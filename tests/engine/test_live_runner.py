@@ -3819,6 +3819,27 @@ class TestLiveTrader:
             kw for m, kw in alerts if m == "send_alert" and "Cash Reconciliation" in kw["title"]
         ]
 
+    def test_cash_drift_is_measured_against_the_size_of_a_negative_wallet_balance(self):
+        """Contract losses and funding can take the wallet balance below zero
+        while equity stays positive: a 0.5% drift on it is not an alert."""
+        mock_order_adapter = _mock_order_adapter()
+        mock_order_adapter.get_balance.return_value = {
+            "free": 0.0,
+            "used": 0.0,
+            "total": -1_005.0,
+        }
+        cfg = _test_cfg(mode="live", symbols=["BTC/USDT"])
+        runner = make_live_runner(config=cfg, order_adapter=mock_order_adapter)
+        alerts: list[tuple[str, dict]] = []
+        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        runner._cash = -1_000.0
+
+        runner._reconcile_cash()
+
+        assert not [
+            kw for m, kw in alerts if m == "send_alert" and "Cash Reconciliation" in kw["title"]
+        ]
+
     def test_tw_futures_market_reconciles_via_market_currency_map(self):
         """Regression test: tw_futures/us_equity symbols don't contain '/'
         (unlike CCXT pairs), so a '/'-based currency lookup would skip them
@@ -5894,6 +5915,7 @@ class TestLiveExecutionLifecycle:
             ts,
             get_price=lambda _symbol, _intent: 100.0,
             get_cost_model=lambda _symbol: CostModel.zero(),
+            is_spot=lambda _symbol: True,
             primary_symbol="LONG",
             atomic_groups=True,
         )

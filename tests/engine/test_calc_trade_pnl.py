@@ -123,7 +123,7 @@ class TestCalcTradePnl:
             entry_tax=cm.calc_tax(100.0, 10.0),
             total_entry_cost=100.0 * 10.0,
         )
-        pnl_close, _, _ = close_position(pos, 110.0, cm)
+        pnl_close, _, _ = close_position(pos, 110.0, cm, spot=True)
         trade = build_trade_result(pos, None, 110.0, pos.quantity, pnl_close)
 
         pnl = calc_trade_pnl(

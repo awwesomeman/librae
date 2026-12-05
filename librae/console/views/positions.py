@@ -88,9 +88,9 @@ _EVENT_COLUMNS = {
     "cash_flow": st.column_config.NumberColumn(
         "Cash flow",
         format="%.2f",
-        help="Cash this fill moved in the account. Negative when opening or adding: "
-        "margin and costs paid. When reducing or closing: margin released "
-        "plus gross P&L, less exit costs.",
+        help="What this fill moved in the account's wallet balance, net of its costs. "
+        "Spot: buying pays the notional; selling, or selling short, receives it. "
+        "Contracts: only the costs, plus the gross P&L a reduce or close realizes.",
     ),
     "cost": st.column_config.NumberColumn("Cost", format="%.2f"),
     "margin_roi": st.column_config.NumberColumn(

@@ -1744,6 +1744,7 @@ class Backtest:
                 bars,
                 ts,
                 get_cost_model=self._get_cost_model,
+                is_spot=self._is_spot,
                 max_bar_volume_participation_rate=self._max_bar_volume_participation_rate,
                 max_adv_participation_rate=self._max_adv_participation_rate,
                 get_volume=get_previous_volume,
@@ -1761,6 +1762,7 @@ class Backtest:
                 positions,
                 get_price=lambda symbol, _position: exposure_prices[symbol],
                 get_cost_model=self._get_cost_model,
+                is_spot=self._is_spot,
             )
             max_position_notional = self._risk_policy.max_position_weight * max(
                 execution_equity, 0.0
@@ -1772,6 +1774,7 @@ class Backtest:
             decision,
             bars,
             get_cost_model=self._get_cost_model,
+            is_spot=self._is_spot,
             primary_symbol=primary_symbol,
             max_position_notional=max_position_notional,
             max_order_notional=self._risk_policy.max_order_notional,
@@ -2212,6 +2215,7 @@ class Backtest:
                     positions,
                     get_price=lambda symbol, _position: last_prices[symbol],
                     get_cost_model=self._get_cost_model,
+                    is_spot=self._is_spot,
                 ),
             )
 
@@ -2503,6 +2507,7 @@ class Backtest:
                     all_bars[close_ts],
                     close_ts,
                     get_cost_model=self._get_cost_model,
+                    is_spot=self._is_spot,
                     reason=REASON_FORCE_CLOSE,
                     max_bar_volume_participation_rate=self._max_bar_volume_participation_rate,
                     max_adv_participation_rate=self._max_adv_participation_rate,
@@ -3004,6 +3009,7 @@ class Backtest:
             positions,
             get_price=_price,
             get_cost_model=self._get_cost_model,
+            is_spot=self._is_spot,
         )
 
     def _snapshot_positions(
