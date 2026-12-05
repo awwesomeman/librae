@@ -10,7 +10,6 @@ own, so a refresh re-reads the status and leaves the rest of the page alone.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
 from dataclasses import dataclass
 from html import escape
 from typing import Literal
@@ -451,12 +450,8 @@ def refresh_toolbar(
     page: Literal["performance", "positions", "signal"],
     *,
     what: str,
-    extra: Callable[[], None] | None = None,
 ) -> None:
-    """Keep freshness and whole-page refresh together without resetting selections.
-
-    ``extra`` draws one more control between the two, on the same line.
-    """
+    """Keep freshness and whole-page refresh together without resetting selections."""
     checked = now()
     has_data = ts is not None and pd.notna(ts)
     freshness = (
@@ -482,8 +477,6 @@ def refresh_toolbar(
             + "</div>",
             width="content",
         )
-        if extra is not None:
-            extra()
         if st.button(
             "Refresh",
             icon=":material/refresh:",

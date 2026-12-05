@@ -141,7 +141,6 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
             "symbol": "BTCUSDT",
             "side": side,
             "fill_quantity": 0.2,
-            "margin_mode": "dynamic",
             "entry_price": entry,
             "entry_at": long_times[i - 10],
             "commission": 2.0,
@@ -331,7 +330,6 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
                     "margin_locked": price * quantity / 2,
                     "leverage": 2.0,
                     "liquidation_price": price * (0.55 if side == "long" else 1.45),
-                    "margin_mode": "dynamic" if symbol == "BTCUSDT" else "fixed",
                 }
                 for symbol, side, quantity, price in [
                     ("BTCUSDT", "long", 0.4, 62000.0),

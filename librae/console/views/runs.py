@@ -30,12 +30,27 @@ _COLUMNS = {
     "account_id": st.column_config.TextColumn("Account"),
     "currency": st.column_config.TextColumn("Currency"),
     "equity": st.column_config.NumberColumn("Equity", format="%.2f"),
-    "gross_exposure": st.column_config.NumberColumn("Gross Exposure", format="percent"),
-    "net_exposure": st.column_config.NumberColumn("Net Exposure", format="percent"),
-    "concentration": st.column_config.NumberColumn("Concentration", format="percent"),
+    "gross_exposure": st.column_config.NumberColumn(
+        "Gross Exposure",
+        format="percent",
+        help="Long and short position values added together, as a share of equity.",
+    ),
+    "net_exposure": st.column_config.NumberColumn(
+        "Net Exposure",
+        format="percent",
+        help="Long position values minus short ones, as a share of equity.",
+    ),
+    "concentration": st.column_config.NumberColumn(
+        "Concentration",
+        format="percent",
+        help="The largest single position's value, as a share of equity.",
+    ),
     "open_positions": st.column_config.NumberColumn("Open Positions"),
     "last_equity_at": st.column_config.DatetimeColumn(
-        "Last Equity", format=tz.TABLE_FORMAT, timezone=tz.NAME
+        "Last Equity",
+        format=tz.TABLE_FORMAT,
+        timezone=tz.NAME,
+        help="Time of the account's latest equity point.",
     ),
     "last_heartbeat_at": st.column_config.DatetimeColumn(
         "Updated",

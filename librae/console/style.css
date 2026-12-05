@@ -14,7 +14,7 @@
 }
 .stApp { font-family: var(--font); color: var(--text-primary); font-size: var(--fs-body); line-height: var(--lh-body); }
 /* Figures line up in columns; prose and dates keep the proportional hyphen. */
-.kpi-value, .card-equity, .card-return, .kv-value, .margin-breakdown table, [data-testid="stMetric"], [data-testid="stDataFrame"], [data-testid="stTable"] { font-variant-numeric: tabular-nums; }
+.kpi-value, .card-equity, .card-return, .kv-value, [data-testid="stMetric"], [data-testid="stDataFrame"], [data-testid="stTable"] { font-variant-numeric: tabular-nums; }
 .stApp button, .stApp input, .stApp textarea, .stApp select { font-family: var(--font); }
 /* Streamlit stacks every element with a 1rem gap; blocks here sit 8px apart, and a section
    starts 16px lower still (24 in all). Rules below that name a block's own gap win by order. */
@@ -153,20 +153,6 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 :is(.st-key-librae_performance_toolbar, .st-key-librae_positions_toolbar, .st-key-librae_signal_toolbar) .data-timestamp { position: relative; gap: 8px 18px; }
 :is(.st-key-librae_performance_toolbar, .st-key-librae_positions_toolbar, .st-key-librae_signal_toolbar) .detail-hint { position: static; }
 :is(.st-key-librae_performance_toolbar, .st-key-librae_positions_toolbar, .st-key-librae_signal_toolbar) .detail-tooltip { top: calc(100% + 6px); left: 0; right: auto; }
-.margin-hint { position: relative; display: inline-flex; }
-.margin-trigger { border: 0; border-bottom: 1px dotted #9aabb5; padding: 3px 0; background: transparent; color: var(--text-secondary); font: inherit; font-size: var(--fs-meta); cursor: help; }
-.margin-trigger:focus-visible { outline: 2px solid #087f8c; outline-offset: 3px; border-radius: 2px; }
-.margin-breakdown { display: none; position: absolute; top: calc(100% + 8px); right: 0; z-index: 80; box-sizing: border-box; width: 350px; max-width: calc(100vw - 32px); padding: 18px 20px 8px; border: 1px solid #dbe4e9; border-radius: 8px; background: #fff; box-shadow: 0 5px 18px #152d3824; }
-.margin-breakdown::before { content: ""; position: absolute; bottom: 100%; left: 0; width: 100%; height: 10px; }
-.margin-hint:hover .margin-breakdown, .margin-hint:focus-within .margin-breakdown { display: block; }
-.margin-breakdown table { width: 100%; border-collapse: collapse; color: var(--text-primary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
-.margin-breakdown caption { text-align: left; color: var(--text-primary); font-size: var(--fs-section); font-weight: var(--fw-section); padding: 0 0 16px; }
-.margin-breakdown th, .margin-breakdown td { padding: 12px 0 12px 14px; border: 0; text-align: right; }
-.margin-breakdown th:first-child { padding-left: 0; text-align: left; }
-.margin-breakdown thead th { padding-top: 0; padding-bottom: 8px; color: var(--text-muted); font-size: var(--fs-meta); font-weight: var(--fw-meta); line-height: var(--lh-meta); white-space: nowrap; }
-.margin-breakdown tbody tr { border-top: 1px solid var(--console-line); }
-.margin-breakdown tbody th { font-weight: var(--fw-meta); }
-.margin-breakdown tbody td:last-child { color: var(--text-secondary); }
 [data-testid="stPlotlyChart"] { padding: 0; border: 0; border-radius: 10px; outline: 1px solid var(--console-line); background: #fff; }
 [data-testid="stDataFrame"] { border-radius: 8px; overflow: hidden; }
 [data-testid="stAlert"] { border-radius: 8px; }
