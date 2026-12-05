@@ -255,9 +255,10 @@ without a run ID are not selectable in the console.
   drawdown, Sharpe and Sortino in the stored summary are as of its last
   recompute (a reduce, close or funding event in sim or live) and include
   open positions as marked then; trades, win rate and profit factor count
-  closed trades only. Margin and unrealized P&L show amounts and equity shares;
-  Margin Breakdown groups capital by unlevered, fixed or dynamic mode. A flat
-  account shows zero; missing position values leave totals unavailable.
+  closed trades only. Initial margin and unrealized P&L show amounts and
+  equity shares; initial margin is each open position's requirement at its
+  last fill. A flat account shows zero; missing position values leave totals
+  unavailable.
 - Accounts are never combined: every account-level panel shows one
   account in its own currency. Combined PnL and reporting-currency conversion
   stay caller-owned, per `architecture.md`.

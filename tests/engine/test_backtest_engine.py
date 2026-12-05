@@ -10,6 +10,7 @@ import pytest
 from librae import MarketDataSubscription
 from librae.backtest.engine import Backtest
 from librae.backtest.result import BacktestResult
+from librae.config.market_config import get_market
 from librae.core.cost_model import CostModel
 from librae.core.run_config import AccountConfig, ExecutionPolicy, RiskPolicy
 from librae.core.strategy import Context, OrderIntent, Strategy
@@ -2260,7 +2261,8 @@ class TestMultiAsset:
 
         assert bt._get_cost_model("CRYPTO").commission_rate == 0.001
         assert bt._get_cost_model("MU").min_commission == 0.0
-        assert bt._get_cost_model("MU").short_margin_rate == 0.5
+        assert bt._get_margin("MU") == get_market("us_equity").short_sale_margin
+        assert bt._get_margin("CRYPTO") is None
 
     def test_per_symbol_multiplier_via_symbol_cost_overrides_no_yaml_edit_needed(self) -> None:
         """An unregistered symbol works via cfg.symbol_cost_overrides alone —

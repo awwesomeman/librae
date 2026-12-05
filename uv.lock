@@ -740,6 +740,7 @@ test = [
     { name = "pyyaml" },
 ]
 tw-live = [
+    { name = "exchange-calendars" },
     { name = "shioaji" },
 ]
 us-live = [
@@ -753,6 +754,7 @@ requires-dist = [
     { name = "exchange-calendars", marker = "extra == 'calendars'", specifier = ">=4.5" },
     { name = "exchange-calendars", marker = "extra == 'db'", specifier = ">=4.5" },
     { name = "exchange-calendars", marker = "extra == 'test'", specifier = ">=4.5" },
+    { name = "exchange-calendars", marker = "extra == 'tw-live'", specifier = ">=4.5" },
     { name = "exchange-calendars", marker = "extra == 'us-live'", specifier = ">=4.5" },
     { name = "httpx", marker = "extra == 'stocks-data'", specifier = ">=0.24" },
     { name = "httpx", marker = "extra == 'telegram'", specifier = ">=0.24" },

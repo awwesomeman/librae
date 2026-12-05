@@ -361,7 +361,7 @@ consume the same multiplier.
   `LiveTrader` polls without dates, so it refuses such a symbol on a
   Shioaji route at construction.
 - `CryptoAdapter` keeps the CCXT unified symbol as `venue_symbol`. A delivery future must set `contract_month`, checked against CCXT market `expiry`; spot and perpetual markets cannot carry that field. Binance continuous klines remain a data/research API and are explicitly rejected by order/position paths instead of being mistaken for an orderable contract.
-- On a CCXT contract market, `CryptoAdapter` sends every `reduce`/`close` order (including a flip's reduction leg) with CCXT's unified `reduceOnly`, so a stale local book makes the venue refuse the exit instead of opening opposite exposure; spot and `open`/`add` orders never carry it. The derivatives account must be in one-way (net) position mode: the engine holds one net position per instrument and never sends `positionSide`, and Binance USD-M rejects `reduceOnly` in hedge mode while requiring `positionSide` there (source: Binance USD-M Futures REST API, New Order; ccxt `binance.create_order` docstring). `CryptoAdapter.verify_venue_setup` reads the mode through ccxt's `fetch_position_mode` for each configured contract market and refuses hedge mode or no answer; a venue whose ccxt class does not declare `fetchPositionMode` in `has` starts unverified with a warning, even if it implements the method, because that answer's semantics are unverified. The same check refuses a symbol whose declared `instrument_type` (spot versus `contract_*`) disagrees with the CCXT market, because decision preflight follows the declaration while `prepare_order` follows the market.
+- On a CCXT contract market, `CryptoAdapter` sends every `reduce`/`close` order (including a flip's reduction leg) with CCXT's unified `reduceOnly`, so a stale local book makes the venue refuse the exit instead of opening opposite exposure; spot and `open`/`add` orders never carry it. The derivatives account must be in one-way (net) position mode: the engine holds one net position per instrument and never sends `positionSide`, and Binance USD-M rejects `reduceOnly` in hedge mode while requiring `positionSide` there (source: Binance USD-M Futures REST API, New Order; ccxt `binance.create_order` docstring). `CryptoAdapter.verify_venue_setup` reads the mode through ccxt's `fetch_position_mode` for each configured contract market and refuses hedge mode or no answer; a venue whose ccxt class does not declare `fetchPositionMode` in `has` starts unverified with a warning, even if it implements the method, because that answer's semantics are unverified. The same check refuses a symbol whose declared `instrument_type` (spot versus `contract_*`) disagrees with the CCXT market, because decision preflight follows the declaration while `prepare_order` follows the market. It also reads each contract's margin mode (`fetch_margin_mode`) and refuses anything but cross margin, the one account the engine margins, and reads each rate-basis contract's leverage (`fetch_leverage`): a configured `leverage` must match it, and without one the venue's initial rate may not exceed the instrument's, or the venue would refuse entries the engine admits; a venue that declares neither method starts unverified with a warning.
 
 ### Broker symbol discovery
 
@@ -459,8 +459,9 @@ librae/
 ├── console/                  read-only Streamlit monitoring console (`console` extra)
 │
 └── config/                   configuration management
-    ├── market_config.py      MarketConfig dataclass + built-in market registry (costs, tick size, margin rates)
-    └── symbols.py            SymbolInfo dataclass + built-in symbol registry (symbol → market/data_source/multiplier)
+    ├── market_config.py      MarketConfig dataclass + built-in market registry (costs, tick size, spot short-sale margin)
+    ├── symbols.py            SymbolInfo/ProductInfo + built-in registries (symbol → product, market, data_source, multiplier, margin)
+    └── taifex_margin.py      TAIFEX per-contract margin schedule of TX/MTX/TMF, one row per revision with its notice
 ```
 
 `librae/core/trading_calendar.py` owns session labels and session-aligned
@@ -538,7 +539,8 @@ document scoped to layering, boundaries, and naming conventions.
 | `ExecutionReport` | normalized live state: submitted/accepted/partial/cancel_pending/filled/cancelled/rejected plus confirmed execution facts, or a placement refusal's reason; no slippage cost, since the fill price already embeds it |
 | `TradeResult` | completed trade: full entry/exit info + PnL + periods_held |
 | `TradePnL` | PnL breakdown: gross_pnl, net_pnl, commission, slippage, tax |
-| `CostModel` | cost model (frozen): multiplier, commission (commission_per_contract × qty + commission_rate × notional, floored at min_commission per trade), slippage_ticks, tick_size, tax, long/short_margin_rate (initial margin; a spot long's is 1), volume_impact_ticks (extra ticks at 100% bar participation, default 0 = off), maintenance_margin_rate (rate of mark notional the account's maintenance margin sums; default 0) |
+| `CostModel` | cost model (frozen): multiplier, commission (commission_per_contract × qty + commission_rate × notional, floored at min_commission per trade), slippage_ticks, tick_size, tax, volume_impact_ticks (extra ticks at 100% bar participation, default 0 = off); costs only, no margin |
+| `MarginSpec` | an instrument's margin (frozen, `librae/core/margin.py`): basis (`rate` of mark notional or `per_contract` amount), `MarginTerms` (initial, maintenance) by `effective_at`, and for the rate basis an optional `max_notional` bracket; see [Account margin](docs/guides/engine-usage.md#account-margin) |
 | `ExecutionPolicy` | run-wide default fill field, liquidity caps, validated warmup retention, and optional local live-order timeout |
 | `RiskPolicy` | optional engine-level position, exposure, drawdown, order-notional, and live limit-price controls |
 | `RuntimePolicy` | sim/live polling cadence, reconciliation cadence, and market-data worker count; excluded from execution identity |
@@ -561,7 +563,7 @@ document scoped to layering, boundaries, and naming conventions.
 
 | Function | Description |
 |------|------|
-| `simulate_fill(intent, price, available_margin, cost_model)` | build a deterministic simulated fill |
+| `simulate_fill(intent, price, available_margin, cost_model, initial_per_unit=...)` | build a deterministic simulated fill; an unsized intent is sized to available margin at `initial_per_unit` |
 | `calc_equity(cash, positions, ...)` | calculate mark-to-market equity and the immutable strategy snapshot |
 | `execute_order_intents(intents, ...)` | deterministic simulated intent matching; also reused on a copy for live request sizing |
 | `execute_portfolio_weights(targets, ...)` | deterministic weight sizing and reduce-then-add planning |
@@ -593,8 +595,8 @@ document scoped to layering, boundaries, and naming conventions.
 - **PositionState in core**: backtest and live share the same mutable position type, tracking `total_entry_cost` to avoid float drift when scaling.
 - **Pre-computed bars**: `_precompute_bars()` converts the DataFrame to a dict-of-dicts once up front, avoiding a per-bar `to_dict()` call in the hot loop.
 - **Immutable engine output**: frozen result dataclasses use tuple collections in engine-produced `BacktestOutput`; `Context` and `PortfolioWeights.weights` expose read-only mappings. Mutable `PositionState` remains internal.
-- **Cash is the wallet balance** (`cash_notional` in `librae/core/executor.py`): spot exchanges its notional with cash (buying pays it, selling or a short sale receives it); a contract moves only costs, realized PnL on reduce or close, and financing. Equity is cash plus each spot position's signed market value and each contract's unrealized PnL, so `calc_equity` takes each instrument's kind (`is_spot`) beside its cost model. Margin never moves through cash: `margin_rate` is an initial requirement on equity (spot long 1.0, US short selling 0.5 under Reg T, futures e.g. 0.075), which callers may override via `cost_overrides`; a spot long rate other than 1.0 is refused (below it would be a margin loan without interest), and a maintenance rate above an initial rate is refused.
-- **Account-level margin** ([decision](docs/decisions/2026-12-05-account-level-margin.md)): a run is one account whose positions share one margin pool. `librae/core/margin.py` values equity, initial margin (`margin_rate` of mark notional; a spot long its market value) and maintenance margin at one set of marks; backtest, sim and live planning share it. An entry is admitted only when its initial margin and costs fit in `available_margin` (equity less initial margin) at the execution marks; closes are never blocked. In backtest and sim, an equity point below maintenance queues `liquidation` reductions that restore initial margin after exit costs (margin positions first, worst unrealized PnL first; spot is sold only for the cash left short) and puts the account in margin call: only engine-owned exits run and decisions are skipped as `margin_call` until the reductions fill and equity covers maintenance again. An equity point at or below zero closes every position and halts the account as bankrupt. Live leaves margin calls to the broker, whose liquidation surfaces as a reconciliation mismatch.
+- **Cash is the wallet balance** (`cash_notional` in `librae/core/executor.py`): spot exchanges its notional with cash (buying pays it, selling or a short sale receives it); a contract moves only costs, realized PnL on reduce or close, and financing. Equity is cash plus each spot position's signed market value and each contract's unrealized PnL, so `calc_equity` takes each instrument's kind (`is_spot`) beside its cost model. Margin never moves through cash: it is a requirement on equity.
+- **Account-level margin** ([decision](docs/decisions/2026-12-05-account-level-margin.md)): a run is one account whose positions share one margin pool. `librae/core/margin.py` values equity, initial and maintenance margin at one set of marks and one time; backtest, sim and live planning share it. A fully paid spot long requires its market value; every other position its instrument's `MarginSpec` terms in force at that time: TAIFEX's per-contract schedule for TX/MTX/TMF, a declared spec for any other contract, the market's short-sale terms for a spot short. The instrument owns its margin: a run may not replace a registered spec or set margin through cost overrides, and its one choice is a rate-basis contract's `leverage`, which only raises the initial rate. A run with a bar before a spec's first terms is refused. An entry is admitted only when its initial margin and costs fit in `available_margin` (equity less initial margin) at the execution marks; closes are never blocked. In backtest and sim, an equity point below maintenance queues `liquidation` reductions that restore initial margin after exit costs (margin positions first, worst unrealized PnL first; spot is sold only for the cash left short) and puts the account in margin call: only engine-owned exits run and decisions are skipped as `margin_call` until the reductions fill and equity covers maintenance again. An equity point at or below zero closes every position and halts the account as bankrupt. Live leaves margin calls to the broker, whose liquidation surfaces as a reconciliation mismatch.
 
 ### Config API
 
@@ -649,11 +651,11 @@ config = RunConfig(
 
 A futures product (a root such as TAIFEX's `TX`) declares once what all its
 contracts share: market, instrument type, currency, calendar, multiplier,
-tick and quantity rules, and the per-contract fee (`ProductInfo` in
+tick and quantity rules, margin, and the per-contract fee (`ProductInfo` in
 `librae/config/symbols.py`). A symbol of a built-in product sets
 `instrument_overrides[symbol]['product']` and only its own route; a
 registered symbol's product cannot be changed, and an override may not change
-a product's specs (its per-contract fee, a broker rate, may differ). Products are keyed by the
+a product's specs or margin (its per-contract fee, a broker rate, may differ). Products are keyed by the
 exchange's code, never parsed from the symbol.
 
 This is the mechanism for registering a symbol librae doesn't know about (`pip install`ed with nothing to edit, or a one-off backtest) — `symbol_cost_overrides={"MYSYM": {"multiplier": 1.0}}` needs no file, no path parameter, nothing beyond the `RunConfig` you're already passing to `Backtest`/`LiveTrader`.
@@ -711,7 +713,10 @@ strategy:
       multiplier: 50
 ```
 
-For a rolling route, omit `contract_month` and set
+A contract with no registered product or spec, as here, also declares its
+venue's margin terms under `instrument_overrides`, for example
+`margin: {basis: per_contract, initial: ..., maintenance: ...}`; it is refused
+without them. For a rolling route, omit `contract_month` and set
 `continuous_alias: true`. For two expiries, configure two unique canonical
 symbols (for example `ES_202609` and `ES_202612`); no code infers expiry from
 those names.
@@ -740,15 +745,17 @@ prepared request is validated again. Dynamic exchange precision,
 minimum-notional discovery, and price-band tick schedules stay adapter-owned
 rather than being frozen into `SymbolInfo`.
 
-`SymbolInfo.can_short` is the same kind of fact: false for crypto spot, whose
-orders sell owned inventory, which `CryptoAdapter.prepare_order` refuses to
-open short. Decision preflight rejects a short intent or negative target
-weight on such a symbol in every mode, and restoring a runtime checkpoint
-whose pending decision does so fails; equity spot and contracts short
-normally. A config's `market` is a declaration for every unregistered symbol
-that does not override it, so one declared spot in a crypto run is refused; a
-direct `Backtest` has no run-wide market, so a symbol declared there without
-its own `market` is unrestricted.
+`SymbolInfo.can_short` is the same kind of fact: spot is sold short on margin,
+so it is false for a spot symbol without short-sale terms, such as crypto
+spot, whose orders sell owned inventory and which `CryptoAdapter.prepare_order`
+refuses to open short. Decision preflight rejects a short intent or negative
+target weight on such a symbol in every mode, and restoring a runtime
+checkpoint whose pending decision does so fails; `us_equity` spot (Reg T and
+FINRA terms) and contracts short normally. A config's `market` is a
+declaration for every unregistered symbol that does not override it, so one
+declared spot in a crypto run is refused; a direct `Backtest` has no run-wide
+market, so a spot symbol declared there without its own `market` shorts only
+on the `margin` terms it declares.
 
 For a live run, set one run-wide `broker` or compatible per-symbol
 `instrument_overrides.<symbol>.broker` values. Registered symbol metadata may

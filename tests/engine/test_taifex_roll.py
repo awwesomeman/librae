@@ -19,6 +19,8 @@ from librae.core.strategy import Context, OrderIntent, Strategy
 from librae.core.taifex import final_settlement_follows, taifex_final_settlement_day
 from librae.core.trading_calendar import period_start, session_bounds, session_label
 
+from tests.conftest import FULL_MARGIN_DECLARATION
+
 pytest.importorskip("exchange_calendars")
 
 CALENDAR = "XTAIFEX"
@@ -200,6 +202,7 @@ def test_exact_contract_hold_is_unaffected() -> None:
             symbol: {
                 "data_adapter": "test",
                 "instrument_type": "contract_monthly",
+                "margin": FULL_MARGIN_DECLARATION,
                 "contract_month": "202612",
                 "currency": "TWD",
                 "calendar_id": CALENDAR,

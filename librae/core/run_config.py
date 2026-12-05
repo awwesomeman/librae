@@ -298,6 +298,18 @@ class FrozenDict(dict[str, object]):
     __ior__ = _immutable
 
 
+# Margin keys a cost override may not set; refused with the replacement named.
+_MARGIN_COST_KEYS = frozenset(
+    {
+        "long_margin_rate",
+        "short_margin_rate",
+        "maintenance_margin_rate",
+        "long_margin_mode",
+        "short_margin_mode",
+    }
+)
+
+
 def _freeze(value: object, *, path: str) -> object:
     """Validate and detach one caller-owned JSON-like config value."""
     value_type = type(value)
@@ -386,12 +398,14 @@ class RunConfig:
     # (no file to edit, no path to point at — just pass
     # {"MYSYM": {"multiplier": 1.0}}) and for multi-asset runs mixing
     # symbols with different multipliers (e.g. TXFR1=200 + MXFR1=50 in the
-    # same tw_futures run).
-    cost_overrides: dict[str, float | str] | None = None
-    symbol_cost_overrides: dict[str, dict[str, float | str]] | None = None
+    # same tw_futures run). Margin is not a cost: see instrument_overrides.
+    cost_overrides: dict[str, float] | None = None
+    symbol_cost_overrides: dict[str, dict[str, float]] | None = None
     # Closed per-symbol routing and stable execution-constraint schema. Cost
     # fields remain in symbol_cost_overrides so accounting inputs and venue
     # identifiers cannot be accidentally mixed into CostModel construction.
+    # A contract without registered margin declares it here ("margin"), and
+    # a rate-basis contract may tighten it with "leverage" (librae.config.symbols).
     instrument_overrides: dict[str, dict[str, object]] | None = None
     # Run-wide trading-session calendar fallback, mirroring market/data_source:
     # resolve_symbol() uses it for any symbol without its own registry entry or
@@ -484,6 +498,7 @@ class RunConfig:
                 "per-contract fee, but the fee differs by product; set it per symbol in "
                 "symbol_cost_overrides"
             )
+        self._refuse_margin_in_cost_overrides()
         from librae.config.symbols import validate_product_overrides
 
         validate_product_overrides(
@@ -580,6 +595,24 @@ class RunConfig:
             raise ValueError(
                 f"params {misplaced} name run settings; set them in their RunConfig section"
             )
+
+    def _refuse_margin_in_cost_overrides(self) -> None:
+        """Margin belongs to the instrument, so a cost override may not set it."""
+        where = [("cost_overrides", self.cost_overrides or {})] + [
+            (f"symbol_cost_overrides[{symbol!r}]", costs)
+            for symbol, costs in (self.symbol_cost_overrides or {}).items()
+        ]
+        for name, costs in where:
+            keys = sorted(set(costs) & _MARGIN_COST_KEYS)
+            if keys:
+                raise ValueError(
+                    f"{name} sets {keys}, but margin is not a cost: a contract takes its "
+                    "margin from its product or registry entry, or declares the venue's terms "
+                    "in instrument_overrides[symbol]['margin']; a rate-basis contract may "
+                    "tighten them with instrument_overrides[symbol]['leverage'] (a perpetual "
+                    "configured at rate 0.2 is leverage 5); a spot short takes its market's "
+                    "short-sale terms, and a spot long is fully paid"
+                )
 
     def _refuse_run_wide_contract_economics_over_registered(self) -> None:
         """A run-wide multiplier or tick_size fills in for symbols without

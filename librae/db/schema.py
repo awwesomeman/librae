@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-CURRENT_SCHEMA_REVISION = 12
+CURRENT_SCHEMA_REVISION = 13
 
 
 class _Cursor(Protocol):

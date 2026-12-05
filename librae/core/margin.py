@@ -12,13 +12,32 @@ A fully paid spot long requires its whole market value at both levels, so
 it adds the same amount to equity and to each requirement: with no margin
 position left, ``equity < maintenance_margin`` reduces to negative cash,
 which the call repays by selling spot.
+
+Every other position is margined by a ``MarginSpec``: a contract's comes from
+its instrument, a spot short's from its market's short-sale terms. Terms are
+looked up at the time the requirement is judged, so a requirement before the
+spec's first terms raises rather than borrowing terms from another period.
+Which time that is depends on the stage, never on whether the run's bars
+share one grid:
+
+- a simulated fill (and the entry admitted with it) takes the terms in force
+  at the start of the bar it fills on;
+- everything judged at a decision (the equity point's margin call, the
+  available margin a strategy sees, live order planning and the
+  free-balance check before an order goes out) values each symbol under the
+  terms in force at the start of its own latest bar.
 """
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Callable, Mapping
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from math import isfinite
+from numbers import Real
+from typing import Literal
 
 from librae.core import EPSILON
 
@@ -27,6 +46,174 @@ from .strategy import PositionSide, PositionState
 
 # The reason engine-owned margin-call and bankruptcy exits carry.
 REASON_LIQUIDATION = "liquidation"
+# The skip reason of an entry that would take a rate-basis position past the
+# notional its rates hold for.
+REASON_BRACKET_EXCEEDED = "margin_bracket_exceeded"
+
+MarginBasis = Literal["rate", "per_contract"]
+# One instant for every symbol, or each symbol's own (see the module docstring).
+TermsTime = datetime | Mapping[str, datetime]
+# A declared spec is constant: its one entry applies from the start of time.
+START_OF_TIME = datetime.min.replace(tzinfo=UTC)
+_DECLARED_MARGIN_KEYS = frozenset({"basis", "initial", "maintenance", "max_notional"})
+
+
+def _finite_number(value: object, context: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value):
+        raise ValueError(f"{context} must be a finite number, got {value!r}")
+    return float(value)
+
+
+@dataclass(frozen=True)
+class MarginTerms:
+    """The initial and maintenance margin in force from ``effective_at`` (UTC) on.
+
+    Under the rate basis both are rates of mark notional; under the
+    per-contract basis, amounts of the instrument's currency per contract.
+    """
+
+    effective_at: datetime
+    initial: float
+    maintenance: float
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.effective_at, datetime) or self.effective_at.tzinfo is None:
+            raise ValueError("MarginTerms.effective_at must be a timezone-aware datetime")
+        initial = _finite_number(self.initial, "MarginTerms.initial")
+        maintenance = _finite_number(self.maintenance, "MarginTerms.maintenance")
+        if initial <= 0:
+            raise ValueError(f"MarginTerms.initial must be positive, got {initial!r}")
+        # Equity between the two requirements would be below maintenance yet
+        # cover initial margin: in call with nothing to reduce.
+        if not 0 <= maintenance <= initial:
+            raise ValueError(
+                f"MarginTerms.maintenance={maintenance!r} must be between 0 and initial={initial!r}"
+            )
+
+
+@dataclass(frozen=True)
+class MarginSpec:
+    """How an instrument's positions are margined, as a schedule of terms.
+
+    ``terms`` ascend by ``effective_at``; the terms at a time are the last
+    entry in force by then. ``max_notional`` caps the rate-basis position the
+    rates hold for (the venue's first notional bracket): an entry past it is
+    refused.
+    """
+
+    basis: MarginBasis
+    terms: tuple[MarginTerms, ...]
+    max_notional: float | None = None
+    _starts: tuple[datetime, ...] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.basis not in ("rate", "per_contract"):
+            raise ValueError(
+                f"MarginSpec.basis must be 'rate' or 'per_contract', got {self.basis!r}"
+            )
+        if not isinstance(self.terms, tuple) or not self.terms:
+            raise ValueError("MarginSpec.terms must be a non-empty tuple of MarginTerms")
+        if not all(isinstance(entry, MarginTerms) for entry in self.terms):
+            raise TypeError("MarginSpec.terms must contain MarginTerms")
+        for earlier, later in zip(self.terms, self.terms[1:], strict=False):
+            if later.effective_at <= earlier.effective_at:
+                raise ValueError(
+                    "MarginSpec.terms must ascend strictly by effective_at; "
+                    f"{later.effective_at.isoformat()} follows {earlier.effective_at.isoformat()}"
+                )
+        if self.max_notional is not None:
+            if self.basis != "rate":
+                raise ValueError("MarginSpec.max_notional applies to the rate basis only")
+            if _finite_number(self.max_notional, "MarginSpec.max_notional") <= 0:
+                raise ValueError("MarginSpec.max_notional must be positive")
+        object.__setattr__(self, "_starts", tuple(entry.effective_at for entry in self.terms))
+
+    @classmethod
+    def declared(cls, raw: Mapping[str, object], *, context: str = "margin") -> MarginSpec:
+        """A constant spec from its JSON declaration, as ``instrument_overrides`` carries it.
+
+        ``{"basis": "rate" | "per_contract", "initial": ..., "maintenance": ...}``,
+        plus ``max_notional`` for the rate basis.
+        """
+        if not isinstance(raw, Mapping):
+            raise TypeError(f"{context} must be a mapping")
+        unknown = sorted(repr(key) for key in raw if key not in _DECLARED_MARGIN_KEYS)
+        if unknown:
+            raise ValueError(f"{context} contains unknown keys {unknown}")
+        missing = sorted({"basis", "initial", "maintenance"} - set(raw))
+        if missing:
+            raise ValueError(f"{context} is missing {missing}")
+        max_notional = raw.get("max_notional")
+        try:
+            return cls(
+                basis=raw["basis"],  # type: ignore[arg-type]
+                terms=(
+                    MarginTerms(
+                        effective_at=START_OF_TIME,
+                        initial=_finite_number(raw["initial"], f"{context}['initial']"),
+                        maintenance=_finite_number(raw["maintenance"], f"{context}['maintenance']"),
+                    ),
+                ),
+                max_notional=(
+                    None
+                    if max_notional is None
+                    else _finite_number(max_notional, f"{context}['max_notional']")
+                ),
+            )
+        except ValueError as exc:
+            raise ValueError(f"{context}: {exc}") from exc
+
+    def terms_at(self, at: datetime) -> MarginTerms:
+        """The terms in force at ``at``; raises before the first entry."""
+        index = bisect_right(self._starts, at)
+        if index == 0:
+            raise ValueError(
+                f"no margin terms cover {at.isoformat()}: the first take effect at "
+                f"{self.terms[0].effective_at.isoformat()}; a run outside the spec's coverage "
+                "is refused rather than priced with terms from another period"
+            )
+        return self.terms[index - 1]
+
+    def as_of(self, at: datetime) -> MarginSpec:
+        """This spec held at the terms in force at ``at``, for every time.
+
+        For a caller that prices each symbol at its own instant through
+        functions that take one.
+        """
+        return replace(self, terms=(replace(self.terms_at(at), effective_at=START_OF_TIME),))
+
+    def max_leverage(self) -> float:
+        """The highest leverage every rate-basis entry allows: one over its largest initial rate."""
+        if self.basis != "rate":
+            raise ValueError("leverage applies to a rate-basis margin spec only")
+        return 1.0 / max(entry.initial for entry in self.terms)
+
+    def with_leverage(self, leverage: float) -> MarginSpec:
+        """This spec with each initial rate raised to ``1 / leverage``.
+
+        Leverage only tightens: one above ``max_leverage`` would loosen the
+        venue's terms and is refused. Maintenance stays the spec's, so no
+        setting can leave a position without a liquidation level.
+        """
+        maximum = self.max_leverage()
+        if (
+            isinstance(leverage, bool)
+            or not isinstance(leverage, Real)
+            or not isfinite(leverage)
+            or leverage < 1
+        ):
+            raise ValueError(f"leverage must be a finite number of at least 1, got {leverage!r}")
+        if leverage > maximum * (1 + EPSILON):
+            raise ValueError(
+                f"leverage {leverage:g} exceeds the {maximum:g} the margin terms allow (one over "
+                "their initial rate); a run may only tighten margin, so set at most that"
+            )
+        floor = 1.0 / leverage
+        return replace(
+            self,
+            terms=tuple(replace(entry, initial=max(entry.initial, floor)) for entry in self.terms),
+        )
+
 
 _BISECTION_STEPS = 80
 # A reduction must exceed the engine's quantity resolution (EPSILON) to fill.
@@ -77,8 +264,35 @@ def _tolerance(amount: float) -> float:
 
 
 def _is_fully_paid(side: PositionSide, *, spot: bool) -> bool:
-    """A spot long is paid in full; anything else is held on margin."""
+    """A spot long is paid in full; anything else is held on margin.
+
+    It orders a margin call's reductions (margin positions go first);
+    ``_backed_in_full`` decides how much a position requires.
+    """
     return spot and side == "long"
+
+
+def _backed_in_full(side: PositionSide, spec: MarginSpec | None, *, spot: bool) -> bool:
+    """Whether a position requires its whole market value at both levels.
+
+    A spot long is paid in full. A spot short without short-sale terms (one
+    that cannot be opened here, such as a crypto spot short restored from
+    elsewhere) has no terms lending against it, so it is backed in full too.
+    """
+    return _is_fully_paid(side, spot=spot) or (spot and spec is None)
+
+
+def _time_of(at: TermsTime, symbol: str) -> datetime:
+    return at if isinstance(at, datetime) else at[symbol]
+
+
+def _terms(spec: MarginSpec | None, at: datetime) -> tuple[MarginBasis, MarginTerms]:
+    if spec is None:
+        raise ValueError(
+            "a contract has no margin spec; one is refused when its instrument is resolved, "
+            "so this position should not exist"
+        )
+    return spec.basis, spec.terms_at(at)
 
 
 def initial_requirement(
@@ -86,13 +300,22 @@ def initial_requirement(
     quantity: float,
     price: float,
     cost_model: CostModel,
+    spec: MarginSpec | None,
+    *,
+    spot: bool,
+    at: datetime,
 ) -> float:
-    """Initial margin of ``quantity`` at ``price``: the side's rate of mark notional.
+    """Initial margin of ``quantity`` at ``price`` under the terms in force at ``at``.
 
-    A spot long's rate is 1 (see ``validate_fully_paid_spot``), so it
-    requires its market value.
+    A fully paid spot long requires its market value; every other position
+    its spec's initial rate of mark notional, or its initial amount per
+    contract.
     """
-    return price * quantity * cost_model.multiplier * cost_model.margin_rate(side)
+    notional = price * quantity * cost_model.multiplier
+    if _backed_in_full(side, spec, spot=spot):
+        return notional
+    basis, terms = _terms(spec, at)
+    return notional * terms.initial if basis == "rate" else quantity * terms.initial
 
 
 def _maintenance_requirement(
@@ -100,33 +323,58 @@ def _maintenance_requirement(
     quantity: float,
     price: float,
     cost_model: CostModel,
+    spec: MarginSpec | None,
     *,
     spot: bool,
+    at: datetime,
 ) -> float:
-    """Maintenance margin of ``quantity`` at ``price``.
-
-    A fully paid spot long requires its market value; every other position
-    the maintenance rate of mark notional.
-    """
+    """Maintenance margin of ``quantity`` at ``price`` under the terms in force at ``at``."""
     notional = price * quantity * cost_model.multiplier
-    if _is_fully_paid(side, spot=spot):
+    if _backed_in_full(side, spec, spot=spot):
         return notional
-    return notional * cost_model.maintenance_margin_rate
+    basis, terms = _terms(spec, at)
+    return notional * terms.maintenance if basis == "rate" else quantity * terms.maintenance
 
 
-def validate_fully_paid_spot(symbol: str, instrument_type: str, cost_model: CostModel) -> None:
-    """Refuse a spot long margin rate other than 1.
+def entry_requirement(
+    side: PositionSide,
+    quantity: float,
+    price: float,
+    cost_model: CostModel,
+    spec: MarginSpec | None,
+    *,
+    spot: bool,
+    at: datetime,
+    bar_volume: float | None = None,
+) -> float:
+    """What an entry takes from available margin: its initial margin plus its costs.
 
-    A spot long is fully paid: a lower rate would hold more than the cash
-    paid for it, a margin loan, with no interest charged on the borrowed
-    amount; a higher one would require more than its market value.
+    It is not the entry's cash flow: a contract entry pays only its costs from
+    cash.
     """
-    if instrument_type == "spot" and cost_model.long_margin_rate != 1.0:
-        raise ValueError(
-            f"{symbol!r} is spot with long_margin_rate={cost_model.long_margin_rate!r}; a spot "
-            "long is fully paid, so its rate must be 1. A margin loan would need an interest "
-            "charge on the borrowed amount, which is not modelled; trade a contract for leverage"
-        )
+    return initial_requirement(
+        side, quantity, price, cost_model, spec, spot=spot, at=at
+    ) + cost_model.total_cost(price, quantity, bar_volume=bar_volume)
+
+
+def bracket_room(
+    side: PositionSide,
+    spec: MarginSpec | None,
+    price: float,
+    cost_model: CostModel,
+    *,
+    spot: bool,
+    held_quantity: float,
+) -> float | None:
+    """Quantity a rate-basis position may still add before passing ``max_notional``.
+
+    None when the spec sets no bracket, or for a fully paid spot long, which
+    borrows nothing the bracket could limit. ``held_quantity`` is the
+    same-side quantity the position already holds.
+    """
+    if _is_fully_paid(side, spot=spot) or spec is None or spec.max_notional is None:
+        return None
+    return spec.max_notional / (price * cost_model.multiplier) - held_quantity
 
 
 def calc_account_margin(
@@ -136,8 +384,14 @@ def calc_account_margin(
     get_price: Callable[[str, PositionState], float],
     get_cost_model: Callable[[str], CostModel],
     is_spot: Callable[[str], bool],
+    get_margin: Callable[[str], MarginSpec | None],
+    at: TermsTime,
 ) -> AccountMargin:
-    """Equity, initial and maintenance margin of an account at the given marks."""
+    """Equity, initial and maintenance margin of an account at the given marks.
+
+    ``get_margin(symbol)`` is the symbol's margin spec, and ``at`` the time
+    whose terms apply, or each symbol's.
+    """
     from .executor import calc_equity
 
     equity, _ = calc_equity(
@@ -152,13 +406,14 @@ def calc_account_margin(
     for symbol, position in positions.items():
         price = get_price(symbol, position)
         cost_model = get_cost_model(symbol)
-        initial += initial_requirement(position.side, position.quantity, price, cost_model)
+        spec = get_margin(symbol)
+        spot = is_spot(symbol)
+        when = _time_of(at, symbol)
+        initial += initial_requirement(
+            position.side, position.quantity, price, cost_model, spec, spot=spot, at=when
+        )
         maintenance += _maintenance_requirement(
-            position.side,
-            position.quantity,
-            price,
-            cost_model,
-            spot=is_spot(symbol),
+            position.side, position.quantity, price, cost_model, spec, spot=spot, at=when
         )
     return AccountMargin(equity=equity, initial_margin=initial, maintenance_margin=maintenance)
 
@@ -170,6 +425,8 @@ def calc_available_margin(
     get_price: Callable[[str, PositionState], float],
     get_cost_model: Callable[[str], CostModel],
     is_spot: Callable[[str], bool],
+    get_margin: Callable[[str], MarginSpec | None],
+    at: TermsTime,
 ) -> float:
     """``calc_account_margin(...).available_margin``."""
     return calc_account_margin(
@@ -178,6 +435,8 @@ def calc_available_margin(
         get_price=get_price,
         get_cost_model=get_cost_model,
         is_spot=is_spot,
+        get_margin=get_margin,
+        at=at,
     ).available_margin
 
 
@@ -211,6 +470,10 @@ def _smallest_sufficient_quantity(
     price: float,
     side: PositionSide,
     cost_model: CostModel,
+    spec: MarginSpec | None,
+    *,
+    spot: bool,
+    at: datetime,
 ) -> float:
     """Smallest quantity whose close at ``price`` lifts ``surplus`` (equity less initial) to zero.
 
@@ -220,7 +483,7 @@ def _smallest_sufficient_quantity(
     """
 
     def surplus_after(quantity: float) -> float:
-        released = initial_requirement(side, quantity, price, cost_model)
+        released = initial_requirement(side, quantity, price, cost_model, spec, spot=spot, at=at)
         return surplus + released - cost_model.total_cost(price, quantity)
 
     if surplus_after(held) < 0.0:
@@ -242,12 +505,15 @@ def evaluate_margin(
     prices: Mapping[str, float],
     get_cost_model: Callable[[str], CostModel],
     is_spot: Callable[[str], bool],
+    get_margin: Callable[[str], MarginSpec | None],
+    at: TermsTime,
     round_up_quantity: Callable[[str, float], float],
     in_margin_call: bool,
 ) -> MarginEvaluation:
     """Judge one equity point and size the reductions a margin call needs.
 
-    ``prices`` are the marks the equity point records. A call is met by
+    ``prices`` are the marks the equity point records and ``at`` the time
+    whose margin terms apply, or each symbol's. A call is met by
     reductions that restore ``initial_margin <= equity`` on a projected copy
     of the account, each close at its mark less estimated exit costs. Exits
     already queued count as closed (a queued full exit is never shrunk).
@@ -268,7 +534,13 @@ def evaluate_margin(
         return prices[symbol]
 
     account = calc_account_margin(
-        cash, positions, get_price=mark, get_cost_model=get_cost_model, is_spot=is_spot
+        cash,
+        positions,
+        get_price=mark,
+        get_cost_model=get_cost_model,
+        is_spot=is_spot,
+        get_margin=get_margin,
+        at=at,
     )
     if account.bankrupt:
         return MarginEvaluation(account=account, bankrupt=True)
@@ -317,6 +589,8 @@ def evaluate_margin(
             get_price=mark,
             get_cost_model=get_cost_model,
             is_spot=is_spot,
+            get_margin=get_margin,
+            at=at,
         )
 
     def unrealized(symbol: str) -> float:
@@ -356,7 +630,14 @@ def evaluate_margin(
         if position.quantity <= EPSILON:
             continue
         quantity = _smallest_sufficient_quantity(
-            surplus, position.quantity, prices[symbol], position.side, cost_model
+            surplus,
+            position.quantity,
+            prices[symbol],
+            position.side,
+            cost_model,
+            get_margin(symbol),
+            spot=is_spot(symbol),
+            at=_time_of(at, symbol),
         )
         quantity = min(
             round_up_quantity(symbol, max(quantity, _SMALLEST_REDUCTION)), position.quantity

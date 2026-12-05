@@ -19,7 +19,7 @@ def test_account_snapshot_distinguishes_flat_from_incomplete(case, monkeypatch) 
             if case == "flat":
                 return frame.iloc[:0]
             if case == "missing_margin":
-                frame.loc[0, "margin_locked"] = float("nan")
+                frame.loc[0, "initial_margin"] = float("nan")
         if sql == queries.LATEST_MARKS and case == "missing_mark":
             return frame.iloc[:1]
         return frame
@@ -34,13 +34,13 @@ def test_account_snapshot_distinguishes_flat_from_incomplete(case, monkeypatch) 
     metrics = {m.label: m for m in app.metric}
     if case == "flat":
         assert metrics["Unrealized P&L"].value == "0.00"
-        assert metrics["Margin Locked"].value == "0.0%"
-        assert metrics["Margin Locked"].delta == "0.00 USD"
+        assert metrics["Initial Margin"].value == "0.0%"
+        assert metrics["Initial Margin"].delta == "0.00 USD"
     elif case == "missing_mark":
         assert metrics["Unrealized P&L"].value == "–"
-        assert metrics["Margin Locked"].value == "16.6%"
+        assert metrics["Initial Margin"].value == "16.6%"
     else:
-        assert metrics["Margin Locked"].value == "–"
+        assert metrics["Initial Margin"].value == "–"
         assert metrics["Unrealized P&L"].value != "–"
 
 

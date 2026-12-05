@@ -1,12 +1,13 @@
 """Per-symbol registry: symbol -> product, data route, and contract economics.
 
-Market-level cost params (commission rate and floor, tax, slippage, margin,
-plus an approximate default tick_size — see market_config.py) are genuinely
-shared across every instrument in a market and live there (MarketConfig).
+Market-level cost params (commission rate and floor, tax, slippage, spot
+short-sale margin, plus an approximate default tick_size — see
+market_config.py) are genuinely shared across every instrument in a market
+and live there (MarketConfig).
 
 A product (a futures root such as TAIFEX's TX) holds what every contract of
 it shares: market, instrument type, currency, calendar, multiplier, tick and
-quantity rules, and the per-contract commission. A symbol names its product
+quantity rules, margin, and the per-contract commission. A symbol names its product
 and adds only its own route (data source, adapter, venue symbol, which
 contract it selects), so a product's specs and fees are declared once. This
 is how LEAN's symbol-properties-database.csv keys futures (one row per market
@@ -30,15 +31,18 @@ Registering your own symbol doesn't require editing this file. A symbol of a
 built-in product names it in RunConfig.instrument_overrides[symbol]['product']
 and inherits its specs; other cost fields belong in
 RunConfig.symbol_cost_overrides and venue/data fields in
-RunConfig.instrument_overrides. Execution brokerage is deliberately absent
-from the registry and must be selected by the caller.
+RunConfig.instrument_overrides, where a contract with no registered margin
+declares its own ('margin') and a rate-basis contract may tighten it with
+'leverage'. Execution brokerage is deliberately absent from the registry and
+must be selected by the caller.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
+from functools import partial
 from math import isfinite
 from numbers import Real
 from typing import TYPE_CHECKING, Literal
@@ -47,6 +51,9 @@ if TYPE_CHECKING:
     from librae.core.run_config import RunConfig
     from librae.core.strategy import OrderIntent
 
+from librae.config.market_config import load_market_configs
+from librae.config.taifex_margin import taifex_index_margin
+from librae.core.margin import MarginSpec
 from librae.core.utils import (
     ceil_to_step,
     floor_to_step,
@@ -104,6 +111,8 @@ INSTRUMENT_OVERRIDE_FIELDS = frozenset(
         "data_source",
         "exchange",
         "instrument_type",
+        "leverage",
+        "margin",
         "market",
         "min_notional",
         "min_quantity",
@@ -235,6 +244,71 @@ def validate_instrument_overrides(
             )
         if "product" in route:
             product_of(symbol, route)
+        _validate_margin_route(symbol, route)
+
+
+def _validate_margin_route(symbol: str, route: Mapping[str, object]) -> None:
+    """Refuse a margin or leverage override that could not apply, before any run.
+
+    A declared spec must parse, may not replace a contract's registered one,
+    and a leverage must be at least 1 and no higher than the spec it applies
+    to allows.
+    """
+    declared = None
+    if "margin" in route:
+        declared = MarginSpec.declared(
+            route["margin"],  # type: ignore[arg-type]
+            context=f"instrument_overrides[{symbol!r}]['margin']",
+        )
+        specs = declared_specs(symbol, route)
+        if specs is not None and _has_registered_margin(specs):
+            _refuse_replaced_margin(symbol, specs)
+    if "leverage" not in route:
+        return
+    leverage = route["leverage"]
+    if isinstance(leverage, bool) or not isinstance(leverage, Real) or not isfinite(leverage):
+        raise ValueError(
+            f"instrument_overrides[{symbol!r}]['leverage'] must be a finite number, "
+            f"got {leverage!r}"
+        )
+    spec = declared if declared is not None else _registered_margin(declared_specs(symbol, route))
+    if spec is not None and spec.basis == "rate":
+        try:
+            spec.with_leverage(float(leverage))
+        except ValueError as exc:
+            raise ValueError(f"instrument_overrides[{symbol!r}]['leverage']: {exc}") from exc
+    elif leverage < 1:
+        raise ValueError(
+            f"instrument_overrides[{symbol!r}]['leverage'] must be at least 1, got {leverage!r}"
+        )
+
+
+def _registered_margin(specs: SymbolInfo | ProductInfo | None) -> MarginSpec | None:
+    """A contract's margin before overrides: its product's, else its registry entry's.
+
+    A spot entry's margin is its short-sale terms, not a contract's.
+    """
+    if specs is None or specs.instrument_type == "spot":
+        return None
+    product = _BUILTIN_PRODUCTS.get(specs.product) if specs.product is not None else None
+    return product.margin if product is not None else specs.margin
+
+
+def _has_registered_margin(specs: SymbolInfo | ProductInfo) -> bool:
+    """``_registered_margin(specs) is not None``, without building a product's schedule."""
+    if specs.instrument_type == "spot":
+        return False
+    product = _BUILTIN_PRODUCTS.get(specs.product) if specs.product is not None else None
+    return product.margin_schedule is not None if product is not None else specs.margin is not None
+
+
+def _refuse_replaced_margin(symbol: str, specs: SymbolInfo | ProductInfo) -> None:
+    source = f"product {specs.product!r}" if specs.product is not None else "the registry"
+    raise ValueError(
+        f"instrument_overrides[{symbol!r}]['margin'] would replace the margin {source} "
+        f"sets for {symbol!r}; a run may not loosen margin, so the instrument's spec "
+        "applies (a rate-basis contract may tighten it with 'leverage')"
+    )
 
 
 def validate_data_source_routes(
@@ -466,6 +540,14 @@ class SymbolInfo:
     ``product`` names the ProductInfo the contract specs were taken from, or
     None for a symbol that declares its own.
 
+    ``margin`` is how a position in it is margined: a contract's spec, with
+    any ``leverage`` the run sets already applied, or a spot symbol's
+    short-sale terms (None when it cannot be sold short; a spot long is
+    fully paid). A registry entry of a product leaves it None: the product's
+    schedule is built on first use and set when the symbol is resolved.
+    ``leverage`` keeps the run's setting so live preflight can check the
+    venue agrees.
+
     multiplier is always populated once loaded (never None) — either from
     an explicit value, or auto-resolved to 1.0 for 'spot' (see
     _build_registry). tick_size is optional; None means "use
@@ -498,9 +580,36 @@ class SymbolInfo:
     price_increment: float | None = None
     min_notional: float | None = None
     product: str | None = None
+    margin: MarginSpec | None = None
+    leverage: float | None = None
 
     def __post_init__(self) -> None:
         validate_instrument_type(self.instrument_type, context=f"{self.symbol!r} instrument_type")
+        if self.margin is not None and not isinstance(self.margin, MarginSpec):
+            raise TypeError(f"{self.symbol!r} margin must be a MarginSpec or None")
+        if (
+            self.instrument_type == "spot"
+            and self.margin is not None
+            and self.margin.basis != "rate"
+        ):
+            raise ValueError(f"{self.symbol!r} spot short-sale margin must be rate-basis")
+        if self.leverage is not None:
+            if self.instrument_type == "spot" or self.margin is None or self.margin.basis != "rate":
+                raise ValueError(
+                    f"{self.symbol!r} leverage applies to a contract with rate-basis margin only"
+                )
+            if (
+                isinstance(self.leverage, bool)
+                or not isinstance(self.leverage, Real)
+                or not isfinite(self.leverage)
+                or self.leverage < 1
+            ):
+                raise ValueError(f"{self.symbol!r} leverage must be a finite number of at least 1")
+            if self.leverage > self.margin.max_leverage() * (1 + 1e-9):
+                raise ValueError(
+                    f"{self.symbol!r} leverage {self.leverage:g} exceeds the "
+                    f"{self.margin.max_leverage():g} its margin allows"
+                )
         if not isinstance(self.data_adapter, str) or not self.data_adapter:
             raise ValueError(f"{self.symbol!r} data_adapter must be a non-empty string")
         if (
@@ -563,13 +672,13 @@ class SymbolInfo:
     def can_short(self) -> bool:
         """Whether a short may be opened or added.
 
-        Crypto spot orders sell owned inventory with no borrow, which is why
-        CryptoAdapter.prepare_order refuses a spot short open. Equity spot can
-        be sold short on margin, and contracts short natively. A config's
-        ``market`` is a declaration for every unregistered symbol that does
-        not override it, so one declared spot in a crypto run is refused.
+        Contracts short natively. Spot is sold short on margin, so only a
+        spot symbol with short-sale terms may: its market's (``us_equity``
+        has Reg T and FINRA terms; crypto spot sells owned inventory with no
+        borrow, which is why CryptoAdapter.prepare_order refuses a spot short
+        open), or, with no market, its own declaration.
         """
-        return not (self.market == "crypto" and self.instrument_type == "spot")
+        return self.instrument_type != "spot" or self.margin is not None
 
     def normalize_quantity(self, quantity: float) -> float:
         """Round a requested quantity toward zero and enforce its minimum."""
@@ -627,7 +736,9 @@ class ProductInfo:
     A product is a futures root (TAIFEX's TX, MTX, TMF): its contracts, and
     the continuous series made of them, differ only in which contract they
     select. ``commission_per_contract`` is the per-side broker fee per
-    contract.
+    contract, and ``margin`` the exchange's margin for every contract of it,
+    built by ``margin_schedule`` on first use (TAIFEX's schedule needs the
+    trading calendar).
     """
 
     product: str
@@ -641,6 +752,14 @@ class ProductInfo:
     price_increment: float | None = None
     quantity_step: float | None = None
     min_quantity: float | None = None
+    margin_schedule: Callable[[], MarginSpec] | None = field(
+        default=None, compare=False, repr=False
+    )
+
+    @property
+    def margin(self) -> MarginSpec | None:
+        """The exchange's margin for every contract of this product."""
+        return self.margin_schedule() if self.margin_schedule is not None else None
 
     def __post_init__(self) -> None:
         validate_instrument_type(
@@ -696,13 +815,15 @@ def _taifex_index_future(product: str, multiplier: float, fee: float) -> Product
         price_increment=1.0,
         quantity_step=1.0,
         min_quantity=1.0,
+        margin_schedule=partial(taifex_index_margin, product),
     )
 
 
 # Keyed by the exchange's product code, not a broker's symbol. Multipliers are
 # TAIFEX's contract specs (index x 200 / 50 / 10 TWD). Fees are the user's
 # broker rate (大台 40 / 小台 30 / 微台 20 TWD per side), not an exchange rule:
-# TAIFEX does not set broker commission.
+# TAIFEX does not set broker commission. Margin is TAIFEX's per-contract
+# schedule (taifex_margin.py).
 _BUILTIN_PRODUCTS: dict[str, ProductInfo] = {
     "TX": _taifex_index_future("TX", 200.0, 40.0),
     "MTX": _taifex_index_future("MTX", 50.0, 30.0),
@@ -823,6 +944,7 @@ _REGISTRY_FIELDS = frozenset(
         "data_source",
         "exchange",
         "instrument_type",
+        "margin",
         "market",
         "min_notional",
         "min_quantity",
@@ -862,7 +984,7 @@ def _build_registry(raw: dict[str, dict]) -> dict[str, SymbolInfo]:
                 raise ValueError(
                     f"registry entry {symbol!r} names unknown product {data['product']!r}"
                 )
-            restated = sorted(set(data) & set(_PRODUCT_SPEC_FIELDS))
+            restated = sorted(set(data) & {*_PRODUCT_SPEC_FIELDS, "margin"})
             if restated:
                 raise ValueError(
                     f"registry entry {symbol!r} restates {restated}, which its product "
@@ -913,8 +1035,19 @@ def _build_registry(raw: dict[str, dict]) -> dict[str, SymbolInfo]:
                 float(data["min_notional"]) if data.get("min_notional") is not None else None
             ),
             product=data.get("product"),
+            margin=(
+                _short_sale_margin(str(data.get("market", "")))
+                if instrument_type == "spot"
+                else data.get("margin")
+            ),
         )
     return registry
+
+
+def _short_sale_margin(market: str) -> MarginSpec | None:
+    """A market's spot short-sale terms; an unknown market has none."""
+    config = load_market_configs().get(market)
+    return config.short_sale_margin if config is not None else None
 
 
 # Built-in reference symbols — see this module's docstring for why these
@@ -946,6 +1079,8 @@ _BUILTIN_SYMBOLS: dict[str, SymbolInfo] = _build_registry(
             # contract (verified via ccxt binanceusdm market info) — 1
             # contract == 1 BTC notional.
             "multiplier": 1.0,
+            # No margin here: a run declares Binance's terms for it in
+            # instrument_overrides[symbol]['margin'].
         },
         "TXFR1": {
             "product": "TX",
@@ -1210,7 +1345,7 @@ def _resolve_instrument(
         registered.contract_month if registered else None,
     )
     contract_month = validate_contract_month(contract_month_raw)
-    return SymbolInfo(
+    instrument = SymbolInfo(
         symbol=symbol,
         market=market,
         data_source=data_source,
@@ -1232,3 +1367,80 @@ def _resolve_instrument(
         min_notional=float(min_notional) if min_notional is not None else None,
         product=route.get("product") or (registered.product if registered else None),
     )
+    margin, leverage = _resolve_margin(
+        symbol, route, specs, instrument_type=instrument_type, market=market
+    )
+    return replace(instrument, margin=margin, leverage=leverage)
+
+
+def _resolve_margin(
+    symbol: str,
+    route: Mapping[str, object],
+    specs: SymbolInfo | ProductInfo | None,
+    *,
+    instrument_type: str,
+    market: str,
+) -> tuple[MarginSpec | None, float | None]:
+    """A resolved symbol's margin spec and leverage setting.
+
+    A contract takes its registry entry's or product's spec, or declares one
+    in ``instrument_overrides[symbol]['margin']`` when it has neither; a run
+    may not replace a registered spec, which would let it loosen margin.
+    ``leverage`` only tightens a rate-basis spec. A spot symbol takes its
+    market's short-sale terms; with no market, its declaration.
+    """
+    declared = route.get("margin")
+    leverage = route.get("leverage")
+    if instrument_type == "spot":
+        if leverage is not None:
+            raise ValueError(
+                f"instrument_overrides[{symbol!r}]['leverage'] is set on spot {symbol!r}; a spot "
+                "long is fully paid and a short takes its market's short-sale terms, so "
+                "leverage applies to contracts only"
+            )
+        if not market:
+            return (
+                MarginSpec.declared(
+                    declared,  # type: ignore[arg-type]
+                    context=f"instrument_overrides[{symbol!r}]['margin']",
+                )
+                if declared is not None
+                else None
+            ), None
+        if declared is not None:
+            raise ValueError(
+                f"instrument_overrides[{symbol!r}]['margin'] is set on spot {symbol!r} of market "
+                f"{market!r}; a spot short takes its market's short-sale terms, a regulation "
+                "and so market-wide, and a spot long is fully paid"
+            )
+        return _short_sale_margin(market), None
+    registered = _registered_margin(specs)
+    if registered is not None and declared is not None:
+        assert specs is not None
+        _refuse_replaced_margin(symbol, specs)
+    if registered is not None:
+        spec = registered
+    elif declared is not None:
+        spec = MarginSpec.declared(
+            declared,  # type: ignore[arg-type]
+            context=f"instrument_overrides[{symbol!r}]['margin']",
+        )
+    else:
+        raise ValueError(
+            f"{symbol!r} is a {instrument_type} with no margin spec; declare the venue's terms "
+            f"in instrument_overrides[{symbol!r}]['margin'], for example "
+            "{'basis': 'rate', 'initial': 0.008, 'maintenance': 0.004, 'max_notional': 50000} "
+            "or {'basis': 'per_contract', 'initial': ..., 'maintenance': ...}"
+        )
+    if leverage is None:
+        return spec, None
+    if spec.basis != "rate":
+        raise ValueError(
+            f"instrument_overrides[{symbol!r}]['leverage'] is set, but {symbol!r} has "
+            "per-contract margin, which its exchange sets; leverage applies to a rate-basis "
+            "contract only"
+        )
+    try:
+        return spec.with_leverage(float(leverage)), float(leverage)  # type: ignore[arg-type]
+    except ValueError as exc:
+        raise ValueError(f"instrument_overrides[{symbol!r}]['leverage']: {exc}") from exc

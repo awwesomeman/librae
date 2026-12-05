@@ -23,10 +23,8 @@ from dataclasses import asdict, dataclass
 from math import isfinite
 from typing import TYPE_CHECKING
 
-from librae.core.strategy import PositionSide
-
 if TYPE_CHECKING:
-    from librae.config.market_config import MarginMode, MarketConfig
+    from librae.config.market_config import MarketConfig
     from librae.core.run_config import RunConfig
 
 
@@ -36,6 +34,9 @@ logger = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class CostModel:
     """Immutable cost/PnL model for a single instrument.
+
+    Costs and the multiplier only: margin belongs to the instrument
+    (``librae.core.margin.MarginSpec``).
 
     Attributes:
         multiplier: Contract multiplier. Spot=1.0, futures=tick_value/tick_size.
@@ -47,28 +48,10 @@ class CostModel:
         slippage_ticks: Number of ticks slippage per side.
         tick_size: Minimum price increment.
         tax_rate: Per-side tax rate (e.g. 0.00002 for TW futures). Applied symmetrically on both buy and sell.
-        long_margin_rate: Initial margin of a long as a fraction of notional,
-            a requirement on the account's equity (librae.core.margin), not
-            cash moved. Spot=1.0 (a spot long is fully paid, so a lower rate
-            is refused), futures=initial_margin/notional (e.g. 0.067).
-        short_margin_rate: Initial margin of a short as a fraction of notional.
-            US equity=0.5 (Reg T 50%), TW equity=0.9 (融券保證金 90%), futures same as long.
         volume_impact_ticks: Extra slippage_ticks-equivalent at 100% participation
             of the execution policy's causal reference volume, scaled linearly
             down to 0 at 0% participation.
             0 (default) disables market impact entirely.
-        maintenance_margin_rate: Maintenance margin of a position held on
-            margin, as a fraction of its mark notional. Single rate for both
-            sides (the venues that set one, TAIFEX and crypto perps, are
-            side-symmetric). The account is in margin call when its equity
-            falls below the sum over its positions (librae.core.margin); 0
-            (default) leaves only a non-positive equity to end the run.
-        long_margin_mode/short_margin_mode: who sets the corresponding
-            margin_rate — 'unlevered' (always 1.0), 'fixed' (exchange/
-            regulator-set, e.g. TAIFEX margin or Reg-T), 'dynamic'
-            (trader-chosen leverage, e.g. perpetuals). Labels the
-            rate for reporting; doesn't itself change PnL/margin math. See
-            librae/config/market_config.py's MarginMode.
     """
 
     multiplier: float
@@ -77,21 +60,11 @@ class CostModel:
     slippage_ticks: float
     tick_size: float
     tax_rate: float
-    long_margin_rate: float = 1.0
-    short_margin_rate: float = 1.0
     volume_impact_ticks: float = 0.0
-    maintenance_margin_rate: float = 0.0
-    long_margin_mode: MarginMode = "unlevered"
-    short_margin_mode: MarginMode = "unlevered"
     commission_per_contract: float = 0.0
 
     def __post_init__(self) -> None:
-        values = {
-            k: v
-            for k, v in asdict(self).items()
-            if k not in ("long_margin_mode", "short_margin_mode")
-        }
-        if not all(isfinite(value) for value in values.values()):
+        if not all(isfinite(value) for value in asdict(self).values()):
             raise ValueError("CostModel values must be finite")
         if self.multiplier <= 0:
             raise ValueError("multiplier must be positive")
@@ -104,36 +77,9 @@ class CostModel:
             "slippage_ticks",
             "tax_rate",
             "volume_impact_ticks",
-            "maintenance_margin_rate",
         ):
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} must be non-negative")
-        for name in ("long_margin_rate", "short_margin_rate"):
-            if getattr(self, name) <= 0:
-                raise ValueError(f"{name} must be positive")
-            # Equity between the two requirements would be below maintenance
-            # yet cover initial margin: in call with nothing to reduce.
-            if self.maintenance_margin_rate > getattr(self, name):
-                raise ValueError(
-                    f"maintenance_margin_rate={self.maintenance_margin_rate!r} exceeds "
-                    f"{name}={getattr(self, name)!r}; maintenance margin is at most the "
-                    "initial margin"
-                )
-        for rate_name, mode_name in (
-            ("long_margin_rate", "long_margin_mode"),
-            ("short_margin_rate", "short_margin_mode"),
-        ):
-            mode = getattr(self, mode_name)
-            if mode not in ("unlevered", "fixed", "dynamic"):
-                raise ValueError(
-                    f"{mode_name} must be 'unlevered', 'fixed', or 'dynamic', got {mode!r}"
-                )
-            if mode == "unlevered" and getattr(self, rate_name) != 1.0:
-                raise ValueError(
-                    f"{mode_name}='unlevered' requires {rate_name}=1.0, got "
-                    f"{getattr(self, rate_name)}; set {mode_name}='fixed' (a rate the "
-                    "exchange or regulator sets) or 'dynamic' (leverage the trader chooses)"
-                )
 
     @classmethod
     def zero(cls) -> CostModel:
@@ -145,12 +91,7 @@ class CostModel:
             slippage_ticks=0.0,
             tick_size=0.01,
             tax_rate=0.0,
-            long_margin_rate=1.0,
-            short_margin_rate=1.0,
             volume_impact_ticks=0.0,
-            maintenance_margin_rate=0.0,
-            long_margin_mode="unlevered",
-            short_margin_mode="unlevered",
             commission_per_contract=0.0,
         )
 
@@ -223,12 +164,7 @@ class CostModel:
             slippage_ticks=float(market.slippage_ticks),
             tick_size=tick_size if tick_size is not None else market.tick_size,
             tax_rate=market.tax_rate,
-            long_margin_rate=market.long_margin_rate,
-            short_margin_rate=market.short_margin_rate,
             volume_impact_ticks=market.volume_impact_ticks,
-            maintenance_margin_rate=market.maintenance_margin_rate,
-            long_margin_mode=market.long_margin_mode,
-            short_margin_mode=market.short_margin_mode,
             commission_per_contract=commission_per_contract,
         )
 
@@ -288,35 +224,6 @@ class CostModel:
             self.calc_commission(price, quantity)
             + self.calc_slippage(quantity, bar_volume=bar_volume)
             + self.calc_tax(price, quantity)
-        )
-
-    def margin_rate(self, side: PositionSide) -> float:
-        """Return margin rate for the given side."""
-        return self.short_margin_rate if side == "short" else self.long_margin_rate
-
-    def margin_mode(self, side: PositionSide) -> MarginMode:
-        """Return who sets margin_rate for the given side — see MarginMode."""
-        return self.short_margin_mode if side == "short" else self.long_margin_mode
-
-    def estimate_entry_outlay(
-        self,
-        price: float,
-        quantity: float,
-        side: PositionSide,
-        *,
-        bar_volume: float | None = None,
-    ) -> float:
-        """Estimate what an entry takes from available margin: its initial margin plus costs.
-
-        Sizing and admission compare it with available margin
-        (librae.core.margin). It is not the entry's cash flow: a contract
-        entry pays only its costs from cash.
-        """
-        notional = price * quantity * self.multiplier
-        return notional * self.margin_rate(side) + self.total_cost(
-            price,
-            quantity,
-            bar_volume=bar_volume,
         )
 
 

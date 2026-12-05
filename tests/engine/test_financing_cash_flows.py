@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
@@ -29,6 +28,9 @@ from librae.live.state import MemoryLiveStateStore
 
 from tests.conftest import declare_instruments, make_test_cfg, primary_subscriptions_for
 
+# A 10x perpetual, and the terms a spot short is held on: a spot long is fully paid.
+_MARGIN = {"basis": "rate", "initial": 0.1, "maintenance": 0.0}
+
 
 def _cost_model(multiplier: float = 10.0) -> CostModel:
     return CostModel(
@@ -38,20 +40,7 @@ def _cost_model(multiplier: float = 10.0) -> CostModel:
         slippage_ticks=0.0,
         tick_size=0.01,
         tax_rate=0.0,
-        long_margin_rate=0.1,
-        short_margin_rate=0.1,
-        long_margin_mode="dynamic",
-        short_margin_mode="dynamic",
     )
-
-
-def _spot_cost_model() -> CostModel:
-    """A spot long is fully paid; only the short is held on margin."""
-    return replace(_cost_model(), long_margin_rate=1.0, long_margin_mode="unlevered")
-
-
-def _cost_model_for(data: pd.DataFrame) -> CostModel:
-    return _cost_model() if _instrument_type(data) == "contract_perpetual" else _spot_cost_model()
 
 
 def _position(side: str = "long") -> PositionState:
@@ -108,7 +97,7 @@ def _subscriptions(data: pd.DataFrame):
 
 
 def _instruments(data: pd.DataFrame):
-    return declare_instruments(data, instrument_type=_instrument_type(data))
+    return declare_instruments(data, instrument_type=_instrument_type(data), margin=_MARGIN)
 
 
 class _OpenOnce(Strategy):
@@ -215,7 +204,7 @@ def test_backtest_applies_only_same_timestamp_observations() -> None:
         data,
         _OpenOnce(),
         initial_balance=10_000.0,
-        cost_model=_cost_model_for(data),
+        cost_model=_cost_model(),
         data_source="test",
         primary_subscriptions=_subscriptions(data),
         instrument_overrides=_instruments(data),
@@ -275,7 +264,7 @@ def test_funding_accrued_while_held_is_folded_into_the_closed_trade_stats() -> N
         data,
         _OpenThenClose(side="short", n_bars=5),
         initial_balance=10_000.0,
-        cost_model=_cost_model_for(data),
+        cost_model=_cost_model(),
         data_source="test",
         primary_subscriptions=_subscriptions(data),
         instrument_overrides=_instruments(data),
@@ -298,7 +287,7 @@ def test_backtest_metrics_assign_later_funding_only_to_remaining_quantity() -> N
         data,
         _OpenThenPartialClose(),
         initial_balance=10_000.0,
-        cost_model=_cost_model_for(data),
+        cost_model=_cost_model(),
         data_source="test",
         primary_subscriptions=_subscriptions(data),
         instrument_overrides=_instruments(data),
@@ -333,7 +322,7 @@ def test_financing_on_the_final_bar_reaches_the_end_of_run_forced_close(
         data,
         _OpenOnce(side="short"),
         initial_balance=10_000.0,
-        cost_model=_cost_model_for(data),
+        cost_model=_cost_model(),
         data_source="test",
         primary_subscriptions=_subscriptions(data),
         instrument_overrides=_instruments(data),
@@ -367,7 +356,7 @@ def test_a_liquidity_capped_terminal_close_releases_its_share_of_the_last_accrua
         data,
         _OpenOnce(side="short"),
         initial_balance=10_000.0,
-        cost_model=_cost_model_for(data),
+        cost_model=_cost_model(),
         data_source="test",
         primary_subscriptions=_subscriptions(data),
         instrument_overrides=_instruments(data),
@@ -748,7 +737,7 @@ def test_borrow_cost_is_charged_to_the_short_and_folded_into_the_closed_trade() 
         data,
         _OpenThenClose(side="short", n_bars=5),
         initial_balance=10_000.0,
-        cost_model=_cost_model_for(data),
+        cost_model=_cost_model(),
         data_source="test",
         primary_subscriptions=_subscriptions(data),
         instrument_overrides=_instruments(data),
@@ -771,7 +760,7 @@ def test_a_long_pays_no_borrow_interest_over_a_whole_backtest() -> None:
         data,
         _OpenThenClose(side="long", n_bars=5),
         initial_balance=10_000.0,
-        cost_model=_cost_model_for(data),
+        cost_model=_cost_model(),
         data_source="test",
         primary_subscriptions=_subscriptions(data),
         instrument_overrides=_instruments(data),
@@ -885,7 +874,7 @@ def test_backtest_refuses_a_forward_filled_funding_rate() -> None:
         Backtest(
             data,
             _OpenOnce(),
-            cost_model=_cost_model_for(data),
+            cost_model=_cost_model(),
             primary_subscriptions=_subscriptions(data),
             instrument_overrides=_instruments(data),
         ).run()
@@ -898,7 +887,7 @@ def test_backtest_refuses_a_rate_without_its_settlement_time() -> None:
         Backtest(
             data,
             _OpenOnce(),
-            cost_model=_cost_model_for(data),
+            cost_model=_cost_model(),
             primary_subscriptions=_subscriptions(data),
             instrument_overrides=_instruments(data),
         ).run()
@@ -911,9 +900,9 @@ def test_backtest_refuses_funding_on_a_non_perpetual() -> None:
         Backtest(
             data,
             _OpenOnce(),
-            cost_model=_spot_cost_model(),
+            cost_model=_cost_model(),
             primary_subscriptions=primary_subscriptions_for(data, "H1"),
-            instrument_overrides=declare_instruments(data),
+            instrument_overrides=declare_instruments(data, margin=_MARGIN),
         ).run()
 
 
@@ -929,7 +918,7 @@ def test_backtest_refuses_an_unfunded_perpetual() -> None:
             cost_model=_cost_model(),
             primary_subscriptions=subscriptions,
             instrument_overrides=declare_instruments(
-                unfunded, instrument_type="contract_perpetual"
+                unfunded, instrument_type="contract_perpetual", margin=_MARGIN
             ),
         ).run()
 
@@ -939,7 +928,9 @@ def test_backtest_refuses_an_unfunded_perpetual() -> None:
         _OpenOnce(),
         cost_model=_cost_model(),
         primary_subscriptions=subscriptions,
-        instrument_overrides=declare_instruments(zero, instrument_type="contract_perpetual"),
+        instrument_overrides=declare_instruments(
+            zero, instrument_type="contract_perpetual", margin=_MARGIN
+        ),
     ).run()
     assert {item.cash_flow for item in result.financing_cash_flows} == {0.0}
 
@@ -965,7 +956,7 @@ def test_backtest_refuses_a_settlement_placed_a_bar_late() -> None:
         Backtest(
             data,
             _OpenOnce(),
-            cost_model=_cost_model_for(data),
+            cost_model=_cost_model(),
             primary_subscriptions=_subscriptions(data),
             instrument_overrides=_instruments(data),
         ).run()
@@ -1052,6 +1043,7 @@ def _funded_sim(
                     "instrument_type": "contract_perpetual",
                     "currency": "USDT",
                     "calendar_id": "24/7",
+                    "margin": _MARGIN,
                 }
             },
         ),

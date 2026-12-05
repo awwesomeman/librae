@@ -1,9 +1,10 @@
-"""Crypto spot sells owned inventory, so no engine may open or add a short on it.
+"""Spot is sold short only on margin, so no engine may short spot without short-sale terms.
 
-The live crypto adapter refuses such an order when it prepares it. Decision
-preflight refuses it on the emitting bar in every mode, so a backtest cannot
-book PnL from a short that live will never place. The rule is crypto spot
-only: equity spot can be sold short on margin, and contracts short normally.
+Crypto spot sells owned inventory, and the live crypto adapter refuses such an
+order when it prepares it. Decision preflight refuses it on the emitting bar in
+every mode, so a backtest cannot book PnL from a short that live will never
+place. Equity spot has its market's short-sale terms, a spot symbol with no
+market shorts on its declared terms, and contracts short normally.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from librae.backtest.engine import Backtest
+from librae.config.market_config import get_market
 from librae.config.symbols import SymbolInfo, get_symbol
 from librae.core.cost_model import CostModel
 from librae.core.executor import validate_strategy_decision
@@ -128,7 +130,7 @@ class TestCryptoSpotRefusesShorts:
             )
 
         message = str(excinfo.value)
-        assert "(crypto spot sells owned inventory)" in message
+        assert "(spot without short-sale margin terms" in message
         assert remedy in message
         assert wrong_remedy not in message
         assert "instrument_overrides" in message
@@ -169,11 +171,16 @@ class TestOtherInstrumentsStillShort:
             _EnterThenClose("short"),
             contract="BTCUSDT_260327",
             currency="USDT",
+            instrument_overrides={
+                "BTCUSDT_QUARTERLY": {
+                    "margin": {"basis": "rate", "initial": 0.05, "maintenance": 0.025}
+                }
+            },
         )
 
         assert _events(result) == [("open", "short"), ("close", "short")]
 
-    def test_only_crypto_spot_is_restricted(self) -> None:
+    def test_only_spot_without_short_sale_terms_is_restricted(self) -> None:
         def instrument(market: str, instrument_type: str) -> SymbolInfo:
             return SymbolInfo(
                 symbol="X",
@@ -184,18 +191,32 @@ class TestOtherInstrumentsStillShort:
                 data_adapter="test",
                 venue_symbol="X",
                 currency="USD",
+                margin=get_market(market).short_sale_margin if market else None,
             )
 
         assert not instrument("crypto", "spot").can_short
         assert instrument("crypto", "contract_perpetual").can_short
         assert instrument("us_equity", "spot").can_short
-        assert instrument("tw_equity", "spot").can_short
+        assert not instrument("", "spot").can_short
 
-    def test_a_declared_spot_without_a_market_is_not_guessed(self) -> None:
+    def test_a_spot_without_a_market_shorts_only_on_declared_terms(self) -> None:
+        declared = {"instrument_type": "spot", "currency": "USD"}
+        with pytest.raises(ValueError, match=r"shorts \['UNREGISTERED'\]"):
+            _run(
+                "UNREGISTERED",
+                _EnterThenClose("short"),
+                instrument_overrides={"UNREGISTERED": declared},
+            )
+
         result = _run(
             "UNREGISTERED",
             _EnterThenClose("short"),
-            instrument_overrides={"UNREGISTERED": {"instrument_type": "spot", "currency": "USD"}},
+            instrument_overrides={
+                "UNREGISTERED": {
+                    **declared,
+                    "margin": {"basis": "rate", "initial": 0.5, "maintenance": 0.3},
+                }
+            },
         )
 
         assert _events(result) == [("open", "short"), ("close", "short")]

@@ -87,15 +87,23 @@ def make_test_cfg(**overrides) -> RunConfig:
     return RunConfig(**defaults)
 
 
+# A contract held at full notional with no maintenance, or a spot short
+# backed by its whole value: what a declaration with no venue terms gives.
+FULL_MARGIN_DECLARATION = {"basis": "rate", "initial": 1.0, "maintenance": 0.0}
+
+
 def declare_instruments(
     data,
     *,
     currency: str = "USD",
     instrument_type: str = "spot",
+    margin: dict[str, object] | None = FULL_MARGIN_DECLARATION,
 ) -> dict[str, dict[str, object]]:
     """Declare every unregistered symbol of a direct-Backtest frame as one instrument type.
 
-    Registered symbols resolve from the registry and are left out.
+    Each declares ``margin`` (none when None), which a contract needs and a
+    spot symbol without a market needs to be sold short. Registered symbols
+    resolve from the registry and are left out.
     """
     from librae.config.symbols import load_symbol_registry
 
@@ -103,11 +111,10 @@ def declare_instruments(
     if "symbol" not in data.index.names:
         return {}
     symbols = dict.fromkeys(data.index.get_level_values("symbol"))
-    return {
-        symbol: {"instrument_type": instrument_type, "currency": currency}
-        for symbol in symbols
-        if symbol not in registry
-    }
+    declared: dict[str, object] = {"instrument_type": instrument_type, "currency": currency}
+    if margin is not None:
+        declared["margin"] = dict(margin)
+    return {symbol: dict(declared) for symbol in symbols if symbol not in registry}
 
 
 def primary_subscriptions_for(

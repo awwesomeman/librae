@@ -604,11 +604,8 @@ def save_backtest_output(
                     ev.reason,
                     ev.group_id,
                     ev.time_in_force,
-                    ev.margin_locked,
+                    ev.initial_margin,
                     ev.leverage,
-                    ev.liquidation_price,
-                    ev.margin_roi,
-                    ev.margin_mode,
                     ev.cash_flow,
                 )
                 for ev in output.position_events
@@ -625,8 +622,7 @@ def save_backtest_output(
                     entry_commission, entry_slippage, entry_tax,
                     realized_pnl, net_return,
                     entry_at, periods_held, reason, group_id, time_in_force,
-                    margin_locked, leverage, liquidation_price, margin_roi, margin_mode,
-                    cash_flow)
+                    initial_margin, leverage, cash_flow)
                    VALUES %s
                    ON CONFLICT (event_id, ts) DO NOTHING""",
                 event_rows,
@@ -1011,11 +1007,8 @@ def write_trade_event(
     entry_tax: float | None = None,
     group_id: str | None = None,
     time_in_force: str | None = None,
-    margin_locked: float | None = None,
+    initial_margin: float | None = None,
     leverage: float | None = None,
-    liquidation_price: float | None = None,
-    margin_roi: float | None = None,
-    margin_mode: str | None = None,
     cash_flow: float | None = None,
     dsn: str | None = None,
 ) -> None:
@@ -1033,11 +1026,10 @@ def write_trade_event(
                 entry_commission, entry_slippage, entry_tax,
                 realized_pnl, net_return,
                 entry_at, periods_held, reason, group_id, time_in_force,
-                margin_locked, leverage, liquidation_price, margin_roi, margin_mode,
-                cash_flow)
+                initial_margin, leverage, cash_flow)
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
                        %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                       %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                       %s,%s,%s,%s,%s,%s,%s,%s)
                ON CONFLICT (event_id, ts) DO NOTHING""",
             (
                 event_id,
@@ -1069,11 +1061,8 @@ def write_trade_event(
                 reason,
                 group_id,
                 time_in_force,
-                margin_locked,
+                initial_margin,
                 leverage,
-                liquidation_price,
-                margin_roi,
-                margin_mode,
                 cash_flow,
             ),
         )

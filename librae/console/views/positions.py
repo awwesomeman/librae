@@ -21,24 +21,18 @@ _SNAPSHOT_COLUMNS = {
     ),
     "mtm_pnl": st.column_config.NumberColumn("Unrealized P&L", format="%.2f"),
     "mtm_return": st.column_config.NumberColumn("Unrealized return", format="percent"),
-    "margin_locked": st.column_config.NumberColumn(
-        "Margin locked",
+    "initial_margin": st.column_config.NumberColumn(
+        "Initial margin",
         format="%.2f",
-        help="Entry notional times the margin rate, for the quantity still open.",
+        help="Initial margin of the quantity still open, at its last fill's price under "
+        "the margin terms then in force: what equity must cover, not cash set aside. "
+        "The account is called when equity falls below maintenance margin.",
     ),
     "leverage": st.column_config.NumberColumn(
         "Leverage",
         format="%.2f",
-        help="Entry notional over margin locked, for the quantity still open.",
-    ),
-    "liquidation_price": st.column_config.NumberColumn(
-        "Liquidation",
-        format="%.4f",
-        help="Price at which the position would be liquidated: an isolated-margin "
-        "estimate from the entry price that ignores fees and funding.",
-    ),
-    "liquidation_buffer": st.column_config.NumberColumn(
-        "Liquidation buffer", format="percent", help="Distance from mark to liquidation."
+        help="Notional of the quantity still open at its last fill's price, over its "
+        "initial margin.",
     ),
     "entry_at": st.column_config.DatetimeColumn(
         "Entered", format=tz.TABLE_FORMAT, timezone=tz.NAME
@@ -46,7 +40,7 @@ _SNAPSHOT_COLUMNS = {
 }
 
 # Margin columns are left out of the table while no open position has a value for them.
-_MARGIN_COLUMNS = ("margin_locked", "leverage", "liquidation_price", "liquidation_buffer")
+_MARGIN_COLUMNS = ("initial_margin", "leverage")
 
 _TRADE_COLUMNS = {
     "exit_at": st.column_config.DatetimeColumn("Exit", format=tz.TABLE_FORMAT, timezone=tz.NAME),
@@ -93,11 +87,6 @@ _EVENT_COLUMNS = {
         "Contracts: only the costs, plus the gross P&L a reduce or close realizes.",
     ),
     "cost": st.column_config.NumberColumn("Cost", format="%.2f"),
-    "margin_roi": st.column_config.NumberColumn(
-        "Margin return",
-        format="percent",
-        help="Net P&L over the margin that backed the quantity closed.",
-    ),
     "group_id": st.column_config.TextColumn(
         "Group", help="Fills sharing a group were placed together as one multi-leg order."
     ),
@@ -118,14 +107,13 @@ def _without_empty(table: pd.DataFrame, columns: tuple[str, ...]) -> pd.DataFram
 def _events_table(events: pd.DataFrame) -> pd.DataFrame:
     """Fills newest first, as the Position Events table shows them.
 
-    The engine writes the two return columns in percent; the table shows them
-    as fractions, like Closed Trades. Holding time is blank on fills that open
+    The engine writes the return column in percent; the table shows it as a
+    fraction, like Closed Trades. Holding time is blank on fills that open
     or add, and a group column nothing fills is left out.
     """
     table = events.assign(cost=events["commission"] + events["slippage"] + events["tax"])
     table = table.sort_values("ts", ascending=False)[list(_EVENT_COLUMNS)]
     table["net_return"] = table["net_return"].astype(float) / 100
-    table["margin_roi"] = table["margin_roi"].astype(float) / 100
     held = pd.to_numeric(table["periods_held"], errors="coerce")
     table["periods_held"] = held.where(table["event_type"].isin(_EXIT_EVENTS))
     return _without_empty(table, ("group_id",))

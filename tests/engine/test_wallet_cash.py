@@ -2,8 +2,7 @@
 
 A contract moves only its costs, realized PnL and financing through cash;
 spot exchanges its notional, a short sale crediting its proceeds and covering
-paying the buyback. Equity is what it was under the per-position cash lock.
-See docs/decisions/2026-12-05-account-level-margin.md.
+paying the buyback. See docs/decisions/2026-12-05-account-level-margin.md.
 """
 
 from __future__ import annotations
@@ -15,22 +14,19 @@ import pytest
 from librae.backtest.engine import Backtest
 from librae.core.cost_model import CostModel
 from librae.core.executor import apply_execution_fill, calc_equity
+from librae.core.margin import MarginSpec
 from librae.core.strategy import Fill, OrderIntent, PositionState
 
 from tests.conftest import declare_instruments
 from tests.engine.live_factories import TEST_CLOCK_NOW, _HoldStrategy, make_live_trader
 from tests.engine.test_account_margin import BALANCE, _backtest, _frame, _long, _Script, _tx_costs
 from tests.engine.test_live_runner import _broker_report, _mock_order_adapter, _perpetual_cfg
+from tests.margin_terms import rate_margin
 
 _CLOSE = OrderIntent(action="close", symbol="TXF")
-_PERPETUAL = replace(
-    CostModel.zero(),
-    long_margin_rate=0.2,
-    short_margin_rate=0.2,
-    long_margin_mode="dynamic",
-    short_margin_mode="dynamic",
-)
-_SHORTABLE_SPOT = replace(CostModel.zero(), short_margin_rate=0.5, short_margin_mode="fixed")
+_PERPETUAL = CostModel.zero()
+# Reg T initial and FINRA maintenance on a spot short.
+_SHORT_SALE = {"basis": "rate", "initial": 0.5, "maintenance": 0.3}
 
 
 def _cash_flows(result) -> list[tuple[str, float]]:
@@ -67,15 +63,13 @@ def test_a_spot_short_sale_credits_its_proceeds_and_covering_pays_the_buyback() 
             2: [OrderIntent(action="close", symbol="XYZ")],
         }
     )
-    costs = replace(
-        CostModel.zero(), commission_rate=0.001, short_margin_rate=0.5, short_margin_mode="fixed"
-    )
+    costs = replace(CostModel.zero(), commission_rate=0.001)
     result = Backtest(
         data,
         strategy,
         cost_model=costs,
         initial_balance=10_000.0,
-        instrument_overrides=declare_instruments(data),
+        instrument_overrides=declare_instruments(data, margin=_SHORT_SALE),
     ).run()
 
     # Sold 1,000 less 1 of commission; bought back 900 plus 0.9.
@@ -104,7 +98,8 @@ def test_confirmed_fills_book_a_perpetual_s_costs_and_a_short_sale_s_proceeds() 
     """Broker fills, as live books them: the perpetual long moves only its
     costs and realized PnL through cash, the spot short sale credits its
     proceeds and covering pays the buyback."""
-    models = {"PERP": _PERPETUAL, "XYZ": _SHORTABLE_SPOT}
+    models = {"PERP": _PERPETUAL, "XYZ": CostModel.zero()}
+    margins = {"PERP": rate_margin(0.2), "XYZ": MarginSpec.declared(_SHORT_SALE)}
     positions: dict[str, PositionState] = {}
     cash = 100_000.0
 
@@ -118,6 +113,7 @@ def test_confirmed_fills_book_a_perpetual_s_costs_and_a_short_sale_s_proceeds() 
             order_side=order_side,
             cost_model=models[symbol],
             spot=symbol == "XYZ",
+            margin=margins[symbol],
         )
 
     def equity(perp: float, xyz: float) -> float:

@@ -25,6 +25,8 @@ from librae.core.trading_calendar import (
 )
 from librae.core.utils import interval_to_timedelta
 
+from tests.conftest import FULL_MARGIN_DECLARATION
+
 CALENDARS = ("XTAIFEX", "XTAIFEX_1725", "XTKS", "XHKG", "XSHG", "XNYS", "24/7")
 TIMEFRAMES = ("M15", "H1", "H2", "H3", "H4", "H6", "D1")
 SYMBOL = "SYM"
@@ -187,6 +189,7 @@ def test_resampled_taifex_hours_run_through_a_real_backtest() -> None:
             SYMBOL: {
                 "data_adapter": "test",
                 "instrument_type": "contract_monthly",
+                "margin": FULL_MARGIN_DECLARATION,
                 "continuous_alias": True,
                 "currency": "TWD",
                 "calendar_id": "XTAIFEX",

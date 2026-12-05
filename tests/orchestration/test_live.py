@@ -26,7 +26,7 @@ from librae.orchestration.live import (
     build_live_trader,
 )
 
-from tests.conftest import make_test_cfg
+from tests.conftest import FULL_MARGIN_DECLARATION, make_test_cfg
 
 
 def _execution_adapter() -> MagicMock:
@@ -491,6 +491,7 @@ def test_data_adapters_are_not_shared_across_differing_instrument_types() -> Non
                 "data_adapter": "crypto",
                 "data_source": "binance_spot",
                 "instrument_type": "contract_perpetual",
+                "margin": FULL_MARGIN_DECLARATION,
                 "currency": "USDT",
                 "calendar_id": "24/7",
             }
@@ -562,6 +563,7 @@ def test_factory_rejects_mixed_binance_products_before_building_adapters() -> No
                 "data_source": "binance_futures_continuous",
                 "venue_symbol": "BTC/USDT:USDT",
                 "instrument_type": "contract_perpetual",
+                "margin": FULL_MARGIN_DECLARATION,
                 "currency": "USDT",
             }
         },
@@ -598,6 +600,7 @@ def test_factory_keys_binance_order_adapter_by_execution_venue() -> None:
             symbol: {
                 "data_adapter": "vendor_plugin",
                 "instrument_type": "contract_perpetual",
+                "margin": FULL_MARGIN_DECLARATION,
                 "currency": "USDT",
                 "calendar_id": "24/7",
             }
@@ -857,10 +860,8 @@ def test_timescale_callbacks_writes_trade_event() -> None:
         entry_tax=0.0,
         group_id="grp-1",
         time_in_force="day",
-        margin_locked=0.0,
+        initial_margin=0.0,
         leverage=None,
-        liquidation_price=None,
-        margin_roi=11.1,
     )
 
     with patch("librae.db.timescale_writer.write_trade_event", autospec=True) as write:
@@ -870,7 +871,7 @@ def test_timescale_callbacks_writes_trade_event() -> None:
     write.assert_called_once()
     assert write.call_args.kwargs["group_id"] == "grp-1"
     assert write.call_args.kwargs["time_in_force"] == "day"
-    assert write.call_args.kwargs["margin_roi"] == 11.1
+    assert write.call_args.kwargs["initial_margin"] == 0.0
 
 
 def test_timescale_callbacks_bound_each_write_on_the_loop() -> None:
@@ -1509,10 +1510,8 @@ def test_timescale_callbacks_on_position_event_marks_write_trade_event_critical(
         entry_tax=0.0,
         group_id=None,
         time_in_force="day",
-        margin_locked=100.0,
+        initial_margin=100.0,
         leverage=1.0,
-        liquidation_price=None,
-        margin_roi=None,
     )
 
     with patch.object(callbacks, "_write") as write:

@@ -1097,45 +1097,43 @@ def test_open_positions_say_unrealized_and_leave_out_the_margin_mode(monkeypatch
     labels = _labels(table)
     assert labels["mtm_pnl"]["label"] == "Unrealized P&L"
     assert labels["mtm_return"]["label"] == "Unrealized return"
-    for column in ("margin_locked", "leverage", "liquidation_price"):
+    for column in ("initial_margin", "leverage"):
         assert labels[column]["help"]
+    assert not {"liquidation_price", "liquidation_buffer"} & set(table.value.columns)
 
 
 def test_open_positions_hide_a_margin_column_that_no_position_fills(monkeypatch) -> None:
-    margin = ["margin_locked", "leverage", "liquidation_price", "liquidation_buffer"]
+    margin = ["initial_margin", "leverage"]
     shown = _positions_page(monkeypatch).dataframe[0].value
     assert set(margin) <= set(shown.columns)
 
-    def liquidation_unset(sql, frame):
-        return frame.assign(liquidation_price=np.nan) if sql == queries.OPEN_POSITIONS else frame
+    def leverage_unset(sql, frame):
+        return frame.assign(leverage=np.nan) if sql == queries.OPEN_POSITIONS else frame
 
-    shown = _positions_page(monkeypatch, liquidation_unset).dataframe[0].value
-    assert not {"liquidation_price", "liquidation_buffer"} & set(shown.columns)
-    assert {"margin_locked", "leverage"} <= set(shown.columns)
+    shown = _positions_page(monkeypatch, leverage_unset).dataframe[0].value
+    assert "leverage" not in shown.columns
+    assert "initial_margin" in shown.columns
 
-    def unlevered(sql, frame):
+    def unrecorded(sql, frame):
         if sql != queries.OPEN_POSITIONS:
             return frame
-        return frame.assign(margin_locked=np.nan, leverage=np.nan, liquidation_price=np.nan)
+        return frame.assign(initial_margin=np.nan, leverage=np.nan)
 
-    shown = _positions_page(monkeypatch, unlevered).dataframe[0].value
+    shown = _positions_page(monkeypatch, unrecorded).dataframe[0].value
     assert not set(margin) & set(shown.columns)
     assert {"entry_at", "mtm_pnl"} <= set(shown.columns)
 
 
-def test_position_events_lose_the_margin_mode_and_show_returns_as_percent(monkeypatch) -> None:
+def test_position_events_show_returns_as_percent(monkeypatch) -> None:
     table = _positions_page(monkeypatch).dataframe[2]
     events = table.value
     labels = _labels(table)
 
-    assert "margin_mode" not in events.columns
+    assert not {"margin_mode", "margin_roi"} & set(events.columns)
     assert labels["net_return"]["label"] == "Return"
-    assert labels["margin_roi"]["label"] == "Margin return"
     assert labels["net_return"]["type_config"]["format"] == "percent"
-    assert labels["margin_roi"]["type_config"]["format"] == "percent"
-    # The engine writes both in percent, the sample's close is 1.0% on a 2.0% margin return.
+    # The engine writes it in percent; the table shows a fraction.
     closes = events[events["event_type"] == "close"]
-    assert closes["margin_roi"].eq(0.02).all()
     assert (closes["net_return"].abs() < 0.05).all() and closes["net_return"].gt(0).any()
     assert labels["cash_flow"]["help"]
 
@@ -1162,7 +1160,6 @@ def test_bars_held_is_blank_on_add_rows_and_a_missing_one_stays_blank() -> None:
             "event_type": ["open", "add", "reduce", "close", "close"],
             "periods_held": [0, 2, 4, 6, None],
             "net_return": [None, None, 1.5, -2.0, 0.0],
-            "margin_roi": [None, None, 3.0, -4.0, 0.0],
             "commission": 1.0,
             "slippage": 0.0,
             "tax": 0.0,

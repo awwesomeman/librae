@@ -189,7 +189,7 @@ OPEN_POSITIONS = """
     FROM (
       SELECT DISTINCT ON (symbol)
         symbol, side, remaining_quantity, entry_price, entry_at, price, fill_quantity,
-        notional, margin_locked, leverage, liquidation_price
+        notional, initial_margin, leverage
       FROM position_events
       WHERE run_id = %s AND account_id = %s
       ORDER BY symbol, ts DESC, length(event_id) DESC, event_id DESC
@@ -199,7 +199,7 @@ OPEN_POSITIONS = """
 
 POSITION_EVENTS = """
     SELECT ts, symbol, event_type, side, fill_quantity, price, notional, cash_flow,
-           realized_pnl, net_return, margin_roi, entry_price, entry_at,
+           realized_pnl, net_return, entry_price, entry_at,
            remaining_quantity, commission, slippage, tax, entry_commission, entry_slippage,
            entry_tax, group_id, periods_held, reason
     FROM position_events
@@ -573,10 +573,8 @@ def position_snapshot(
         "mtm_pnl",
         "mtm_return",
         "weight",
-        "margin_locked",
+        "initial_margin",
         "leverage",
-        "liquidation_price",
-        "liquidation_buffer",
         "entry_at",
     ]
     if positions.empty:
@@ -594,9 +592,6 @@ def position_snapshot(
     signed_notional = sign * out["remaining_quantity"] * out["market_price"] * multiplier
     # A weight is a share of positive equity; a bankrupt account has none.
     out["weight"] = signed_notional / equity if equity is not None and equity > 0 else np.nan
-    out["liquidation_buffer"] = (sign * (out["market_price"] - out["liquidation_price"])) / out[
-        "market_price"
-    ].replace(0, np.nan)
     out = out.reindex(out["weight"].abs().sort_values(ascending=False, na_position="last").index)
     return out[columns].reset_index(drop=True)
 

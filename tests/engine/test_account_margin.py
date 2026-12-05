@@ -7,7 +7,7 @@ runtimes; see docs/decisions/2026-12-05-account-level-margin.md.
 
 from __future__ import annotations
 
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
@@ -21,12 +21,22 @@ from librae.core.strategy import Context, OrderIntent, PortfolioWeights, Strateg
 
 from tests.conftest import declare_instruments
 from tests.engine.live_factories import _test_cfg
+from tests.margin_terms import margin_of, rate_margin
 
 INITIAL_RATE = 0.075
 # TAIFEX's maintenance-to-initial proportion (538,000 / 701,000).
 MAINTENANCE_RATE = INITIAL_RATE * 538_000 / 701_000
 MULTIPLIER = 200.0
 BALANCE = 1_500_000.0
+
+
+def _tx_margin(
+    maintenance: float = MAINTENANCE_RATE, *, initial: float = INITIAL_RATE
+) -> dict[str, object]:
+    """A TX-like contract's margin, declared as rates of mark notional."""
+    return {"basis": "rate", "initial": initial, "maintenance": maintenance}
+
+
 TXF_ROUTE = {
     "instrument_type": "contract_monthly",
     "contract_month": "202612",
@@ -34,16 +44,13 @@ TXF_ROUTE = {
     "calendar_id": "24/7",
     "quantity_step": 1.0,
     "min_quantity": 1.0,
+    "margin": _tx_margin(),
 }
+# A 5x perpetual: initial rate 0.2, maintenance 0.004.
+_PERP_MARGIN = {"basis": "rate", "initial": 0.2, "maintenance": 0.004}
 
 
-def _tx_costs(
-    maintenance: float = MAINTENANCE_RATE,
-    *,
-    commission_per_contract: float = 0.0,
-    tax_rate: float = 0.0,
-    initial: float = INITIAL_RATE,
-) -> CostModel:
+def _tx_costs(*, commission_per_contract: float = 0.0, tax_rate: float = 0.0) -> CostModel:
     return CostModel(
         multiplier=MULTIPLIER,
         commission_rate=0.0,
@@ -52,11 +59,6 @@ def _tx_costs(
         slippage_ticks=0.0,
         tick_size=1.0,
         tax_rate=tax_rate,
-        long_margin_rate=initial,
-        short_margin_rate=initial,
-        maintenance_margin_rate=maintenance,
-        long_margin_mode="fixed",
-        short_margin_mode="fixed",
     )
 
 
@@ -85,14 +87,16 @@ def _backtest(
     *,
     balance: float = BALANCE,
     execution: ExecutionPolicy | None = None,
+    margin: dict[str, object] | None = None,
 ) -> Backtest:
+    route = TXF_ROUTE if margin is None else {**TXF_ROUTE, "margin": margin}
     return Backtest(
         data,
         strategy,
         cost_model=cost_model,
         currency="TWD",
         initial_balance=balance,
-        instrument_overrides={"TXF": TXF_ROUTE},
+        instrument_overrides={"TXF": route},
         execution=execution,
     )
 
@@ -149,7 +153,7 @@ def test_scale_in_beyond_available_margin_is_refused() -> None:
     (900,000) is below the 1,425,000 initial margin five need."""
     closes = [20_000.0, 20_000.0, 19_000.0, 19_000.0, 19_000.0]
     strategy = _Script({0: [_long(3)], 2: [_long(2)]})
-    result = _backtest(_frame(closes), strategy, _tx_costs(0.0)).run()
+    result = _backtest(_frame(closes), strategy, _tx_costs(), margin=_tx_margin(0.0)).run()
 
     assert [event.event_type for event in result.position_events] == ["open", "close"]
     timestamps = sorted(_equity(result))
@@ -170,10 +174,6 @@ def test_grouped_entries_are_admitted_on_available_margin_after_their_exit_legs(
             "multiplier": 1.0,
             "commission_rate": 0.0,
             "slippage_ticks": 0.0,
-            "long_margin_rate": 0.1,
-            "short_margin_rate": 0.1,
-            "long_margin_mode": "dynamic",
-            "short_margin_mode": "dynamic",
         }
         for symbol in symbols
     }
@@ -182,7 +182,11 @@ def test_grouped_entries_are_admitted_on_available_margin_after_their_exit_legs(
         mode="backtest",
         account=AccountConfig(currency="USDT", initial_cash=1_000.0),
         instrument_overrides={
-            symbol: {"instrument_type": "contract_perpetual", "currency": "USDT"}
+            symbol: {
+                "instrument_type": "contract_perpetual",
+                "currency": "USDT",
+                "margin": {"basis": "rate", "initial": 0.1, "maintenance": 0.0},
+            }
             for symbol in symbols
         },
         symbol_cost_overrides=costs,
@@ -240,36 +244,33 @@ def test_grouped_entries_are_admitted_on_available_margin_after_their_exit_legs(
     assert failed.detail["failed_reasons"] == ["insufficient_margin"]
 
 
-def test_a_spot_long_rate_below_one_is_refused() -> None:
-    """A spot long is fully paid: a lower rate would lend the rest interest-free,
-    and a higher one would require more than its market value."""
-    data = _frame([100.0, 100.0, 100.0], symbol="SPOT")
-    levered = replace(CostModel.zero(), long_margin_rate=0.5, long_margin_mode="fixed")
+def test_a_spot_long_is_fully_paid_and_has_no_rate_to_lower() -> None:
+    """A spot long requires its whole value whatever short-sale terms the symbol
+    has, and a cost override may not set a rate: a margin loan would need an
+    interest charge on the borrowed amount, which is not modelled."""
+    data = _frame([100.0] * 5, symbol="SPOT")
+    strategy = _Script({0: [_long(15.0, symbol="SPOT")]})
+    result = Backtest(
+        data,
+        strategy,
+        cost_model=CostModel.zero(),
+        currency="USD",
+        initial_balance=1_000.0,
+        instrument_overrides=declare_instruments(
+            data, margin={"basis": "rate", "initial": 0.5, "maintenance": 0.3}
+        ),
+    ).run()
 
-    for rate in (0.5, 1.5):
-        with pytest.raises(ValueError, match="fully paid"):
-            Backtest(
-                data,
-                _Script({}),
-                cost_model=replace(levered, long_margin_rate=rate),
-                instrument_overrides=declare_instruments(data),
-            )
-    with pytest.raises(ValueError, match="fully paid"):
-        Backtest(
-            data,
-            _Script({}),
-            config=_test_cfg(
-                symbols=["SPOT"],
-                mode="backtest",
-                instrument_overrides={"SPOT": {"instrument_type": "spot", "currency": "USDT"}},
-                symbol_cost_overrides={
-                    "SPOT": {
-                        "multiplier": 1.0,
-                        "long_margin_rate": 0.5,
-                        "long_margin_mode": "fixed",
-                    }
-                },
-            ),
+    assert result.position_events == []
+    assert ("SPOT", "insufficient_margin") in [
+        (symbol, reason) for _ts, symbol, reason in _skip_reasons(result)
+    ]
+    with pytest.raises(ValueError, match="margin is not a cost"):
+        _test_cfg(
+            symbols=["SPOT"],
+            mode="backtest",
+            instrument_overrides={"SPOT": {"instrument_type": "spot", "currency": "USDT"}},
+            symbol_cost_overrides={"SPOT": {"multiplier": 1.0, "long_margin_rate": 0.5}},
         )
 
 
@@ -340,7 +341,7 @@ def test_a_gap_below_zero_ends_in_a_bankrupt_account_that_is_reported_and_stored
 
     closes = [20_000.0, 20_000.0, 20_000.0, 12_000.0, 12_000.0, 12_000.0]
     strategy = _Script({0: [_long(3)], 3: [_long(1)], 4: [_long(1)]})
-    backtest = _backtest(_frame(closes), strategy, _tx_costs(0.0))
+    backtest = _backtest(_frame(closes), strategy, _tx_costs(), margin=_tx_margin(0.0))
     result = backtest.run()
     output = backtest.build_output()
     timestamps = sorted(_equity(result))
@@ -401,7 +402,9 @@ def test_maintenance_alone_does_not_liquidate_a_position_the_account_can_carry()
         19_600.0,
         19_600.0,
     ]
-    result = _backtest(_frame(bars), _Script({0: [_long(1)]}), _tx_costs(0.05)).run()
+    result = _backtest(
+        _frame(bars), _Script({0: [_long(1)]}), _tx_costs(), margin=_tx_margin(0.05)
+    ).run()
 
     assert _liquidations(result) == []
     assert _events(result, "margin_call") == []
@@ -452,27 +455,14 @@ def test_a_perpetual_at_five_times_leverage_is_reduced_once_equity_falls_below_m
         index=pd.MultiIndex.from_arrays([["PERP"] * 9, timestamps], names=["symbol", "datetime"]),
     )
     data["funding_settled_at"] = timestamps.where(data["funding_rate"].notna().to_numpy())
-    perpetual = CostModel(
-        multiplier=1.0,
-        commission_rate=0.0,
-        min_commission=0.0,
-        slippage_ticks=0.0,
-        tick_size=0.01,
-        tax_rate=0.0,
-        long_margin_rate=0.2,
-        short_margin_rate=0.2,
-        maintenance_margin_rate=0.004,
-        long_margin_mode="dynamic",
-        short_margin_mode="dynamic",
-    )
     result = Backtest(
         data,
         _Script({0: [_long(400.0, symbol="PERP")]}),
-        cost_model=perpetual,
+        cost_model=CostModel.zero(),
         currency="USDT",
         initial_balance=10_000.0,
         instrument_overrides=declare_instruments(
-            data, currency="USDT", instrument_type="contract_perpetual"
+            data, currency="USDT", instrument_type="contract_perpetual", margin=_PERP_MARGIN
         ),
     ).run()
 
@@ -485,14 +475,7 @@ def test_a_perpetual_at_five_times_leverage_is_reduced_once_equity_falls_below_m
 
 
 _ZERO_COSTS = {"commission_rate": 0.0, "slippage_ticks": 0.0, "multiplier": 1.0}
-_PERPETUAL = {
-    **_ZERO_COSTS,
-    "long_margin_rate": 0.2,
-    "short_margin_rate": 0.2,
-    "maintenance_margin_rate": 0.004,
-    "long_margin_mode": "dynamic",
-    "short_margin_mode": "dynamic",
-}
+_PERPETUAL = _ZERO_COSTS
 
 
 def _crypto_panel(prices: dict[str, list[float]], perpetuals: set[str]) -> pd.DataFrame:
@@ -527,6 +510,7 @@ def _crypto_config(
         symbol: {
             "instrument_type": "contract_perpetual" if symbol in perpetuals else "spot",
             "currency": "USDT",
+            **({"margin": _PERP_MARGIN} if symbol in perpetuals else {}),
             **(
                 {"quantity_step": quantity_steps[symbol]}
                 if quantity_steps and symbol in quantity_steps
@@ -715,16 +699,7 @@ def test_a_queued_full_stop_is_not_shrunk_by_a_call() -> None:
     """A stop that could not fill (its side untradable) stays a full exit: the
     call counts it as closed and reduces only the other position."""
     contract = {**TXF_ROUTE}
-    costs = {
-        "multiplier": MULTIPLIER,
-        "commission_rate": 0.0,
-        "slippage_ticks": 0.0,
-        "long_margin_rate": INITIAL_RATE,
-        "short_margin_rate": INITIAL_RATE,
-        "maintenance_margin_rate": MAINTENANCE_RATE,
-        "long_margin_mode": "fixed",
-        "short_margin_mode": "fixed",
-    }
+    costs = {"multiplier": MULTIPLIER, "commission_rate": 0.0, "slippage_ticks": 0.0}
     config = _test_cfg(
         symbols=["TXF", "MXF"],
         mode="backtest",
@@ -844,11 +819,6 @@ def _contract_config(mode: str) -> RunConfig:
                 "commission_per_contract": 50.0,
                 "slippage_ticks": 0.0,
                 "tax_rate": 0.00002,
-                "long_margin_rate": INITIAL_RATE,
-                "short_margin_rate": INITIAL_RATE,
-                "maintenance_margin_rate": MAINTENANCE_RATE,
-                "long_margin_mode": "fixed",
-                "short_margin_mode": "fixed",
             }
         },
     )
@@ -989,18 +959,16 @@ def test_a_restored_simulation_keeps_its_margin_call_and_fills_the_queued_reduct
 # ---------------------------------------------------------------------------
 
 # 0.001 steps, 0.01 at least: a remainder below 0.01 cannot be ordered.
-_FINE_ROUTE = {**TXF_ROUTE, "quantity_step": 0.001, "min_quantity": 0.01}
+_FINE_ROUTE = {
+    **TXF_ROUTE,
+    "quantity_step": 0.001,
+    "min_quantity": 0.01,
+    "margin": {"basis": "rate", "initial": 0.1, "maintenance": 0.05},
+}
 
 
 def _fine_costs() -> CostModel:
-    return replace(
-        CostModel.zero(),
-        long_margin_rate=0.1,
-        short_margin_rate=0.1,
-        maintenance_margin_rate=0.05,
-        long_margin_mode="dynamic",
-        short_margin_mode="dynamic",
-    )
+    return CostModel.zero()
 
 
 def _fine_backtest(balance: float, volume: list[float], script: dict) -> Backtest:
@@ -1095,14 +1063,7 @@ def test_a_tiny_deficit_still_queues_a_reduction_that_can_fill() -> None:
     from librae.core.margin import evaluate_margin
     from librae.core.strategy import PositionState
 
-    costs = replace(
-        CostModel.zero(),
-        long_margin_rate=0.2,
-        short_margin_rate=0.2,
-        maintenance_margin_rate=0.2,
-        long_margin_mode="dynamic",
-        short_margin_mode="dynamic",
-    )
+    costs = CostModel.zero()
     price, quantity = 1e8, 0.001
     position = PositionState(
         symbol="BIG",
@@ -1123,6 +1084,8 @@ def test_a_tiny_deficit_still_queues_a_reduction_that_can_fill() -> None:
         prices={"BIG": price},
         get_cost_model=lambda _symbol: costs,
         is_spot=lambda _symbol: False,
+        get_margin=margin_of(rate_margin(0.2, 0.2)),
+        at=datetime(2026, 1, 1, tzinfo=UTC),
         round_up_quantity=lambda _symbol, value: value,
         in_margin_call=False,
     )
@@ -1150,22 +1113,14 @@ def test_a_pure_price_drop_reduces_a_five_times_perpetual_long() -> None:
         },
         index=pd.MultiIndex.from_arrays([["PERP"] * 6, timestamps], names=["symbol", "datetime"]),
     )
-    perpetual = replace(
-        CostModel.zero(),
-        long_margin_rate=0.2,
-        short_margin_rate=0.2,
-        maintenance_margin_rate=0.004,
-        long_margin_mode="dynamic",
-        short_margin_mode="dynamic",
-    )
     result = Backtest(
         data,
         _Script({0: [_long(500.0, symbol="PERP")]}),
-        cost_model=perpetual,
+        cost_model=CostModel.zero(),
         currency="USDT",
         initial_balance=10_000.0,
         instrument_overrides=declare_instruments(
-            data, currency="USDT", instrument_type="contract_perpetual"
+            data, currency="USDT", instrument_type="contract_perpetual", margin=_PERP_MARGIN
         ),
     ).run()
 

@@ -291,15 +291,9 @@ them with `period_start`.
 ### Cost model
 
 Futures costs are per contract: the multiplier turns index points into
-currency, the broker fee is a fixed amount per contract and side, tax is a
-rate on notional, and margin is a fraction of notional. `*_margin_mode` says
-who sets that fraction and defaults to `unlevered`, which accepts only 1.0:
-
-| `margin_mode` | Margin rate |
-|---|---|
-| `unlevered` | always 1.0 (spot) |
-| `fixed` | set by the exchange or regulator (TAIFEX margin, Reg T) |
-| `dynamic` | chosen by the trader (perpetual leverage) |
+currency, the broker fee is a fixed amount per contract and side, and tax is a
+rate on notional. Margin is not a cost: the instrument sets it (see
+[Account margin](#account-margin)).
 
 ```python
 from librae import CostModel
@@ -312,18 +306,10 @@ cost_model = CostModel(
     slippage_ticks=1.0,
     tick_size=1.0,
     tax_rate=0.00002,  # per side, on notional
-    long_margin_rate=0.075,  # initial margin / notional
-    short_margin_rate=0.075,
-    maintenance_margin_rate=0.0576,  # maintenance margin / notional
-    long_margin_mode="fixed",
-    short_margin_mode="fixed",
 )
 ```
 
-How the account uses these rates is in [Account margin](#account-margin).
-
-The figures are examples: use your broker's fee and the exchange's current
-margin. With a `RunConfig`, the symbol's product (`TX`, `MTX`, `TMF`) and
+The figures are examples: use your broker's fee. With a `RunConfig`, the symbol's product (`TX`, `MTX`, `TMF`) and
 market (`tw_futures`) already supply these fields, and
 `symbol_cost_overrides={"TXR1": {"commission_per_contract": 30.0}}` replaces
 one of them. A direct `Backtest` takes the model you pass, whose `multiplier`
@@ -690,8 +676,9 @@ toward zero before margin, volume, and risk checks in both modes. Grouped legs
 must preserve their relative scale after rounding. Live adapters remain the
 final authority for current venue-specific precision and minimums, and their
 prepared result is checked again before submission. Short feasibility does not
-diverge either: a short intent or negative weight on crypto spot fails decision
-preflight on the emitting bar in every mode (`SymbolInfo.can_short`).
+diverge either: a short intent or negative weight on spot without short-sale
+margin terms, such as crypto spot, fails decision preflight on the emitting bar
+in every mode (`SymbolInfo.can_short`).
 
 OHLCV caches are sorted and deduplicated. Of two versions of a bar the later
 `available_at` wins, and under the same one the fetch that changed its values,
@@ -1634,16 +1621,60 @@ netting.
 
 A run is one account whose positions share one margin pool (cross margin);
 [ADR 2026-12-05](../decisions/2026-12-05-account-level-margin.md) records why.
-At a set of marks, `librae.core.margin` values:
+At a set of marks and a time, `librae.core.margin` values:
 
-- **initial margin**: each position's `margin_rate` of its mark notional; a
-  spot long is fully paid, so its rate must be exactly 1 and it requires its
-  market value;
-- **maintenance margin**: `maintenance_margin_rate` of mark notional for a
-  position held on margin, the market value for a spot long; a maintenance
-  rate above either side's initial rate is refused;
+- **initial margin**: a spot long is fully paid and requires its market
+  value; every other position its instrument's initial terms in force at that
+  time, a rate of its mark notional or an amount per contract;
+- **maintenance margin**: the market value for a spot long, the maintenance
+  terms for every other position;
 - **available margin**: equity less initial margin, which
   `ctx.account.available_margin` shows the strategy.
+
+The instrument owns its terms, a `MarginSpec` (`basis` `rate` or
+`per_contract`, and `initial` and `maintenance` by the time they take effect):
+
+| Instrument | Terms |
+|---|---|
+| TX, MTX, TMF and symbols naming them | TAIFEX's per-contract schedule, one row per revision ([`taifex_margin.py`](../../librae/config/taifex_margin.py)) |
+| any other contract (a perpetual, an unregistered or discovered future, `BTCUSDT_QUARTERLY`) | declared in `instrument_overrides[symbol]["margin"]` |
+| spot short | the market's short-sale terms (`us_equity`: Reg T 50% initial, FINRA 30% maintenance); a symbol with no market declares `margin` |
+| spot long | none: fully paid |
+
+A declaration holds for the whole run:
+
+```python
+instrument_overrides={
+    "BTCUSDTPERP": {
+        "instrument_type": "contract_perpetual",
+        "currency": "USDT",
+        "margin": {"basis": "rate", "initial": 0.008, "maintenance": 0.004, "max_notional": 50000},
+        "leverage": 5,  # optional: the initial rate becomes max(0.008, 1 / 5)
+    },
+}
+```
+
+The figures are illustrative: declare the venue's terms. A contract with no
+terms is refused when its instrument is resolved, a run may not replace a
+registered spec, and margin keys in `cost_overrides` or
+`symbol_cost_overrides` are refused. `leverage` (at least 1, rate basis only)
+only raises the initial rate; maintenance stays the spec's, and live
+preflight checks the venue holds the contract in cross margin at that
+leverage. An entry that would take a rate-basis position past `max_notional`
+is skipped as `margin_bracket_exceeded`, never shrunk, an unsized
+`quantity=None` entry included (give an explicit quantity or a `leverage`);
+a deferring rebalance cancels such an addition, and a fully paid spot long is
+never held to a bracket. A position grown past it by price alone keeps the
+rates. A leverage above what the spec allows (one over its initial rate)
+would loosen it and is refused. Spot without short-sale terms cannot be sold short.
+
+Terms are looked up by stage, the same whether or not the run's bars share
+one grid: a simulated fill, and the entry admitted with it, under the terms
+in force when its bar starts; everything judged at a decision (the equity
+point's margin call, `ctx.account.available_margin`, live order planning and
+the free-balance check before an order goes out) each symbol under the terms
+in force when its own latest bar started. A run with a bar before a spec's
+first terms is refused rather than priced with another period's.
 
 Margin is a requirement on equity and never moves through cash, which is the
 wallet balance: a contract's entry pays only its costs and its exits realize
@@ -1687,8 +1718,6 @@ when a backtest ends is taken by the end-of-run close.
 
 Live does not compute margin calls: the broker owns them, and a broker
 liquidation surfaces as a position mismatch that halts the run.
-
-`margin_rate`/`maintenance_margin_rate` are always a fraction of notional, never an absolute currency figure — there's no config field for e.g. "NT$636,000 initial margin" directly; a caller converts from the exchange's published absolute figure to a ratio before setting it (see `market_config.py`'s `tw_futures` entry for a worked example). Treated as static for the whole run — see `docs/plans/enhance_librae_real_trade.md`'s item B for why, and its known blind spots.
 
 ## Reconciliation (live only)
 

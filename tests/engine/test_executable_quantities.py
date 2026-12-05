@@ -18,6 +18,8 @@ from librae.core.executor import (
 from librae.core.run_config import AccountConfig, RunConfig
 from librae.core.strategy import OrderIntent, PortfolioWeights, PositionState
 
+from tests.margin_terms import margin_of
+
 TS = datetime(2026, 9, 8, tzinfo=UTC)
 
 
@@ -65,6 +67,7 @@ def _execute(
         get_price=lambda _symbol, _intent: 100.0,
         get_cost_model=lambda _symbol: CostModel.zero(),
         is_spot=lambda _symbol: True,
+        get_margin=margin_of(),
         primary_symbol=next(iter(instruments)),
         atomic_groups=atomic_groups,
         max_position_notional=max_position_notional,
@@ -213,6 +216,7 @@ def test_cost_model_slippage_cannot_satisfy_minimum_notional() -> None:
             tax_rate=0.0,
         ),
         is_spot=lambda _symbol: True,
+        get_margin=margin_of(),
         primary_symbol="COIN",
         get_min_notional=lambda _symbol: instrument.min_notional,
     )
@@ -245,6 +249,7 @@ def test_portfolio_weight_entry_respects_minimum_notional() -> None:
         get_price=lambda _symbol, _intent: 100.0,
         get_cost_model=lambda _symbol: CostModel.zero(),
         is_spot=lambda _symbol: True,
+        get_margin=margin_of(),
         primary_symbol="COIN",
         get_executable_quantity=_normalizer(instruments),
         get_min_notional=lambda symbol: instruments[symbol].min_notional,
@@ -292,6 +297,7 @@ def test_defer_all_preflights_minimum_notional_before_selling() -> None:
         bars,
         get_cost_model=lambda _symbol: CostModel.zero(),
         is_spot=lambda _symbol: True,
+        get_margin=margin_of(),
         primary_symbol="A",
         rebalance_residual_policy="defer_all",
         get_executable_quantity=_normalizer(instruments),
@@ -353,6 +359,7 @@ def test_minimum_notional_never_blocks_an_exposure_reducing_close() -> None:
         get_price=lambda _symbol, _intent: 90.0,
         get_cost_model=lambda _symbol: CostModel.zero(),
         is_spot=lambda _symbol: True,
+        get_margin=margin_of(),
         primary_symbol="COIN",
         get_min_notional=lambda _symbol: 100.0,
     )
@@ -379,6 +386,7 @@ def test_minimum_notional_rejects_an_entire_atomic_group() -> None:
         get_price=lambda _symbol, _intent: 100.0,
         get_cost_model=lambda _symbol: CostModel.zero(),
         is_spot=lambda _symbol: True,
+        get_margin=margin_of(),
         primary_symbol="A",
         atomic_groups=True,
         get_executable_quantity=_normalizer(instruments),
@@ -422,6 +430,7 @@ def test_invalid_price_grid_rejects_group_before_any_position_mutation() -> None
             get_price=lambda _symbol, intent: intent.limit_price,
             get_cost_model=lambda _symbol: CostModel.zero(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="A",
             atomic_groups=True,
             get_executable_quantity=_normalizer(instruments),
@@ -452,6 +461,7 @@ def test_group_rejects_quantity_normalization_that_changes_leg_ratios() -> None:
             get_price=lambda _symbol, _intent: 100.0,
             get_cost_model=lambda _symbol: CostModel.zero(),
             is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
             primary_symbol="A",
             atomic_groups=True,
             get_executable_quantity=_normalizer(instruments),
@@ -489,6 +499,7 @@ def test_portfolio_weight_sizing_is_normalized_before_execution() -> None:
         get_price=lambda _symbol, _intent: 300.0,
         get_cost_model=lambda _symbol: CostModel.zero(),
         is_spot=lambda _symbol: True,
+        get_margin=margin_of(),
         primary_symbol="FUT",
         get_executable_quantity=_normalizer(instruments),
     )
@@ -522,6 +533,7 @@ def test_volume_limited_protective_exit_keeps_whole_contracts() -> None:
         TS,
         get_cost_model=lambda _symbol: CostModel.zero(),
         is_spot=lambda _symbol: True,
+        get_margin=margin_of(),
         max_bar_volume_participation_rate=1.0,
         get_executable_quantity=lambda _symbol, quantity: instrument.normalize_quantity(quantity),
     )
@@ -540,6 +552,7 @@ def test_volume_limited_forced_close_keeps_whole_contracts() -> None:
         TS,
         get_cost_model=lambda _symbol: CostModel.zero(),
         is_spot=lambda _symbol: True,
+        get_margin=margin_of(),
         reason=REASON_FORCE_CLOSE,
         max_bar_volume_participation_rate=1.0,
         get_executable_quantity=lambda _symbol, quantity: instrument.normalize_quantity(quantity),

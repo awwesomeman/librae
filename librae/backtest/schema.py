@@ -135,11 +135,8 @@ class PositionEventRecord:
     entry_tax: float | None = None
     group_id: str | None = None
     time_in_force: TimeInForce | None = None
-    margin_locked: float | None = None
+    initial_margin: float | None = None
     leverage: float | None = None
-    liquidation_price: float | None = None
-    margin_roi: float | None = None
-    margin_mode: str | None = None
     cash_flow: float | None = None
 
 

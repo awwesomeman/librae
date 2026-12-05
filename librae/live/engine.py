@@ -70,12 +70,12 @@ from librae.core.financing import (
 from librae.core.liquidity import calculate_lagged_adv
 from librae.core.margin import (
     REASON_LIQUIDATION,
+    MarginSpec,
     calc_available_margin,
     evaluate_margin,
     initial_requirement,
     margin_call_detail,
     queue_margin_reductions,
-    validate_fully_paid_spot,
 )
 from librae.core.market_data import (
     AVAILABLE_AT_COLUMN,
@@ -852,10 +852,6 @@ class LiveTrader:
             )
             for symbol in self._symbols
         }
-        for symbol, instrument in self._instruments.items():
-            validate_fully_paid_spot(
-                symbol, instrument.instrument_type, resolved_cost_models[symbol]
-            )
         self._account_id = config.account_id
         self._currency = config.account.currency
 
@@ -1076,6 +1072,8 @@ class LiveTrader:
         self._market_data_fetch_degraded: set[str] = set()
         self._last_cycle_ts: datetime | None = None
         self._last_execution_bar_ts: dict[str, datetime] = {}
+        # The bar starts of the cycle in progress, before they are committed.
+        self._cycle_bar_starts: dict[str, datetime] = {}
         self._execution_bar_filled_quantities: dict[str, float] = {}
         self._last_feature_as_of: datetime | None = None
         self._last_bar_ts: dict[str, datetime] = {}
@@ -1627,8 +1625,9 @@ class LiveTrader:
             if refused:
                 raise ValueError(
                     f"runtime checkpoint {label} shorts {refused}, which cannot open or add "
-                    "to a short (crypto spot sells owned inventory); perform an explicit "
-                    "checkpoint migration that removes it before resuming"
+                    "to a short (spot without short-sale margin terms, such as crypto spot, "
+                    "which sells owned inventory); perform an explicit checkpoint migration "
+                    "that removes it before resuming"
                 )
         self._cash = state.cash
         self._positions = state.positions
@@ -5431,6 +5430,9 @@ class LiveTrader:
         the symbols it would open or add to that set.
         """
         primary_symbol = self._symbols[0]
+        # Each symbol is priced under the terms in force at its latest bar
+        # start, as ctx.account.available_margin showed the decision.
+        planning_margin = self._margin_as_of_bar_starts()
         prices = {
             symbol: float(bar["close"])
             for symbol, bar in bars.items()
@@ -5527,6 +5529,7 @@ class LiveTrader:
                 get_price=lambda _symbol, _action: risk_price,
                 get_cost_model=self._get_cost_model,
                 is_spot=self._is_spot,
+                get_margin=planning_margin,
                 primary_symbol=primary_symbol,
                 max_position_notional=max_position_notional,
                 max_order_notional=max_order_notional,
@@ -5582,6 +5585,7 @@ class LiveTrader:
                     get_reference_price=lambda symbol: prices.get(symbol),
                     get_cost_model=self._get_cost_model,
                     is_spot=self._is_spot,
+                    get_margin=planning_margin,
                     primary_symbol=primary_symbol,
                     max_position_notional=max_position_notional,
                     max_order_notional=max_order_notional,
@@ -5647,6 +5651,7 @@ class LiveTrader:
                         order_side=order_side,
                         cost_model=self._get_cost_model(event.symbol),
                         spot=self._is_spot(event.symbol),
+                        margin=self._get_margin(event.symbol),
                         reason=event.reason,
                         group_id=event.group_id,
                         time_in_force=event.time_in_force,
@@ -5831,6 +5836,7 @@ class LiveTrader:
                         ),
                         get_cost_model=self._get_cost_model,
                         is_spot=self._is_spot,
+                        get_margin=planning_margin,
                         primary_symbol=primary_symbol,
                         max_position_notional=max_position_notional,
                         max_order_notional=max_order_notional,
@@ -6817,14 +6823,24 @@ class LiveTrader:
         )
         cost_model = self._get_cost_model(request.symbol)
         costs = cost_model.total_cost(price, request.quantity)
+        margin = self._get_margin(request.symbol)
+        spot = self._is_spot(request.symbol)
+        planned_at = self._terms_times().get(request.symbol, request.submitted_at)
         if request.position_effect in ("open", "add"):
             side: Literal["long", "short"] = "long" if request.side == "buy" else "short"
-            return initial_requirement(side, request.quantity, price, cost_model) + costs
+            return (
+                initial_requirement(
+                    side, request.quantity, price, cost_model, margin, spot=spot, at=planned_at
+                )
+                + costs
+            )
         position = self._positions.get(request.symbol)
         if position is None:
             return 0.0
         quantity = min(request.quantity, position.quantity)
-        return costs - initial_requirement(position.side, quantity, price, cost_model)
+        return costs - initial_requirement(
+            position.side, quantity, price, cost_model, margin, spot=spot, at=planned_at
+        )
 
     def _live_order_timed_out(self, tracked: TrackedOrder) -> bool:
         """Return whether a placement-attempted order exceeded its local timeout."""
@@ -7016,6 +7032,7 @@ class LiveTrader:
                 order_side=report.side,
                 cost_model=self._get_cost_model(report.symbol),
                 spot=self._is_spot(report.symbol),
+                margin=self._get_margin(report.symbol),
                 reason=request.reason,
                 group_id=request.group_id,
                 time_in_force=request.time_in_force,
@@ -7510,6 +7527,8 @@ class LiveTrader:
             for symbol in resolved_active_symbols
         }
         bar_ts = {symbol: symbol_starts[-1] for symbol, symbol_starts in starts.items()}
+        self._cycle_bar_starts = dict(bar_ts)
+        latest_bar_starts = self._terms_times()
         # Sim offers a symbol's bar again with a same-start bar that arrived
         # after it was decided.
         decided_before = {
@@ -7747,7 +7766,12 @@ class LiveTrader:
         else:
             self._record_equity(ts, decided_at=decided_at)
         if self._executor.simulation and not self._halted:
-            self._check_margin(ts, decided_at=decided_at, primary_symbol=primary_symbol)
+            self._check_margin(
+                ts,
+                decided_at=decided_at,
+                primary_symbol=primary_symbol,
+                latest_bar_starts=latest_bar_starts,
+            )
         if self._halted:
             self._age_positions(steps)
             # The book was valued on this bar, so the bar is recorded too.
@@ -7875,6 +7899,8 @@ class LiveTrader:
                     get_price=self._get_last_price,
                     get_cost_model=self._get_cost_model,
                     is_spot=self._is_spot,
+                    get_margin=self._get_margin,
+                    at=latest_bar_starts,
                 ),
             ),
             period_index=self._period_index,
@@ -8008,6 +8034,7 @@ class LiveTrader:
                 ts,
                 get_cost_model=self._get_cost_model,
                 is_spot=self._is_spot,
+                get_margin=self._get_margin,
                 max_bar_volume_participation_rate=self._max_bar_volume_participation_rate,
                 max_adv_participation_rate=self._max_adv_participation_rate,
                 get_volume=lambda symbol: previous_volumes.get(symbol),
@@ -8040,6 +8067,7 @@ class LiveTrader:
                 bars,
                 get_cost_model=self._get_cost_model,
                 is_spot=self._is_spot,
+                get_margin=self._get_margin,
                 primary_symbol=primary_symbol,
                 max_position_notional=max_position_notional,
                 max_order_notional=self._risk_policy.max_order_notional,
@@ -8143,6 +8171,43 @@ class LiveTrader:
 
     def _is_spot(self, symbol: str) -> bool:
         return self._instruments[symbol].instrument_type == "spot"
+
+    def _get_margin(self, symbol: str) -> MarginSpec | None:
+        return self._instruments[symbol].margin
+
+    def _terms_times(self) -> dict[str, datetime]:
+        """Each symbol's latest bar start, the instant its margin terms are looked up at.
+
+        Equity points, ``ctx.account.available_margin``, live planning and the
+        free-balance check share it, so a decision sees the terms its orders
+        are admitted under whether or not the bars share a grid. It takes the
+        newest of the bars decided, executed and in progress, and for a held
+        symbol none of them covers (a fill persisted before its cycle
+        committed), the position's entry.
+        """
+        times: dict[str, datetime] = {}
+        for source in (self._last_bar_ts, self._last_execution_bar_ts, self._cycle_bar_starts):
+            for symbol, start in source.items():
+                if symbol not in times or start > times[symbol]:
+                    times[symbol] = start
+        for symbol, position in self._positions.items():
+            times.setdefault(symbol, position.entry_at)
+        return times
+
+    def _margin_as_of_bar_starts(self) -> Callable[[str], MarginSpec | None]:
+        """``get_margin`` with each symbol's spec held at its latest bar start (``_terms_times``)."""
+        times = self._terms_times()
+        held: dict[str, MarginSpec | None] = {}
+
+        def get_margin(symbol: str) -> MarginSpec | None:
+            if symbol not in held:
+                spec = self._get_margin(symbol)
+                held[symbol] = (
+                    spec.as_of(times[symbol]) if spec is not None and symbol in times else spec
+                )
+            return held[symbol]
+
+        return get_margin
 
     def _round_up_quantity(self, symbol: str, quantity: float) -> float:
         return self._instruments[symbol].round_up_quantity(quantity)
@@ -8355,7 +8420,12 @@ class LiveTrader:
         return equity, drawdown
 
     def _check_margin(
-        self, ts: datetime, *, decided_at: datetime | None, primary_symbol: str
+        self,
+        ts: datetime,
+        *,
+        decided_at: datetime | None,
+        primary_symbol: str,
+        latest_bar_starts: Mapping[str, datetime],
     ) -> None:
         """Simulation: judge this equity point for a margin call, as a backtest does.
 
@@ -8376,6 +8446,8 @@ class LiveTrader:
             prices=self._last_prices,
             get_cost_model=self._get_cost_model,
             is_spot=self._is_spot,
+            get_margin=self._get_margin,
+            at=latest_bar_starts,
             round_up_quantity=self._round_up_quantity,
             in_margin_call=self._margin_call_active,
         )
