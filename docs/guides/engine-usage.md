@@ -414,7 +414,30 @@ direct `Backtest` and a `RunConfig` choose the rule the same way:
 |---|---|---|
 | A registered alias read from its own source, such as Shioaji's `TXFR1` | nothing | the venue's alias rule, or the `contract` column when the bars carry one |
 | Your own continuous series of a known product, such as `TXR1` | `{"product": "TX", "continuous_alias": True}` in `instrument_overrides` | a `contract` column on every bar; without it the run is refused |
-| One exact contract | `{"product": "TX", "contract_month": "202611"}` | not checked: one contract has no switch |
+| One exact contract | `{"product": "TX", "contract_month": "202611"}` | no switch, but an end: exit so the order fills by the contract's last bar |
+
+A dated contract (one with a `contract_month`) still held once it has
+stopped trading has no bar to close on and is never settled. It has stopped
+once its listed last trade has passed, where librae knows it (TAIFEX index
+futures: 13:30 Taipei time on `taifex_final_settlement_day`, a quarter hour
+before the other months close), or else once a
+whole period of its calendar has passed after its last bar without another:
+the next session, or for a bar of several sessions, such as `W1`, the next
+such period. Without either, nothing is assumed and neither runtime acts.
+
+A backtest raises at the first bar after that, naming the contract. A
+simulation halts (`Contract Bars Ended`) only when it is certain: for a
+contract with a listed last trade, as soon as its final bar, the one that
+trade ends, has been processed with the position still held, or once that
+bar has not arrived by its availability plus the publication grace. In the
+second case the halt keeps that contract's pending `close` intents (not a
+`PortfolioWeights` target), and the bar is processed whenever it comes, with
+no later bar to wait for, so a kept close fills on it, exempt from the
+exposure limits as it only reduces. A contract judged by its calendar alone
+may only be late, so a simulation alerts once (`Contract Bars Overdue`) and
+trades on. The
+[operational runbook](operational-runbook.md#expired-contracts-in-a-simulation)
+has the recovery.
 
 A direct `Backtest` for the second row, using the stamped `vendor` bars and
 the `cost_model` above, with one contract name per bar:

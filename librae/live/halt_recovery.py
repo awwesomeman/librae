@@ -34,8 +34,13 @@ def evaluate_reset_readiness(
     subscriptions: Mapping[str, MarketDataSubscription],
     now: datetime,
     staleness_grace: Callable[[MarketDataSubscription], timedelta],
+    ended_contracts: Collection[str] = (),
 ) -> HaltResetReadiness:
-    """Report whether a halt reset is allowed, and the blocking reason."""
+    """Report whether a halt reset is allowed, and the blocking reason.
+
+    ``ended_contracts`` are dated contracts a simulation still holds after
+    they certainly stopped trading: no bar is left to close them on.
+    """
     if not halt_persisted:
         return HaltResetReadiness(
             ready=False,
@@ -50,6 +55,19 @@ def evaluate_reset_readiness(
             ready=False,
             reason="unresolved_broker_orders",
             required_action=("resolve or cancel every tracked broker order, then reset again"),
+        )
+    if ended_contracts:
+        return HaltResetReadiness(
+            ready=False,
+            reason="contract_ended",
+            blocking_symbols=tuple(sorted(ended_contracts)),
+            required_action=(
+                "a simulation neither settles nor rolls an expired contract, so this run "
+                "cannot close it: if its final bar is only late, the kept close fills once "
+                "it arrives; otherwise stop the run and start it on a contract still "
+                "trading, or start the same configuration over with --reset-state (see "
+                "Contract Bars Ended in the operational runbook)"
+            ),
         )
     missing: list[str] = []
     stale: list[str] = []

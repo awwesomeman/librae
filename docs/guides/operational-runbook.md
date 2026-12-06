@@ -21,6 +21,7 @@ operational procedures layered on top of it, not a restatement of it.
 - [Operator flatten](#operator-flatten)
 - [Pausing entries](#pausing-entries)
 - [Unclosable remainders](#unclosable-remainders)
+- [Expired contracts in a simulation](#expired-contracts-in-a-simulation)
 - [DB backup and restore](#db-backup-and-restore)
 - [Restart recovery](#restart-recovery)
 
@@ -573,6 +574,20 @@ refusal may mean the venue position is already smaller or gone (unverified),
 which the verification round after `reset_halt()` would report as a position
 mismatch. Otherwise fix what the cause names, reset, and request the flatten
 again.
+
+## Expired contracts in a simulation
+
+A simulation neither settles nor rolls a dated contract (one with a
+`contract_month`), so a position still held once the contract stops trading
+has no bar left to close on. A live run is unaffected: the venue settles it.
+
+| Alert title | Meaning | Action |
+|---|---|---|
+| Contract Bars Ended | A contract whose last trade librae knows (TAIFEX index futures: 13:30 Taipei time on `taifex_final_settlement_day`) is still held, and either its final bar, the one that trade ends, has been processed or that bar has not arrived by its availability plus the publication grace (`STALE_DATA_TOLERANCE_BARS` bars); the message says which. Halted. In the second case the contract's pending `close` intents are kept, and the bar is processed whenever it arrives, so a kept close fills on it; every other pending decision, a `PortfolioWeights` target included, is dropped, as in any halt | If the bar is only late, restore the feed: the kept close fills when it arrives, and once the position is gone, `reset_halt()`. Otherwise the run cannot close the position, and `reset_halt()` refuses (`contract_ended`) while it is held: stop the run, then start it on a contract still trading, a new configuration and so a new checkpoint, or start the same configuration over with `--reset-state`, which deletes its simulation checkpoint and keeps its trade and equity history |
+| Contract Bars Overdue | A dated contract whose last trading day librae does not know has had no bar for a whole period after its last, the next session or, for a bar of several sessions, the next such period, past the publication grace. It may have expired, or its feed may have stopped. Not halted; alerts once per newest bar | Check whether the contract still trades. If it has expired, `halt()` and recover as for Contract Bars Ended |
+
+A strategy avoids both by exiting a dated contract so the order fills by
+its last bar.
 
 ## DB backup and restore
 

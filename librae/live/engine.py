@@ -118,6 +118,7 @@ from librae.core.taifex import final_settlement_follows
 from librae.core.trading_calendar import (
     TAIFEX_INDEX_CALENDAR,
     bucket_geometry_is_known,
+    close_of_next_period,
     execution_session_label,
     period_start,
     session_label,
@@ -1084,6 +1085,11 @@ class LiveTrader:
         self._data_gap_alerted = False
         self._auxiliary_never_delivered: set[MarketDataSubscription] = set()
         self._unanchored_reported: set[MarketDataSubscription] = set()
+        # Contract Bars Overdue alerted, per symbol at its newest bar then.
+        self._contract_overdue_alerted: dict[str, datetime] = {}
+        self._contract_end_unjudged: set[str] = set()
+        # The contracts whose closes a Contract Bars Ended halt kept (_enter_halt).
+        self._halt_kept_closes: frozenset[str] = frozenset()
         self._last_prices: dict[str, float] = {}
         self._positions: dict[str, PositionState] = {}
         self._cash = config.account.initial_cash
@@ -1543,7 +1549,17 @@ class LiveTrader:
                 )
 
     def _without_halted_account(self, decision: StrategyDecision) -> StrategyDecision:
-        return [] if self._halted else decision
+        """``decision`` as a halted account may still act on it: only kept closes."""
+        if not self._halted:
+            return decision
+        if isinstance(decision, PortfolioWeights) or not self._halt_kept_closes:
+            return []
+        return [
+            intent
+            for intent in decision
+            if intent.action == "close"
+            and (intent.symbol or self._symbols[0]) in self._halt_kept_closes
+        ]
 
     def _snapshot_state(self) -> LiveRuntimeState:
         return LiveRuntimeState(
@@ -1678,6 +1694,17 @@ class LiveTrader:
         self._period_index = state.period_index
         self._status_period_count = state.status_period_count
         self._halted = state.halted
+        # Only a Contract Bars Ended halt leaves pending intents, its closes.
+        if (
+            self._executor.simulation
+            and self._halted
+            and not isinstance(state.pending_decision, PortfolioWeights)
+        ):
+            self._halt_kept_closes = frozenset(
+                intent.symbol or self._symbols[0]
+                for intent in state.pending_decision
+                if intent.action == "close"
+            )
         self._margin_call_active = state.margin_call_active
         self._pending_flatten = state.pending_flatten
         self._rebalance_stopped_at = state.rebalance_stopped_at
@@ -2007,6 +2034,182 @@ class LiveTrader:
             unanchored_reported=self._unanchored_reported,
             notify=self._notify,
             strategy_name=self._executor.strategy_name,
+        )
+
+    def _check_ended_contracts(self, frames: Mapping[str, pd.DataFrame | None]) -> None:
+        """Simulation: halt on a dated contract still held once it has certainly stopped trading.
+
+        A simulation neither settles nor rolls a position, so one still open
+        then has no bar to close on, and an exit queued on it never fills (a
+        margin call's would refuse every entry from then on). Only a contract
+        whose last trading day librae knows is judged certain
+        (``_ended_by_listing``); one judged by its calendar alone may only be
+        late, so it alerts and trades on (``_alert_overdue_contract``). Run
+        every poll, whether or not its fetch succeeded, on ``frames``, the
+        bars each symbol has arrived with. The halt keeps the pending closes
+        of the contracts it names, so one still fills if a final bar arrives
+        late.
+        """
+        if not self._executor.simulation or self._halted:
+            return
+        ended: dict[str, str] = {}
+        awaiting: set[str] = set()
+        for symbol in sorted(self._positions):
+            info = self._instruments[symbol]
+            if info.contract_month is None:
+                continue
+            listed = self._listed_last_trade(symbol)
+            if listed is None:
+                self._alert_overdue_contract(symbol, frames.get(symbol))
+                continue
+            verdict = self._ended_by_listing(symbol, listed, frames.get(symbol))
+            if verdict is None:
+                continue
+            basis, final_bar_due = verdict
+            position = self._positions[symbol]
+            ended[symbol] = (
+                f"{symbol} (contract month {info.contract_month}) holds a "
+                f"{position.quantity:g} {position.side} position, but {basis}"
+            )
+            if final_bar_due:
+                awaiting.add(symbol)
+        if not ended:
+            return
+        kept = (
+            "; a pending close of one whose final bar has not arrived is kept, and fills "
+            "if that bar arrives"
+            if awaiting
+            else ""
+        )
+        self._halt_live(
+            title="Contract Bars Ended",
+            message=(
+                "; ".join(ended.values()) + ". A simulation neither settles nor rolls an "
+                f"expired contract{kept}. See Contract Bars Ended in the operational runbook"
+            ),
+            keep_closes_of=frozenset(awaiting),
+        )
+
+    def _listed_last_trade(self, symbol: str) -> pd.Timestamp | None:
+        """``SymbolInfo.last_trading_close``, or None where the calendar cannot place it."""
+        try:
+            return self._instruments[symbol].last_trading_close()
+        except ValueError as exc:  # a month past the calendar's range
+            self._warn_contract_unjudged(symbol, exc)
+            return None
+
+    def _ended_by_listing(
+        self, symbol: str, listed: pd.Timestamp, frame: pd.DataFrame | None
+    ) -> tuple[str, bool] | None:
+        """Why the contract has certainly stopped trading, and whether its final bar is
+        still due, or None while it may not have stopped.
+
+        Its final bar is the one its last trade ends. Once that bar has been
+        processed nothing is left to fill on; before it arrives, only once its
+        availability (``_expected_available_at``) and the publication grace
+        (``_staleness_grace``) have both passed, and then it may yet arrive.
+        """
+        subscription = self._market_data_subscriptions[symbol]
+        try:
+            final_start = period_start(
+                listed - pd.Timedelta(1, unit="ns"),
+                subscription.timeframe,
+                subscription.calendar_id,
+                session_mode=subscription.session_mode,
+            )
+            due = self._expected_available_at(symbol, final_start)
+        except ValueError as exc:  # outside the calendar: nothing to judge by
+            self._warn_contract_unjudged(symbol, exc)
+            return None
+        closed = f"its last trade was at {listed.isoformat()}"
+        watermark = self._last_bar_ts.get(symbol)
+        if watermark is not None and pd.Timestamp(watermark) >= final_start:
+            return (
+                f"{closed} and its final bar, {final_start.isoformat()}, has been processed",
+                False,
+            )
+        if frame is not None and bool((pd.to_datetime(frame["ts"], utc=True) >= final_start).any()):
+            return None
+        due += self._staleness_grace(subscription)
+        if self._utc_now() < due:
+            return None
+        return (
+            f"{closed} and its final bar, {final_start.isoformat()}, has not arrived "
+            f"by {due.isoformat()}",
+            True,
+        )
+
+    def _final_bars_pending(self, symbol: str, latest_ts: datetime) -> bool:
+        """Simulation: whether a contract past its last trade has bars still to process.
+
+        No bar follows its last, so the staleness check, which waits on the
+        next one, would drop them for good, and with them the fill of a close
+        its halt kept (``_check_ended_contracts``), however late they come.
+        """
+        if not self._executor.simulation or self._instruments[symbol].contract_month is None:
+            return False
+        watermark = self._last_bar_ts.get(symbol)
+        if watermark is not None and latest_ts <= watermark:
+            return False
+        listed = self._listed_last_trade(symbol)
+        return listed is not None and self._utc_now() >= listed
+
+    def _alert_overdue_contract(self, symbol: str, frame: pd.DataFrame | None) -> None:
+        """Alert once a dated contract with no known last trading day has gone a session silent.
+
+        Its calendar says a whole period passed after its newest bar without
+        another (``close_of_next_period``), past the publication grace, which an expired contract and
+        a feed outage alike look like; so the run alerts and trades on.
+        Again only after a newer bar has been processed.
+        """
+        watermark = self._last_bar_ts.get(symbol)
+        if watermark is None or self._contract_overdue_alerted.get(symbol) == watermark:
+            return
+        if frame is not None and bool(
+            (pd.to_datetime(frame["ts"], utc=True) > pd.Timestamp(watermark)).any()
+        ):
+            return
+        subscription = self._market_data_subscriptions[symbol]
+        try:
+            end = close_of_next_period(watermark, subscription.calendar_id, subscription.timeframe)
+        except ValueError as exc:  # outside the calendar: nothing to judge by
+            self._warn_contract_unjudged(symbol, exc)
+            return
+        if self._utc_now() < end + self._staleness_grace(subscription):
+            return
+        self._contract_overdue_alerted[symbol] = watermark
+        position = self._positions[symbol]
+        self._notify(
+            "send_alert",
+            title=f"[{self._executor.strategy_name}] Contract Bars Overdue",
+            message=(
+                f"{symbol} (contract month {self._instruments[symbol].contract_month}) holds "
+                f"a {position.quantity:g} {position.side} position and has had no bar for a "
+                f"whole period after its last, {watermark.isoformat()}: it may have stopped "
+                "trading, and a simulation neither settles nor rolls an expired contract. "
+                "Its last trading day is unknown, so the run is not halted"
+            ),
+        )
+
+    def _warn_contract_unjudged(self, symbol: str, exc: Exception) -> None:
+        if symbol in self._contract_end_unjudged:
+            return
+        self._contract_end_unjudged.add(symbol)
+        logger.warning("%s: when its contract stops trading is unknown (%s)", symbol, exc)
+
+    def _expected_available_at(self, symbol: str, start: pd.Timestamp) -> pd.Timestamp:
+        """When ``symbol``'s bar starting at ``start`` is available, as its source declares."""
+        subscription = self._market_data_subscriptions[symbol]
+        declared = self._declared_available_at.get(symbol)
+        if declared is None:
+            return completion_floor(start, subscription, allow_extended_calendar_inference=True)
+        return pd.Timestamp(
+            declared(
+                start,
+                subscription.timeframe,
+                calendar_id=subscription.calendar_id,
+                session_mode=subscription.session_mode,
+            )
         )
 
     def _report_data_readiness(self, missing: Sequence[str]) -> bool:
@@ -2676,6 +2879,7 @@ class LiveTrader:
         message: str,
         order: TrackedOrder | None = None,
         book_differs: bool = False,
+        keep_closes_of: frozenset[str] = frozenset(),
     ) -> None:
         """Fail closed and cancel every tracked order that may still execute.
 
@@ -2699,6 +2903,8 @@ class LiveTrader:
         that ledger. Any halt drops the exits a flatten still waits to send:
         those are sized only when sent, so they go out only from a book no
         halt has called into question, such as one a restart could not read.
+        A halt naming ``keep_closes_of`` keeps their pending closes
+        (``_enter_halt``).
         """
         keep_exits = (
             not book_differs
@@ -2711,7 +2917,7 @@ class LiveTrader:
             cancelled = (order,)
         dropped, self._pending_flatten = self._pending_flatten, None
         on_disk, disk_note = self._write_halt_file(title, message)
-        self._enter_halt()
+        self._enter_halt(keep_closes_of)
         with self._acting_through_store_outage():
             failure, note = self._persist_halt(
                 *cancelled, cancel_on_retry=not keep_exits, on_disk=on_disk
@@ -2787,16 +2993,34 @@ class LiveTrader:
             except Exception:
                 logger.exception("Runtime event %s not recorded", event.event_type)
 
-    def _enter_halt(self) -> None:
+    def _enter_halt(self, keep_closes_of: frozenset[str] = frozenset()) -> None:
         """Mark the account halted, dropping work and any reset that must not outlive it.
 
         A halt runs only engine-owned exits and supersedes a margin call;
         ``reset_halt`` restores the call while a reduction is still queued.
+        The pending closes of ``keep_closes_of``, contracts whose final bar may
+        yet arrive, are kept, each without its group, and still fill
+        (``_without_halted_account``).
         """
         self._halted = True
         self._margin_call_active = False
-        self._pending_decision = []
-        self._pending_resting_since = {}
+        pending = self._pending_decision
+        self._pending_decision = (
+            [
+                replace(intent, group_id=None)
+                for intent in pending
+                if intent.action == "close"
+                and (intent.symbol or self._symbols[0]) in keep_closes_of
+            ]
+            if keep_closes_of and not isinstance(pending, PortfolioWeights)
+            else []
+        )
+        self._halt_kept_closes = keep_closes_of if self._pending_decision else frozenset()
+        self._pending_resting_since = {
+            symbol: since
+            for symbol, since in self._pending_resting_since.items()
+            if symbol in self._halt_kept_closes
+        }
         self._live_rebalance = None
         # Reviewed before any reset, so a leg failing after it starts over.
         self._failed_rebalance_symbols.clear()
@@ -3685,7 +3909,25 @@ class LiveTrader:
                 subscriptions=self._market_data_subscriptions,
                 now=self._utc_now(),
                 staleness_grace=self._staleness_grace,
+                ended_contracts=self._ended_contracts(),
             )
+
+    def _ended_contracts(self) -> list[str]:
+        """Simulation: the dated contracts held after they certainly stopped trading."""
+        if not self._executor.simulation:
+            return []
+        ended = []
+        for symbol in sorted(self._positions):
+            if self._instruments[symbol].contract_month is None:
+                continue
+            listed = self._listed_last_trade(symbol)
+            if (
+                listed is not None
+                and self._ended_by_listing(symbol, listed, self._ohlcv_cache.get(symbol))
+                is not None
+            ):
+                ended.append(symbol)
+        return ended
 
     def reset_halt(self) -> None:
         """Start a new risk epoch after operator review.
@@ -3730,6 +3972,7 @@ class LiveTrader:
                 self._last_reconciliation_at = None
                 self._resume_unverified = True
             self._halted = False
+            self._halt_kept_closes = frozenset()
             # A halt that queued no exits of its own leaves a margin call's
             # reductions queued: the account is still in that call.
             self._margin_call_active = any(
@@ -3921,6 +4164,11 @@ class LiveTrader:
         self._flush_pending_ohlcv()
         self._maybe_reconcile_runtime()
         fetch_results = self._fetch_runtime_frames()
+        # Before any early return: a contract that stopped trading is
+        # judged even when its source errs or returns nothing.
+        self._check_ended_contracts(
+            {symbol: result.frame for symbol, result in fetch_results.items()}
+        )
         if any(result.outcome != "success" for result in fetch_results.values()):
             if not self.warmup_ready:
                 self._report_incomplete_warmup()
@@ -3956,7 +4204,9 @@ class LiveTrader:
             # cycle has no usable market event for that subscription. Backtest
             # replays history and never reaches here, where wall-clock
             # staleness would be meaningless.
-            if self._check_staleness(symbol, latest_ts):
+            if not self._final_bars_pending(symbol, latest_ts) and self._check_staleness(
+                symbol, latest_ts
+            ):
                 logger.warning("Skipping stale frame for %s at %s", symbol, latest_ts)
                 continue
             # warmup_ready does not wait on an optional symbol, so an optional
@@ -4102,6 +4352,9 @@ class LiveTrader:
                     committed_feature_as_of, self._last_feature_as_of or committed_feature_as_of
                 )
             self._persist_state()
+            # A contract whose final bar this event processed halts before the
+            # next event trades on, in a catch-up as on any poll.
+            self._check_ended_contracts(frames)
         self._trim_runtime_caches()
 
     def _availability_events(
@@ -4192,19 +4445,7 @@ class LiveTrader:
                 )
             except ValueError:  # no calendar geometry: the close is all there is
                 return due_close
-            declared = self._declared_available_at.get(symbol)
-            if declared is None:
-                return completion_floor(
-                    due_start, subscription, allow_extended_calendar_inference=True
-                )
-            return pd.Timestamp(
-                declared(
-                    due_start,
-                    subscription.timeframe,
-                    calendar_id=subscription.calendar_id,
-                    session_mode=subscription.session_mode,
-                )
-            )
+            return self._expected_available_at(symbol, due_start)
 
         for event_ts in sorted(events):
             released = events[event_ts]
@@ -8057,7 +8298,9 @@ class LiveTrader:
                 if bar.get("open") is not None
             }
         )
-        if self._halted:
+        # A halted account runs only engine-owned exits, and any closes its
+        # halt kept (_enter_halt), which then fill as a decision does.
+        if self._halted and not ready_decision:
             step_result = check_stop_targets(
                 self._positions,
                 bars,
@@ -8108,8 +8351,10 @@ class LiveTrader:
                 used_bar_quantity_by_symbol=used_bar_quantity,
                 used_adv_quantity_by_symbol=self._adv_filled_quantities,
                 eligible_stop_symbols=eligible_stop_symbols,
-                max_gross_exposure=self._risk_policy.max_gross_exposure,
-                max_net_exposure=self._risk_policy.max_net_exposure,
+                # A halted account's kept closes reduce exposure, which a
+                # one-legged close of a hedge would breach: none are held to it.
+                max_gross_exposure=None if self._halted else self._risk_policy.max_gross_exposure,
+                max_net_exposure=None if self._halted else self._risk_policy.max_net_exposure,
                 exposure_prices=exposure_prices,
                 get_executable_quantity=self._get_executable_quantity,
                 validate_intent_prices=self._validate_intent_prices,

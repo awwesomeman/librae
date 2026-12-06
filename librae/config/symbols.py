@@ -48,6 +48,8 @@ from numbers import Real
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
+    import pandas as pd
+
     from librae.core.run_config import RunConfig
     from librae.core.strategy import OrderIntent
 
@@ -679,6 +681,24 @@ class SymbolInfo:
         open), or, with no market, its own declaration.
         """
         return self.instrument_type != "spot" or self.margin is not None
+
+    def last_trading_close(self) -> pd.Timestamp | None:
+        """When this dated contract last trades, where its venue's rule is known.
+
+        Known for TAIFEX index futures (``taifex_final_settlement_day``); None
+        for any other contract, a continuous series, or a non-contract.
+        """
+        from librae.core.taifex import taifex_last_trading_close
+        from librae.core.trading_calendar import TAIFEX_INDEX_CALENDAR
+
+        product = _BUILTIN_PRODUCTS.get(self.product) if self.product is not None else None
+        if (
+            self.contract_month is None
+            or product is None
+            or product.calendar_id != TAIFEX_INDEX_CALENDAR
+        ):
+            return None
+        return taifex_last_trading_close(self.contract_month)
 
     def normalize_quantity(self, quantity: float) -> float:
         """Round a requested quantity toward zero and enforce its minimum."""
