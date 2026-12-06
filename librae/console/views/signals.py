@@ -59,7 +59,6 @@ def _body(selected: common.Selection) -> None:
         symbol = symbols[0]
         with controls[3]:
             ui.field("Symbol", symbol, stacked=True)
-    common.refresh_button("signal")
     _snapshot(run_id, signal_type, symbol, direction, price_col)
     _analysis(selected, signal_type, symbol, direction, price_col)
 

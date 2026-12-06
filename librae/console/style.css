@@ -3,8 +3,12 @@
   /* Colour: three greys for text, one accent for what can be clicked, and green, amber and
      red only for the sign of a profit or loss and for a run's state. */
   --text-primary: #172b35; --text-secondary: #47606d; --text-muted: #66798a;
-  --accent: #087f8c;
+  --accent: #087f8c; --accent-wash: #eff8f9;
   --console-line: #e3e9ed;
+  /* Surfaces: the page, a white panel for the chosen strategy, a grey band for the list of
+     strategies, and a faint grey fill that groups figures inside a panel without a border. */
+  --control-height: 32px; --control-pad: .75rem; --control-radius: 7px;
+  --band: #edf1f4; --band-line: #d9e2e8; --fill: #f4f7f9;
   --state-ok: #2f8a5a; --state-wait: #8a9aa4; --state-warn: #c58a1b; --state-bad: #c0392b;
   /* Type: three levels of text (page title, section header, field label), each with one size,
      weight and line height wherever it appears, plus the body text of values and the larger
@@ -38,6 +42,8 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .page-description { color: var(--text-secondary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); margin: 0; }
 .section-heading { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-4); margin: var(--space-4) 0 0; }
 [data-testid="stHeading"] { margin-top: var(--space-4); }
+.section-heading.inline { margin: 0; }
+.st-key-librae_fills_head { margin-top: var(--space-4); }
 .section-heading h2 { margin: 0; padding: 0; color: var(--text-primary); }
 .section-heading > span { color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 [data-testid="stSidebar"] { border-right: 1px solid #203842; }
@@ -52,7 +58,12 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .sidebar-foot { margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid #314852; color: #9bb0ba; font-size: var(--fs-label); font-weight: var(--fw-label); line-height: 1.9; }
 .sidebar-foot strong { color: #d3e0e6; font-weight: var(--fw-section); }
 .sidebar-foot a { color: #9bd3d9; }
-.st-key-librae_strategy_cards { flex-wrap: nowrap; overflow-x: auto; padding: 2px 2px 4px; scroll-snap-type: x proximity; scrollbar-width: thin; scrollbar-color: #b9c9d1 #eef2f5; }
+.st-key-librae_strategies { gap: var(--space-3); padding: var(--space-3) var(--space-4) var(--space-4); border-radius: 12px; background: var(--band); }
+.st-key-librae_strategies_head { gap: var(--space-3); min-height: 28px; }
+.list-heading { display: flex; align-items: baseline; gap: var(--space-2); }
+.list-heading h2 { margin: 0; padding: 0; color: var(--text-primary); }
+.list-heading span, .field-note { color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); white-space: nowrap; }
+.st-key-librae_strategy_cards { flex-wrap: nowrap; align-items: stretch !important; overflow-x: auto; padding: 3px 3px 6px; scroll-snap-type: x proximity; scrollbar-width: thin; scrollbar-color: #b9c9d1 var(--band); }
 /* Edge fades say the row scrolls on, where the browser can tie them to the scroll position:
    each fade is a mask layer one fade wider than the row, slid into view as the row scrolls. */
 @keyframes librae-card-fade { from { mask-position: -56px 0, -56px 0; } to { mask-position: 0 0, 0 0; } }
@@ -60,41 +71,49 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
   .st-key-librae_strategy_cards { mask-image: linear-gradient(to right, transparent, #000 56px), linear-gradient(to left, transparent, #000 56px); mask-size: calc(100% + 56px) 100%; mask-repeat: no-repeat; mask-position: -56px 0, 0 0; mask-composite: intersect; animation: librae-card-fade linear both; animation-timeline: scroll(self inline); }
 }
 
-[class*="st-key-librae_cardbox_"] { position: relative; flex: 0 0 auto; width: 240px; gap: 0; scroll-snap-align: start; }
+/* A card is as tall as the tallest in its row: its box stretches, and the card fills the box. */
+[class*="st-key-librae_cardbox_"] { position: relative; flex: 0 0 auto; display: flex; align-self: stretch; height: 100% !important; width: 240px; gap: 0; scroll-snap-align: start; }
+[class*="st-key-librae_cardbox_"] > [data-testid="stElementContainer"]:first-child, [class*="st-key-librae_cardbox_"] [data-testid="stHtml"], [class*="st-key-librae_cardbox_"] [data-testid="stHtml"] > div { flex: 1 1 auto; width: 100%; height: 100%; }
 [class*="st-key-librae_cardpick_"] { position: absolute; inset: 0; z-index: 2; margin: 0; }
 [class*="st-key-librae_cardpick_"], [class*="st-key-librae_cardpick_"] [data-testid="stButton"], [class*="st-key-librae_cardpick_"] [data-testid="stButton"] > div, [class*="st-key-librae_cardpick_"] [data-testid="stTooltipIcon"], [class*="st-key-librae_cardpick_"] [data-testid="stTooltipHoverTarget"] { width: 100% !important; height: 100%; }
 [class*="st-key-librae_cardpick_"] button { width: 100%; height: 100%; min-height: 0; opacity: 0; cursor: pointer; }
 [class*="st-key-librae_cardbox_"]:has(button:focus-visible) .strategy-card { outline: 2px solid var(--accent); outline-offset: 2px; }
-.strategy-card { box-sizing: border-box; display: grid; grid-template-rows: auto auto 1fr; gap: var(--space-1); padding: var(--space-3) var(--space-3) var(--space-2); border: 1px solid var(--console-line); border-radius: 8px; background: #fff; color: var(--text-secondary); }
-[class*="st-key-librae_cardbox_"]:hover .strategy-card { border-color: #b4c7d0; }
-.strategy-card.is-selected { border-color: var(--accent); }
-.card-top { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-width: 0; }
-.card-top .run-state { flex: none; white-space: nowrap; color: var(--text-secondary); font-size: var(--fs-label); }
-.card-name { flex: 1 1 auto; min-width: 0; color: var(--text-primary); font-size: var(--fs-section); font-weight: var(--fw-section); line-height: var(--lh-section); }
-.card-name > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.card-figures { display: grid; gap: 2px; }
+.strategy-card { box-sizing: border-box; height: 100%; display: flex; flex-direction: column; gap: var(--space-1); padding: var(--space-3) var(--space-3) var(--space-2); border: 1px solid var(--band-line); border-radius: 8px; background: #fff; color: var(--text-secondary); }
+[class*="st-key-librae_cardbox_"]:hover .strategy-card { border-color: #9db3bf; }
+/* The chosen strategy is the one whose surface opens below: accent edge and wash, as its panel's top edge. */
+.strategy-card.is-selected, [class*="st-key-librae_cardbox_"]:hover .strategy-card.is-selected { border-color: var(--accent); background: var(--accent-wash); box-shadow: 0 0 0 1px var(--accent); }
+.card-name { min-width: 0; color: var(--text-primary); font-size: var(--fs-section); font-weight: var(--fw-section); line-height: var(--lh-section); overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+.card-state { color: var(--text-secondary); font-size: var(--fs-label); line-height: var(--lh-label); }
+.card-figures { display: grid; gap: 2px; margin-top: var(--space-1); }
 .card-row { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-2); min-width: 0; white-space: nowrap; }
 .card-label { color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
-.card-foot { align-self: end; box-sizing: content-box; height: calc(var(--fs-label) * var(--lh-label)); display: flex; align-items: center; gap: var(--space-2); min-width: 0; margin-top: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--console-line); color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); white-space: nowrap; }
+.card-foot { margin-top: auto; box-sizing: content-box; height: calc(var(--fs-label) * var(--lh-label)); display: flex; align-items: center; gap: var(--space-2); min-width: 0; padding-top: var(--space-2); border-top: 1px solid var(--console-line); color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); white-space: nowrap; }
 .card-foot .mode-badge { flex: none; }
 .card-foot > span:last-child:not(.mode-badge) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .card-equity { color: var(--text-primary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
 .card-equity.none { color: var(--text-muted); }
-.mode-badge { padding: 1px 6px; border-radius: 4px; background: #eef2f5; color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-section); line-height: var(--lh-label); }
+.mode-badge { padding: 1px 6px; border-radius: 4px; background: var(--band); color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-section); line-height: var(--lh-label); }
 .mode-live { background: var(--text-primary); color: #fff; }
 .mode-sim { background: var(--console-line); color: var(--text-primary); }
-.st-key-librae_run_controls { margin: 0; row-gap: var(--space-2); }
-.st-key-librae_run_pick { flex-wrap: wrap; row-gap: 6px; }
-[class*="st-key-librae_head_mode_"] button { min-height: 1.75rem; padding: 0 .6rem; }
-[class*="st-key-librae_head_mode_"] button p { font-size: var(--fs-label); }
-.panel-title { margin: 0 0 var(--space-2); padding: 0; color: var(--text-primary); }
-.description { margin: 0; padding: 12px 16px; border: 1px solid var(--console-line); border-radius: 8px; background: #fff; }
+/* The chosen strategy's surface: white on the page, its top edge the accent of the card that opened it. */
+.st-key-librae_detail { gap: var(--space-3); padding: var(--space-6) var(--space-6) 28px; border: 1px solid var(--console-line); border-top: 3px solid var(--accent); border-radius: 12px; background: #fff; }
+/* Run, account and mode choices share one row of labelled controls, left with the title. */
+.st-key-librae_run_controls { gap: var(--space-2) var(--space-6); }
+.st-key-librae_detail_facts { gap: var(--space-1) var(--space-4); }
+.st-key-librae_detail_facts > * { flex: 0 0 auto; }
+.st-key-librae_detail_facts > [data-testid="stLayoutWrapper"] { width: auto !important; }
+/* Every choice in a control row is one height, 32px, whether it is a pill, a segmented control or a select. */
+:is([class*="st-key-librae_mode_pick"], [class*="st-key-librae_account_id"], .st-key-librae_strategies_head) button { min-height: var(--control-height); padding: 0 var(--control-pad); }
+:is([class*="st-key-librae_head_mode_"], [class*="st-key-librae_account_id"]) button p { font-size: var(--fs-label); }
+:is(.st-key-librae_run_pick, .st-key-librae_fills_head) [data-baseweb="select"] > div { min-height: var(--control-height); }
+.st-key-librae_detail_facts [data-testid="stButton"] button { min-height: 1.75rem; padding: 0 var(--space-1); }
+.description { margin: var(--space-1) 0 0; max-width: 90ch; }
 .description p { margin: 0; color: var(--text-primary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); white-space: pre-wrap; overflow-wrap: anywhere; }
 .settings { margin: 0; }
 .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); align-items: start; gap: 10px; }
-.settings-card { position: relative; padding: 10px 14px 8px; border: 1px solid var(--console-line); border-radius: 8px; background: #fff; }
+.settings-card { position: relative; padding: 12px 16px 8px; border-radius: 8px; background: var(--fill); }
 .settings-card h4 { margin: 0 0 var(--space-1); padding: 0; color: var(--text-primary); font-size: var(--fs-section); font-weight: var(--fw-section); line-height: var(--lh-section); }
-.kv { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 5px 0; border-top: 1px solid #f0f3f5; font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
+.kv { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 5px 0; border-top: 1px solid #e5ebef; font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
 .settings-card h4 + .kv { border-top: 0; }
 .kv-key { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); overflow-wrap: anywhere; }
 .kv-value { color: var(--text-primary); font-weight: var(--fw-body); text-align: right; overflow-wrap: anywhere; }
@@ -105,7 +124,7 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .kv-toggle:focus-visible ~ .kv-label { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
 .kv-close, .kv-toggle:checked ~ .kv-label .kv-open { display: none; }
 .kv-toggle:checked ~ .kv-label .kv-close { display: inline; }
-.kpis { margin: 0; padding: 10px 0; border: 1px solid var(--console-line); border-radius: 8px; background: #fff; }
+.kpis { margin: 0; padding: 12px 0; border-radius: 8px; background: var(--fill); }
 .kpi-row { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
 .kpi { min-width: 0; padding: 4px 14px 0; }
 .kpi-label { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
@@ -114,7 +133,7 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .kpi.up .kpi-value, .card-return.up { color: #15803d; }
 .kpi.down .kpi-value, .card-return.down { color: #b91c1c; }
 .card-return { color: var(--text-muted); font-size: var(--fs-body); font-weight: var(--fw-section); line-height: var(--lh-body); }
-.st-key-librae_strategy_section { width: 100%; margin-top: var(--space-4); }
+.st-key-librae_strategy_section { width: 100%; margin-top: var(--space-3); }
 .st-key-librae_strategy_section [role="radiogroup"] { gap: 0 24px; border-bottom: 1px solid var(--console-line); }
 .st-key-librae_strategy_section [role="radiogroup"] label { margin: 0; padding: 10px 0 12px; border-bottom: 2px solid transparent; }
 .st-key-librae_strategy_section [data-baseweb="radio"] > div:first-child { display: none; }
@@ -126,7 +145,7 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .st-key-librae_strategy_section label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
 [data-testid="stSidebar"] [data-testid="stCaptionContainer"] { color: #a6bac4; }
 [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p { color: #a6bac4; }
-[data-testid="stMetric"] { box-sizing: border-box; height: 100%; padding: var(--space-3) 14px; border: 1px solid var(--console-line); border-radius: 8px; background: #fff; }
+[data-testid="stMetric"] { box-sizing: border-box; height: 100%; padding: var(--space-3) 14px; border-radius: 8px; background: var(--fill); }
 [data-testid="stMetricLabel"], [data-testid="stMetricLabel"] p { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 [data-testid="stMetricValue"], [data-testid="stMetricValue"] div { color: var(--text-primary); font-size: var(--fs-figure); font-weight: var(--fw-figure); line-height: var(--lh-figure); letter-spacing: 0; }
 [data-testid="stMetricDelta"], [data-testid="stMetricDelta"] div { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); background: transparent; padding-left: 0; }
@@ -134,11 +153,10 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 [data-testid="stMetricLabel"] { grid-column: 1 / -1; }
 [data-testid="stMetricDelta"] { padding: 0; }
 .st-key-librae_strategy_head { min-width: 0; gap: 0; }
-.strategy-head { display: flex; flex-direction: column; gap: 2px; }
 .strategy-head-main { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; min-width: 0; }
 .strategy-head h1.strategy-title { margin: 0; padding: 0 !important; }
 .strategy-head h1 .detail-hint > button { font-weight: inherit; letter-spacing: inherit; cursor: help; }
-.strategy-head-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
+.strategy-head-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--space-2); color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 /* The one mark for a run state, a dot and its word, on cards and in the header; it takes the size of its row. */
 .run-state { display: inline-flex; align-items: center; gap: 6px; font-weight: var(--fw-section); }
 .run-state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #7c8792; flex-shrink: 0; }
@@ -146,23 +164,22 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .state-stalled::before { background: var(--state-warn); }
 .state-halted::before, .state-bankrupt::before { background: var(--state-bad); }
 .state-closed::before { background: var(--state-wait); }
+/* A stopped run is a hollow dot: nothing is wrong, and nothing is running. */
+.state-stopped::before { background: transparent; box-shadow: inset 0 0 0 2px var(--state-wait); }
 .detail-hint { position: relative; display: inline-flex; max-width: 100%; }
 .detail-hint > button { border: 0; padding: 2px 0; background: transparent; font: inherit; color: inherit; text-align: left; cursor: help; overflow-wrap: anywhere; }
 .detail-hint > button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 3px; }
 .detail-tooltip { display: none; position: absolute; top: 100%; left: 0; z-index: 70; box-sizing: border-box; width: max-content; max-width: min(320px, calc(100vw - 64px)); padding: 10px 12px; border: 1px solid #dbe4e9; border-radius: 6px; background: #fff; box-shadow: 0 5px 18px #152d3824; color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-body); line-height: var(--lh-body); letter-spacing: 0; overflow-wrap: anywhere; }
 .detail-hint:hover .detail-tooltip, .detail-hint:focus-within .detail-tooltip { display: block; }
 .data-timestamp { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
-/* A page's Refresh button sits alone at the right, above its content. */
-:is(.st-key-librae_performance_toolbar, .st-key-librae_positions_toolbar, .st-key-librae_signal_toolbar) { flex-wrap: nowrap; }
-/* A control with one choice reads as a label and its value, not as a widget. */
-.field { display: inline-flex; align-items: baseline; gap: var(--space-2); white-space: nowrap; }
+/* A choice is a label and a value. One option is a read-only pill of the same height, radius and padding as an interactive control, in neutral grey with no caret or hover; several are the control itself. */
+.field { display: inline-flex; align-items: center; gap: var(--space-2); white-space: nowrap; }
 .field.stacked { flex-direction: column; align-items: flex-start; gap: var(--space-1); }
-.field.stacked .field-value { padding: 6px 0; }
-.field-label { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
-.field-value { color: var(--text-primary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
+.field-label { color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
+.field-value { display: inline-flex; align-items: center; box-sizing: border-box; min-height: var(--control-height); padding: 0 var(--control-pad); border: 1px solid var(--console-line); border-radius: var(--control-radius); background: var(--fill); color: var(--text-primary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); cursor: default; user-select: text; }
 .state-note { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 :is(.strategy-head, .state-note) .run-state { padding: 1px 10px 1px 8px; border: 1px solid var(--console-line); border-radius: 999px; background: #fff; color: var(--text-primary); font-size: var(--fs-label); line-height: var(--lh-label); }
-[data-testid="stPlotlyChart"] { padding: 0; border: 0; border-radius: 10px; outline: 1px solid var(--console-line); background: #fff; }
+[data-testid="stPlotlyChart"] { padding: 0; border: 0; border-radius: 8px; background: #fff; }
 [data-testid="stDataFrame"] { border-radius: 8px; overflow: hidden; }
 [data-testid="stAlert"] { border-radius: 8px; }
 /* An empty state is plain grey: colour is kept for a run's state and a result's sign. */
@@ -179,11 +196,13 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
   .kpi { padding: 4px 10px 0; }
   .strategy-head-meta .sep { display: none; }
   .strategy-head-meta { gap: 0 var(--space-3); }
+  .st-key-librae_detail { padding: var(--space-4) var(--space-4) var(--space-6); }
+  .st-key-librae_strategies { padding: var(--space-3); }
   .st-key-librae_strategy_section [role="radiogroup"] p { font-size: var(--fs-body); }
   .kpi-value { font-size: var(--fs-body); }
   .settings-grid { grid-template-columns: 1fr; }
   .st-key-librae_run_controls > * { flex: 1 1 100%; width: 100% !important; }
-  .st-key-librae_run_pick > [data-testid="stSelectbox"], .st-key-librae_run_pick [data-testid="stSelectbox"] { flex: 1 1 160px; min-width: 0; width: auto !important; }
+  .st-key-librae_run_pick [data-testid="stSelectbox"] { flex: 1 1 160px; min-width: 0; width: auto !important; }
   .page-topline, .section-heading { flex-direction: column; gap: .35rem; align-items: flex-start; }
   [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stMetric"]) { flex-wrap: wrap; gap: 10px; }
   [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stMetric"]) > [data-testid="stColumn"] { flex: 1 1 calc(50% - 10px); min-width: calc(50% - 10px); width: calc(50% - 10px); }

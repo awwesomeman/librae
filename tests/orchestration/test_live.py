@@ -890,6 +890,21 @@ def test_timescale_callbacks_bound_each_write_on_the_loop() -> None:
     assert db._bounded.get() is False
 
 
+def test_timescale_callbacks_record_a_stop_as_one_bounded_write() -> None:
+    import librae.db as db
+
+    config = make_test_cfg(mode="sim")
+    callbacks = _TimescaleCallbacks(config, {"BTCUSDT": resolve_symbol(config, "BTCUSDT")}, None)
+    bounded: list[bool] = []
+
+    with patch("librae.db.timescale_writer.update_stopped_at", autospec=True) as write:
+        write.side_effect = lambda *args, **kwargs: bounded.append(db._bounded.get())
+        callbacks.on_stop("run-1")
+
+    write.assert_called_once_with("run-1")
+    assert bounded == [True]
+
+
 def test_timescale_callbacks_leave_the_kpi_refresh_reads_unbounded() -> None:
     """Its reads cover the whole run, so a long run may exceed the bound."""
     import librae.db as db

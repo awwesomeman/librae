@@ -144,7 +144,7 @@ def test_manual_history_refresh_keeps_selection_and_clears_query_cache(monkeypat
     app = _strategy_app().run()
     app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
     calls.clear()
-    app.button(key="librae_performance_refresh").click().run()
+    app.button(key="librae_strategy_refresh").click().run()
     assert not app.exception
     assert cleared == [True]
     assert queries.LATEST_EQUITY in calls

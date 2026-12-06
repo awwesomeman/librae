@@ -179,7 +179,7 @@ def _settings(app: AppTest) -> dict[str, dict[str, str]]:
     }
 
 
-def test_settings_are_the_last_section_grouped_and_without_an_account(monkeypatch) -> None:
+def test_settings_are_the_last_section_and_grouped(monkeypatch) -> None:
     from librae.console import common
 
     from tests.console.sample_data import query
@@ -191,7 +191,6 @@ def test_settings_are_the_last_section_grouped_and_without_an_account(monkeypatc
     assert app.radio(key=common.SECTION_KEY).options[-1] == "Settings"
     app.radio(key=common.SECTION_KEY).set_value("Settings").run()
     assert not app.exception
-    assert common.ACCOUNT_KEY not in [widget.key for widget in app.segmented_control]
     groups = _settings(app)
     assert list(groups) == ["Run", "Params", "Execution Policy", "Risk Policy"]
     assert groups["Run"]["Mode"] == "sim"
@@ -235,10 +234,17 @@ def test_the_mode_filter_scopes_cards_and_the_header_follows_it(monkeypatch) -> 
     assert not app.exception
     top = app.segmented_control(key=common.STRATEGY_FILTER_KEY)
     assert [o.split()[0] for o in top.options] == ["Live", "Sim", "Backtest"]
-    assert top.options[:2] == ["Live 2", "Sim 4"]
+    assert top.options[:2] == ["Live 2", "Sim 6"]
     assert top.value == "sim"
     cards = [b.label for b in app.button if b.key and b.key.startswith("librae_cardpick_sim_")]
-    assert cards == ["Momentum Trend", "Opening Range", "Basis Spread", "Night Session"]
+    assert cards == [
+        "Momentum Trend",
+        "Opening Range",
+        "Basis Spread",
+        "Night Session",
+        "funding_rate_arb_binance_btcusdt_perp",
+        "btc_atr_breakout",
+    ]
     # The header offers this strategy's own modes, then its runs of the chosen one.
     head = app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY)
     assert head.options == ["Sim", "Backtest"] and head.value == "sim"
@@ -322,7 +328,8 @@ def test_switching_sections_preserves_run_and_account_scope(monkeypatch) -> None
     calls.clear()
     app.radio(key=common.SECTION_KEY).set_value("Runtime Events").run()
     assert not app.exception
-    assert common.ACCOUNT_KEY not in [widget.key for widget in app.segmented_control]
+    # The account is chosen once, in the header, whichever section shows.
+    assert app.segmented_control(key=common.ACCOUNT_KEY).value == "USD-secondary"
     assert app.session_state[common.RUN_KEY] == "run-trend-backtest"
     assert not any(
         sql in (queries.PERFORMANCE, queries.EQUITY, queries.OPEN_POSITIONS) for sql, _ in calls
@@ -434,7 +441,8 @@ def test_a_deep_link_to_a_run_selects_its_mode_on_both_pages(monkeypatch) -> Non
     assert _title(app) == "Funding Carry"
     assert app.session_state[common.SIGNAL_RUN_KEY] == "run-carry"
     head = _html(app, 'class="strategy-head"')
-    assert ">H1<" in head and "Halted" in head and "Updated " in head
+    assert ">H1<" in head and "Halted" in head
+    assert "Updated " in _html(app, 'class="strategy-head-meta"')
 
 
 def test_run_directory_keeps_signal_only_runs(monkeypatch) -> None:
@@ -502,7 +510,7 @@ def test_directory_order_puts_live_before_sim_before_backtest_newest_start_first
 def test_overview_distinguishes_missing_historical_and_delayed_equity(monkeypatch) -> None:
     from librae.console import queries
 
-    from tests.console.sample_data import CLOSED_RUN, query
+    from tests.console.sample_data import CLOSED_RUN, STOPPED_RUN, query
 
     def mixed_freshness(sql, params=()):
         frame = query(sql, params)
@@ -529,18 +537,22 @@ def test_overview_distinguishes_missing_historical_and_delayed_equity(monkeypatc
         CLOSED_RUN: "Current",
         "run-backtest": "Historical",
         "run-trend-backtest": "Historical",
+        # A recorded shutdown has no live freshness to judge.
+        STOPPED_RUN: "Historical",
     }
     assert {key: table["freshness"][key] for key in expected} == expected
     # The directory names the same state as each run's header chip.
     assert table["status"][CLOSED_RUN] == "Market closed"
     assert table["status"]["run-carry"] == table["status"]["run-breakout"] == "Stalled"
     assert table["status"]["run-basis-spread"] == "Bankrupt"
+    assert table["status"][STOPPED_RUN] == "Stopped"
     assert table["status"]["run-backtest"] == "Not Polling"
     assert "behind" not in table.columns
     assert not app.dataframe[0].proto.selection_mode
-    # A run waiting for its market is still running; the stalled and bankrupt need attention.
+    # A run waiting for its market is still running; the stalled and bankrupt need attention,
+    # and a run that was stopped needs neither.
     values = {m.label: m.value for m in app.metric}
-    assert values["Running"] == "4" and values["Needs Attention"] == "3"
+    assert values["Running"] == "5" and values["Needs Attention"] == "3"
 
 
 def test_run_request_replaces_an_unrelated_strategy_mode_and_account(monkeypatch) -> None:
@@ -553,8 +565,9 @@ def test_run_request_replaces_an_unrelated_strategy_mode_and_account(monkeypatch
         "st.session_state[common.STRATEGY_KEY] = 'Momentum Trend'\n"
         "common.request_run('run-carry', 'USD-secondary')\n"
         "common.sidebar()\n"
-        "common.run_selectors()\n"
-        "selected = common.account_selector(common.selection())\n"
+        "header = common.run_selectors()\n"
+        "with header.controls:\n"
+        "    selected = common.account_control(common.selection())\n"
         "st.text(selected.run['strategy_name'])\n"
         "st.text(selected.run['run_id'])\n"
         "st.text(selected.account_id)\n"
@@ -588,20 +601,24 @@ def test_run_options_list_one_mode_newest_first_and_each_mode_has_its_default(mo
     monkeypatch.setattr(db, "query", more_runs)
     app = _strategy_app().run()
     assert app.selectbox(key=common.RUN_KEY).value == "run-trend"
-    assert app.selectbox(key=common.RUN_KEY).options[0].startswith("Run \u00b7 started 20")
+    assert app.selectbox(key=common.RUN_KEY).options[0].startswith("started 20")
     assert [o for o in app.selectbox(key=common.RUN_KEY).options] == sorted(
         app.selectbox(key=common.RUN_KEY).options, reverse=True
     )
     assert len(app.selectbox(key=common.RUN_KEY).options) == 3
+    # Several runs are a labelled control and say how many there are.
+    assert '<span class="field-note">3 runs</span>' in "".join(
+        e.proto.body for e in app.get("html")
+    )
     head = app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY)
     assert head.options == ["Live", "Sim", "Backtest"]
     head.set_value("live").run()
     assert app.session_state[common.RUN_KEY] == "run-trend-live"
     # A run alone is named, not offered.
     assert not [w for w in app.selectbox if w.key == common.RUN_KEY]
-    assert '<span class="field-label">Run</span><span class="field-value">started 20' in "".join(
-        e.proto.body for e in app.get("html")
-    )
+    bodies = "".join(e.proto.body for e in app.get("html"))
+    assert '<span class="field-label">Run</span><span class="field-value">started 20' in bodies
+    assert "1 runs" not in bodies and "3 runs" not in bodies
 
 
 def test_identical_run_labels_still_expose_distinct_ids(monkeypatch) -> None:
@@ -648,24 +665,30 @@ def test_requesting_signal_analysis_sets_its_run_without_an_account(monkeypatch)
     assert common.ACCOUNT_KEY not in [widget.key for widget in app.segmented_control]
 
 
-def test_title_line_carries_tags_one_status_chip_and_the_last_report(monkeypatch) -> None:
+def test_title_line_carries_the_tag_and_one_status_chip_and_the_freshness_line_the_last_report(
+    monkeypatch,
+) -> None:
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
     app = AppTest.from_string(
         "from librae.console import common\n"
-        "common.title_line('run-carry', 'Funding Carry', 'live', 'H1')"
+        "common.title_line('run-carry', 'Funding Carry', 'live', 'H1')\n"
+        "common.freshness_line('run-carry', 'live')"
     ).run()
     assert not app.exception
     # A halted run is one chip in the header, not a banner above the page.
     assert not app.error and not app.warning
-    head = _html(app, 'class="strategy-head"')
-    main, meta = head.split('<div class="strategy-head-meta">')
+    main = _html(app, 'class="strategy-head"')
     assert (
         ">H1<" in main and main.count("run-state") == 1 and 'class="run-state state-halted"' in main
     )
     assert "Halted" in main and "no new entries are placed" in main
-    assert "Run ID: run-carry" in head and 'class="mode-badge mode-' not in head
+    # The halt's recorded reason, such as an expired contract, is in the chip's hover text.
+    assert "Reason: Contract Bars Ended." in main and "its last trading day has passed" in main
+    assert "Run ID: run-carry" in main and 'class="mode-badge mode-' not in main
+    assert "strategy-head-meta" not in main
+    meta = _html(app, 'class="strategy-head-meta"')
     assert "90 seconds" in meta and "Checked " in meta
     assert "Updated " in meta and "Latest bar " in meta and "Signals checked on the " in meta
     assert "This is not an order time; orders are in Positions and Runtime Events." in meta
@@ -678,6 +701,7 @@ def test_title_line_carries_tags_one_status_chip_and_the_last_report(monkeypatch
         ("run-trend", "running", "Running"),
         ("run-carry", "halted", "Halted"),
         ("run-breakout", "stalled", "Stalled"),
+        ("run-atr-breakout", "stopped", "Stopped"),
         ("run-basis-spread", "bankrupt", "Bankrupt"),
         ("run-opening-range", "closed", "Market closed \u00b7 next open "),
     ],
@@ -956,7 +980,13 @@ def test_a_card_with_no_equity_or_a_long_name_keeps_its_rows() -> None:
     html = ui.strategy_card(card, selected=True)
     assert "is-selected" in html and "run-state" not in html
     assert "title=" not in html and "<b>" not in html
-    assert ui.card_tooltip(card) == f"{name} · Backtest"
+    # The name takes the card's width and may run to two lines; a long one is also the
+    # hover text of the button over the card.
+    assert f'<div class="card-name">{ui.escape(name)}</div>' in html
+    assert ui.card_help(card) == f"{name} \u00b7 Backtest"
+    short = card.copy()
+    short["strategy_name"] = "Short Name"
+    assert ui.card_help(short) is None
     assert 'class="card-return none">\u2014<' in html and 'class="card-equity none">\u2014<' in html
     assert ">Total Return<" in html and ">Equity<" in html and "No equity yet" not in html
     assert html.count("card-foot") == 1 and "Backtest" in html
@@ -1035,24 +1065,24 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
 
     def cards() -> dict[str, str]:
         bodies = [e.proto.body for e in app.get("html") if 'class="strategy-card' in e.proto.body]
-        return {re.search(r'card-name"><span>([^<]*)</span></div>', b).group(1): b for b in bodies}
+        return {re.search(r'card-name">([^<]*)</div>', b).group(1): b for b in bodies}
 
     live = cards()
     assert list(live) == ["Funding Carry", "Volatility Breakout"]
-    # Row 1 is the name and, at its right, the state as one dot-and-word unit; the mode tag
-    # sits in the footer, below the figures.
+    # The name takes the card's width and the state, a dot-and-word unit, sits under it; the
+    # mode tag sits in the footer, below the figures.
     halted = live["Funding Carry"]
-    # The button over the card owns the hover, so the full text is its help, not a title.
-    assert re.search(r'card-name"><span>Funding Carry</span></div>', halted)
+    # The button over the card owns the hover, so a name that may be cut is its help, not a title.
+    assert 'card-name">Funding Carry</div>' in halted
     assert "title=" not in halted
-    pick = next(b for b in app.button if b.label == "Funding Carry")
-    assert pick.help == "Funding Carry · Live · 2 open positions"
+    assert not next(b for b in app.button if b.label == "Funding Carry").help
     # Two labelled rows, only the return coloured; the footer holds the mode tag.
     figures = halted.split('<div class="card-figures">')[1].split('<div class="card-foot">')[0]
     assert figures.index("Total Return") < figures.index('class="card-return up">+')
     assert figures.index("Equity") < figures.index("105,400 USD")
     assert figures.count('class="card-row"') == 2
     top = halted.split('<div class="card-figures">')[0]
+    assert top.index("card-name") < top.index("card-state")
     assert 'class="run-state state-halted">Halted<' in top and "mode-badge" not in top
     assert halted.split('<div class="card-foot">')[1].startswith('<span class="mode-badge')
     assert '"run-state state-stalled">Stalled<' in live["Volatility Breakout"]
@@ -1068,6 +1098,18 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     first = query(queries.ACCOUNT_OVERVIEW).set_index("run_id").loc["run-trend", "first_equity"]
     assert "Running" in sim["Momentum Trend"]
     assert f"{113200.0 / first - 1.0:+.2%}" in sim["Momentum Trend"]
+    # A recorded shutdown is Stopped, not Stalled; a name that may be cut is the button's help.
+    assert '"run-state state-stopped">Stopped<' in sim["btc_atr_breakout"]
+    assert "Stalled" not in sim["btc_atr_breakout"]
+    long_name = "funding_rate_arb_binance_btcusdt_perp"
+    assert long_name in sim and f'card-name">{long_name}</div>' in sim[long_name]
+    assert next(b for b in app.button if b.label == long_name).help.startswith(long_name)
+    # Footer notes that may be cut are the hover text too; a footer that fits adds none.
+    assert (
+        next(b for b in app.button if b.label == "Momentum Trend").help
+        == "Momentum Trend \u00b7 Sim \u00b7 2 open positions \u00b7 2 runs"
+    )
+    assert not next(b for b in app.button if b.label == "Opening Range").help
 
     app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("backtest").run()
     backtest = cards()
@@ -1114,30 +1156,41 @@ def test_results_strip_tops_performance_with_each_figure_once(monkeypatch) -> No
     assert not any('class="kpis"' in e.proto.body for e in app.get("html"))
 
 
-def test_pages_keep_only_a_refresh_button_and_the_header_holds_the_freshness(monkeypatch) -> None:
+def test_run_level_things_sit_in_the_header_once_and_no_section_repeats_them(monkeypatch) -> None:
     from librae.console import common
 
     from tests.console.sample_data import query
 
-    monkeypatch.setattr(db, "query", query)
-    app = _strategy_app().run()
-    for section, page in (("Performance", "performance"), ("Positions", "positions")):
-        app.radio(key=common.SECTION_KEY).set_value(section).run()
-        assert not app.exception
-        bodies = " ".join(
-            e.proto.body for e in app.get("html") if 'class="strategy-head"' not in e.proto.body
-        )
-        assert "data-timestamp" not in bodies and "bar</button>" not in bodies
-        assert "Latest Data" not in bodies and "Checked " not in bodies
-        refresh = next(b for b in app.button if b.key == f"librae_{page}_refresh")
-        assert f"every {common.REFRESH_SECONDS} seconds" in refresh.help
-        assert "every 5 minutes" in refresh.help and "whole page now" in refresh.help
+    def one_account(sql, params=()):
+        frame = query(sql, params)
+        return frame.iloc[:1] if sql == queries.RUN_ACCOUNTS else frame
+
+    for read in (query, one_account):
+        monkeypatch.setattr(db, "query", read)
+        app = _strategy_app().run()
+        for section in (*SECTIONS, "Settings"):
+            app.radio(key=common.SECTION_KEY).set_value(section).run()
+            assert not app.exception
+            # The refresh button and the account (a choice, or plain text for one) are the
+            # run's, so each shows once whichever section is open.
+            refresh = [b for b in app.button if b.key == "librae_strategy_refresh"]
+            assert len(refresh) == 1 and refresh[0].label == "Refresh"
+            assert f"every {common.REFRESH_SECONDS} seconds" in refresh[0].help
+            assert "every 5 minutes" in refresh[0].help and "whole page now" in refresh[0].help
+            bodies = " ".join(e.proto.body for e in app.get("html"))
+            assert bodies.count('<span class="field-label">Account</span>') == 1
+            assert len([c for c in app.segmented_control if c.key == common.ACCOUNT_KEY]) == (
+                0 if read is one_account else 1
+            )
+            body = " ".join(
+                e.proto.body for e in app.get("html") if 'class="strategy-head' not in e.proto.body
+            )
+            assert "data-timestamp" not in body and "bar</button>" not in body
+            assert "Latest Data" not in body and "Checked " not in body
     # The one place a run's freshness lives is its header.
-    meta = _html(app, 'class="strategy-head"').split("strategy-head-meta")[1]
+    meta = _html(app, 'class="strategy-head-meta"')
     assert "Updated " in meta and "Latest bar " in meta and "Signals checked on the " in meta
     assert "Start time of the newest bar stored for this run; bars are written when" in meta
-    app.radio(key=common.SECTION_KEY).set_value("Runtime Events").run()
-    assert not any("Latest Data" in e.proto.body for e in app.get("html"))
 
 
 def test_a_description_shows_as_written_and_is_left_out_when_missing(monkeypatch) -> None:
@@ -1513,7 +1566,7 @@ def test_cards_note_positions_only_where_they_are_monitored(monkeypatch) -> None
 
     def card(name: str) -> str:
         bodies = [e.proto.body for e in app.get("html") if 'class="strategy-card' in e.proto.body]
-        return next(c for c in bodies if f"<span>{name}</span>" in c)
+        return next(c for c in bodies if f'card-name">{name}</div>' in c)
 
     assert "No position" in card("Opening Range") and "2 open positions" in card("Momentum Trend")
     assert "1 open position<" in card("Basis Spread")
@@ -1668,7 +1721,7 @@ def test_the_run_selector_names_a_run_by_its_start_not_its_last_restart(monkeypa
     app = _strategy_app().run()
 
     run = app.selectbox(key=common.RUN_KEY)
-    assert "Run · started 2026-12-01 08:15" in run.options
+    assert "started 2026-12-01 08:15" in run.options
     assert not [label for label in run.options if "12-05 09:30" in label]
     assert run.value == "run-trend"
 
@@ -1826,7 +1879,7 @@ def test_a_card_shows_the_state_its_header_chip_shows(monkeypatch) -> None:
         assert f'class="run-state state-{status}"' in _html(app, 'class="strategy-head"')
 
 
-def test_a_mode_alone_reads_as_text_where_several_are_a_filter(monkeypatch) -> None:
+def test_a_mode_alone_reads_as_a_value_where_several_are_a_filter(monkeypatch) -> None:
     from librae.console import common
 
     from tests.console.sample_data import query
@@ -1841,12 +1894,92 @@ def test_a_mode_alone_reads_as_text_where_several_are_a_filter(monkeypatch) -> N
     app = _strategy_app().run()
     assert not app.exception
     assert not [c for c in app.segmented_control if c.key == common.STRATEGY_FILTER_KEY]
-    assert re.search(
-        r'<span class="field-label">Mode</span><span class="field-value">Sim \d+</span>',
-        "".join(e.proto.body for e in app.get("html")),
-    )
+    bodies = "".join(e.proto.body for e in app.get("html"))
+    # The list is headed with its count and the one mode as a read-only value, not a filter.
+    assert re.search(r"<h2>Strategies</h2><span>\d+</span>", bodies)
+    assert '<span class="field-label">Mode</span><span class="field-value">Sim</span>' in bodies
     assert any(b.key and b.key.startswith("librae_cardpick_sim_") for b in app.button)
 
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app().run()
     assert [c for c in app.segmented_control if c.key == common.STRATEGY_FILTER_KEY]
+
+
+def test_the_signal_page_shares_the_header_without_an_account_and_marks_one_card(
+    monkeypatch,
+) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = AppTest.from_string(
+        "from librae.console import common\n"
+        "from librae.console.views import signal\n"
+        "common.sidebar()\nsignal.render()",
+        default_timeout=30,
+    ).run()
+    assert not app.exception
+    refresh = [b for b in app.button if b.key == "librae_signal_refresh"]
+    assert len(refresh) == 1
+    assert common.ACCOUNT_KEY not in [c.key for c in app.segmented_control]
+    assert "Updated " in _html(app, 'class="strategy-head-meta"')
+    cards = [e.proto.body for e in app.get("html") if 'class="strategy-card' in e.proto.body]
+    assert sum("is-selected" in card for card in cards) == 1
+
+
+def test_a_stopped_strategy_shows_stopped_in_its_chip_card_and_overview(monkeypatch) -> None:
+    from tests.console.sample_data import STOPPED_RUN, query
+
+    monkeypatch.setattr(db, "query", query)
+    app = AppTest.from_string(
+        "import streamlit as st\n"
+        "from librae.console import common\n"
+        "from librae.console.views import strategy\n"
+        "st.session_state.setdefault(common.MODE_KEY, 'sim')\n"
+        "st.session_state.setdefault(common.STRATEGY_KEY, 'btc_atr_breakout')\n"
+        "common.sidebar()\nstrategy.render()",
+        default_timeout=30,
+    ).run()
+    assert not app.exception and app.session_state["librae_run_id"] == STOPPED_RUN
+    head = _html(app, 'class="strategy-head"')
+    assert 'class="run-state state-stopped"' in head and "Stalled" not in head
+    assert "not a fault" in head
+    card = next(
+        e.proto.body
+        for e in app.get("html")
+        if 'class="strategy-card' in e.proto.body and "btc_atr_breakout" in e.proto.body
+    )
+    assert "state-stopped" in card and "is-selected" in card
+
+
+def test_a_stopped_run_is_not_called_stalled_anywhere_and_keeps_a_halt_reason(monkeypatch) -> None:
+    from librae.console.views import runs
+
+    from tests.console.sample_data import STOPPED_RUN, query
+
+    def stopped_after_halt(sql, params=()):
+        frame = query(sql, params)
+        if sql == queries.RUN_STATE:
+            frame["halted"] = True
+        return frame
+
+    monkeypatch.setattr(db, "query", stopped_after_halt)
+    app = AppTest.from_string(
+        "from librae.console import common\n"
+        f"common.title_line({STOPPED_RUN!r}, 'btc_atr_breakout', 'sim', 'H1')\n"
+        f"common.freshness_line({STOPPED_RUN!r}, 'sim')"
+    ).run()
+    assert not app.exception
+    head = _html(app, 'class="strategy-head"')
+    assert 'class="run-state state-stopped"' in head
+    assert "Halted before stopping: Contract Bars Ended." in head
+    meta = _html(app, 'class="strategy-head-meta"')
+    assert "Stalled" not in meta and "ended on purpose" in meta
+
+    # A stopped run's data is history even when bankruptcy outranks its chip.
+    row = query(queries.ACCOUNT_OVERVIEW).set_index("run_id").loc[STOPPED_RUN].copy()
+    row["status"], row["behind"], row["mode"] = "bankrupt", False, "sim"
+    assert runs.freshness_label(row) == "Historical"
+    row["stopped_at"] = pd.NaT
+    assert runs.freshness_label(row) == "Current"

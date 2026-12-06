@@ -159,6 +159,7 @@ from .interfaces import (
     PositionEventCallback,
     RuntimeEventCallback,
     SignalOutcomeCallback,
+    StopCallback,
     WarmupFetcher,
 )
 from .persistent_alerts import PersistentAlerts
@@ -769,6 +770,7 @@ class LiveTrader:
         on_ohlcv: OhlcvCallback | None = None,
         on_ohlcv_batch: OhlcvBatchCallback | None = None,
         on_heartbeat: HeartbeatCallback | None = None,
+        on_stop: StopCallback | None = None,
         on_signal_outcome: SignalOutcomeCallback | None = None,
         on_financing_cash_flow: FinancingCashFlowCallback | None = None,
         on_runtime_event: RuntimeEventCallback | None = None,
@@ -1269,6 +1271,7 @@ class LiveTrader:
         self._durable_ohlcv_delivery = _declares_durable_ohlcv(on_ohlcv)
         self._ohlcv_audit_degraded = False
         self._on_heartbeat = on_heartbeat
+        self._on_stop = on_stop
         self._on_signal_outcome = on_signal_outcome
         self._on_financing_cash_flow = on_financing_cash_flow
         self._on_performance = on_performance
@@ -3591,6 +3594,7 @@ class LiveTrader:
         )
 
         shutdown_reason = "normal"
+        stopped_cleanly = False
         try:
             while self._running:
                 with self._cycle_lock:
@@ -3622,6 +3626,7 @@ class LiveTrader:
                     diagnostics = self._last_cycle_diagnostics
                     cycle_seconds = diagnostics.cycle_seconds if diagnostics else 0.0
                     self._sleep(max(0.0, self._poll_seconds - cycle_seconds))
+            stopped_cleanly = True
         except Exception:
             shutdown_reason = "unhandled exception"
             logger.exception("LiveTrader crashed")
@@ -3640,6 +3645,17 @@ class LiveTrader:
                 finally:
                     self._close()
             logger.info("LiveTrader stopped (reason: %s)", shutdown_reason)
+            if stopped_cleanly:
+                self._record_stop()
+
+    def _record_stop(self) -> None:
+        """Tell the sink the run ended on purpose; after the lease is released."""
+        if self._on_stop is None:
+            return
+        try:
+            self._on_stop(self._run_id)
+        except Exception:
+            logger.exception("Recording the clean stop of run %s failed", self._run_id)
 
     def _answer_poll_error(self, error: Exception) -> None:
         """Alert a cycle failing again and again, halting once its error is not an outage.

@@ -821,6 +821,7 @@ adapter = TelegramAdapter(config=config, credentials=creds)
 | `on_ohlcv_batch` | `on_ohlcv_batch(symbol, timeframe, bars)` — optional many-bar path of the same sink, `bars` being `(ts, bar)` pairs in ts order; the engine uses it for a decision's unrecorded window and a restart's re-read, which can run to thousands of bars, and otherwise sends them through `on_ohlcv` one by one. Only valid with `on_ohlcv`. Best-effort: a failure is logged and the rest skipped. A durable sink's queued rows also go through it, a run of one symbol's rows per call, so it must raise on a failed write as `on_ohlcv` does, and must declare `durable_ohlcv_delivery` as well: the constructor refuses one that does not |
 | `on_signal_outcome` | `on_signal_outcome(symbol, ts, signal, price, inputs=...)`; exits pass an extra `signal_type="exit"` kwarg; `inputs` is the bar's validated [signal inputs](#signal-inputs) or None |
 | `on_heartbeat` | `on_heartbeat(run_id)` |
+| `on_stop` | `on_stop(run_id)` — once, after the lease is released, when `run()` returns from a stop request or its iteration limit; never when the loop ends in an exception, and not when startup fails. A failed call is logged and dropped |
 | `on_performance` | `on_performance(run_id, account_id)` after a close/reduce/funding event and the current equity callback |
 | `warmup_fetcher` | `warmup_fetcher(symbol, tf_ccxt, limit) -> pd.DataFrame` |
 | `order_adapter` | `prepare_order(signal)`, `place_order(signal)`, `find_order(client_order_id, symbol)`, `get_order(order_id, symbol)`, `list_open_orders(symbol)`, `cancel_order(order_id, symbol)`, plus mandatory live reconciliation `get_position(PositionRequest)`; all order results follow the cumulative execution-report contract above |
@@ -945,6 +946,7 @@ flowchart TD
 | `entry_at` | when a position was entered | `position_events`, `Position`, `PositionState`, `TradeResult`, `PositionEvent`, `PositionEventRecord` |
 | `exit_at` | when a trade was exited | `TradeResult` |
 | `last_heartbeat_at` | last time the running process reported itself alive | `backtest_runs` |
+| `stopped_at` | last time a sim/live process ended on purpose; a heartbeat after it means the run started again; never set for a backtest | `backtest_runs` |
 | `available_at` | earliest safe observation time of one bar version; late corrections may be non-monotonic across `ts` | `run_bars`, the `on_ohlcv` bar |
 | `observed_at` | wall-clock time a sim/live engine received one bar version, kept by a queued row across retries and restarts; a bar first stored by a restart's re-read carries the restart's time; NULL for bars a backtest stored, which it replayed rather than observed | `run_bars`, the `on_ohlcv` bar |
 

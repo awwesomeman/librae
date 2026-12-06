@@ -343,6 +343,21 @@ def update_heartbeat(run_id: str, dsn: str | None = None) -> None:
         cur.close()
 
 
+def update_stopped_at(run_id: str, dsn: str | None = None) -> None:
+    """Record that a sim/live process ended on purpose.
+
+    ``stopped_at`` stays after a restart; a heartbeat newer than it says the run
+    is alive again, so nothing clears it. A backtest never has one.
+    """
+    with get_conn(dsn) as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE backtest_runs SET stopped_at = NOW() WHERE run_id = %s",
+            (run_id,),
+        )
+        cur.close()
+
+
 def _claim_backtest_cache_key(
     cur: PgCursor,
     backtest_cache_key: str | None,

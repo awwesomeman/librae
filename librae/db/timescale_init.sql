@@ -31,12 +31,12 @@ CREATE TABLE IF NOT EXISTS librae_schema_revision (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 INSERT INTO librae_schema_revision (singleton, revision)
-VALUES (TRUE, 13)
+VALUES (TRUE, 14)
 ON CONFLICT (singleton) DO NOTHING;
 DO $$
 BEGIN
-    IF (SELECT revision FROM librae_schema_revision WHERE singleton = TRUE) <> 13 THEN
-        RAISE EXCEPTION 'database schema revision does not match bootstrap revision 13';
+    IF (SELECT revision FROM librae_schema_revision WHERE singleton = TRUE) <> 14 THEN
+        RAISE EXCEPTION 'database schema revision does not match bootstrap revision 14';
     END IF;
 END
 $$;
@@ -130,6 +130,9 @@ CREATE TABLE IF NOT EXISTS backtest_runs (
     mode            TEXT DEFAULT 'backtest',
     poll_seconds    INTEGER,
     last_heartbeat_at TIMESTAMPTZ,
+    -- When a sim/live process last ended on purpose (a stop request, not a crash);
+    -- a heartbeat after it means the run started again. Never set for a backtest.
+    stopped_at      TIMESTAMPTZ,
     params          JSONB,
     execution_policy JSONB,
     risk_policy     JSONB,
@@ -503,6 +506,13 @@ BEGIN
            SELECT 1
            FROM information_schema.columns
            WHERE table_schema = current_schema()
+             AND table_name = 'backtest_runs'
+             AND column_name = 'stopped_at'
+       )
+       OR NOT EXISTS (
+           SELECT 1
+           FROM information_schema.columns
+           WHERE table_schema = current_schema()
              AND table_name = 'signal_events'
              AND column_name = 'inputs'
        )
@@ -540,7 +550,7 @@ BEGIN
            WHERE indexrelid = to_regclass(target || '.idx_run_bars_unique')
              AND indnullsnotdistinct
        ) THEN
-        RAISE EXCEPTION 'bootstrap did not produce the complete Librae schema revision 13';
+        RAISE EXCEPTION 'bootstrap did not produce the complete Librae schema revision 14';
     END IF;
 END
 $$;

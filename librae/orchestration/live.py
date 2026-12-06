@@ -566,6 +566,11 @@ class _TimescaleCallbacks:
 
         self._write(update_heartbeat, run_id)
 
+    def on_stop(self, run_id: str) -> None:
+        from librae.db.timescale_writer import update_stopped_at
+
+        self._write(update_stopped_at, run_id)
+
     def on_signal_outcome(
         self,
         symbol: str,
@@ -787,6 +792,7 @@ def build_live_trader(
         on_ohlcv=callbacks.on_ohlcv if callbacks else None,
         on_ohlcv_batch=callbacks.on_ohlcv_batch if callbacks else None,
         on_heartbeat=callbacks.on_heartbeat if callbacks else None,
+        on_stop=callbacks.on_stop if callbacks else None,
         on_signal_outcome=callbacks.on_signal_outcome if callbacks else None,
         on_financing_cash_flow=callbacks.on_financing_cash_flow if callbacks else None,
         on_runtime_event=callbacks.on_runtime_event if callbacks else None,
