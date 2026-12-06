@@ -1546,3 +1546,16 @@ class TestSignalInputs:
                 cur=cursor,
             )
         cursor.execute.assert_not_called()
+
+
+@patch("librae.db.timescale_writer.get_conn")
+def test_update_stopped_at_stamps_only_its_own_run_with_the_database_clock(get_conn) -> None:
+    from librae.db.timescale_writer import update_stopped_at
+
+    cursor = get_conn.return_value.__enter__.return_value.cursor.return_value
+
+    update_stopped_at("run-1")
+
+    sql, values = cursor.execute.call_args.args
+    assert "SET stopped_at = NOW()" in sql and "WHERE run_id = %s" in sql
+    assert values == ("run-1",)

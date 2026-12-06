@@ -117,20 +117,36 @@ def _strategy_cards(cards: pd.DataFrame, chosen: str | None, run_key: str) -> No
                     key=f"librae_cardpick_{card['mode']}_{index}",
                     on_click=_choose_strategy,
                     args=(card["strategy_name"], card["run_id"], run_key),
-                    # The button covers the card, so its tooltip is the card's full text.
-                    help=ui.card_tooltip(card),
+                    # The button covers the card, so a name the card may cut is its hover text.
+                    help=ui.card_help(card),
                 )
 
 
-def run_selectors(*, signal: bool = False) -> DeltaGenerator | None:
-    """The mode, the strategies of that mode as cards, and the chosen strategy's run.
+@dataclass(frozen=True)
+class Header:
+    """The surface of the chosen strategy: where each part of its header is drawn.
+
+    ``panel`` holds everything below the list of strategies. ``title`` is for the name and
+    its status; ``controls`` holds the choices that scope the page (mode, run, and where
+    one applies, account); ``facts`` holds when the run last reported and what acts on the
+    whole page. The page fills them, then continues in ``panel`` with its own content.
+    """
+
+    panel: DeltaGenerator
+    title: DeltaGenerator
+    controls: DeltaGenerator
+    facts: DeltaGenerator
+
+
+def run_selectors(*, signal: bool = False) -> Header | None:
+    """The strategies of one mode as a list of cards, then the chosen strategy's surface.
 
     The strategy page and the signal page (whose runs are those with signals) share
-    this. The filter above the cards lists each mode that has runs, with its strategy
-    count, and the cards show only the chosen mode. The header repeats the mode for the
-    chosen strategy alone, beside its run list; both change the one shared mode.
-    Returns the empty container to the left of those, for the run's title line: it
-    needs the run the list chooses. Returns None when there is no run to choose.
+    this. The list is its own band: a heading with the mode filter (one mode is a read-only
+    value) above one card per strategy, the chosen one marked. Below it the chosen
+    strategy's ``Header`` opens a surface of its own, where its mode (a strategy with runs
+    of several modes can switch) and its run are chosen; both change the one shared mode.
+    Returns None when there is no run to choose.
     """
     name_key, run_key = (SIGNAL_NAME_KEY, SIGNAL_RUN_KEY) if signal else (STRATEGY_KEY, RUN_KEY)
     runs = db.query(queries.SIGNAL_RUNS if signal else queries.RUNS, (queries.RECENT_RUNS,))
@@ -153,32 +169,39 @@ def run_selectors(*, signal: bool = False) -> DeltaGenerator | None:
     # The shared choice applies where this page offers it; otherwise the page shows its
     # first mode and leaves the choice for the page that does.
     chosen_mode = st.session_state.get(MODE_KEY)
-    if len(modes) == 1:
-        # One mode is not a choice to offer: it reads as text.
-        mode = modes[0]
-        ui.field("Mode", f"{mode.title()} {counts[mode]}")
-    else:
-        st.session_state[widget] = chosen_mode if chosen_mode in modes else modes[0]
-        mode = st.segmented_control(
-            "Mode",
-            modes,
-            key=widget,
-            format_func=lambda value: f"{value.title()} {counts[value]}",
-            required=True,
-            label_visibility="collapsed",
-            on_change=_choose_mode,
-            args=(widget,),
+    with st.container(key="librae_strategies"):
+        with st.container(
+            horizontal=True, vertical_alignment="center", gap="medium", key="librae_strategies_head"
+        ):
+            heading = st.empty()
+            if len(modes) == 1:
+                # One mode is not a choice to offer: it reads as text.
+                mode = modes[0]
+                ui.field("Mode", mode.title())
+            else:
+                st.session_state[widget] = chosen_mode if chosen_mode in modes else modes[0]
+                mode = st.segmented_control(
+                    "Mode",
+                    modes,
+                    key=widget,
+                    format_func=lambda value: f"{value.title()} {counts[value]}",
+                    required=True,
+                    label_visibility="collapsed",
+                    on_change=_choose_mode,
+                    args=(widget,),
+                )
+        with heading:
+            ui.list_heading("Strategies", counts[mode])
+        cards = queries.strategy_cards(
+            runs,
+            db.query(queries.ACCOUNT_OVERVIEW, (queries.RECENT_RUNS,)),
+            db.query(queries.RECENT_MARKS, (queries.RECENT_RUNS,)),
+            now(),
+            mode,
         )
-    cards = queries.strategy_cards(
-        runs,
-        db.query(queries.ACCOUNT_OVERVIEW, (queries.RECENT_RUNS,)),
-        db.query(queries.RECENT_MARKS, (queries.RECENT_RUNS,)),
-        now(),
-        mode,
-    )
-    keep_valid(name_key, cards["strategy_name"].tolist())
-    strategy = st.session_state[name_key]
-    _strategy_cards(cards, strategy, run_key)
+        keep_valid(name_key, cards["strategy_name"].tolist())
+        strategy = st.session_state[name_key]
+        _strategy_cards(cards, strategy, run_key)
     preferred = cards.set_index("strategy_name")["run_id"].get(strategy)
     shown = runs[(runs["strategy_name"] == strategy) & (runs["mode"] == mode)]
     # A run's own start, not its run time, which each restart updates.
@@ -201,42 +224,55 @@ def run_selectors(*, signal: bool = False) -> DeltaGenerator | None:
         m for m in modes if m in set(runs.loc[runs["strategy_name"] == strategy, "mode"])
     ]
     head_widget = SIGNAL_HEAD_MODE_KEY if signal else STRATEGY_HEAD_MODE_KEY
-    with st.container(
-        horizontal=True, vertical_alignment="center", gap="small", key="librae_run_controls"
-    ):
-        header = st.container(width="stretch", key="librae_strategy_head")
-        with st.container(
-            horizontal=True,
-            vertical_alignment="center",
-            gap="small",
-            width="content",
-            key="librae_run_pick",
-        ):
+    panel = st.container(key="librae_detail")
+    with panel:
+        title = st.container(key="librae_strategy_head")
+        controls = st.container(
+            horizontal=True, vertical_alignment="center", gap="medium", key="librae_run_controls"
+        )
+        facts = st.container(
+            horizontal=True, vertical_alignment="center", gap="medium", key="librae_detail_facts"
+        )
+        with controls:
             if len(strategy_modes) > 1:
-                st.session_state[head_widget] = mode
-                st.segmented_control(
-                    "Run mode",
-                    strategy_modes,
-                    key=head_widget,
-                    format_func=str.title,
-                    required=True,
-                    label_visibility="collapsed",
-                    on_change=_choose_mode,
-                    args=(head_widget,),
-                )
-            if len(run_ids) == 1:
-                ui.field("Run", labels[run_ids[0]])
+                with _control_group("librae_mode_pick"):
+                    ui.control_label("Mode")
+                    st.session_state[head_widget] = mode
+                    st.segmented_control(
+                        "Run mode",
+                        strategy_modes,
+                        key=head_widget,
+                        format_func=str.title,
+                        required=True,
+                        label_visibility="collapsed",
+                        on_change=_choose_mode,
+                        args=(head_widget,),
+                    )
             else:
-                st.selectbox(
-                    "Run",
-                    run_ids,
-                    key=run_key,
-                    format_func=lambda run_id: f"Run \u00b7 {labels[run_id]}",
-                    placeholder="No runs recorded",
-                    label_visibility="collapsed",
-                    width=280,
-                )
-    return header
+                ui.field("Mode", mode.title())
+            with _control_group("librae_run_pick"):
+                if len(run_ids) == 1:
+                    ui.field("Run", labels[run_ids[0]])
+                else:
+                    ui.control_label("Run")
+                    st.selectbox(
+                        "Run",
+                        run_ids,
+                        key=run_key,
+                        format_func=labels.get,
+                        placeholder="No runs recorded",
+                        label_visibility="collapsed",
+                        width=250,
+                    )
+                    ui.control_note(f"{len(run_ids)} runs")
+    return Header(panel, title, controls, facts)
+
+
+def _control_group(key: str) -> DeltaGenerator:
+    """A label and the control it names, kept together where the row wraps."""
+    return st.container(
+        horizontal=True, vertical_alignment="center", gap="small", width="content", key=key
+    )
 
 
 def selected_accounts() -> pd.DataFrame:
@@ -298,24 +334,31 @@ def selection() -> Selection | None:
     )
 
 
-def account_selector(selected: Selection) -> Selection:
-    """Account scope applies to performance and positions, never signals or events."""
+def account_control(selected: Selection) -> Selection:
+    """The run's account, drawn in the header where it applies to the whole run.
+
+    One account is plain text with its currency; several are a choice, which scopes the
+    Performance and Positions sections (balances are never combined).
+    """
     accounts = selected_accounts()
     if accounts.empty:
         return selected
     labels = {row.account_id: f"{row.account_id} · {row.currency}" for row in accounts.itertuples()}
-    if len(accounts) == 1:
-        account_id = accounts["account_id"].iloc[0]
-        ui.field("Account", labels[account_id])
-        return Selection(selected.run, account_id, str(accounts["currency"].iloc[0]))
-    account_id = st.segmented_control(
-        "Account",
-        accounts["account_id"].tolist(),
-        key=ACCOUNT_KEY,
-        format_func=labels.get,
-        required=True,
-        help="Performance and positions for this account only; balances are never combined.",
-    )
+    with _control_group("librae_account_pick"):
+        if len(accounts) == 1:
+            account_id = accounts["account_id"].iloc[0]
+            ui.field("Account", labels[account_id])
+            return Selection(selected.run, account_id, str(accounts["currency"].iloc[0]))
+        ui.control_label("Account")
+        account_id = st.segmented_control(
+            "Account",
+            accounts["account_id"].tolist(),
+            key=ACCOUNT_KEY,
+            format_func=labels.get,
+            required=True,
+            label_visibility="collapsed",
+            help="Performance and Positions for this account only; balances are never combined.",
+        )
     currency = accounts.loc[accounts["account_id"] == account_id, "currency"].iloc[0]
     return Selection(selected.run, account_id, str(currency))
 
@@ -360,6 +403,8 @@ def _explain_status(row: pd.Series, status: str) -> str:
         "running": f"Updated within {limit}.{cadence}",
         "stale": f"No update for more than {limit}.{cadence}",
         "not polling": "No update or valid check interval is recorded for this run.",
+        "stopped": "The engine recorded a stop and has not updated since: the run ended on "
+        "purpose.",
     }[status]
     if row["halted"] is False or (pd.notna(row["halted"]) and not row["halted"]):
         explanation += " The checkpoint is not halted."
@@ -372,14 +417,55 @@ def _health_label(health: queries.RunHealth) -> str:
     return ui.STATE_LABELS[health.state]
 
 
+# A halt's own message can run long (a contract halt names each contract); the hover keeps its head.
+_HALT_MESSAGE_CHARS = 400
+
+
+def _halt_reason(halt: pd.DataFrame) -> str:
+    """The newest recorded halt as ``title. message``; empty when none was recorded."""
+    if halt.empty or pd.isna(halt["reason"].iloc[0]):
+        return ""
+    text = f"{halt['reason'].iloc[0]}."
+    message = halt["message"].iloc[0]
+    if isinstance(message, str) and message:
+        cut = (
+            message
+            if len(message) <= _HALT_MESSAGE_CHARS
+            else message[:_HALT_MESSAGE_CHARS] + "\u2026"
+        )
+        text += f" {cut}"
+    return text
+
+
+def _reason_sentence(lead: str, halt: pd.DataFrame | None) -> str:
+    reason = "" if halt is None else _halt_reason(halt)
+    return lead + reason if reason else ""
+
+
 def _health_detail(
-    health: queries.RunHealth, row: pd.Series, marks: pd.DataFrame, current: pd.Timestamp
+    health: queries.RunHealth,
+    row: pd.Series,
+    marks: pd.DataFrame,
+    current: pd.Timestamp,
+    halt: pd.DataFrame | None = None,
 ) -> str:
-    """What a run's state means, with the run's own check interval and the market's schedule."""
+    """What a run's state means, with the run's own check interval and the market's schedule.
+
+    ``halt`` is the run's newest recorded halt (``queries.LATEST_HALT``), whose reason a
+    Halted run adds to the explanation.
+    """
     detail = {
         "bankrupt": "The account's equity reached zero or below; the run has stopped trading.",
+        "stopped": "The engine recorded a shutdown"
+        + (f" at {tz.label(row['stopped_at'])}" if pd.notna(row.get("stopped_at")) else "")
+        + " and has not reported since. The run is not trading; this is not a fault."
+        + (
+            _reason_sentence(" Halted before stopping: ", halt)
+            if pd.notna(row["halted"]) and row["halted"]
+            else ""
+        ),
         "halted": "The checkpoint is halted; no new entries are placed until an operator "
-        "resets it.",
+        "resets it." + _reason_sentence(" Reason: ", halt),
     }.get(health.state)
     if detail is None:
         match (health.state, health.cause):
@@ -406,35 +492,54 @@ def _health_detail(
                 detail = _explain_status(row, "stale" if cause == "heartbeat" else "not polling")
             case _:
                 detail = _explain_status(row, "running")
-    if health.state not in ("halted", "bankrupt") and pd.isna(row["halted"]):
+    if health.state not in ("halted", "bankrupt", "stopped") and pd.isna(row["halted"]):
         detail += " No halt flag is recorded in the latest checkpoint."
     return f"{detail} Checked {tz.label(current, '%H:%M:%S')}."
 
 
 @st.fragment(run_every=REFRESH_SECONDS)
 def title_line(run_id: str, name: str, mode: str, timeframe: str) -> None:
-    """Strategy name, timeframe tag and the run's one status chip, then when it last reported.
+    """Strategy name, timeframe tag and the run's one status chip.
 
     The chip is the run's only status: ``queries.run_health`` decides it and its hover text
-    says why. Below it, how long ago the run updated, its newest stored bar and the bar its
-    signals were last checked on. The run id is the name's hover text. A backtest has no
-    runtime, so it shows only the name and tag.
+    says why. The run id is the name's hover text. A backtest has no runtime, so it shows
+    only the name and tag.
     """
     tags = f'<span class="mode-badge">{escape(str(timeframe))}</span>'
     title = f'<h1 class="strategy-title">{ui.hint(name, f"Run ID: {run_id}")}</h1>'
     state = None if mode == "backtest" else db.query(queries.RUN_STATE, (run_id,))
-    if state is None or state.empty:
-        st.html(
-            f'<div class="strategy-head"><div class="strategy-head-main">{title}{tags}</div></div>'
+    chip = ""
+    if state is not None and not state.empty:
+        row = state.iloc[0]
+        marks = db.query(queries.LATEST_MARKS, (run_id,))
+        current = now()
+        health = queries.run_health(row, marks, current)
+        halted = pd.notna(row["halted"]) and bool(row["halted"])
+        halt = (
+            db.query(queries.LATEST_HALT, (run_id,))
+            if halted and health.state in ("halted", "stopped")
+            else None
         )
+        chip = ui.status_chip(
+            health.state, _health_label(health), _health_detail(health, row, marks, current, halt)
+        )
+    st.html(
+        f'<div class="strategy-head"><div class="strategy-head-main">{title}{tags}{chip}</div></div>'
+    )
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def freshness_line(run_id: str, mode: str) -> None:
+    """How long ago the run updated, its newest stored bar and the bar its signals were last checked on.
+
+    A backtest has no runtime, so it has none of the three.
+    """
+    state = None if mode == "backtest" else db.query(queries.RUN_STATE, (run_id,))
+    if state is None or state.empty:
         return
     row = state.iloc[0]
     marks = db.query(queries.LATEST_MARKS, (run_id,))
     current = now()
-    health = queries.run_health(row, marks, current)
-    chip = ui.status_chip(
-        health.state, _health_label(health), _health_detail(health, row, marks, current)
-    )
     heartbeat = row["last_heartbeat_at"]
     decision = row["last_decision_bar"]
     newest = marks["ts"].max() if not marks.empty else None
@@ -454,7 +559,12 @@ def title_line(run_id: str, name: str, mode: str, timeframe: str) -> None:
     meta = (
         ui.hint(
             updated,
-            _explain_status(row, queries.run_status(heartbeat, row["poll_seconds"], current))
+            _explain_status(
+                row,
+                "stopped"
+                if queries.is_stopped(row.get("stopped_at"), heartbeat)
+                else queries.run_status(heartbeat, row["poll_seconds"], current),
+            )
             + (f" Last updated: {tz.label(heartbeat)}." if pd.notna(heartbeat) else "")
             + f" Checked {tz.label(current, '%H:%M:%S')}.",
         )
@@ -477,10 +587,7 @@ def title_line(run_id: str, name: str, mode: str, timeframe: str) -> None:
             "and Runtime Events.",
         )
     )
-    st.html(
-        f'<div class="strategy-head"><div class="strategy-head-main">{title}{tags}{chip}</div>'
-        f'<div class="strategy-head-meta">{meta}</div></div>'
-    )
+    st.html(f'<div class="strategy-head-meta">{meta}</div>', width="content")
 
 
 def missing_bars(mode: str) -> str:
@@ -490,20 +597,19 @@ def missing_bars(mode: str) -> str:
     return "A sim or live run stores the bars behind its decisions; none are recorded here."
 
 
-def refresh_button(page: Literal["performance", "positions", "signal"]) -> None:
+def refresh_button(page: Literal["strategy", "signal"]) -> None:
     """Refresh the whole page now, without resetting selections."""
-    with st.container(horizontal=True, horizontal_alignment="right", key=f"librae_{page}_toolbar"):
-        if st.button(
-            "Refresh",
-            icon=":material/refresh:",
-            type="tertiary",
-            key=f"librae_{page}_refresh",
-            help=f"Latest snapshot: every {REFRESH_SECONDS} seconds. "
-            f"Historical results and charts: every {HISTORY_REFRESH_SECONDS // 60} minutes. "
-            "Refresh updates the whole page now.",
-        ):
-            db.clear_query_cache()
-            st.rerun()
+    if st.button(
+        "Refresh",
+        icon=":material/refresh:",
+        type="tertiary",
+        key=f"librae_{page}_refresh",
+        help=f"Latest snapshot: every {REFRESH_SECONDS} seconds. "
+        f"Historical results and charts: every {HISTORY_REFRESH_SECONDS // 60} minutes. "
+        "Refresh updates the whole page now.",
+    ):
+        db.clear_query_cache()
+        st.rerun()
 
 
 def first_equity(run_id: str, account_id: str) -> float | None:

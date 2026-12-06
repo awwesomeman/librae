@@ -63,9 +63,10 @@ SIGNAL_RUNS = """
 
 # Halt flag and last decision bar come from the live runtime's checkpoint, the
 # state a restart resumes from; a backtest has no checkpoint row. A run is
-# bankrupt when any of its accounts is.
+# bankrupt when any of its accounts is. ``stopped_at`` is when a sim or live
+# engine last recorded a clean stop; a backtest never has one.
 RUN_STATE = """
-    SELECT br.mode, br.timeframe, br.poll_seconds, br.last_heartbeat_at,
+    SELECT br.mode, br.timeframe, br.poll_seconds, br.last_heartbeat_at, br.stopped_at,
            rs.halted, rs.last_decision_bar, sp.bankrupt
     FROM backtest_runs br
     LEFT JOIN LATERAL (
@@ -101,7 +102,7 @@ RUN_INFO = """
 ACCOUNT_OVERVIEW = """
     WITH RECURSIVE recent_runs AS (
       SELECT run_id, strategy_name, mode, timeframe, poll_seconds, last_heartbeat_at,
-             run_at, started_at
+             run_at, started_at, stopped_at
       FROM backtest_runs
       ORDER BY run_at DESC, run_id
       LIMIT %s
@@ -151,7 +152,7 @@ ACCOUNT_OVERVIEW = """
     SELECT r.strategy_name, r.mode, r.timeframe, r.run_id, le.account_id, le.currency,
            le.ts AS last_equity_at, le.equity, le.first_equity, le.gross_exposure,
            le.net_exposure, le.concentration, pc.open_positions, r.poll_seconds, r.last_heartbeat_at,
-           r.run_at, r.started_at, rs.halted, rs.last_decision_bar, sp.bankrupt
+           r.run_at, r.started_at, r.stopped_at, rs.halted, rs.last_decision_bar, sp.bankrupt
     FROM recent_runs r
     LEFT JOIN latest_equity le ON le.run_id = r.run_id
     LEFT JOIN position_counts pc ON pc.run_id = le.run_id AND pc.account_id = le.account_id
@@ -361,6 +362,16 @@ RUNTIME_EVENTS = """
     LIMIT %s
 """
 
+# Why the run is halted: the newest halt it recorded. A halt reset after it clears the
+# run's halted flag, so the header asks only while the checkpoint says halted.
+LATEST_HALT = """
+    SELECT detail->>'reason' AS reason, detail->>'message' AS message
+    FROM runtime_events
+    WHERE run_id = %s AND event_type = 'halted'
+    ORDER BY ts DESC
+    LIMIT 1
+"""
+
 
 EMPTY = "\u2014"
 
@@ -532,7 +543,8 @@ class RunHealth:
     """Where a polling run stands: the one state every page shows for it.
 
     ``state`` is ``running``, ``closed`` (alive, waiting for ``next_open``),
-    ``stalled``, ``halted`` or ``bankrupt``. A stalled run says why in
+    ``stalled``, ``stopped`` (its engine recorded a shutdown and has not reported
+    since), ``halted`` or ``bankrupt``. A stalled run says why in
     ``cause``: ``no_heartbeat`` (nothing recorded), ``heartbeat`` (the engine
     stopped reporting), ``data`` (the market is open but ``symbol``'s next
     bar is overdue) or ``unplaced`` (the newest bar is old, and no calendar could say
@@ -549,6 +561,18 @@ class RunHealth:
 
 def _flag(value: object) -> bool:
     return False if value is None or pd.isna(value) else bool(value)
+
+
+def is_stopped(stopped_at: object, last_heartbeat_at: object) -> bool:
+    """Whether the engine recorded a shutdown that no later heartbeat has outlived.
+
+    A run is stopped on that record alone, never on how long it has been quiet:
+    silence also describes a hung or crashed engine, which is ``stalled``. A restart
+    reports again, so its heartbeat is newer than the shutdown it left behind.
+    """
+    if stopped_at is None or pd.isna(stopped_at):
+        return False
+    return bool(pd.isna(last_heartbeat_at) or last_heartbeat_at <= stopped_at)
 
 
 def _market_wait(
@@ -607,8 +631,10 @@ def run_health(row: pd.Series, marks: pd.DataFrame, now: datetime) -> RunHealth:
     """The one state of a polling run, for its header, its card and the run directory.
 
     ``row`` has the run's ``timeframe``, ``poll_seconds``, ``last_heartbeat_at``,
-    ``halted``, ``bankrupt`` and ``last_decision_bar``, and ``marks`` the newest stored
-    bar of each of its symbols (``LATEST_MARKS``). Bankruptcy and a halt come first;
+    ``stopped_at``, ``halted``, ``bankrupt`` and ``last_decision_bar``, and ``marks`` the
+    newest stored bar of each of its symbols (``LATEST_MARKS``). Bankruptcy comes first,
+    then a recorded shutdown (``is_stopped``), which ends every other question: a run
+    that is not running has no overdue bar and no halt to act on. A halt follows;
     then a silent engine (``run_status``), which a closed market does not explain;
     last, each symbol's newest bar against its own trading calendar, so that a bar
     the market has not yet opened for is not overdue. A run with no stored bar, or
@@ -616,6 +642,8 @@ def run_health(row: pd.Series, marks: pd.DataFrame, now: datetime) -> RunHealth:
     (``last_decision_bar`` when none is stored), which does not know closures; the
     verdict is then ``unplaced``, not an overdue bar of an open market.
     """
+    if is_stopped(row.get("stopped_at"), row["last_heartbeat_at"]):
+        return RunHealth("bankrupt" if _flag(row["bankrupt"]) else "stopped")
     poll = row["poll_seconds"]
     grace = pd.Timedelta(
         seconds=float(poll) * HEARTBEAT_STALE_AFTER_POLLS if pd.notna(poll) and poll > 0 else 0
@@ -698,6 +726,7 @@ def with_health(frame: pd.DataFrame, marks: pd.DataFrame, now: datetime) -> pd.D
                     "timeframe": row.timeframe,
                     "poll_seconds": row.poll_seconds,
                     "last_heartbeat_at": row.last_heartbeat_at,
+                    "stopped_at": row.stopped_at,
                     "halted": row.halted,
                     "bankrupt": row.bankrupt,
                     "last_decision_bar": row.last_decision_bar,

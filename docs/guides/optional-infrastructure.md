@@ -203,29 +203,40 @@ Times display in `LIBRAE_CONSOLE_TIMEZONE` (an IANA name such as
 UTC.
 
 Use **Overview** for the recent run directory; clicking a strategy name opens
-**Strategy** with that run and account. A strategy run opens with its header (name, timeframe, one status chip,
-when it last updated, its newest stored bar and the bar its signals were last checked on) and, when the run
-stores a description, that text as written; then come Performance, Positions,
-Runtime Events and Settings. Performance and Positions use the account
-selection. Performance leads with one row of the account's results: return, net
+**Strategy** with that run and account. **Strategy** has two surfaces: the list
+of strategies, then the chosen strategy's own panel. The panel's header holds
+everything that belongs to the whole run, once: the name, timeframe and one
+status chip; the Mode, Run and Account controls; when the run last updated, its
+newest stored bar and the bar its signals were last checked on; and View Signals
+and the whole-page Refresh. A run's description, when it stores one, follows as
+written; then come Performance, Positions, Runtime Events and Settings, whose
+own controls sit at the top of their sections. The account chosen in the header
+applies to Performance and Positions. Performance leads with one row of the account's results: return, net
 P&L, drawdown, Period Sharpe and Period Sortino from the equity curve (return
 against the first equity point; the figures cover the latest
 `queries.HISTORY_ROWS` rows), then trade count, win rate and profit factor from
 the stored summary, which changes only when a trade closes. Settings groups the run's configuration, params and
 policies; Bar Sessions is the sessions the bars cover, not when the strategy
 trades.
-A mode filter atop Strategy (Live, Sim, Backtest, each with its strategy count)
+The list's mode filter (Live, Sim, Backtest, each with its strategy count)
 limits one sideways-scrolled row of strategy cards to that mode, newest start
-first. A card shows the mode, run state and open positions of a polling run, its
-equity and return; it stands for the strategy's newest run of the chosen mode, so
-a strategy with live and sim runs has a card under each, and choosing it opens
-that run. The header's Mode control (the strategy's own modes) and Run list narrow
-to any other run of the strategy; a run is named by when it started, not by its last
-restart. A control with a single choice (the mode, the account, the symbol, the run) reads
-as plain text. Lists cover the most recent runs, bounded by `queries.RECENT_RUNS`.
+first, and the heading counts the cards. A card shows the strategy's name in
+full (it wraps to a second line; a name or footer that still does not fit is the
+card's hover text), the run
+state of a polling run, its equity and return, and the mode and open positions;
+it stands for the strategy's newest run of the chosen mode, so a strategy with
+live and sim runs has a card under each, and choosing it opens that run. The
+chosen card is marked with the accent and its panel's top edge shares it. The
+header's Mode control (the strategy's own modes) and Run list narrow to any
+other run of the strategy; a run is named by when it started, not by its last
+restart. A control with a single choice (the mode, the account, the symbol, the
+run) reads as a read-only value pill of the same size as the control. Lists cover the most recent runs, bounded by `queries.RECENT_RUNS`.
 
-The chip is Running, Market closed (with the next open), Stalled, Halted or
-Bankrupt, and its hover text says why. A closed market comes from the trading
+The chip is Running, Market closed (with the next open), Stalled, Stopped, Halted or
+Bankrupt, and its hover text says why. Stopped means the run's `stopped_at`, which a
+sim or live engine writes when it ends on a stop request, is set and no heartbeat
+followed it; silence alone is never Stopped, because a hung or
+crashed engine is silent too. A closed market comes from the trading
 calendar of the symbols' stored bars, so a weekend or holiday is neither a stall nor a
 delayed bar; an
 engine that stopped reporting is Stalled whether the market is open or not. Positions
@@ -240,9 +251,8 @@ network. A candle chart opens on its newest bars and an equity curve on the
 whole run; dragging pans, the price axis fits the visible range, and
 **Latest** returns to the newest bars.
 
-**Signal** uses the same mode filter, cards and run header over runs with
-recorded signals, and shares the chosen strategy and mode with Strategy; no
-account applies. **View Signals** in Strategy opens
+**Signal** uses the same list and header over runs with recorded signals,
+without the account control, and shares the chosen strategy and mode with Strategy. **View Signals** in Strategy opens
 the same run in Signal. Analysis names come from the saved `strategy_name`;
 they can label a standalone analysis without a portfolio backtest.
 `save_signal_results()` needs a `run_id` to appear in the console and
@@ -255,10 +265,10 @@ without a run ID are not selectable in the console.
 - Status panels (run status, equity, open positions, runtime events and latest
   signals) rerun every `LIBRAE_CONSOLE_REFRESH_SECONDS` (default 30) as
   Streamlit fragments. Performance, fills and signal analysis refresh every
-  five minutes. Each financial or signal view has a whole-page Refresh button
-  above its content; the data's age and check time are in the header's hover text.
+  five minutes. The header's whole-page Refresh button reloads every
+  section; the data's age and check time are in the header's hover text.
   Queries are cached for a few seconds so open tabs share database reads.
-- A run's state (Running, Market closed, Stalled, Halted, Bankrupt) comes from one
+- A run's state (Running, Market closed, Stalled, Stopped, Halted, Bankrupt) comes from one
   function, `queries.run_health`, so the header chip, the strategy cards and the
   Overview's Status and Data Freshness columns always agree. Alerting stays
   with the notifier and health checks, not the console.

@@ -69,9 +69,15 @@ def page_description(text: str) -> None:
     st.html(f'<p class="page-description">{escape(text)}</p>')
 
 
-def section_header(title: str, note: str = "") -> None:
+def section_header(title: str, note: str = "", *, inline: bool = False) -> None:
+    """A section's heading and, muted beside it, what it covers.
+
+    ``inline`` sizes it to its text, for a heading that shares a row with a control.
+    """
     st.html(
-        f'<div class="section-heading"><h2>{escape(title)}</h2><span>{escape(note)}</span></div>'
+        f'<div class="section-heading{" inline" if inline else ""}"><h2>{escape(title)}</h2>'
+        f"<span>{escape(note)}</span></div>",
+        width="content" if inline else "stretch",
     )
 
 
@@ -90,6 +96,7 @@ STATE_LABELS = {
     "running": "Running",
     "closed": "Market closed",
     "stalled": "Stalled",
+    "stopped": "Stopped",
     "halted": "Halted",
     "bankrupt": "Bankrupt",
 }
@@ -106,13 +113,32 @@ def state_note(chip: str, text: str) -> None:
 
 
 def field(label: str, value: str, *, stacked: bool = False) -> None:
-    """A control with a single choice, as plain text: its label, then the one value.
+    """A control with a single choice: its label, then the one value as a read-only pill.
 
     ``stacked`` puts the label above the value, as a form control's label sits.
     """
     st.html(
         f'<div class="field{" stacked" if stacked else ""}"><span class="field-label">{escape(label)}</span>'
-        f'<span class="field-value">{escape(value)}</span></div>'
+        f'<span class="field-value">{escape(value)}</span></div>',
+        width="content",
+    )
+
+
+def control_label(text: str) -> None:
+    """The label of a control drawn beside it, at the size every field label has."""
+    st.html(f'<span class="field-label">{escape(text)}</span>', width="content")
+
+
+def control_note(text: str) -> None:
+    """A muted note after a control, such as how many runs its list holds."""
+    st.html(f'<span class="field-note">{escape(text)}</span>', width="content")
+
+
+def list_heading(title: str, count: int) -> None:
+    """A list's heading with how many items it holds."""
+    st.html(
+        f'<div class="list-heading"><h2>{escape(title)}</h2><span>{count}</span></div>',
+        width="content",
     )
 
 
@@ -132,19 +158,30 @@ def card_notes(card: pd.Series) -> list[str]:
     return notes
 
 
-def card_tooltip(card: pd.Series) -> str:
-    """A card's full name and footer, for the hover text of the button laid over it."""
-    return " · ".join([str(card["strategy_name"]), str(card["mode"]).title(), *card_notes(card)])
+# A name this long can run past the card's two lines, and footer notes this long past its
+# one, so the card's button carries them in full.
+LONG_NAME = 28
+LONG_NOTES = 22
+
+
+def card_help(card: pd.Series) -> str | None:
+    """The card's full text as the hover text of the button over it, only where it may be cut."""
+    name = str(card["strategy_name"])
+    notes = card_notes(card)
+    if len(name) <= LONG_NAME and len(" \u00b7 ".join(notes)) <= LONG_NOTES:
+        return None
+    return " \u00b7 ".join([name, str(card["mode"]).title(), *notes])
 
 
 def strategy_card(card: pd.Series, *, selected: bool) -> str:
-    """One strategy's card: name and run state, return and equity, then a footer.
+    """One strategy's card: name, run state, return and equity, then a footer.
 
-    ``card`` is one row of ``queries.strategy_cards``. The name is one line; its full text
-    is the hover text of the button over the card (``card_tooltip``). The state is a dot with
-    its word, shown only for a polling run (a backtest's mode already says it has none).
-    Total Return, the only coloured figure, and Equity are labelled rows, a dash where there
-    is no equity yet. The footer holds the mode tag and, muted, ``card_notes``.
+    ``card`` is one row of ``queries.strategy_cards``. The name takes the card's width
+    and wraps to a second line, even inside one long word (``card_help`` carries what
+    still does not fit). The state is a dot with its word, shown only for a polling run
+    (a backtest's mode already says it has none). Total Return, the only coloured figure,
+    and Equity are labelled rows, a dash where there is no equity yet. The footer holds
+    the mode tag and, muted, ``card_notes``.
     """
     state = card["status"] if card["mode"] != "backtest" else None
     state = state if state in STATE_LABELS else None
@@ -167,11 +204,13 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
     name = escape(str(card["strategy_name"]))
     return (
         f'<div class="strategy-card{" is-selected" if selected else ""}">'
-        '<div class="card-top">'
-        f'<div class="card-name"><span>{name}</span></div>'
-        + (f'<span class="run-state state-{state}">{STATE_LABELS[state]}</span>' if state else "")
-        + "</div>"
-        f'<div class="card-figures">{figures}</div>'
+        f'<div class="card-name">{name}</div>'
+        + (
+            f'<div class="card-state"><span class="run-state state-{state}">{STATE_LABELS[state]}</span></div>'
+            if state
+            else ""
+        )
+        + f'<div class="card-figures">{figures}</div>'
         f'<div class="card-foot"><span class="mode-badge mode-{escape(str(card["mode"]))}">'
         f"{escape(str(card['mode']).title())}</span>{footer}</div></div>"
     )
@@ -195,7 +234,7 @@ def strategy_description(text: str) -> None:
     """The strategy's description as written: line breaks kept, no markup read."""
     st.html(
         '<section class="description" aria-label="Strategy Description">'
-        f'<h3 class="panel-title">Strategy</h3><p>{escape(text.strip())}</p></section>'
+        f"<p>{escape(text.strip())}</p></section>"
     )
 
 

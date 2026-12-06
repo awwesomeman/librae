@@ -1519,6 +1519,38 @@ class TestLiveTrader:
 
         assert observed == [0.75]
 
+    def test_a_clean_stop_reports_once_after_the_lease_is_released_and_a_crash_does_not(self):
+        order: list[str] = []
+        runner = make_live_runner(fetcher=lambda *_args, **_kwargs: _make_ohlcv_df())
+        stopped = MagicMock(side_effect=lambda run_id: order.append(f"stop:{run_id}"))
+        runner._on_stop = stopped
+        release = runner._release_lease
+        runner._release_lease = lambda: (order.append("release"), release())[1]
+
+        runner.run(max_iterations=1)
+
+        stopped.assert_called_once_with(runner._run_id)
+        assert order == ["release", f"stop:{runner._run_id}"]
+
+        crashed = make_live_runner(fetcher=lambda *_args, **_kwargs: _make_ohlcv_df())
+        crashed._on_stop = MagicMock()
+
+        def boom(_seconds):
+            raise RuntimeError("loop broke")
+
+        crashed._sleep = boom
+        crashed.run(max_iterations=2)
+
+        crashed._on_stop.assert_not_called()
+
+    def test_a_failing_stop_sink_does_not_stop_the_shutdown(self):
+        runner = make_live_runner(fetcher=lambda *_args, **_kwargs: _make_ohlcv_df())
+        runner._on_stop = MagicMock(side_effect=RuntimeError("db down"))
+
+        runner.run(max_iterations=1)
+
+        runner._on_stop.assert_called_once()
+
     def test_batch_features_share_one_primary_snapshot_and_cohort_frontier(self):
         timestamps = [datetime(2025, 1, 1, tzinfo=UTC)]
         first = _make_ohlcv_at(timestamps, price=100.0)

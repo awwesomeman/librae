@@ -52,6 +52,15 @@ EARLIER_RUNS = [
 ]
 FINAL_EQUITY |= {"run-backtest-2": 117300.0, "run-backtest-3": 109800.0, "run-trend-2": 102600.0}
 
+# A sim whose name outruns a card's line, and one whose engine recorded a shutdown long ago.
+LONG_NAME_RUN = "run-funding-arb"
+STOPPED_RUN = "run-atr-breakout"
+LONG_RUNS = [
+    (LONG_NAME_RUN, "funding_rate_arb_binance_btcusdt_perp", "sim", 8, 30, 10),
+    (STOPPED_RUN, "btc_atr_breakout", "sim", 40, 30, 40 * 86400),
+]
+FINAL_EQUITY |= {LONG_NAME_RUN: 101200.0, STOPPED_RUN: 96400.0}
+
 # Descriptions as runs store them (backtest_runs.description); runs not listed have none.
 DESCRIPTIONS = {
     "run-trend": """Entry: long when the close breaks above the 20-bar upper band (2 sigma) \
@@ -162,8 +171,13 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
                 ("run-trend-backtest", "Momentum Trend", "backtest", 12, None, 0),
                 *EXTRA_RUNS,
                 *EARLIER_RUNS,
+                *LONG_RUNS,
             ]
         ]
+    )
+    # The engine wrote its shutdown seconds after its last heartbeat; no other run did.
+    runs["stopped_at"] = (runs["last_heartbeat_at"] + pd.Timedelta(seconds=5)).where(
+        runs["run_id"] == STOPPED_RUN
     )
     base = 100000 + x * 55 + np.sin(x / 10) * 800
 
@@ -320,6 +334,17 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
             last_decision_bar=times[-1],
         )
         return pd.DataFrame([row])
+    if sql == queries.LATEST_HALT:
+        return pd.DataFrame(
+            [
+                {
+                    "reason": "Contract Bars Ended",
+                    "message": "TXFL6 (contract month 202612) holds a 1 long position, but "
+                    "its last trading day has passed. See Contract Bars Ended in the "
+                    "operational runbook",
+                }
+            ]
+        )
     if sql == queries.RUN_INFO:
         mode = runs.loc[runs["run_id"] == params[0], "mode"].iloc[0]
         live = mode != "backtest"

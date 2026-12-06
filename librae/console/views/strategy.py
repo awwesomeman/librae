@@ -38,31 +38,34 @@ def render() -> None:
     if selected is None or header is None:
         return
     run = selected.run
-    with header:
+    with header.controls:
+        selected = common.account_control(selected)
+    with header.title:
         common.title_line(run["run_id"], run["strategy_name"], run["mode"], run["timeframe"])
-    row = _run_info(run["run_id"])
-    # The description is optional plain text; a run without one shows no block.
-    description = None if row is None else row["description"]
-    if isinstance(description, str) and description.strip():
-        ui.strategy_description(description)
-
     signal_runs = db.query(queries.SIGNAL_RUNS, (queries.RECENT_RUNS,))
-    if run["run_id"] in signal_runs["run_id"].values:
-        st.button(
-            "View Signals",
-            type="tertiary",
-            icon=":material/arrow_outward:",
-            on_click=common.request_signal,
-            args=(run["run_id"],),
+    with header.facts:
+        common.freshness_line(run["run_id"], run["mode"])
+        if run["run_id"] in signal_runs["run_id"].values:
+            st.button(
+                "View Signals",
+                type="tertiary",
+                icon=":material/arrow_outward:",
+                on_click=common.request_signal,
+                args=(run["run_id"],),
+            )
+        common.refresh_button("strategy")
+    row = _run_info(run["run_id"])
+    with header.panel:
+        # The description is optional plain text; a run without one shows no block.
+        description = None if row is None else row["description"]
+        if isinstance(description, str) and description.strip():
+            ui.strategy_description(description)
+        common.keep_valid(common.SECTION_KEY, list(_SECTIONS))
+        section = st.radio(
+            "Strategy Sections",
+            list(_SECTIONS),
+            key=common.SECTION_KEY,
+            horizontal=True,
+            label_visibility="collapsed",
         )
-    common.keep_valid(common.SECTION_KEY, list(_SECTIONS))
-    section = st.radio(
-        "Strategy Sections",
-        list(_SECTIONS),
-        key=common.SECTION_KEY,
-        horizontal=True,
-        label_visibility="collapsed",
-    )
-    if section in ("Performance", "Positions"):
-        selected = common.account_selector(selected)
-    _SECTIONS[section](selected)
+        _SECTIONS[section](selected)

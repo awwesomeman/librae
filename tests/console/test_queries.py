@@ -81,6 +81,7 @@ def test_with_health_gives_every_run_the_state_its_header_shows() -> None:
             "poll_seconds": [60.0, 60.0, 60.0, float("nan"), 60.0],
             "halted": [True, False, False, None, False],
             "bankrupt": [False] * 5,
+            "stopped_at": [pd.NaT] * 5,
             "last_decision_bar": [saturday] * 5,
             "last_equity_at": [saturday, friday_night, saturday - pd.Timedelta(days=2)] * 1
             + [saturday, friday_night],
@@ -103,6 +104,38 @@ def test_with_health_gives_every_run_the_state_its_header_shows() -> None:
     # not polled; both account rows of one run agree.
     assert out["status"].tolist() == ["halted", "closed", "stalled", "not polling", "closed"]
     assert out["behind"].tolist() == [False, False, True, False, False]
+
+
+def test_with_health_reads_a_recorded_shutdown_as_stopped_and_not_behind() -> None:
+    now = pd.Timestamp("2026-12-07 03:10", tz="UTC")
+    last_beat = now - pd.Timedelta(days=30)
+    frame = pd.DataFrame(
+        {
+            "run_id": ["stopped", "silent"],
+            "mode": ["sim", "sim"],
+            "timeframe": ["H1", "H1"],
+            "poll_seconds": [30.0, 30.0],
+            "last_heartbeat_at": [last_beat, last_beat],
+            "stopped_at": [last_beat + pd.Timedelta(seconds=5), pd.NaT],
+            "halted": [False, False],
+            "bankrupt": [False, False],
+            "last_decision_bar": [last_beat, last_beat],
+        }
+    )
+    marks = pd.DataFrame(
+        {
+            "run_id": ["stopped", "silent"],
+            "symbol": ["BTC", "BTC"],
+            "ts": [last_beat, last_beat],
+            "calendar_id": ["24/7", "24/7"],
+            "session_mode": ["extended", "extended"],
+        }
+    )
+
+    out = queries.with_health(frame, marks, now)
+
+    assert out["status"].tolist() == ["stopped", "stalled"]
+    assert out["behind"].tolist() == [False, True]
 
 
 @pytest.mark.parametrize(
@@ -621,6 +654,7 @@ def _health(
     heartbeat_age=10,
     halted=False,
     bankrupt=False,
+    stopped_age=None,
     calendar="XTAIFEX",
     mode="extended",
 ):
@@ -630,6 +664,9 @@ def _health(
             "timeframe": "H1",
             "poll_seconds": 30,
             "last_heartbeat_at": now - pd.Timedelta(seconds=heartbeat_age),
+            "stopped_at": pd.NaT
+            if stopped_age is None
+            else now - pd.Timedelta(seconds=stopped_age),
             "halted": halted,
             "bankrupt": bankrupt,
             "last_decision_bar": pd.Timestamp(last_bar, tz="UTC"),
@@ -675,6 +712,29 @@ def test_bankruptcy_and_a_halt_outrank_every_other_state() -> None:
     assert _health(**quiet, halted=True).state == "halted"
     assert _health(**quiet, halted=True, bankrupt=True).state == "bankrupt"
     assert _health(**quiet, heartbeat_age=600, halted=True).state == "halted"
+
+
+def test_a_recorded_shutdown_is_stopped_however_long_ago_and_whatever_the_market() -> None:
+    long_ago = 40 * 86400
+    # Mid-session with an old bar, the shape that reads as an overdue bar while a run lives.
+    mid_session = {"now": "2026-12-07 03:10", "last_bar": "2026-12-04 20:00"}
+
+    stopped = _health(**mid_session, heartbeat_age=long_ago, stopped_age=long_ago - 5)
+    assert (stopped.state, stopped.cause, stopped.late) == ("stopped", "", False)
+    # Silence alone is never a stop: without the record the same run is stalled.
+    silent = _health(**mid_session, heartbeat_age=long_ago)
+    assert (silent.state, silent.cause) == ("stalled", "heartbeat")
+
+
+def test_a_restart_after_a_shutdown_is_not_stopped_and_a_bankruptcy_still_shows() -> None:
+    quiet = {"now": "2026-12-05 06:00", "last_bar": "2026-12-04 20:00"}
+
+    # The heartbeat is newer than the shutdown it outlived.
+    assert _health(**quiet, heartbeat_age=10, stopped_age=3600).state == "closed"
+    # A stopped run has no halt to act on, but its bankruptcy is a fact of the account.
+    assert _health(**quiet, heartbeat_age=605, stopped_age=600, halted=True).state == "stopped"
+    both = _health(**quiet, heartbeat_age=605, stopped_age=600, halted=True, bankrupt=True)
+    assert both.state == "bankrupt"
 
 
 def test_a_run_whose_calendar_is_unknown_falls_back_to_the_bar_age(caplog) -> None:
@@ -883,6 +943,7 @@ def test_the_directory_and_the_header_fall_back_on_the_same_decision_bar() -> No
         "timeframe": "H1",
         "poll_seconds": 30,
         "last_heartbeat_at": now,
+        "stopped_at": pd.NaT,
         "halted": False,
         "bankrupt": False,
         "last_decision_bar": bar,

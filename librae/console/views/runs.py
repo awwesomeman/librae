@@ -17,15 +17,16 @@ _COLUMNS = {
     "status": st.column_config.TextColumn(
         "Status",
         help="The same state as the strategy header: Running; Market closed, alive and "
-        "waiting for its market to open; Stalled, the engine stopped reporting or its "
-        "data is overdue; Halted, the checkpoint says so; Bankrupt, equity is gone. "
+        "waiting for its market to open; Stalled, the engine stopped reporting without "
+        "recording a shutdown, or its data is overdue; Stopped, the engine recorded a "
+        "shutdown; Halted, the checkpoint says so; Bankrupt, equity is gone. "
         "Not Polling is a backtest.",
     ),
     "freshness": st.column_config.TextColumn(
         "Data Freshness",
         help="Latest stored bar against its market's calendar: Current = the next bar is "
         "not yet due, or arrived within three check intervals of its close; Delayed = "
-        "overdue while the market is open; Historical = backtest, no live freshness check; "
+        "overdue while the market is open; Historical = backtest or stopped run, no live freshness check; "
         "No Data = no equity recorded.",
     ),
     "account_id": st.column_config.TextColumn("Account"),
@@ -57,7 +58,8 @@ _COLUMNS = {
         "Updated",
         format=tz.TABLE_FORMAT,
         timezone=tz.NAME,
-        help="When the run last reported; a run with no update for three check intervals is Stalled.",
+        help="When the run last reported; a run with no update for three check intervals is "
+        "Stalled, unless it recorded a clean stop, which makes it Stopped.",
     ),
     "run_id": st.column_config.TextColumn("Run ID"),
 }
@@ -146,7 +148,9 @@ def freshness_label(row: pd.Series) -> str:
     """Describe a run's data freshness without treating missing data as current."""
     if pd.isna(row["last_equity_at"]):
         return "No Data"
-    if row["mode"] == "backtest":
+    if row["mode"] == "backtest" or queries.is_stopped(
+        row.get("stopped_at"), row["last_heartbeat_at"]
+    ):
         return "Historical"
     return "Delayed" if row["behind"] else "Current"
 

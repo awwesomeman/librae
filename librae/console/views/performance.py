@@ -41,7 +41,6 @@ def render(selected: common.Selection) -> None:
     if selected.account_id is None:
         st.info("This run has not written an equity curve yet.")
         return
-    common.refresh_button("performance")
     _summary(run["run_id"], selected.account_id, selected.currency)
     _account_now(run["run_id"], selected.account_id, selected.currency)
     _history(selected)

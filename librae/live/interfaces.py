@@ -130,6 +130,10 @@ type OhlcvCallback = Callable[[str, str, dict[str, object], datetime], None]
 # write, since a normal return acknowledges queued rows.
 type OhlcvBatchCallback = Callable[[str, str, Sequence[tuple[datetime, dict[str, object]]]], None]
 type HeartbeatCallback = Callable[[str], None]
+# Called once with the run id when run() returns after a stop request or its
+# iteration limit, never when it exits through an exception. The sink must not
+# raise: the engine logs and drops a failure.
+type StopCallback = Callable[[str], None]
 type FinancingCashFlowCallback = Callable[[FinancingCashFlow], None]
 type RuntimeEventCallback = Callable[[RuntimeEvent], None]
 type PerformanceCallback = Callable[[str, str], None]

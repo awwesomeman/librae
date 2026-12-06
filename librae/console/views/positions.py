@@ -143,7 +143,6 @@ def render(selected: common.Selection) -> None:
     if selected.account_id is None:
         st.info("This run has not written an equity curve yet.")
         return
-    common.refresh_button("positions")
     _open_positions(selected.run["run_id"], selected.account_id, selected.run["mode"])
     _fills(selected)
 
@@ -190,10 +189,22 @@ def _fills(selected: common.Selection) -> None:
     fill_symbols = events["symbol"].dropna().unique().tolist() if not events.empty else []
     symbols = sorted({*bar_symbols, *fill_symbols})
     symbol = symbols[0] if symbols else None
-    if len(symbols) > 1:
-        symbol = st.selectbox("Symbol", symbols, key=f"librae_positions_symbol_{run_id}", width=240)
-    elif symbol is not None:
-        ui.field("Symbol", symbol)
+    # The symbol scopes this heading and the two tables below it, not Open Positions above.
+    with st.container(
+        horizontal=True, vertical_alignment="center", gap="medium", key="librae_fills_head"
+    ):
+        ui.section_header("Price And Fills", inline=True)
+        if len(symbols) > 1:
+            ui.control_label("Symbol")
+            symbol = st.selectbox(
+                "Symbol",
+                symbols,
+                key=f"librae_positions_symbol_{run_id}",
+                label_visibility="collapsed",
+                width=200,
+            )
+        elif symbol is not None:
+            ui.field("Symbol", symbol)
 
     own = _trades_of(trades, symbol)
     table = own.assign(costs=own["commission"] + own["slippage"] + own["tax"])[list(_TRADE_COLUMNS)]
@@ -202,7 +213,6 @@ def _fills(selected: common.Selection) -> None:
     table_key = f"librae_positions_trades_{run_id}_{account_id}_{symbol}_{len(table)}"
     trade = _chosen_trade(table_key, table)
 
-    ui.section_header("Price And Fills")
     if symbol not in bar_symbols:
         what = "This run stored no bars" if symbol is None else f"{symbol} has no stored bars"
         st.info(f"{what}. {common.missing_bars(selected.run['mode'])}")
@@ -243,7 +253,10 @@ def _fills(selected: common.Selection) -> None:
                 key=f"fills_{run_id}_{account_id}_{symbol}_{span}",
             )
 
-    ui.section_header("Closed Trades", "Newest first; select a row to chart that trade")
+    ui.section_header(
+        "Closed Trades",
+        f"{symbol + ' · ' if symbol else ''}Newest first; select a row to chart that trade",
+    )
     if table.empty:
         st.info("No closed trades yet.")
     else:
@@ -256,7 +269,7 @@ def _fills(selected: common.Selection) -> None:
             selection_mode="single-row",
         )
 
-    ui.section_header("Position Events")
+    ui.section_header("Position Events", symbol or "")
     shown = _fills_of(events, symbol)
     if shown.empty:
         st.info(f"No fills recorded for {symbol or 'this account'}.")
