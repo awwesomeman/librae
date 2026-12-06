@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # Mirrors .github/workflows/lint.yml: fail locally instead of in CI.
-# strategies/ is excluded — migrating out, not onboarded to lint.
 # Bypass with: git commit --no-verify
 
 set -e
 
-staged=$(git diff --cached --name-only --diff-filter=ACMR | grep -E '\.py$' | grep -v '^strategies/' || true)
+staged=$(git diff --cached --name-only --diff-filter=ACMR | grep -E '\.py$' || true)
 if [ -z "$staged" ]; then
     exit 0
 fi

@@ -4,6 +4,15 @@ Librae's engine can run entirely in memory. This guide explains the reference
 implementations that become relevant when you need persistence, broker
 execution, notifications, monitoring, or deployment.
 
+## Contents
+
+- [Component map](#component-map)
+- [TimescaleDB](#timescaledb)
+- [Console](#console)
+- [Brokers](#brokers)
+- [Notifications and custom sinks](#notifications-and-custom-sinks)
+- [Deployment examples](#deployment-examples)
+
 ## Component map
 
 | Component | Directory | Engine boundary |
@@ -42,9 +51,8 @@ pip install "librae[db] @ git+https://github.com/awwesomeman/librae.git@<tag-or-
 The reference Compose service initializes an empty database automatically;
 see [Schema revisions](#schema-revisions) for an existing database.
 
-Runs whose exact identities cannot be recovered are marked with
-`primary_subscriptions=[]` as legacy records; new writes still require a
-complete non-empty identity list. The reference
+`primary_subscriptions=[]` marks a run whose exact identities are unknown; a
+new write requires a complete non-empty identity list. The reference
 live factory treats `backtest_runs` registration as a startup precondition: if the
 foreign-key parent cannot be written, construction fails before polling or
 order execution and emits a distinct `DB Startup Failed` alert when a notifier
@@ -589,9 +597,7 @@ malformed, or stale marker does not make the deployment ready. The file lives
 on a tmpfs that Docker mounts empty at every container start, so after an
 automatic restart the deployment is not ready until the new process writes its
 own marker. Source: "When the container stops, the tmpfs mount is removed"
-([Docker tmpfs mounts](https://docs.docker.com/engine/storage/tmpfs/));
-observed empty after both a restart-policy and a manual restart on Docker
-Engine 29.4.0, 2026-09-26. The mount belongs to the container `trade.sh start`
+([Docker tmpfs mounts](https://docs.docker.com/engine/storage/tmpfs/)). The mount belongs to the container `trade.sh start`
 creates; `trade.sh restart` reuses the existing container as it was created,
 and `inspect` warns about a container without it.
 
@@ -635,10 +641,10 @@ credentials.
 readiness, and schema loading as separate stages. Readiness waits are bounded to 180 seconds by default; set
 `CLOUD_DEPLOY_TIMEOUT_SECONDS` to another positive integer for a slower host.
 
-Before the first account-specific live launch, stop any container created by
-the older `quant_live_<strategy>` naming contract. `trade.sh` rejects an
-unlabeled legacy live container because it cannot prove which account that
-process owns.
+`trade.sh` rejects a live container that lacks the account label, such as one
+created under the `quant_live_<strategy>` naming, because it cannot prove which
+account that process owns; stop such a container before an account-specific
+launch.
 
 `LiveTrader.run()` is a blocking polling loop. A deployment should run it
 under a supervisor appropriate to the environment and must provide durable

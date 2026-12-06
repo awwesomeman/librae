@@ -22,8 +22,8 @@ Usage:
     uv run python scripts/rehearse_alerts.py --scenario db-write
 
 Requires TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in the environment (.env).
-Record the result (message received? title/content correct?) in
-docs/guides/operational-runbook.md's rehearsal log.
+Keep the dated result (message received? title/content correct?) with the
+strategy release's readiness evidence (docs/guides/strategy-readiness.md).
 """
 
 from __future__ import annotations
@@ -174,7 +174,7 @@ def main() -> None:
         fn(notifier)
     print(
         f"\nSent {len(scenarios)} rehearsal alert(s). Confirm each arrived with the expected "
-        "title/content, then record it in docs/guides/operational-runbook.md."
+        "title/content, then keep the dated result with the strategy release evidence."
     )
 
 

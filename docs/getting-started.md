@@ -179,56 +179,12 @@ selection, a strategy-owned optimizer, and an explicitly sized multi-leg
 decision. Use the [strategy readiness checklist](guides/strategy-readiness.md)
 before promoting a strategy beyond research.
 
-## Add a new instrument
+## Declare your own instrument
 
-A symbol already in `librae/config/symbols.py`'s registry needs no
-configuration — copy an existing entry for the same broker/asset class as a
-working example. An unregistered contract of a built-in futures product
-(`ProductInfo` in `librae/config/symbols.py`) sets `product` in its
-`instrument_overrides` and inherits the product's specs and fee, leaving only
-its route (`data_source`, `data_adapter`, `continuous_alias` or
-`contract_month`). Any other unregistered symbol needs `instrument_overrides`
-in `config.yaml`, resolved from three separate sources:
-
-1. **The field schema** — routing and identity fields such as
-   `venue_symbol`/`currency`/`security_type`/`exchange`/`continuous_alias`/
-   `contract_month`, plus the optional common execution rules
-   `quantity_step`/`min_quantity`/`price_increment`/`min_notional`. Unknown
-   keys and invalid values are rejected when `RunConfig` is built. Accounting
-   fields such as `multiplier` and cost-model `tick_size` belong in
-   `symbol_cost_overrides`; a contract with no product declares its venue's
-   margin terms in `margin` (see
-   [Account margin](guides/engine-usage.md#account-margin)). Instrument
-   metadata is defined by `SymbolInfo`; the
-   broker request boundary is
-   `PositionRequest`/`OrderRequest` in
-   [`librae/live/executor.py`](../librae/live/executor.py), and both are walked
-   through with worked IBKR stock and futures examples in the "Per-symbol
-   overrides" section of [`architecture.md`](../architecture.md).
-2. **Broker-specific rules** — which fields a given broker actually needs
-   (for example, IBKR SMART-routes stocks by symbol alone and needs
-   `exchange` only for futures) are documented in that adapter's module
-   docstring: `librae/brokers/{shioaji,crypto,ibkr}_adapter.py`.
-3. **The real-world value** (which `exchange` code, which `security_type`) —
-   this is the broker's own contract data, not something Librae can look up
-   for you. Check the broker's contract search (IBKR TWS/Gateway, Shioaji's
-   `api.Contracts`, or `exchange.load_markets()` for a CCXT venue).
-
-A registered symbol can still override select routing fields per run via
-`instrument_overrides`; execution broker selection never falls back from
-`data_source` — set `strategy.broker` or
-`instrument_overrides.<symbol>.broker` explicitly.
-
-Set `quantity_step`, `min_quantity`, and `min_notional` only when they are stable
-constraints shared by research and live execution. The engine rounds quantity
-down before margin, liquidity, and risk checks, then applies the minimum notional
-to exposure-increasing orders; exits are never blocked by an entry minimum.
-Set `price_increment` from authoritative venue metadata when strategies submit
-explicit limit or protective prices. It is deliberately separate from the
-cost-model `tick_size`, which is only a slippage approximation and never an
-executable-price authority. Broker-discovered precision and changing venue
-rules remain final adapter checks; do not copy a transient value into the
-built-in registry.
+A registered symbol needs no configuration; any other symbol is declared in
+`instrument_overrides`. The fields, which broker rules apply, and where to
+look up the real-world values are in
+[Declaring an instrument](guides/engine-usage.md#declaring-an-instrument).
 
 ## Environment variables
 

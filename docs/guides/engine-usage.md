@@ -6,6 +6,29 @@ execution policy, risk controls, funding, reconciliation, staleness
 detection, and monitoring. For system boundaries, layering, and the DB
 schema, see `architecture.md`.
 
+## Contents
+
+- [Backtest](#backtest)
+- [Backtest data contract](#backtest-data-contract)
+- [Declaring an instrument](#declaring-an-instrument)
+- [Daily futures bars: timestamps, costs and rolls](#daily-futures-bars-timestamps-costs-and-rolls)
+- [Account and multi-asset / stock-picking strategies](#account-and-multi-asset--stock-picking-strategies)
+- [Static candidate universe and point-in-time selection](#static-candidate-universe-and-point-in-time-selection)
+- [Reversing a position](#reversing-a-position)
+- [Related multi-leg order contract](#related-multi-leg-order-contract)
+- [Trade outcome analysis](#trade-outcome-analysis)
+- [Execution policy, risk controls, and portfolio diagnostics](#execution-policy-risk-controls-and-portfolio-diagnostics)
+- [Position financing cash flows](#position-financing-cash-flows)
+- [Account margin](#account-margin)
+- [Reconciliation (live only)](#reconciliation-live-only)
+- [Data readiness and staleness (live and sim)](#data-readiness-and-staleness-live-and-sim)
+- [Same-symbol multi-frequency inputs](#same-symbol-multi-frequency-inputs)
+- [OHLCV audit delivery](#ohlcv-audit-delivery)
+- [Sim monitoring](#sim-monitoring)
+- [Mode comparison](#mode-comparison)
+- [Use-case capability matrix](#use-case-capability-matrix)
+- [Intentional defaults and resiliency fallbacks](#intentional-defaults-and-resiliency-fallbacks)
+
 ## Backtest
 
 ```python
@@ -24,14 +47,22 @@ class MyStrategy(Strategy):
         return []
 
 
-# 2. Run the engine (a RunConfig is usually built via librae.orchestration.cli.build_run())
-df = fetch_and_prepare(symbol, months)  # your own ETL
+# 2. Run the engine on a (symbol, datetime) frame from your own data pipeline.
+#    `config` is a RunConfig, defined in the next snippet.
 bt = Backtest(data=df, strategy=MyStrategy(), config=config)
 bt.run()
 
 # 3. Get the result
 output = bt.build_output()  # BacktestOutput
 ```
+
+`Backtest` has two first-class construction styles. `config=RunConfig` (used
+here; the CLI builds one through `librae.orchestration.cli.build_run()`)
+resolves a cost model per symbol and is the style the database pipeline needs.
+Passing `initial_balance`, `currency`, `cost_model` and `instrument_overrides`
+directly needs no `RunConfig`, as in the
+[README quickstart](../../README.md#quickstart). With `config`, its
+instrument, execution and risk settings are the only source.
 
 A minimal `RunConfig` for a registered symbol (here `BTCUSDT`, spot) names
 the strategy, symbols, bar size, market, data source, mode, and account;
@@ -231,6 +262,57 @@ across bars while a protection can trigger on any of them. Other bar-level engin
 same question with a documented heuristic or a configuration flag — see
 [the intrabar ambiguity ADR](../decisions/2026-09-07-intrabar-ambiguity-defers-rather-than-aborts.md)
 for why waiting is preferred here.
+
+## Declaring an instrument
+
+A symbol already in `librae/config/symbols.py`'s registry needs no
+configuration — copy an existing entry for the same broker/asset class as a
+working example. An unregistered contract of a built-in futures product
+(`ProductInfo` in `librae/config/symbols.py`) sets `product` in its
+`instrument_overrides` and inherits the product's specs and fee, leaving only
+its route (`data_source`, `data_adapter`, `continuous_alias` or
+`contract_month`). Any other unregistered symbol needs `instrument_overrides`
+in `config.yaml`, resolved from three separate sources:
+
+1. **The field schema** — routing and identity fields such as
+   `venue_symbol`/`currency`/`security_type`/`exchange`/`continuous_alias`/
+   `contract_month`, plus the optional common execution rules
+   `quantity_step`/`min_quantity`/`price_increment`/`min_notional`. Unknown
+   keys and invalid values are rejected when `RunConfig` is built. Accounting
+   fields such as `multiplier` and cost-model `tick_size` belong in
+   `symbol_cost_overrides`; a contract with no product declares its venue's
+   margin terms in `margin` (see
+   [Account margin](#account-margin)). Instrument
+   metadata is defined by `SymbolInfo`; the
+   broker request boundary is
+   `PositionRequest`/`OrderRequest` in
+   [`librae/live/executor.py`](../../librae/live/executor.py), and both are walked
+   through with worked IBKR stock and futures examples in the "Per-symbol
+   overrides" section of [`architecture.md`](../../architecture.md).
+2. **Broker-specific rules** — which fields a given broker actually needs
+   (for example, IBKR SMART-routes stocks by symbol alone and needs
+   `exchange` only for futures) are documented in that adapter's module
+   docstring: `librae/brokers/{shioaji,crypto,ibkr}_adapter.py`.
+3. **The real-world value** (which `exchange` code, which `security_type`) —
+   this is the broker's own contract data, not something Librae can look up
+   for you. Check the broker's contract search (IBKR TWS/Gateway, Shioaji's
+   `api.Contracts`, or `exchange.load_markets()` for a CCXT venue).
+
+A registered symbol can still override select routing fields per run via
+`instrument_overrides`; execution broker selection never falls back from
+`data_source` — set `strategy.broker` or
+`instrument_overrides.<symbol>.broker` explicitly.
+
+Set `quantity_step`, `min_quantity`, and `min_notional` only when they are stable
+constraints shared by research and live execution. The engine rounds quantity
+down before margin, liquidity, and risk checks, then applies the minimum notional
+to exposure-increasing orders; exits are never blocked by an entry minimum.
+Set `price_increment` from authoritative venue metadata when strategies submit
+explicit limit or protective prices. It is deliberately separate from the
+cost-model `tick_size`, which is only a slippage approximation and never an
+executable-price authority. Broker-discovered precision and changing venue
+rules remain final adapter checks; do not copy a transient value into the
+built-in registry.
 
 ## Daily futures bars: timestamps, costs and rolls
 
@@ -446,7 +528,7 @@ starve later assets.
 cross-account hedge or arbitrage strategy must coordinate explicitly sized
 orders across separate runs; hedge ratios remain strategy-owned. Why one run
 executes through one venue:
-[ADR 2026-09-09](../decisions/2026-09-09-one-run-owns-one-execution-venue.md).
+[the one-execution-venue ADR](../decisions/2026-09-09-one-run-owns-one-execution-venue.md).
 
 A symbol is managed by one attribution model at a time. A net position
 carries the `group_id` that opened it through every add, close, trade, and
@@ -735,7 +817,7 @@ open) and `XTAIFEX_1725` (17:25 night open) are Librae extensions that label a
 Taiwan-futures night session with its following regular-session date.
 `SIFMA_US` is a Librae extension for daily US bond and credit series: its
 sessions are the days SIFMA did not recommend a full close of the bond market,
-an early-close day included; its first session is 1997-01-02. Its daily bars
+an early-close day included; its first session is 1997-01-02<!-- date-ok -->. Its daily bars
 are stamped at the 07:00 ET session open; those hours come from
 pandas_market_calendars and are unverified, as SIFMA publishes none.
 `sessions_in_range(start, end, calendar_id)` lists any calendar's sessions
@@ -763,10 +845,10 @@ the night open and closing at the night close. Each is labelled with the
 day-session date, and a session with no night (before TAIFEX opened one,
 after a traded Saturday, or on an evening TAIFEX cancelled it) has no `overnight` bar. The basis is TAIFEX's
 [after-hours trading Q&A](https://www.taifex.com.tw/file/taifex/CHINESE/4/AHTradeQA_ch.pdf)
-(2025-06-23 edition): Q3 assigns night-session trades to the next regular
+(2025-06-23 edition<!-- date-ok -->): Q3 assigns night-session trades to the next regular
 session, and Q11 publishes each session's prices separately. TradingView's
 `TAIFEX:TXF1!` builds the same 60-minute bars, stamped at their start
-(observed for 2026-11-02: the 08:45 bar was O/H/L/C
+(observed for 2026-11-02<!-- date-ok -->: the 08:45 bar was O/H/L/C
 45000/45265/44700/45057).
 
 Segments are half-open: `XTAIFEX`'s are `[15:00, 05:00)` and `[08:45, 13:45)`
@@ -789,14 +871,14 @@ alike carry labels one bar length apart.
 canonical `timeframe`, resolved `calendar_id`, `session_mode`, `data_source`,
 and `instrument_type`. Primary/auxiliary role is intentionally not part of
 that identity. `RunConfig.session_mode` supplies its session dimension.
-`extended` (the compatibility default) means all sessions exposed by the data
+`extended` (the default) means all sessions exposed by the data
 source, including regular hours; `regular` excludes prints outside the venue's
 regular session (on the TAIFEX calendars, the day segment); `overnight` is
 only the segment outside it, which only the TAIFEX calendars define (their
 night). `validate_session_mode` in `librae/core/trading_calendar.py` says which
-calendar takes which mode. It is part of `config_hash`, so backtest caches cannot reuse a
-run built from another bar set. The implicit/default `extended` value retains
-the legacy hash so an unchanged live run can recover its existing checkpoint.
+calendar takes which mode. Any mode but `extended` is part of `config_hash`, so backtest caches cannot
+reuse a run built from another bar set; `extended` is left out, so a config
+that never names a session mode hashes the same as one that sets `extended`.
 Stored run bars carry all six
 dimensions; run metadata stores the exact primary identities so readers never
 fall back to a broad run-level source/type match. Built-in IBKR wiring maps
@@ -1620,7 +1702,7 @@ netting.
 ## Account margin
 
 A run is one account whose positions share one margin pool (cross margin);
-[ADR 2026-12-05](../decisions/2026-12-05-account-level-margin.md) records why.
+[the account-level margin ADR](../decisions/2026-12-05-account-level-margin.md) records why.
 At a set of marks and a time, `librae.core.margin` values:
 
 - **initial margin**: a spot long is fully paid and requires its market
