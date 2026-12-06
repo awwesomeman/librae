@@ -142,10 +142,10 @@ def run_selectors(*, signal: bool = False) -> Header | None:
     """The strategies of one mode as a list of cards, then the chosen strategy's surface.
 
     The strategy page and the signal page (whose runs are those with signals) share
-    this. The list is its own band: a heading with the mode filter (one mode is a read-only
-    value) above one card per strategy, the chosen one marked. Below it the chosen
-    strategy's ``Header`` opens a surface of its own, where its mode (a strategy with runs
-    of several modes can switch) and its run are chosen; both change the one shared mode.
+    this. The list is a heading with the mode filter (one mode is a read-only value) above
+    one card per strategy, the chosen one marked. Below it the chosen strategy's ``Header``
+    opens a card of its own, where its mode (a strategy with runs of several modes can
+    switch) and its run are chosen; both change the one shared mode.
     Returns None when there is no run to choose.
     """
     name_key, run_key = (SIGNAL_NAME_KEY, SIGNAL_RUN_KEY) if signal else (STRATEGY_KEY, RUN_KEY)
@@ -499,7 +499,7 @@ def _health_detail(
 
 @st.fragment(run_every=REFRESH_SECONDS)
 def title_line(run_id: str, name: str, mode: str, timeframe: str) -> None:
-    """Strategy name, timeframe tag and the run's one status chip.
+    """Strategy name, the run's one status chip, then the timeframe tag.
 
     The chip is the run's only status: ``queries.run_health`` decides it and its hover text
     says why. The run id is the name's hover text. A backtest has no runtime, so it shows
@@ -524,7 +524,7 @@ def title_line(run_id: str, name: str, mode: str, timeframe: str) -> None:
             health.state, _health_label(health), _health_detail(health, row, marks, current, halt)
         )
     st.html(
-        f'<div class="strategy-head"><div class="strategy-head-main">{title}{tags}{chip}</div></div>'
+        f'<div class="strategy-head"><div class="strategy-head-main">{title}{chip}{tags}</div></div>'
     )
 
 

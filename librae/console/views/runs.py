@@ -13,7 +13,6 @@ _CLICK_KEY = "librae_strategy_click"
 
 _COLUMNS = {
     "strategy_name": st.column_config.TextColumn("Strategy"),
-    "mode": st.column_config.TextColumn("Mode"),
     "status": st.column_config.TextColumn(
         "Status",
         help="The same state as the strategy header: Running; Market closed, alive and "
@@ -22,6 +21,7 @@ _COLUMNS = {
         "shutdown; Halted, the checkpoint says so; Bankrupt, equity is gone. "
         "Not Polling is a backtest.",
     ),
+    "mode": st.column_config.TextColumn("Mode"),
     "freshness": st.column_config.TextColumn(
         "Data Freshness",
         help="Latest stored bar against its market's calendar: Current = the next bar is "
