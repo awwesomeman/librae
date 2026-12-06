@@ -52,11 +52,9 @@ pip install "librae @ git+https://github.com/awwesomeman/librae.git"
 uv add "librae @ git+https://github.com/awwesomeman/librae.git"
 ```
 
-The base install depends only on NumPy and pandas. Add the `calendars` extra
-(`librae[calendars]`) when a symbol trades on an exchange calendar, such as a
-TAIFEX futures series; broker, database, notification, and console integrations
-are separate extras. See [Getting started](docs/getting-started.md) for the
-extras table, version pinning, and the checkout workflow.
+The base install depends only on NumPy and pandas; every other integration is
+an optional extra. [Getting started](docs/getting-started.md) has the extras
+table, version pinning, and the checkout workflow.
 
 ## Quickstart
 
@@ -114,8 +112,10 @@ A direct `Backtest` must know what each symbol trades: use a registered
 symbol, or declare it in `instrument_overrides` as above. Your data pipeline
 supplies timezone-aware OHLCV and any features; Librae owns validation,
 execution timing, portfolio state, costs, and output. `RunConfig` carries the
-same declarations for sim and live runs; `output` is a `BacktestOutput` with
-metrics, trade events, and equity per account.
+same declarations for sim and live runs, and `Backtest(config=...)` takes it in
+place of the keyword arguments above (see
+[Engine usage](docs/guides/engine-usage.md#backtest)); `output` is a
+`BacktestOutput` with metrics, trade events, and equity per account.
 
 ## Next steps
 
@@ -125,10 +125,12 @@ metrics, trade events, and equity per account.
 - [Strategy readiness checklist](docs/guides/strategy-readiness.md) — what to confirm before sim or live.
 - [External market data and factors](docs/guides/external-data.md) — broker fetches and third-party factors.
 - [Optional infrastructure](docs/guides/optional-infrastructure.md) — database, console, brokers, deployment.
+- [Operational runbook](docs/guides/operational-runbook.md) — alerts, halt and recovery, backup, secrets.
 
 ## Documentation
 
 - [Documentation index](docs/README.md) — which doc owns what.
+- [Decision records](docs/decisions/README.md) — why the design is the way it is, by topic.
 - [Architecture](architecture.md) — design contract and system boundaries.
 - [Contributing](CONTRIBUTING.md) — setup, checks, and conventions; coding agents start at [AGENTS.md](AGENTS.md).
 - [Security](SECURITY.md) — read before deploying the optional infrastructure to a host with a public IP.

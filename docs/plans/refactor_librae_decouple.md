@@ -40,43 +40,6 @@ GitHub repo 與本地根目錄從 `quant-strategy-lab` 改名為 `librae`。**`s
 
 ---
 
-## 修正一個前提：dst-tidal 的「client-local」其實是快的那條路
-
-複查 [dst-tidal](https://github.com/awwesomeman/dst-tidal) 後，實際情況與「client local 設計比較慢」的印象相反：
-
-```
-預設架構（慢）：
-tidal (client) ──ZMQ REQ/REP──▶ tidal_server ──HTTP REST──▶ tidal_service (Flask) ──K8s API──▶ tidal_operator
-
-in-process 模式（快，v1.2.12 新增）：
-tidal (client) 直接在自己 process 內建構 TidalServer，完全跳過 ZMQ + K8s
-```
-
-官方 benchmark（`tidal-docs/docs/changelog/1.2.12.md`）：
-
-| Mode | 引擎 | 耗時 |
-|---|---|---|
-| K8s（預設，client/server 分離） | python @ 1.2.10 | 2278.75s |
-| in-process（單機，無 ZMQ/K8s） | python | 10.95s ~ 13.53s |
-
-**慢的是 client/server + K8s 這層分離架構本身**（每次操作都要走 ZMQ round-trip，再疊 HTTP + K8s API 兩層），不是「client 在本機跑」這件事。反而「in-process / client-local」正是他們事後為了解決效能問題才補上的**逃生門**——`CLAUDE.md` 甚至把「熱路徑效能：禁止在 `account.step()` 回測迴圈中引入新的逐筆 RPC 調用」列為明文禁止事項，另外開了 `backtest-performance-optimization` spec（Snapshot 推送、Batch Orders、Local Quote DB）去彌補分離架構帶來的效能債。
-
-換句話說：dst-tidal 的歷史本身就是「先蓋了完整的 client/server/K8s/operator 分散式架構 → 發現熱路徑效能被 RPC 拖垮 → 花額外工程量做 in-process 模式和 batching 補救」。這是一個過度設計的前車之鑑，不是要抄的架構。
-
-## 借鏡的是核心精神，不是分散式架構
-
-**要參考的**：
-1. Client 與核心引擎之間有清楚的介面邊界（`tidal` 只是薄 API，業務邏輯在 `tidal_server`）——對應到 librae 就是「`Backtest`/`LiveTrader` 只認 Protocol，不認具體的 db/broker 實作」。
-2. 明確的資料格式契約（MultiIndex `instrument, datetime` + 固定欄位）——讓「餵資料進來」這件事跟資料來源無關。
-3. local-first 預設：沒有外部基礎設施也能跑最小可行的回測（他們的 `in_process=True`，對 librae 而言應該是**唯一**模式，不是 opt-in 的第二選項）。
-
-**明確不做的**：
-- 不做 ZMQ/RPC client-server 分離——librae 就是一個 in-process 呼叫的 Python library，這是唯一正確的預設，連 opt-in 的 server 模式都不需要規劃。
-- 不做獨立 server process、不做 K8s operator、不做前端 dashboard 併入 librae package——這些是部署層/研究層的關注點，本來就該被移出 librae 範疇，不是換個方式重新引入。
-- 不引入訊息佇列或跨 process 通訊——db/broker 都是進程內的函式呼叫（同步 I/O），效能瓶頸目前不存在，沒有先做分散式的理由。
-
----
-
 ## 現況耦合盤點（2026-07-25 複查，librae 完成一輪風控功能重構後）
 
 複查發現實況比原始盤點樂觀：`Backtest` 引擎本體、`core/executor.py`（含新加的 circuit breaker/margin/liquidation/volume-participation 風控邏輯）已經是乾淨的零外部依賴；`LiveTrader` 也已經有相當程度的建構子注入（`adapter`/`order_adapter`/`cost_model` 皆可傳入，db 寫入透過 `_UNSET` sentinel callback + `cfg.no_db` 控制，未接基礎設施時完全不 import `db`）。剩下的耦合收斂到更小、更具體的幾個點：
@@ -113,13 +76,13 @@ tidal (client) 直接在自己 process 內建構 TidalServer，完全跳過 ZMQ 
 
 複查發現 `live/engine.py::_build_warmup_fetcher` 對 `strategies.module.data.ohlcv.get_ohlcv` 的呼叫也已經在同一套 `_UNSET` sentinel 機制下——`cfg.no_db=True` 或使用者自傳 `warmup_fetcher` 時就不會觸發。真正會無條件 import `strategies.module.data.ohlcv` 的只剩 `librae/cli.py::run_backtest_generic`。因為 Phase 1 已經把 `cli.py` 的優先度降低（它不影響直接 import 引擎類別的使用者），Phase 2 併入 Phase 4 一起處理即可，不需要獨立一個 phase。
 
-保留原則：沿用 librae 現有 `Context.bars`（dict-of-DataFrame）的資料形狀作為正式契約並寫進 docstring，不引入 dst-tidal 的 MultiIndex 格式（沒有理由維護兩套資料形狀）。
+保留原則：沿用 librae 現有 `Context.bars`（dict-of-DataFrame）的資料形狀作為正式契約並寫進 docstring，不引入 MultiIndex 格式（沒有理由維護兩套資料形狀）。
 
 **驗收**：`grep -r "strategies\." librae/core/ librae/backtest/ librae/live/` 無結果（`cli.py` 移出 librae 後自然滿足，見 Phase 4）。
 
 ### Phase 3 — 市場設定開放
 
-`MarketConfig`/`load_market_configs` 保留 yaml 讀取（給預設範例用），但 `get_market()` 改成也能接受呼叫方已經 build 好的 `dict[str, MarketConfig]`，不強制套件內建路徑是唯一真相來源。不引入 enum（dst-tidal 的 `StockConfig.TW` 那種做法）——市場種類是開放集合，enum 只會逼使用者持續 fork 套件加成員，dataclass + 呼叫方自組字典就夠。
+`MarketConfig`/`load_market_configs` 保留 yaml 讀取（給預設範例用），但 `get_market()` 改成也能接受呼叫方已經 build 好的 `dict[str, MarketConfig]`，不強制套件內建路徑是唯一真相來源。不引入 enum——市場種類是開放集合，enum 只會逼使用者持續 fork 套件加成員，dataclass + 呼叫方自組字典就夠。
 
 **驗收**：不改套件內任何檔案的前提下，能在套件外部組出一個新市場的 `MarketConfig` 並餵進 `Backtest`。
 
@@ -224,4 +187,4 @@ scripts/                          # 一次性資料腳本，不變
 
 - `live/engine.py`（本計劃撰寫時 737 行）改動面最大，db 呼叫散落在 6 個方法，需逐一核對參數對得上 Protocol 簽名。
 - Phase 2/4 會改變現有 pipeline（研究→部署）的接線方式，是一次性遷移成本，但不影響回測邏輯正確性。
-- 不要因為看到 dst-tidal 有 server/K8s 層就聯想「未來規模大了會需要」——目前沒有任何跨機器並行回測的實際需求，這類基礎設施要等真的出現瓶頸（例如需要跑數千組參數網格搜尋）才評估，而且屆時的答案更可能是「多進程 + 共用唯讀資料」而不是重新蓋一套 RPC server。
+- 不要預設「未來規模大了會需要」server 層——目前沒有任何跨機器並行回測的實際需求，這類基礎設施要等真的出現瓶頸（例如需要跑數千組參數網格搜尋）才評估，而且屆時的答案更可能是「多進程 + 共用唯讀資料」而不是重新蓋一套 RPC server。

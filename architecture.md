@@ -3,10 +3,25 @@
 > **Purpose**: this is the living current-state architecture. Historical
 > rationale stays in `docs/decisions/`.
 >
-> **Scope**: engine layering, the DB access layer, and naming conventions.
-> The optional monitoring console, Docker, and VM operations are documented in
-> `docs/guides/optional-infrastructure.md`. Usage examples and runtime
-> behavior are documented in `docs/guides/engine-usage.md`.
+> **Scope**: the compatibility and failure handling policies, the product
+> boundary, data acquisition and ownership, broker adapter design, engine
+> layering and core types, run configuration, and the database conventions
+> (naming, tables, access helpers). The optional monitoring console, Docker,
+> and VM operations are in `docs/guides/optional-infrastructure.md`; usage
+> examples and runtime behavior are in `docs/guides/engine-usage.md`.
+
+## Contents
+
+- [Compatibility Policy Before 1.0](#compatibility-policy-before-10)
+- [Failure handling policy](#failure-handling-policy)
+- [Product position and system boundaries](#product-position-and-system-boundaries)
+- [Data acquisition and ownership boundary](#data-acquisition-and-ownership-boundary)
+- [Broker Adapter Design (`librae/brokers/`)](#broker-adapter-design-libraebrokers)
+- [Engine design (`librae/`)](#engine-design-librae)
+- [Optional reference database flows](#optional-reference-database-flows)
+- [Database design conventions](#database-design-conventions)
+- [Python database helper conventions](#python-database-helper-conventions)
+- [Maintenance rules](#maintenance-rules)
 
 ## Compatibility Policy Before 1.0
 
@@ -425,44 +440,26 @@ eligibility, broker-side enablement, and upgrades made outside the lockfile.
 
 ### Layout
 
-```
-librae/
-├── core/                     shared domain model (pure computation, no I/O)
-│   ├── strategy.py           Strategy, OrderIntent, PortfolioWeights, Context, Position, PositionState, Fill
-│   ├── executor.py           simulated matching plus apply_execution_fill for externally confirmed fills
-│   ├── cost_model.py         CostModel (commission / slippage / tax / contract multiplier / margin)
-│   ├── margin.py             account margin: available margin, margin-call sizing, bankruptcy
-│   ├── metrics.py            performance metrics + on-demand trade/signal outcome analysis
-│   ├── run_config.py         RunConfig + ExecutionPolicy + RiskPolicy — typed run parameters
-│   ├── resting_orders.py     resting intent lifetime — day expiry and cancel/replace, for backtest and sim alike
-│   └── utils.py              generate_run_id, infer_timeframe, to_ccxt, to_canonical
-│
-├── integrations.py           stable public protocols and broker value types
-├── testing.py                offline feature-causality check
-│
-├── backtest/                 backtest runtime
-│   ├── engine.py             Backtest — bar-by-bar execution + optional position snapshots + build_output()
-│   ├── result.py             raw side-effect-free backtest result models
-│   └── schema.py             BacktestOutput, RunMetadata, StrategyMetrics, PositionEventRecord, PositionSnapshotPoint
-│
-├── live/                     real-time / sim runtime
-│   ├── engine.py             LiveTrader — data-driven multi-symbol polling events
-│   ├── executor.py           OrderRequest/ExecutionReport + LiveExecutor normalization
-│   ├── state.py              restart checkpoint types + LiveStateStore protocol
-│   ├── data_readiness.py     primary-input staleness + absent-input reports (edge-triggered)
-│   ├── auxiliary_cache.py    auxiliary refetch cadence + freshness that never holds the run
-│   ├── ohlcv_audit.py        best-effort vs at-least-once OHLCV audit delivery + its queue
-│   ├── halt_recovery.py      whether a halted run may reset, and the blocking reason
-│   ├── halt_file.py          a live halt kept on local disk until reset, for restarts the store missed
-│   └── persistent_alerts.py  alerts for a lasting problem — first, repeat, resolved
-│
-├── console/                  read-only Streamlit monitoring console (`console` extra)
-│
-└── config/                   configuration management
-    ├── market_config.py      MarketConfig dataclass + built-in market registry (costs, tick size, spot short-sale margin)
-    ├── symbols.py            SymbolInfo/ProductInfo + built-in registries (symbol → product, market, data_source, multiplier, margin)
-    └── taifex_margin.py      TAIFEX per-contract margin schedule of TX/MTX/TMF, one row per revision with its notice
-```
+The package directories under `librae/` are the layers; each module's
+docstring states what it owns, and the file list is the source, not this
+document.
+
+| Package | Role |
+|---|---|
+| `core/` | Shared domain model: strategy types, simulated execution, costs, margin, financing, metrics, run configuration. Pure computation, no I/O |
+| `backtest/` | Backtest runtime: the bar-by-bar engine and its output schema |
+| `live/` | Sim and live runtime: the polling engine, order and checkpoint types, data readiness, halt handling |
+| `brokers/` | Broker adapters and their capability declarations ([Broker Adapter Design](#broker-adapter-design-libraebrokers)) |
+| `db/` | Optional TimescaleDB schema, reader, writer and state store |
+| `orchestration/` | CLI and live wiring that connects a `RunConfig` to the engine and optional sinks |
+| `notifications/` | Optional alert delivery |
+| `console/` | Read-only Streamlit monitoring console (`console` extra) |
+| `config/` | Market, symbol and product registries, and the TAIFEX margin schedule |
+
+`integrations.py` holds the stable public protocols and broker value types;
+`testing.py` holds the offline feature-causality check. The dependency
+direction between layers follows
+[Product position and system boundaries](#product-position-and-system-boundaries).
 
 `librae/core/trading_calendar.py` owns session labels and session-aligned
 resampling; `librae/core/liquidity.py` owns lagged completed-session ADV.
@@ -944,19 +941,11 @@ flowchart TD
 
 ### Current tables
 
-| Table | Purpose | PK / FK | Hypertable |
-|---|---|---|---|
-| `backtest_runs` | run hub and resolved strategy/execution/risk configuration, 1 row / run | PK `run_id` | no |
-| `equity_curve` | currency-labeled per-account equity, return, drawdown, exposure-state, concentration, and turnover | unique `(run_id, account_id, ts)`; `run_id` FK → `backtest_runs` CASCADE | yes (`ts`) |
-| `position_events` | currency-labeled account position lifecycle events (open/add/reduce/close), including exit execution costs and prorated entry costs on closes | `run_id` (nullable), no FK: deleting a run must delete these rows too, as a replacing backtest save does | yes (`ts`) |
-| `financing_cash_flows` | applied financing (perpetual funding or short borrow) rate, mark, position, multiplier, and account cash flow | unique `(run_id, account_id, symbol, kind, ts)`; `run_id` FK → `backtest_runs` CASCADE | yes (`ts`) |
-| `runtime_events` | operational audit trail (restarts, skipped decisions, halts, halt resets, group failures, simulated margin calls) — not a fill; `event_type` is a small, deliberately closed set (`RuntimeEventType` in `librae/core/executor.py`), with the specific skip reason as a free string in `detail` | unique `(run_id, ts, event_type, COALESCE(symbol, ''))`; `run_id` FK → `backtest_runs` CASCADE | yes (`ts`) |
-| `strategy_performance` | currency-labeled generic period, trade, PnL, cost, and portfolio diagnostics, and whether the account went bankrupt, 1 row / account / run | PK `(run_id, account_id)`; `run_id` FK → `backtest_runs` CASCADE | no |
-| `run_bars` | the bars one run saw, under the run's six-field subscription identity: for sim/live the primary bars behind each decision and later versions of decided bars (see [Data acquisition and ownership boundary](#data-acquisition-and-ownership-boundary)); a backtest's inputs only when saved with `store_bars=True` | unique `(run_id, symbol, ts, available_at, open, high, low, close, volume)` `NULLS NOT DISTINCT`, where a missing volume is stored as NULL and read back as NaN; `run_id` FK → `backtest_runs` CASCADE | yes (`ts`) |
-| `signal_events` | signal-quality monitoring (the strategy's raw signals, not fill records) | `run_id` (nullable), no FK: deleting a run must delete these rows too, as a replacing backtest save does | yes (`ts`) |
-| `librae_schema_revision` | authoritative reference-schema revision; writable only by the table owner | singleton PK | no |
-| `execution_runtime_state` | latest durable sim/live checkpoint, one row per strategy state key | PK `state_key`, FK `run_id` → `backtest_runs` CASCADE | no |
-| `broker_orders` | durable broker order lifecycle records, with the error a failed placement raised | PK `state_key` + `client_order_id` | no |
+The tables, columns, keys and hypertables are defined in
+[`librae/db/timescale_init.sql`](librae/db/timescale_init.sql), which stamps
+the revision that [`librae/db/schema.py`](librae/db/schema.py) checks; the
+files are the source, and this document does not copy them. Each table is one of the
+kinds in [Table naming rules](#table-naming-rules).
 
 `backtest_runs.symbols` is a JSON array and is the run-universe SSOT;
 `primary_subscriptions` maps that ordered universe to exact raw-data identities,

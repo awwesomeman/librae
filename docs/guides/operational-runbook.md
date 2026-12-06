@@ -1,12 +1,28 @@
 # Operational runbook
 
-This is the evidence record for the "Live broker" promotion stage in the
+Operational procedures for the "Live broker" promotion stage in the
 [strategy readiness checklist](strategy-readiness.md): a named operator,
 alerting, and a rehearsed kill/recovery procedure, before any strategy is
-promoted to live capital. `deploy/`'s Docker/Compose surface is documented
-separately in [Optional infrastructure](optional-infrastructure.md); this
-guide is the operational procedures layered on top of it, not a restatement
-of it.
+promoted to live capital. Rehearse each procedure below before relying on it
+and keep the dated outcome with the strategy release, as the checklist
+requires; this guide holds the procedures, not the log. `deploy/`'s
+Docker/Compose surface is documented separately in
+[Optional infrastructure](optional-infrastructure.md); this guide is the
+operational procedures layered on top of it, not a restatement of it.
+
+## Contents
+
+- [Operator and escalation](#operator-and-escalation)
+- [Secrets handling and rotation](#secrets-handling-and-rotation)
+- [Alert delivery](#alert-delivery)
+- [Kill-switch rehearsal](#kill-switch-rehearsal)
+- [Halting a deployed run](#halting-a-deployed-run)
+- [Halt not persisted](#halt-not-persisted)
+- [Operator flatten](#operator-flatten)
+- [Pausing entries](#pausing-entries)
+- [Unclosable remainders](#unclosable-remainders)
+- [DB backup and restore](#db-backup-and-restore)
+- [Restart recovery](#restart-recovery)
 
 ## Operator and escalation
 
@@ -171,7 +187,7 @@ starts.
 
 The script refuses to run unless `BINANCE_SANDBOX=true` — it will not touch
 a mainnet account. It rehearses against `ETHUSDT`, not `BTCUSDT`; see the
-first finding below for why. If the sandbox account has a non-zero balance
+first lesson below for why. If the sandbox account has a non-zero balance
 in that symbol already (from earlier testing), pass `--seed-reviewed-state`
 to seed a checkpoint matching the account's actual broker state instead of
 fighting the exchange to reach literal zero.
@@ -223,64 +239,30 @@ stopped, and freshness is judged per subscription against its own calendar,
 the same rule the runtime uses for market data. A flat account has nothing to
 revalue and can reset immediately.
 
-**Findings from the 2026-08-01 rehearsal**, worth knowing before running this
-again — all fixed:
+**Lessons the rehearsal surfaced**, worth knowing before running it:
 
-- **CCXT spot positions never carry an average price, but reconciliation
-  required one (fixed).** `_read_broker_positions()` used to raise
-  `ValueError: ... is missing average price` for any non-zero position where
-  the broker doesn't return `avg_price` — which Binance spot balances never
-  do (CCXT's balance API has no cost-basis field). This made both the
-  first-run bootstrap check and the post-restore reconciliation check
-  unconditionally fail for a non-flat CCXT spot position, on *any* account,
-  not just one with unclearable dust. Fixed by letting `avg_price` be `None`
-  when the broker omits it (still raising on a malformed *present* value);
-  `_position_books_match()` already tolerated a `None` average price and
-  falls back to a size/side-only check, so this only required not raising
-  earlier. First-run bootstrap still halts on any non-flat snapshot
-  regardless of cost basis, since adopting spot inventory with no known
-  entry price still can't seed cash/PnL. This rehearsal still exercises
-  `ETHUSDT` rather than `BTCUSDT` for the unrelated dust reason below.
-- **`client_order_id` exceeded Binance's 36-character limit for any ordinary
-  symbol (fixed).** The readable `strategy-symbol-event-timestamp-sequence`
-  id was already 37+ characters for `open`/`close`/`reduce` events on a
-  7-character symbol like `BTCUSDT`/`ETHUSDT` — with *zero* characters left
-  for `strategy_name`, so no strategy name was ever short enough to avoid
-  it. Binance rejected the order outright
-  (`Illegal characters found in parameter 'newClientOrderId'`). Fixed by
-  falling back to a shortened, hash-suffixed id when the readable form would
-  overflow.
-- **A fresh live/sim run with a real database crashed on its first
-  checkpoint (fixed).** `LiveTrader.__init__` persists a checkpoint
-  immediately for any first (non-restored) run with a `state_store`, but
-  `build_live_trader()` only registered the run (writing the `backtest_runs`
-  row a checkpoint's foreign key depends on) *after* construction returned —
-  too late. Every first live/sim run with `database_enabled=True` hit
-  `ForeignKeyViolation` on that very first write. `database_enabled=True`
-  had no test coverage that actually exercised `build_live_trader()` against
-  a database — only the `RunOptions`/CLI config layer was tested, which is
-  why this had gone unnoticed. Fixed by adding
-  `LiveTrader(on_run_registered=...)`, called with the resolved run_id
-  immediately before that first persist.
-- **A limit order the venue refused stayed unresolved for good (fixed).**
-  Binance's `PERCENT_PRICE_BY_SIDE` filter rejects a bid below `0.5x` the
-  recent average price. When that happened mid-rehearsal (before landing on
-  the `0.6x` margin used now), the engine logged `Order placement/report
-  FAILED`, found no order by client id, and halted with it **unresolved**
-  (`Cannot cancel unresolved order`, then `reset_halt()` refused with
-  `cannot reset halt while broker orders remain unresolved`), with no way
-  back short of editing the checkpoint. Fixed by classifying definite
-  refusals: ccxt raises this one as `InvalidOrder` (its Binance table maps
-  `PERCENT_PRICE_BY_SIDE` there), so it now alerts as **Order Rejected**
-  with the venue's reason and leaves nothing unresolved. Only an
-  unclassified failure still takes the ambiguous path.
-- **`reset_halt()` used to crash if a position had no mark yet (fixed).**
-  Calling it before the engine had processed a bar raised an unhandled
-  `ValueError` from inside valuation. It now refuses with a named cause and a
-  next action, and `halt_reset_readiness()` reports the same answer without
-  raising, so health tooling can see it. A stale mark blocks reset too: the
-  old check only required a mark to exist, so a dead feed's last price could
-  be used to revalue the book. See the halt-recovery procedure above.
+- **CCXT spot balances carry no average price.** Reconciliation treats a
+  missing `avg_price` as unknown and compares size and side only; a
+  malformed value that is present still raises. First-run bootstrap halts on
+  any non-flat snapshot regardless of cost basis, since adopting spot
+  inventory with no known entry price cannot seed cash or PnL. That is why
+  the script rehearses `ETHUSDT` on an account that may hold dust, and why
+  `--seed-reviewed-state` exists.
+- **Binance limits `newClientOrderId` to 36 characters.** The readable
+  `strategy-symbol-event-timestamp-sequence` id overflows for ordinary
+  symbols, so the engine falls back to a shortened, hash-suffixed id when
+  the readable form would not fit.
+- **A deep limit must stay inside the venue's price filter.** Binance's
+  `PERCENT_PRICE_BY_SIDE` rejects a bid below `0.5x` the recent average
+  price, so the script bids at `0.6x`. A definite refusal like this one
+  (ccxt raises `InvalidOrder`) alerts as **Order Rejected** with the venue's
+  reason and leaves nothing unresolved; only an unclassified failure takes
+  the ambiguous path, where `reset_halt()` refuses until the engine resolves
+  the order.
+- **`reset_halt()` before the first bar has no mark to value.** It refuses
+  with a named cause and a next action instead of raising from valuation;
+  `halt_reset_readiness()` reports the same answer, and a stale mark blocks
+  reset too.
 
 ## Halting a deployed run
 
@@ -627,11 +609,6 @@ re-running the init script over a stale one.
 No new script — this rehearses the same live paper session
 `scripts/rehearse_kill_switch.py` or `deploy/trade.sh` starts, so it is a
 manual procedure on top of the existing runner rather than a separate tool.
-(The 2026-08-01 rehearsal used a throwaway driver script instead of
-`deploy/trade.sh`, to avoid needing the sibling `strategies/` repo and a
-built trade image — same `build_live_trader()`/`database_enabled=True`/
-TimescaleDB wiring either way, just invoked directly with `python` instead
-of `docker run`.)
 
 1. Start a paper session: `./deploy/trade.sh start <deployment_id>
    <account_id> <currency> <strategy> live <poll_seconds>` (or the
@@ -653,17 +630,3 @@ of `docker run`.)
    second instance against the same `config_hash` while the first is
    running: `_state_store.acquire_lease` must refuse it (single-process
    lease guard).
-
-## Rehearsal log
-
-Fill in after each exercise — evidence must be dated and kept with the
-strategy release per the readiness checklist, not just "it works."
-
-| Item | Date | Result | Notes |
-|---|---|---|---|
-| Alert delivery — stale-data | 2026-08-01 | Pass | Real Telegram send, HTTP 200; operator to visually confirm title/content in-chat |
-| Alert delivery — poll-error | 2026-08-01 | Pass | Real Telegram send, HTTP 200; operator to visually confirm title/content in-chat |
-| Alert delivery — db-write | 2026-08-01 | Pass | Real Telegram send, HTTP 200; operator to visually confirm title/content in-chat |
-| Kill switch / reset_halt | 2026-08-01 | Pass | Real order (id `10064760026`, ETHUSDT) placed via `build_live_trader()`, accepted, `halt()` cancelled it (confirmed `status=canceled` directly against Binance), `reset_halt()` succeeded. Required the two fixes above; see findings |
-| DB backup/restore | 2026-08-01 | Pass | `db_backup.sh` then `db_restore.sh` against `quant_timescaledb` on the current schema; all 13 tables present after restore |
-| Restart recovery | 2026-08-01 | Pass | Real order (id `10069065389`, ETHUSDT) placed on Binance sandbox with `database_enabled=True` (real TimescaleDB), process `kill -9`'d mid-cycle, restarted: log showed `Restored runtime state: ... orders=1` matching the resting order, no duplicate order placed afterward (confirmed 1 open order on Binance throughout). Item 7 (single-process lease guard) not exercised this round |

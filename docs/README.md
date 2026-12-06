@@ -2,8 +2,10 @@
 
 The root [README](../README.md) is the project entry point; this directory
 holds task-oriented guides and engineering history. Read the docs that
-describe current behavior first — go into `decisions/` and `plans/` only when
-you need the reasoning behind a decision or the implementation history.
+describe current behavior first — go into [`decisions/`](decisions/README.md)
+only when you need the reasoning behind a decision. `plans/`, `research/` and
+`spikes/` are history: they may be in Chinese, are not maintained, and are
+excluded from the documentation checks.
 
 ## Start here
 
@@ -18,6 +20,8 @@ you need the reasoning behind a decision or the implementation history.
 | Check whether a strategy is ready for the next execution stage | [Strategy readiness checklist](guides/strategy-readiness.md) |
 | Wire up broker market data or third-party factors | [External market data and factors](guides/external-data.md) |
 | Set up the DB, the monitoring console, a broker, or a deployment | [Optional infrastructure](guides/optional-infrastructure.md) |
+| Operate a live deployment: alerts, halt and recovery, backup, secrets | [Operational runbook](guides/operational-runbook.md) |
+| Find why a design choice was made | [Decision records](decisions/README.md) |
 | Change Librae itself: setup, doc and commit conventions | [Contributing](../CONTRIBUTING.md) |
 
 ## Document types
@@ -26,11 +30,10 @@ you need the reasoning behind a decision or the implementation history.
 |---|---|---|
 | [`../architecture.md`](../architecture.md) | Current system state and design contract | Updated alongside the code whenever behavior or structure changes |
 | `guides/` | Task-oriented guides for users and operators | Commands must stay runnable; deep detail links out to a reference |
-| `decisions/` | Architecture decision records (ADRs) | Preserve the view at the time; supersede rather than rewrite history |
-| `plans/` | Implementation plans and working notes | Status is historical unless the doc says otherwise |
-| `research/` | Research notes and technical investigations | State assumptions, data scope, and conclusions clearly |
-| `spikes/` | Time-boxed experiments and framework evaluations | Promote conclusions with lasting impact into `decisions/` |
-| `learnings/` | Bugs and operational experience | Record the symptom, root cause, fix, and prevention |
+| [`decisions/`](decisions/README.md) | Architecture decision records (ADRs), indexed by topic | Preserve the view at the time; supersede rather than rewrite history |
+| `plans/` | Implementation plans and working notes | History; not maintained |
+| `research/` | Research notes and technical investigations | History; not maintained |
+| `spikes/` | Time-boxed experiments and framework evaluations | History; promote conclusions with lasting impact into `decisions/` |
 
 ## When docs disagree, what wins?
 
@@ -41,6 +44,9 @@ you need the reasoning behind a decision or the implementation history.
 4. `decisions/` explain why a choice was made at a point in time.
 5. `plans/`, `research/`, and `spikes/` are historical input, not an API
    guarantee.
+
+Operational experience (bugs, root causes, fixes) goes into the guide that
+owns the procedure, or into a commit message, not into a separate log.
 
 This ordering keeps the root README concise while still giving deeper
 information a clear entry point.

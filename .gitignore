@@ -1,7 +1,6 @@
 # AI assistant / IDE runtime state
 .claude/*
 !.claude/settings.json
-.openclaw/
 
 # Python artifacts
 __pycache__/

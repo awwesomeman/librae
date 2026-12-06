@@ -33,7 +33,7 @@ Three problems with the current design:
 | **SRP** | `build_output()` 是 thin facade，只做編排（調用 `compute_all` + 組裝 output），不包含計算邏輯。Persistence 不放在 dataclass 上，由獨立函式負責。 |
 | **DI** | `write_output_db(output, dsn)` 透過參數傳入 DSN。`load_output(path)` 透過參數傳入路徑。domain model 不依賴 infrastructure。 |
 | **DRY / Rule of Three** | 6-step pipeline 已在 2 個 run.py 重複，封裝為 `build_output()`。Trade PnL 計算統一在 `core/executor.py`，metrics 統一在 `core/metrics.py`。 |
-| **YAGNI** | 不預先加入 Tidal 的 metrics gap（alpha/beta/drawdown analysis），指標缺口另案處理。不加 `trading_days_per_year` 到 MarketConfig，現有 `_infer_annual_periods` 已夠用。 |
+| **YAGNI** | 不預先加入 alpha/beta/drawdown analysis 等指標，指標缺口另案處理。不加 `trading_days_per_year` 到 MarketConfig，現有 `_infer_annual_periods` 已夠用。 |
 | **型別標註** | 所有新增方法完整標註參數 + 回傳型別，不使用 `Any`。 |
 | **# WHY 註解** | 合併檔案時保留原有 `# WHY:` 註解；新增的設計決策加上動機說明。 |
 | **命名** | 函式用動詞-名詞（`build_output`, `generate_run_id`），私有成員用 `_` 前綴。Domain-specific class name（`Backtest`, `LiveTrader`），不用 generic name。 |

@@ -22,7 +22,8 @@ run fails closed with "Non-flat First-run Broker State". Pass
 broker state instead — strategy-readiness.md's "reviewed restored state"
 alternative to a flat account.
 
-Record the outcome in docs/guides/operational-runbook.md's rehearsal log.
+Keep the dated outcome with the strategy release's readiness evidence
+(docs/guides/strategy-readiness.md).
 """
 
 from __future__ import annotations
@@ -251,7 +252,7 @@ def main() -> None:
     operator_thread.start()
     trader.run()
     operator_thread.join(timeout=5)
-    print("[kill-switch] done — record the outcome in docs/guides/operational-runbook.md.")
+    print("[kill-switch] done — keep the dated outcome with the strategy release evidence.")
 
 
 if __name__ == "__main__":

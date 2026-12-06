@@ -23,6 +23,7 @@ Run before every commit, through `uv run`:
 uv run pytest -q -m "not sdk_contract" tests/
 uv run ruff check .
 uv run ruff format --check .
+uv run python scripts/check_docs.py
 ```
 
 The pre-commit hook runs the Ruff checks. Tests stay offline: external
@@ -72,7 +73,7 @@ Applies to every doc except `docs/plans/`, `docs/research/`, and
 2. **No history in current-state text.** Don't cite issue or PR numbers, or
    write "added in", "fixed in", "previously", or "as of <date>". State the
    reason itself; the history belongs in the commit message. `decisions/`
-   and `learnings/` record history and are exempt; elsewhere, a date that
+   records history and is exempt; elsewhere, a date that
    stamps evidence (rule 5) and a link to a dated record there are fine.
 3. **Concise and scannable.** Short paragraphs/bullets, one point per line,
    no padding.
@@ -88,6 +89,12 @@ Applies to every doc except `docs/plans/`, `docs/research/`, and
    (including `docs/`), commit messages, issues and pull requests. Some older
    documents under `docs/` are in Chinese; keep an existing document's
    language when editing it, and write every new document in English.
+
+`scripts/check_docs.py` (also a CI step) enforces the mechanical part of rule
+2 and a table of contents on files over 400 lines: it fails on issue numbers
+of three or more digits, `formerly`, `added in` or `fixed in` before a version
+or issue number, `as of` before a year, version or month, and ISO dates in
+prose. A date that stamps evidence carries `<!-- date-ok -->` on its line.
 
 Rules 1, 2 and 5 apply to docstrings and code comments too. A comment states
 why the code is the way it is; what it currently does is stated by the code.
