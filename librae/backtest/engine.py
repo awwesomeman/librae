@@ -21,7 +21,7 @@ import logging
 import math
 import re
 from collections.abc import Callable, Container, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from numbers import Real
 from typing import TYPE_CHECKING
@@ -70,11 +70,11 @@ from librae.core.executor import (
     execute_pending_decision_and_stops,
     liquidate_all,
     log_opposite_side_refusals,
-    margin_call_skips,
     merge_pending_decisions,
     partition_pending_decision,
     queue_market_exit_all,
     refuse_cross_grid_legs,
+    refuse_entries_in_margin_call,
     validate_strategy_decision,
 )
 from librae.core.financing import (
@@ -281,6 +281,26 @@ def _expire_day_intents(
         if live:
             kept.append(_DecisionEnvelope(live, envelope.decision_at, envelope.resting_since))
     return kept, expired
+
+
+def _refuse_envelope_entries(
+    ts: pd.Timestamp,
+    envelopes: Sequence[_DecisionEnvelope],
+    *,
+    primary_symbol: str,
+) -> tuple[list[_DecisionEnvelope], list[RuntimeEvent]]:
+    """Apply ``refuse_entries_in_margin_call`` to each envelope, keeping its timing."""
+    kept: list[_DecisionEnvelope] = []
+    refusals: list[RuntimeEvent] = []
+    for envelope in envelopes:
+        decision, refused = refuse_entries_in_margin_call(
+            ts, envelope.decision, primary_symbol=primary_symbol
+        )
+        refusals.extend(refused)
+        if decision:
+            kept.append(replace(envelope, decision=decision))
+    # Ordered by symbol, as one merged decision's refusals are in simulation.
+    return kept, sorted(refusals, key=lambda event: event.symbol or "")
 
 
 def _replace_resting_intents(
@@ -1733,6 +1753,7 @@ class Backtest:
         exposure_prices: dict[str, float],
         rebalance_state: PortfolioRebalanceState | None = None,
         stop_eligible_symbols: set[str] | None = None,
+        entries_refused: bool = False,
     ) -> tuple[float, ExecutionResult]:
         if halted:
             result = check_stop_targets(
@@ -1781,6 +1802,7 @@ class Backtest:
             get_previous_volume=get_previous_volume,
             get_lagged_adv=get_lagged_adv,
             used_adv_quantity_by_symbol=used_adv_quantity_by_symbol,
+            eligible_stop_symbols=stop_eligible_symbols,
             max_gross_exposure=self._risk_policy.max_gross_exposure,
             max_net_exposure=self._risk_policy.max_net_exposure,
             exposure_prices=exposure_prices,
@@ -1790,6 +1812,8 @@ class Backtest:
             validate_intent_prices=self._validate_intent_prices,
             get_min_notional=self._get_min_notional,
             round_up_quantity=self._round_up_quantity,
+            entries_refused=entries_refused,
+            quantity_step_of=self._quantity_step,
         )
 
     # --- Private helpers ---
@@ -1842,6 +1866,9 @@ class Backtest:
 
     def _round_up_quantity(self, symbol: str, quantity: float) -> float:
         return self._instruments[symbol].round_up_quantity(quantity)
+
+    def _quantity_step(self, symbol: str) -> float | None:
+        return self._instruments[symbol].quantity_step
 
     def run(self) -> BacktestResult:
         """Execute the backtest. Generates run_id at start. Returns BacktestResult."""
@@ -1943,8 +1970,8 @@ class Backtest:
         decision_index = 0
         equity_peak = self._initial_cash
         halted = False
-        # In margin call the account runs only engine-owned exits until the
-        # call is resolved; a bankrupt account is halted for good.
+        # In margin call the account refuses entries until the call is
+        # resolved; a bankrupt account is halted for good.
         margin_call_active = False
         adv_session_by_symbol: dict[str, object] = {}
         used_adv_quantity_by_symbol: dict[str, float] = {}
@@ -2058,7 +2085,8 @@ class Backtest:
                         decision_to_execute,
                         bars,
                         primary_symbol=primary_symbol,
-                        halted=halted or margin_call_active,
+                        halted=halted,
+                        entries_refused=margin_call_active,
                         get_previous_volume=get_previous_volume,
                         get_lagged_adv=get_lagged_adv,
                         used_adv_quantity_by_symbol=used_adv_quantity_by_symbol,
@@ -2110,7 +2138,7 @@ class Backtest:
                         [],
                         bars,
                         primary_symbol=primary_symbol,
-                        halted=halted or margin_call_active,
+                        halted=halted,
                         get_previous_volume=get_previous_volume,
                         get_lagged_adv=get_lagged_adv,
                         used_adv_quantity_by_symbol=used_adv_quantity_by_symbol,
@@ -2307,24 +2335,12 @@ class Backtest:
                             queued_exits,
                         )
                     if evaluation.in_margin_call and not margin_call_active:
-                        if pending_envelopes:
-                            runtime_events.extend(
-                                margin_call_skips(
-                                    ts,
-                                    _enveloped_decision(pending_envelopes),
-                                    primary_symbol=primary_symbol,
-                                )
-                            )
-                        pending_envelopes = []
-                        if pending_rebalance is not None:
-                            runtime_events.extend(
-                                _superseded_rebalance_events(
-                                    ts, pending_rebalance, reason="margin_call"
-                                )
-                            )
-                            pending_rebalance = None
-                        rebalance_delay_bars = 0
-                        unavailable_rebalance_symbols = ()
+                        # A whole-book target or residual stays: in call it
+                        # executes only its reductions.
+                        pending_envelopes, refusals = _refuse_envelope_entries(
+                            ts, pending_envelopes, primary_symbol=primary_symbol
+                        )
+                        runtime_events.extend(refusals)
                     margin_call_active = evaluation.in_margin_call
                 if queued_exits and decided_at is not None:
                     market_exit_origins.update(dict.fromkeys(queued_exits, decided_at))
@@ -2421,10 +2437,10 @@ class Backtest:
                 )
                 new_decision = self._without_halted_account(new_decision, halted)
                 if margin_call_active and new_decision:
-                    runtime_events.extend(
-                        margin_call_skips(ts, new_decision, primary_symbol=primary_symbol)
+                    new_decision, refusals = refuse_entries_in_margin_call(
+                        ts, new_decision, primary_symbol=primary_symbol
                     )
-                    new_decision = []
+                    runtime_events.extend(refusals)
                 require_resting_sessions(
                     new_decision,
                     primary_symbol=primary_symbol,
@@ -2549,6 +2565,7 @@ class Backtest:
                     used_bar_quantity_by_symbol=used_bar_quantity,
                     used_adv_quantity_by_symbol=used_adv_quantity_by_symbol,
                     get_executable_quantity=self._get_executable_quantity,
+                    round_up_quantity=self._round_up_quantity,
                 )
                 for symbol in close_symbols or ():
                     if symbol not in closing:

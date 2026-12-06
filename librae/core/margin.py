@@ -48,6 +48,7 @@ from librae.core import EPSILON
 
 from .cost_model import CostModel
 from .strategy import PositionSide, PositionState
+from .utils import on_quantity_grid
 
 # The reason engine-owned margin-call and bankruptcy exits carry.
 REASON_LIQUIDATION = "liquidation"
@@ -1019,10 +1020,47 @@ def queue_margin_reductions(
             if position.pending_market_exit_reason == REASON_LIQUIDATION
             else None
         )
-        total = (queued or 0.0) + quantity
+        total = on_quantity_grid((queued or 0.0) + quantity, position.quantity_step)
         position.pending_market_exit_reason = REASON_LIQUIDATION
         position.pending_market_exit_quantity = (
             None if total >= position.quantity - EPSILON else total
+        )
+
+
+def count_closes_toward_call(
+    positions: Mapping[str, PositionState],
+    closed: Mapping[str, float],
+    *,
+    round_up_quantity: Callable[[str, float], float] | None,
+) -> None:
+    """Take what the strategy just closed of each symbol off its queued ``liquidation``.
+
+    The strategy's close fills first on the bar, and meets the call as far
+    as it goes: the position ends where the larger of the two reductions
+    leaves it, not where both together would. A queued exit of the whole
+    position takes whatever is left and stays as it is. A remainder too
+    small for an order is rounded up to one that can fill, or to the whole
+    position when the rest would be too small to close, as
+    ``evaluate_margin`` sizes a reduction.
+    """
+    for symbol, quantity in closed.items():
+        position = positions.get(symbol)
+        if position is None or position.pending_market_exit_reason != REASON_LIQUIDATION:
+            continue
+        queued = position.pending_market_exit_quantity
+        if queued is None:
+            continue
+        left = on_quantity_grid(queued - quantity, position.quantity_step)
+        if left <= EPSILON:
+            position.pending_market_exit_reason = None
+            position.pending_market_exit_quantity = None
+            continue
+        if round_up_quantity is not None:
+            left = min(round_up_quantity(symbol, left), position.quantity)
+            if not _executable(round_up_quantity, symbol, position.quantity - left):
+                left = position.quantity
+        position.pending_market_exit_quantity = (
+            None if left >= position.quantity - EPSILON else left
         )
 
 

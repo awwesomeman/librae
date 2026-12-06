@@ -17,9 +17,15 @@ from math import isfinite
 
 import pandas as pd
 
+from librae.core import EPSILON
+
 
 def floor_to_step(value: float, step: float) -> float:
-    """Round a positive quantity down to an executable step exactly."""
+    """Round a positive quantity down to an executable step exactly.
+
+    It never rounds up, so the result never exceeds a quantity held or asked
+    for; held quantities stay exactly on their grid (``on_quantity_grid``).
+    """
     return _round_to_step(value, step, ROUND_FLOOR)
 
 
@@ -34,6 +40,54 @@ def ceil_to_step(value: float, step: float) -> float:
     if nearest > 0 and abs(value - nearest) <= _STEP_NOISE * max(step, abs(value)):
         return nearest
     return _round_to_step(value, step, ROUND_CEILING)
+
+
+# A quantity this close to a multiple of its step, as a fraction of the step,
+# is that multiple: far above the float error of adding and subtracting
+# on-grid quantities, far below any quantity a venue distinguishes.
+_GRID_TOLERANCE = 1e-6
+
+
+def near_quantity_grid(quantity: float, step: float | None) -> float:
+    """``quantity`` on the step grid where float noise is all that keeps it off.
+
+    One within a millionth of ``step`` of a multiple of it becomes that
+    multiple exactly, zero included; any other is kept. Without a step, one
+    at or below the engine's zero tolerance (``EPSILON``) becomes zero. For a
+    quantity that need not be on the grid, such as a target or a volume
+    budget, before it is rounded down to an executable one: binary residue
+    (``0.099 - 0.085`` is ``0.013999999999999999``) must not cost a step.
+    """
+    if not isfinite(quantity):
+        return quantity
+    if step is None or step <= 0:
+        return 0.0 if abs(quantity) <= EPSILON else quantity
+    snapped = _snapped_to_grid(quantity, step)
+    return quantity if snapped is None else snapped
+
+
+def on_quantity_grid(quantity: float, step: float | None) -> float:
+    """``quantity`` as a position, queued exit or remaining order holds it.
+
+    Every such quantity, and every broker fill, is written through here and
+    snapped as ``near_quantity_grid`` snaps it, so a remainder never misses
+    the grid by float residue and leaves what no order can close. A venue
+    enforces its step, so one farther from the grid is a data error and
+    raises rather than being kept.
+    """
+    if not isfinite(quantity) or step is None or step <= 0:
+        return near_quantity_grid(quantity, step)
+    snapped = _snapped_to_grid(quantity, step)
+    if snapped is None:
+        raise ValueError(f"quantity {quantity!r} is off its step grid of {step!r}")
+    return snapped
+
+
+def _snapped_to_grid(quantity: float, step: float) -> float | None:
+    units = round(quantity / step)
+    if abs(quantity - units * step) > step * _GRID_TOLERANCE:
+        return None
+    return float(Decimal(units) * Decimal(str(step))) if units else 0.0
 
 
 # Relative to the step: well above the float error of subtracting two

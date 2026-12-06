@@ -180,6 +180,61 @@ def test_a_checkpoint_refuses_a_queued_exit_quantity_no_engine_writes(reason, qu
         LiveRuntimeState.from_dict(raw)
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("quantity", True),
+        ("quantity", float("inf")),
+        ("quantity", float("nan")),
+        ("quantity", -1.0),
+        ("quantity", 1e-10),
+        ("pending_market_exit_quantity", True),
+        ("pending_market_exit_quantity", float("inf")),
+        ("pending_market_exit_quantity", float("nan")),
+        ("pending_market_exit_quantity", 1e-10),
+    ],
+)
+def test_a_checkpoint_refuses_a_stored_quantity_before_it_is_snapped(field, value):
+    """The stored values are checked as stored: a boolean is not coerced to 1.0,
+    an infinite one does not overflow, and one within the zero tolerance is not
+    snapped to an empty position or queued exit."""
+    raw = LiveRuntimeState(
+        state_key="sim:abc",
+        run_id="run-1",
+        config_hash="abc",
+        mode="sim",
+        account_id="default",
+        cash=1_000.0,
+        positions={"BTC/USDT": _position()},
+    ).to_dict()
+    raw["positions"]["BTC/USDT"]["pending_market_exit_reason"] = "liquidation"
+    raw["positions"]["BTC/USDT"][field] = value
+
+    with pytest.raises(ValueError, match="BTC/USDT"):
+        LiveRuntimeState.from_dict(raw)
+
+
+def test_a_checkpoint_keeps_no_instrument_step() -> None:
+    """The step is the instrument's, set again on restore, so the checkpoint
+    keeps the shape it had and a stale step cannot outlive a spec change."""
+    position = _position()
+    position.quantity_step = 0.001
+    state = LiveRuntimeState(
+        state_key="sim:abc",
+        run_id="run-1",
+        config_hash="abc",
+        mode="sim",
+        account_id="default",
+        cash=1_000.0,
+        positions={"BTC/USDT": position},
+    )
+
+    stored = state.to_dict()["positions"]["BTC/USDT"]
+
+    assert "quantity_step" not in stored and "_quantity_step" not in stored
+    assert LiveRuntimeState.from_dict(state.to_dict()).positions["BTC/USDT"].quantity_step is None
+
+
 @pytest.mark.parametrize("runtime_revision", [None, "", "   "])
 def test_live_runtime_state_requires_non_empty_runtime_revision(runtime_revision):
     with pytest.raises(ValueError, match="runtime_revision"):
