@@ -7,7 +7,7 @@ completed orders do not make the checkpoint grow without bound.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -77,27 +77,36 @@ def normalize_runtime_revision(
     return normalized
 
 
-def _validate_queued_exit(symbol: str, position: PositionState) -> None:
-    """Refuse a queued exit quantity no engine could have written.
+def _is_positive_quantity(value: object) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and isfinite(value)
+        and value > EPSILON
+    )
 
-    It is part of a queued exit, so it needs the exit's reason, and it is a
-    positive amount no larger than the position.
+
+def _validate_quantities(symbol: str, raw: Mapping[str, object]) -> None:
+    """Refuse a held or queued quantity no engine could have written.
+
+    Checked on the stored values, before ``PositionState`` snaps them to a
+    grid. The position holds more than the engine's zero tolerance
+    (``EPSILON``). A queued exit quantity is part of a queued exit, so it
+    needs the exit's reason, and it is such an amount no larger than the
+    position.
     """
-    quantity = position.pending_market_exit_quantity
-    if quantity is None:
+    held = raw.get("quantity")
+    if not _is_positive_quantity(held):
+        raise ValueError(f"position {symbol!r} holds {held!r}, which is not a positive quantity")
+    queued = raw.get("pending_market_exit_quantity")
+    if queued is None:
         return
-    if position.pending_market_exit_reason is None:
+    if raw.get("pending_market_exit_reason") is None:
         raise ValueError(f"position {symbol!r} queues an exit quantity without an exit reason")
-    if (
-        isinstance(quantity, bool)
-        or not isinstance(quantity, (int, float))
-        or not isfinite(quantity)
-        or quantity <= 0
-        or quantity > position.quantity + EPSILON
-    ):
+    if not _is_positive_quantity(queued) or queued > held + EPSILON:  # type: ignore[operator]
         raise ValueError(
-            f"position {symbol!r} queues an exit of {quantity!r}, which is not a positive "
-            f"quantity up to its {position.quantity!r}"
+            f"position {symbol!r} queues an exit of {queued!r}, which is not a positive "
+            f"quantity up to its {held!r}"
         )
 
 
@@ -376,8 +385,8 @@ class LiveRuntimeState:
     period_index: int = 0
     status_period_count: int = 0
     halted: bool = False
-    # Simulation only: the account is in margin call, running only engine-owned
-    # exits until the reductions queued on its positions fill and its equity
+    # Simulation only: the account is in margin call, opening and adding
+    # nothing until the reductions queued on its positions fill and its equity
     # covers maintenance margin again. Not a halt.
     margin_call_active: bool = False
     pending_flatten: PendingFlatten | None = None
@@ -532,8 +541,8 @@ class LiveRuntimeState:
         for symbol, item in raw["positions"].items():
             position_raw = dict(item)
             position_raw["entry_at"] = _to_utc(position_raw["entry_at"])
+            _validate_quantities(symbol, position_raw)
             positions[symbol] = PositionState(**position_raw)
-            _validate_queued_exit(symbol, positions[symbol])
         return cls(
             state_key=str(raw["state_key"]),
             run_id=str(raw["run_id"]),

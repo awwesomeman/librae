@@ -309,7 +309,10 @@ since brackets, maximum leverage and maintenance rates differ per symbol.
 A call puts the account into one explicit state, **in margin call**, that
 lasts until the call is resolved. While it holds, the engine runs only
 engine-owned exits, the way a drawdown-halted account does; it differs from
-that halt only in being temporary.
+that halt only in being temporary. *Amended 2026-12-06:* the account refuses
+only entries and adds; the strategy's closes and a whole-book target's
+reductions still run, and count toward the queued reductions (see
+[Amendment: closes run during a call](#amendment-2026-12-06-closes-run-during-a-call)).
 
 - **Detection**: at each bar's equity point, after fills, protective exits
   and financing, at the close marks the equity curve records, before the
@@ -348,6 +351,10 @@ that halt only in being temporary.
   `liquidation` exit only exists while the state is set,
   `execute_pending_decision_and_stops` never meets one, so its ordering, the
   resting-fill ambiguity check and the residual rules are untouched.
+  *Amended 2026-12-06:* only entries and adds are discarded, and a
+  `PortfolioWeights` target or residual runs its reductions alone; they go
+  through `execute_pending_decision_and_stops`, which now meets a queued
+  `liquidation` exit and runs each bar in two phases (see the amendment).
 - **Persistence**: the backtest keeps the state in its loop. Sim keeps it as
   `margin_call_active` in `LiveRuntimeState`, beside the positions' queued
   quantities, and bumps `_STATE_SCHEMA_VERSION`. It is not `_halted`: it
@@ -621,7 +628,8 @@ The maintainer accepted all seven recommendations:
    margin call, running only forced and protective exits and skipping
    decisions, until the queued reductions fill and equity is back above
    maintenance; reductions restore initial margin after exit costs.
-   Intrabar detection is not adopted.
+   Intrabar detection is not adopted. Amended 2026-12-06: only entries and
+   adds are skipped; the strategy's closes run.
 3. **Bankrupt account**: a non-positive equity point ends trading for the
    run and metrics report the account as bankrupt; equity is not floored at
    zero.
@@ -726,6 +734,136 @@ Decision:
   that reports no tiers, starts with a warning.
 - Not compared: maintenance past that cap, which only a position grown there
   by price reaches, and rate-basis contracts declared with flat rates.
+
+## Amendment 2026-12-06: closes run during a call
+
+Section 5 discarded every strategy decision while the account was in call,
+closes included, although section 4 says reductions and closes are never
+blocked. A research rerun on TAIFEX monthly contracts, each its own symbol,
+met the consequence: in call across a roll, the strategy's close of the
+expiring month was discarded with its opening leg. Once that month's bars
+ended, what was left of the position could not be closed: a reduction still
+queued on it never filled, which keeps the account in call, refusing every
+entry, for the rest of the run, and the end-of-run close left it open
+(`force_close_incomplete`, cause `no_bar`). A continuous series whose bars
+name their contract failed outright instead: the discarded exit carried the
+position into the next contract's bar, which the roll guard refuses.
+
+Decision:
+
+- **Only entries are refused.** While in call, every `long` or `short`
+  intent, new or pending (resting ones included), is skipped with
+  `decision_skipped` (reason `margin_call`, with its `action` and any
+  `group_id`). Every `close` intent is kept and executes
+  (`refuse_entries_in_margin_call` in `librae/core/executor.py`, shared by
+  backtest and sim).
+- **Closes in a call are best effort.** A kept close loses its `group_id`
+  and fills as far as its own bar allows. A roll that closes the old month
+  and opens the new one therefore closes the old month alone, and the
+  strategy opens the new month with a later decision once the call is
+  resolved. A group of closes only, such as a spread's unwind, is split the
+  same way. All-or-none would undo the close the call needs whenever one leg
+  falls short of its bar's volume, leaving an expiring month open past its
+  last bar; and section 5 already liquidates legs, not hedges, because a
+  venue does.
+- **A whole-book target runs its reductions.** A `PortfolioWeights` target or
+  residual is kept; in call it executes only its reductions
+  (`execute_portfolio_weights(reductions_only=True)`, or the residual's
+  reduction legs), and each addition it would make is skipped as
+  `margin_call` with `decision: portfolio_weights`. A queued `liquidation`
+  does not take its symbol's rebalance legs over, as a stop or target does:
+  the legs' own reductions count toward it.
+- **The open runs first, and a close and a queued reduction count toward
+  each other.** `execute_pending_decision_and_stops` fills the decision's
+  orders marketable at the open, then the queued market exits, which belong
+  to the open and read no trigger price. Then limits that reach their price
+  only after the open, on what the open left of each position and of its
+  liquidity budget; then stops and targets, the open's own crossings
+  included, exactly as when nothing fills inside the bar. A strategy close at
+  the open fills before the queued reduction, which then takes only what is
+  still owed on that symbol (`count_closes_toward_call` in
+  `librae/core/margin.py`); a limit close inside the bar follows the
+  reduction at the open and takes only what it left owed
+  (`_less_liquidated`, skipped as `covered_by_liquidation` when nothing is).
+  Either way a position ends where the larger of the two reductions leaves
+  it, never below: the strategy's own close meets the call as far as it goes,
+  as a customer's does before the deadline after which the FCM offsets what
+  is still owed [5, 6, 7]. A remainder too small for an order is rounded up
+  as the call's own sizing rounds. Queued exits run at the open because that
+  is when they fill, and a limit not marketable there can only fill later, so
+  ordering them is not a guess. A stop or target the bar triggers on a symbol
+  a limit fills inside the bar still cannot be ordered against that fill and
+  raises `AmbiguousBarOrderingError`, as does a whole position the open still
+  owes a market exit (its side closed, or its volume spent), which must not
+  be traded around; while either can happen, the bar runs on a copy committed
+  only once the check passes. A position the open closed lends no same-bar
+  protection to one a limit opens inside the bar, which starts on the next
+  bar as any resting fill's does.
+- **Quantities stay executable.** Every position quantity, queued exit
+  quantity and rebalance remaining quantity is written through one function,
+  `on_quantity_grid` in `librae/core/utils.py`, and so is every broker fill:
+  within a millionth of the instrument's step of a multiple of it, it
+  becomes that multiple exactly, zero included, and without a step it
+  becomes zero at or below the engine's zero tolerance. A venue enforces its
+  step, so a quantity farther from the grid is a data error and raises;
+  kept, it would leave every later reduction a fraction short of the grid
+  and a remainder no order could close. A target, a volume budget or a
+  position limit's headroom need not be on the grid: `near_quantity_grid`
+  snaps it the same way and keeps any other value, before it is rounded down
+  to an executable quantity. Whether a close leaves anything is decided on
+  that same written value, so a close and the reduce after it cannot
+  disagree. `PositionState` snaps its two quantities on every write,
+  whatever path writes them: a simulated or live fill, a margin call, a
+  restored checkpoint. Its step is not part of its state: whoever creates or
+  restores a position sets it from the run's instrument, a checkpoint keeps
+  the shape it had, and a restored position in a symbol the run does not
+  trade is refused, as is one off that step's grid or snapped to zero by it.
+  Stored quantities are checked as stored, before they are snapped, and
+  refused at or below the zero tolerance. Binary arithmetic had left 0.099
+  less 0.085 at 0.013999999999999999, which a full exit rounded down to
+  0.013, leaving a remainder below the minimum order that no exit could
+  close, so a margin call queued on it never ended. Rounding down to the
+  step stays exact and never rounds up, so no order is sized above the
+  quantity held or asked for. Every reduction, in backtest, sim and live
+  planning alike and the end-of-run close included, goes through the
+  instrument's size rules and stops short of a remainder below the minimum,
+  leaving the smallest executable quantity instead and reporting the
+  difference as `quantity_not_executable`; a whole-book target is planned
+  the same way, so a target below the minimum is reached as near as an order
+  can, not left as a residual no order fills. A position that is below the
+  minimum already is skipped as `quantity_not_executable`, never closed
+  where a venue would refuse the order.
+
+Contract expiry itself, a position still held once its contract's bars
+end, is not handled by this amendment: neither runtime settles or rolls a
+contract, and the strategy exits by the last bar, as the roll above does.
+
+Tests, each failing on the code before for the behavioural reason:
+
+| Test | Fails before because |
+|---|---|
+| A strategy close on the call's bar of one, two, or all of three contracts, two queued: the position ends at one, one, zero, never below | the close is skipped and the reduction takes two |
+| A roll in call on the expiring month's next-to-last bar closes it on its last bar and refuses the new month's leg; an entry is admitted once the call is resolved | the roll is skipped; one contract is left with no bar to close on |
+| Backtest and sim run that roll alike | as above |
+| A continuous series in call exits on `exit_before_roll` before its contract changes | the exit is skipped and the roll guard raises |
+| A limit close reached inside the bar after the reduction at its open closes only what the reduction left | `AmbiguousBarOrderingError` |
+| A carried market exit fills at the open before a limit inside the bar | `AmbiguousBarOrderingError` |
+| A limit opened inside the bar after the open closed the old position gets no same-bar target | `AmbiguousBarOrderingError` |
+| A buy limit inside the bar where selling is closed and a target the open crossed, or a carried stop, cannot fill, raises | (holds before; keeps the open from reading trigger prices) |
+| A strategy close that would leave less than the minimum stops at the smallest executable remainder | it leaves dust no order can close |
+| A whole-book target below the minimum is planned to the smallest executable remainder, under every residual policy | its residual cannot fill; the fail policy aborts |
+| A target of zero sold over two bars, 0.085 then 0.014 of 0.099, closes the whole position | the residual is left at 0.013999999999999999 and never fills |
+| Random adds, partial closes and queued exits on steps 1, 0.25, 0.001, 0.003 and 100 keep every quantity on its grid, and a full close reaches zero | (new invariant) |
+| A volume-capped end-of-run close leaves a remainder an order could close | it leaves 0.005 below the 0.01 minimum |
+| A venue fill of 9.9999995 of 10 on a 1.0 step closes the position; one of 9.5 raises and books nothing | 0.0000005 is left held; 9.5 is booked |
+| Quantities 1.0 less 0.99999 on a 0.00001 step and 5000 less 4999.97 on a 0.001 step snap onto the grid | the residue is kept, and a full exit rounds it down a step |
+| A checkpoint keeps no step, refuses a stored boolean, non-finite or zero-tolerance quantity before snapping it, and a restored position without an instrument, off its step or snapped to zero is refused | a quantity within the zero tolerance or off the step is restored |
+| A position below the minimum is skipped as `quantity_not_executable`, not closed | (holds before; keeps whole exits under the size rules) |
+| A grouped close in call meeting a bar with volume for part of it closes that part | the one-leg group rolls back to nothing |
+| A whole-book target in call closes its reductions and refuses its additions, under the discard and deferring residual policies | the target is skipped whole |
+| A strategy close leaving 0.006 owed, below the 0.01 minimum, closes 0.01 instead | the close is skipped |
+| A full reduction after partial closes takes the whole position | it rounds down and leaves dust that keeps the call open |
+| A simulation refuses an entry still resting when the call starts | (coverage) removing that refusal fails it |
 
 ## Sources
 

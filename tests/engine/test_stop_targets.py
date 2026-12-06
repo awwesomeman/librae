@@ -937,25 +937,29 @@ class TestPendingFillStopOrdering:
         assert result.events[0].price == pytest.approx(100.0)
 
     @pytest.mark.parametrize(
-        ("side", "action", "limit_price"),
+        ("side", "action", "limit_price", "after_open"),
         [
-            ("long", "long", 98.0),
-            ("short", "short", 102.0),
-            ("long", "close", 102.0),
-            ("short", "close", 98.0),
+            ("long", "long", 98.0, [("open", 98.0)]),
+            ("short", "short", 102.0, [("open", 102.0)]),
+            ("long", "close", 102.0, []),
+            ("short", "close", 98.0, []),
         ],
         ids=["long-scale-in", "short-scale-in", "long-close", "short-close"],
     )
-    def test_positive_resting_fill_conflicts_with_carried_market_exit_before_mutation(
+    def test_a_carried_market_exit_fills_at_the_open_before_a_limit_inside_the_bar(
         self,
         side,
         action,
         limit_price,
+        after_open,
     ):
+        """A carried exit belongs at the open and a limit not marketable there
+        can only fill later, so there is no ordering to guess: the exit takes
+        the whole position first, and the limit then meets what is left, here
+        nothing to close and a flat book to open on."""
         position = _make_pos(side=side, stop=95.0 if side == "long" else 105.0)
         position.pending_market_exit_reason = REASON_STOP_LOSS
         positions = {"TEST": position}
-        adv_usage = {"TEST": 3.0}
         intent = OrderIntent(
             action=action,
             symbol="TEST",
@@ -963,48 +967,121 @@ class TestPendingFillStopOrdering:
             limit_price=limit_price,
         )
 
+        _, result = execute_pending_decision_and_stops(
+            datetime(2026, 1, 2, tzinfo=UTC),
+            positions,
+            1_000.0,
+            [intent],
+            {
+                "TEST": {
+                    "open": 100.0,
+                    "high": 110.0,
+                    "low": 90.0,
+                    "close": 99.0,
+                    "volume": 100.0,
+                }
+            },
+            get_cost_model=lambda _symbol: _zero_cost(),
+            is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
+            primary_symbol="TEST",
+        )
+
+        assert [(event.event_type, event.reason, event.price) for event in result.events] == [
+            ("close", REASON_STOP_LOSS, 100.0),
+            *[(event_type, "", price) for event_type, price in after_open],
+        ]
+        assert [(symbol, held.quantity) for symbol, held in positions.items()] == [
+            ("TEST", 0.5) for _ in after_open
+        ]
+
+    def test_a_limit_opened_inside_the_bar_gets_no_protection_from_the_position_the_open_closed(
+        self,
+    ):
+        """The open closes the carried exit's whole position; a limit then opens
+        a new one inside the bar. Its target starts on the next bar, as any
+        resting fill's does, not on this bar's high after it."""
+        position = _make_pos(side="long", stop=95.0)
+        position.pending_market_exit_reason = REASON_STOP_LOSS
+        positions = {"TEST": position}
+
+        _, result = execute_pending_decision_and_stops(
+            datetime(2026, 1, 2, tzinfo=UTC),
+            positions,
+            1_000.0,
+            [
+                OrderIntent(
+                    action="long",
+                    symbol="TEST",
+                    quantity=0.5,
+                    limit_price=98.0,
+                    take_profit_price=105.0,
+                )
+            ],
+            {"TEST": {"open": 100.0, "high": 110.0, "low": 90.0, "close": 99.0, "volume": 100.0}},
+            get_cost_model=lambda _symbol: _zero_cost(),
+            is_spot=lambda _symbol: True,
+            get_margin=margin_of(),
+            primary_symbol="TEST",
+        )
+
+        assert [(event.event_type, event.reason, event.price) for event in result.events] == [
+            ("close", REASON_STOP_LOSS, 100.0),
+            ("open", "", 98.0),
+        ]
+        assert positions["TEST"].quantity == pytest.approx(0.5)
+
+    @pytest.mark.parametrize("carried", [False, True], ids=["target-at-open", "carried-stop"])
+    def test_a_limit_add_inside_the_bar_conflicts_with_an_exit_it_cannot_order_against(
+        self, carried
+    ):
+        """Selling is closed on this bar. A target the open crossed, or a stop
+        carried from the last bar, cannot fill, and a buy limit reached inside
+        the bar would add to a position already due to leave: that is refused
+        as an unorderable conflict, before anything moves."""
+        position = _make_pos(side="long", stop=95.0, tp=101.0)
+        if carried:
+            position.pending_market_exit_reason = REASON_STOP_LOSS
+        positions = {"TEST": position}
+
         with pytest.raises(ValueError, match="ambiguous same-bar ordering"):
             execute_pending_decision_and_stops(
                 datetime(2026, 1, 2, tzinfo=UTC),
                 positions,
                 1_000.0,
-                [intent],
+                [OrderIntent(action="long", symbol="TEST", quantity=0.5, limit_price=98.0)],
                 {
                     "TEST": {
-                        "open": 100.0,
+                        "open": 102.0,
                         "high": 110.0,
                         "low": 90.0,
                         "close": 99.0,
                         "volume": 100.0,
+                        "can_buy": True,
+                        "can_sell": False,
                     }
                 },
                 get_cost_model=lambda _symbol: _zero_cost(),
                 is_spot=lambda _symbol: True,
                 get_margin=margin_of(),
                 primary_symbol="TEST",
-                max_bar_volume_participation_rate=0.1,
-                max_adv_participation_rate=0.1,
-                get_previous_volume=lambda _symbol: 10.0,
-                get_lagged_adv=lambda _symbol: 100.0,
-                used_adv_quantity_by_symbol=adv_usage,
             )
 
         assert positions == {"TEST": position}
-        assert positions["TEST"] is position
         assert position.quantity == pytest.approx(1.0)
-        assert position.pending_market_exit_reason == REASON_STOP_LOSS
-        assert adv_usage == {"TEST": 3.0}
+        assert position.pending_market_exit_reason == (REASON_STOP_LOSS if carried else None)
 
     def test_zero_fill_resting_intent_allows_carried_market_exit(self):
         position = _make_pos(side="long", stop=95.0)
         position.pending_market_exit_reason = REASON_STOP_LOSS
         positions = {"TEST": position}
 
+        # The stop's 100 of proceeds at the open cannot fund 2 at 98 inside the bar.
         cash, result = execute_pending_decision_and_stops(
             datetime(2026, 1, 2, tzinfo=UTC),
             positions,
             0.0,
-            [OrderIntent(action="long", symbol="TEST", quantity=1.0, limit_price=98.0)],
+            [OrderIntent(action="long", symbol="TEST", quantity=2.0, limit_price=98.0)],
             {
                 "TEST": {
                     "open": 100.0,

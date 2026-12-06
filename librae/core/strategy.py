@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 
 from librae.core.market_data import MarketDataView
+from librae.core.utils import on_quantity_grid
 
 PositionSide = Literal["long", "short"]
 OrderAction = Literal["long", "short", "close"]
@@ -202,6 +203,8 @@ class OrderIntent:
             position — raises before anything is staged, while a shortfall the
             venue decides (margin, minimum notional, bar volume, ADV) rolls the
             staged mutation back and reports a group_unfillable runtime event.
+            While the account is in margin call, the entry legs are refused
+            and each close leg fills on its own, as far as its bar allows.
             Explicit limit/protective prices outside a configured fixed grid
             fail before staging. An entry leg
             requires an explicit quantity; a close leg may omit one to mean the
@@ -355,6 +358,13 @@ class PositionState:
     Storing total_entry_cost avoids float drift on repeated add operations.
     A volume-limited stop-market or queued engine exit keeps its pending exit
     reason so the remainder continues as a market exit on the next observed bar.
+
+    ``quantity`` and ``pending_market_exit_quantity`` are snapped to the
+    instrument's quantity step on every write (``on_quantity_grid``),
+    whichever path writes them: a fill, a margin call, a restored checkpoint.
+    The step is the instrument's, set by whoever creates or restores the
+    position (``quantity_step``); it is not part of the position's state,
+    so it is neither compared nor persisted.
     """
 
     symbol: str
@@ -374,6 +384,26 @@ class PositionState:
     # How much of the position the queued market exit closes; None closes it
     # all. Only a margin call queues part of a position.
     pending_market_exit_quantity: float | None = None
+
+    @property
+    def quantity_step(self) -> float | None:
+        """The instrument's quantity step, None without one or until it is set."""
+        return self.__dict__.get("_quantity_step")
+
+    @quantity_step.setter
+    def quantity_step(self, step: float | None) -> None:
+        self.__dict__["_quantity_step"] = step
+        # Snap what was written before the step was known.
+        self.quantity = self.quantity
+        self.pending_market_exit_quantity = self.pending_market_exit_quantity
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name in _GRID_QUANTITIES and isinstance(value, float):
+            value = on_quantity_grid(value, self.__dict__.get("_quantity_step"))
+        object.__setattr__(self, name, value)
+
+
+_GRID_QUANTITIES = frozenset({"quantity", "pending_market_exit_quantity"})
 
 
 class Strategy(ABC):

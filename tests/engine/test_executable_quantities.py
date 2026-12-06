@@ -584,3 +584,354 @@ def test_round_up_never_rounds_a_positive_quantity_to_zero() -> None:
 
     assert ceil_to_step(1e-9, 1.0) == 1.0
     assert _instrument("X", quantity_step=10.0).round_up_quantity(1e-8) == 10.0
+
+
+def test_rounding_down_never_lands_above_the_quantity_asked() -> None:
+    """A quantity a hair under a whole step, as notional / price can give, rounds
+    down to the step below: an order is never sized above what was asked."""
+    from librae.core.utils import floor_to_step
+
+    quantity = 10_000_000.0 - 2e-9
+    instrument = _instrument("COIN", quantity_step=1.0)
+
+    assert floor_to_step(quantity, 1.0) == 9_999_999.0
+    result = execute_order_intents(
+        [OrderIntent(action="long", symbol="COIN", quantity=quantity)],
+        {},
+        2e10,
+        TS,
+        get_price=lambda _symbol, _intent: 1.0,
+        get_cost_model=lambda _symbol: CostModel.zero(),
+        is_spot=lambda _symbol: True,
+        get_margin=margin_of(),
+        primary_symbol="COIN",
+        get_executable_quantity=lambda _symbol, value: instrument.normalize_quantity(value),
+    )
+    assert [event.fill_quantity for event in result.events] == [9_999_999.0]
+
+
+def _held(quantity: float, quantity_step: float = 0.001) -> dict[str, PositionState]:
+    position = PositionState(
+        symbol="COIN",
+        side="long",
+        entry_price=100.0,
+        quantity=quantity,
+        entry_at=TS,
+        periods_held=1,
+        entry_commission=0.0,
+        entry_slippage=0.0,
+        entry_tax=0.0,
+        total_entry_cost=100.0 * quantity,
+    )
+    # As an engine sets it from the instrument when it creates the position.
+    position.quantity_step = quantity_step
+    return {"COIN": position}
+
+
+def _close(
+    positions: dict[str, PositionState],
+    quantity: float | None,
+    instrument: SymbolInfo,
+    **kwargs,
+):
+    return execute_order_intents(
+        [OrderIntent(action="close", symbol="COIN", quantity=quantity)],
+        positions,
+        1_000.0,
+        TS,
+        get_price=lambda _symbol, _intent: 100.0,
+        get_cost_model=lambda _symbol: CostModel.zero(),
+        is_spot=lambda _symbol: True,
+        get_margin=margin_of(),
+        primary_symbol="COIN",
+        get_executable_quantity=lambda _symbol, value: instrument.normalize_quantity(value),
+        **kwargs,
+    )
+
+
+def test_a_reduction_stops_short_of_a_remainder_below_the_minimum() -> None:
+    """Closing 0.095 of 0.1 would leave 0.005, below the 0.01 minimum, which
+    no order could ever close: the reduction stops at 0.09 and leaves 0.01."""
+    instrument = _instrument("COIN", quantity_step=0.001, min_quantity=0.01)
+    positions = _held(0.1)
+
+    result = _close(
+        positions,
+        0.095,
+        instrument,
+        round_up_quantity=lambda _symbol, value: instrument.round_up_quantity(value),
+    )
+
+    assert [(event.event_type, event.fill_quantity) for event in result.events] == [
+        ("reduce", 0.09)
+    ]
+    assert positions["COIN"].quantity == 0.01
+    assert [dict(event.detail) for event in result.runtime_events] == [
+        {
+            "reason": "quantity_not_executable",
+            "requested_quantity": 0.095,
+            "executable_quantity": 0.09,
+        }
+    ]
+
+
+@pytest.mark.parametrize("policy", ["discard", "defer_symbols", "fail"])
+def test_a_target_below_the_minimum_is_reached_as_near_as_an_order_can(policy: str) -> None:
+    """A whole-book target of 0.005 of a 0.1 position, below the 0.01 minimum,
+    is planned as the 0.09 reduction an order can make: reported, not left as
+    a residual no order fills, which the fail policy would abort on."""
+    instrument = _instrument("COIN", quantity_step=0.001, min_quantity=0.01)
+    positions = _held(0.1)
+
+    _, result = execute_pending_decision_and_stops(
+        TS,
+        positions,
+        0.0,
+        PortfolioWeights({"COIN": 0.05}),
+        {"COIN": {"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "volume": 1e6}},
+        get_cost_model=lambda _symbol: CostModel.zero(),
+        is_spot=lambda _symbol: True,
+        get_margin=margin_of(),
+        primary_symbol="COIN",
+        rebalance_residual_policy=policy,
+        get_executable_quantity=lambda _symbol, value: instrument.normalize_quantity(value),
+        round_up_quantity=lambda _symbol, value: instrument.round_up_quantity(value),
+    )
+
+    assert [(event.event_type, event.fill_quantity) for event in result.events] == [
+        ("reduce", 0.09)
+    ]
+    assert positions["COIN"].quantity == 0.01
+    assert result.pending_rebalance is None
+    assert [dict(event.detail) for event in result.runtime_events] == [
+        {
+            "reason": "quantity_not_executable",
+            "requested_quantity": 0.095,
+            "executable_quantity": 0.09,
+        }
+    ]
+
+
+def test_a_position_below_the_minimum_is_reported_not_closed() -> None:
+    """A position already below the minimum order cannot be closed on any
+    venue; a close of it is skipped and reported, as live refuses it."""
+    instrument = _instrument("COIN", quantity_step=0.001, min_quantity=0.01)
+    positions = _held(0.005)
+
+    result = _close(positions, None, instrument)
+
+    assert result.events == []
+    assert positions["COIN"].quantity == 0.005
+    assert [event.detail["reason"] for event in result.runtime_events] == [
+        "quantity_not_executable"
+    ]
+
+
+def _on_grid(quantity: float, step: float) -> bool:
+    from decimal import Decimal
+
+    return quantity == float(Decimal(round(quantity / step)) * Decimal(str(step)))
+
+
+@pytest.mark.parametrize("step", [1.0, 0.25, 0.001, 0.003, 100.0])
+def test_random_trading_keeps_positions_on_the_grid_and_full_closes_reach_zero(
+    step: float,
+) -> None:
+    """Adds, partial closes and queued partial exits, their quantities worked
+    out in binary floats as a strategy would, never leave a position or a
+    queued exit off the step grid or below the minimum, and a close of the
+    whole position, asked for in full or as the quantity held, ends at zero."""
+    import random
+
+    instrument = _instrument("COIN", quantity_step=step, min_quantity=step)
+    kwargs = {
+        "get_price": lambda _symbol, _intent: 7.3,
+        "get_cost_model": lambda _symbol: CostModel.zero(),
+        "is_spot": lambda _symbol: True,
+        "get_margin": margin_of(),
+        "primary_symbol": "COIN",
+        "get_executable_quantity": lambda _symbol, value: instrument.normalize_quantity(value),
+        "round_up_quantity": lambda _symbol, value: instrument.round_up_quantity(value),
+        "quantity_step_of": lambda _symbol: instrument.quantity_step,
+    }
+    bar = {"COIN": {"open": 7.3, "high": 7.3, "low": 7.3, "close": 7.3, "volume": 1e12}}
+    for seed in range(40):
+        rng = random.Random(seed)
+        positions: dict[str, PositionState] = {}
+        for _ in range(40):
+            held = positions["COIN"].quantity if "COIN" in positions else 0.0
+            roll = rng.random()
+            if held == 0.0 or roll < 0.35:
+                intent = OrderIntent(
+                    action="long", symbol="COIN", quantity=rng.randint(1, 60) * step * 1.0
+                )
+            elif roll < 0.6:
+                part = held * rng.uniform(0.05, 0.99)
+                intent = OrderIntent(action="close", symbol="COIN", quantity=max(part, step))
+            elif roll < 0.75:
+                position = positions["COIN"]
+                position.pending_market_exit_reason = "liquidation"
+                # Sized as a margin call sizes it: rounded up to an executable quantity.
+                position.pending_market_exit_quantity = min(
+                    instrument.round_up_quantity(held * rng.uniform(0.05, 0.99)), held
+                )
+                check_stop_targets(
+                    positions,
+                    bar,
+                    TS,
+                    get_cost_model=kwargs["get_cost_model"],
+                    is_spot=kwargs["is_spot"],
+                    get_margin=kwargs["get_margin"],
+                    get_executable_quantity=kwargs["get_executable_quantity"],
+                    round_up_quantity=kwargs["round_up_quantity"],
+                    queued_exits=True,
+                )
+                intent = None
+            else:
+                whole = rng.random() < 0.5
+                intent = OrderIntent(
+                    action="close", symbol="COIN", quantity=None if whole else held
+                )
+            if intent is not None:
+                execute_order_intents([intent], positions, 1e15, TS, **kwargs)
+            if intent is not None and intent.action == "close" and intent.quantity in (None, held):
+                assert "COIN" not in positions, (seed, held)
+            if "COIN" in positions:
+                position = positions["COIN"]
+                assert _on_grid(position.quantity, step), (seed, position.quantity)
+                assert position.quantity >= step, (seed, position.quantity)
+                queued = position.pending_market_exit_quantity
+                assert queued is None or _on_grid(queued, step), (seed, queued)
+                position.pending_market_exit_reason = None
+                position.pending_market_exit_quantity = None
+
+
+def test_a_deferred_reduction_keeps_a_closable_remainder_when_the_position_shrank() -> None:
+    """A residual planned to sell 0.08 of 0.1 meets a position a margin call has
+    since cut to 0.085: selling 0.08 would leave 0.005, below the minimum, so
+    it sells 0.075, leaves 0.01 and reports the rest instead of a residual."""
+    from librae.core.executor import PortfolioRebalanceState, RebalanceOrderState
+
+    instrument = _instrument("COIN", quantity_step=0.001, min_quantity=0.01)
+    positions = _held(0.085)
+    state = PortfolioRebalanceState(
+        target=PortfolioWeights({"COIN": 0.2}),
+        orders=(
+            RebalanceOrderState(
+                intent=OrderIntent(action="close", symbol="COIN", quantity=0.08),
+                phase="reduction",
+                requested_quantity=0.08,
+                remaining_quantity=0.08,
+            ),
+        ),
+    )
+
+    _, result = execute_pending_decision_and_stops(
+        TS,
+        positions,
+        0.0,
+        [],
+        {"COIN": {"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "volume": 1e6}},
+        get_cost_model=lambda _symbol: CostModel.zero(),
+        is_spot=lambda _symbol: True,
+        get_margin=margin_of(),
+        primary_symbol="COIN",
+        rebalance_state=state,
+        rebalance_residual_policy="defer_symbols",
+        get_executable_quantity=lambda _symbol, value: instrument.normalize_quantity(value),
+        round_up_quantity=lambda _symbol, value: instrument.round_up_quantity(value),
+        quantity_step_of=lambda _symbol: instrument.quantity_step,
+    )
+
+    assert [(event.event_type, event.fill_quantity) for event in result.events] == [
+        ("reduce", 0.075)
+    ]
+    assert positions["COIN"].quantity == 0.01
+    assert result.pending_rebalance is None
+    assert [
+        event.detail["reason"]
+        for event in result.runtime_events
+        if event.detail["reason"] == "quantity_not_executable"
+    ] == ["quantity_not_executable"]
+
+
+def _sell_coin(positions: dict[str, PositionState], quantity: float):
+    from librae.core.executor import apply_execution_fill
+    from librae.core.strategy import Fill
+
+    return apply_execution_fill(
+        positions,
+        0.0,
+        Fill(
+            symbol="COIN",
+            side="long",
+            price=100.0,
+            quantity=quantity,
+            commission=0.0,
+            slippage=0.0,
+            tax=0.0,
+        ),
+        TS,
+        order_side="sell",
+        cost_model=CostModel.zero(),
+        spot=True,
+        margin=None,
+    )
+
+
+def test_a_venue_fill_within_float_noise_of_the_grid_closes_the_position() -> None:
+    """A venue reports 9.9999995 of 10 sold on a 1.0 step. A venue fills on
+    its grid, so what the report misses 10 by is float noise: the sale closes
+    the position rather than leaving 0.0000005 no order could close."""
+    positions = _held(10.0, quantity_step=1.0)
+
+    cash, result = _sell_coin(positions, 9.9999995)
+
+    assert "COIN" not in positions
+    assert [event.event_type for event in result.events] == ["close"]
+    assert cash == pytest.approx(999.99995)
+
+
+def test_a_venue_fill_off_the_grid_is_refused_as_a_data_error() -> None:
+    """A venue reports 9.5 of 10 sold on a 1.0 step. No venue fills off its
+    grid, so the report is a data error: it raises and books nothing."""
+    positions = _held(10.0, quantity_step=1.0)
+
+    with pytest.raises(ValueError, match="off its step grid"):
+        _sell_coin(positions, 9.5)
+
+    assert positions["COIN"].quantity == 10.0
+
+
+@pytest.mark.parametrize(
+    ("quantity", "step", "snapped"),
+    [
+        (0.013999999999999999, 0.001, 0.014),
+        (9.9999995, 1.0, 10.0),
+        (5e-7, 1.0, 0.0),
+        (1.0 - 0.99999, 1e-5, 1e-5),
+        (5000.0 - 4999.97, 0.001, 0.03),
+        (2.5, None, 2.5),
+        (1e-10, None, 0.0),
+    ],
+)
+def test_a_quantity_within_a_millionth_of_a_step_is_snapped_onto_it(
+    quantity: float, step: float | None, snapped: float
+) -> None:
+    from librae.core.utils import near_quantity_grid, on_quantity_grid
+
+    assert on_quantity_grid(quantity, step) == snapped
+    assert near_quantity_grid(quantity, step) == snapped
+
+
+def test_a_quantity_off_the_grid_raises_where_it_must_be_on_it() -> None:
+    """A held, queued or filled quantity farther than a millionth of a step
+    from the grid is a data error. A target or a budget, which need not be
+    on the grid, is kept as it is and rounded down where it is used."""
+    from librae.core.utils import near_quantity_grid, on_quantity_grid
+
+    with pytest.raises(ValueError, match="off its step grid"):
+        on_quantity_grid(9.99999, 1.0)
+    assert near_quantity_grid(9.99999, 1.0) == 9.99999
+    with pytest.raises(ValueError, match="off its step grid"):
+        _held(10.5, quantity_step=1.0)

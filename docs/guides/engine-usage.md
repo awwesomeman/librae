@@ -249,9 +249,16 @@ open, since the open is the first observable price; past the open a same-bar
 collision resolves conservatively, stop-loss before take-profit (see
 `resolve_stop_exit`).
 
-The same limit applies to an existing position: when a pending decision would
-fill at a non-open price on a bar where that position's protection triggers,
-the engine will not guess which came first. It declines to fill on that bar
+Orders marketable at the open fill first, then queued market exits (a capped
+stop's remainder, a margin call's reduction), which belong to the open and read
+no trigger price. Limits that reach their price only after the open fill next,
+on what the open left of each position and of its liquidity budget; a position
+the open closed lends its same-bar protection to none a limit opens. Stops and
+targets are checked last. The same limit applies to an existing position: when
+a pending decision would fill at a non-open price on a bar where that
+position's protection triggers, or where the whole position is still owed a
+market exit the open could not fill, the engine will not guess which came
+first. It declines to fill on that bar
 rather than picking a convention. With `max_rebalance_delay_bars` set, the
 whole-book target waits for a later bar and the protection executes alone on
 this one at its own price, which resolves the ordering instead of assuming
@@ -710,7 +717,10 @@ and fix on the first bar, so they fail loudly rather than as a skip event.
 Once past that gate, a group that the venue only partly fills — margin, bar
 volume, or ADV budget — is rolled back with no mutation and recorded as a
 `group_unfillable` runtime event with its `failed_reasons`; the ungrouped
-intents and other groups in the same decision still execute. See
+intents and other groups in the same decision still execute. While the
+account is in margin call, a group's entry legs are refused and each of its
+`close` legs fills on its own, as far as its bar allows
+([Account margin](#account-margin)). See
 [the grouped-decisions ADR](../decisions/2026-08-05-grouped-decisions-no-engine-side-waiting.md)
 and [its follow-up on close legs](../decisions/2026-09-07-grouped-close-legs-and-loud-preflight.md).
 
@@ -754,7 +764,12 @@ Execution then deliberately diverges:
 
 Quantity feasibility does not diverge. `SymbolInfo.quantity_step` and
 `min_quantity`, when configured, round explicit and target-derived quantities
-toward zero before margin, volume, and risk checks in both modes. Grouped legs
+toward zero before margin, volume, and risk checks in both modes. A
+reduction, a target's included, stops short of a remainder below the minimum,
+which no order could close, and leaves the smallest executable quantity instead,
+reporting the difference as `quantity_not_executable`; a position already
+below it (one opened elsewhere) is skipped as
+`quantity_not_executable`, as a venue refuses it. Grouped legs
 must preserve their relative scale after rounding. Live adapters remain the
 final authority for current venue-specific precision and minimums, and their
 prepared result is checked again before submission. Short feasibility does not
@@ -1815,9 +1830,17 @@ account:
   exits fill at each symbol's next open no earlier than the decision, within
   the bar's liquidity budget; the rest of a position keeps its own stop and
   take-profit. Until they fill and equity covers maintenance again, the
-  account runs only engine-owned exits: strategy decisions, resting orders and
-  rebalance residuals are skipped as `margin_call`. Each queueing is a
-  `margin_call` runtime event. The state is not a halt; sim checkpoints it.
+  account opens and adds nothing: entries, whether new, pending or resting,
+  are skipped as `margin_call`, and a `PortfolioWeights` target or residual
+  executes only its reductions, its additions skipped the same way. The
+  strategy's closes still fill, each as far as its bar allows, a group's
+  without its entries (a roll closes the month it leaves and opens nothing).
+  A close and a queued reduction of the same symbol count toward each other:
+  a close at the open fills first and the reduction takes only what is still
+  owed, and a limit close inside the bar takes only what the reduction at
+  the open left owed (`covered_by_liquidation` when nothing is). Each
+  queueing is a `margin_call` runtime event. The state is not a halt; sim
+  checkpoints it.
 - **Bankrupt**: an equity point at or below zero closes every position at the
   next open and halts the account for the rest of the run. Its metrics set
   `bankrupt`: `total_return` and `max_drawdown` come from the raw curve and

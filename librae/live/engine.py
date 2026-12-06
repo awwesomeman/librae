@@ -48,13 +48,13 @@ from librae.core.executor import (
     execute_pending_decision_and_stops,
     execute_portfolio_weights,
     log_opposite_side_refusals,
-    margin_call_skips,
     merge_pending_decisions,
     normalize_order_intents,
     order_side_is_tradable,
     partition_pending_decision,
     queue_market_exit_all,
     refuse_cross_grid_legs,
+    refuse_entries_in_margin_call,
     refused_short_symbols,
     validate_exposure_transition,
     validate_strategy_decision,
@@ -124,6 +124,7 @@ from librae.core.trading_calendar import (
     session_labels,
     validate_calendar_id,
 )
+from librae.core.utils import on_quantity_grid
 
 from . import (
     auxiliary_cache,
@@ -1087,9 +1088,9 @@ class LiveTrader:
         self._positions: dict[str, PositionState] = {}
         self._cash = config.account.initial_cash
         self._halted: bool = False
-        # Simulation only: the account is in margin call and runs only
-        # engine-owned exits until it is resolved. Unlike a halt it ends by
-        # itself, so it writes no halt file and needs no reset.
+        # Simulation only: the account is in margin call and opens or adds
+        # nothing until it is resolved. Unlike a halt it ends by itself, so it
+        # writes no halt file and needs no reset.
         self._margin_call_active: bool = False
         # Operator pause: orders that open or add are dropped, exits still go out.
         self._entries_paused: bool = False
@@ -1630,6 +1631,23 @@ class LiveTrader:
                     "that removes it before resuming"
                 )
         self._cash = state.cash
+        # A checkpoint holds no instrument spec: each position takes its step
+        # from this run's instrument, and one with none to take it from is
+        # refused, as is one whose quantities are off that step's grid.
+        for symbol, position in state.positions.items():
+            instrument = self._instruments.get(symbol)
+            if instrument is None:
+                raise ValueError(
+                    f"runtime checkpoint holds a position in {symbol!r}, which is not an "
+                    "instrument of this run"
+                )
+            position.quantity_step = instrument.quantity_step
+            queued = position.pending_market_exit_quantity
+            if position.quantity <= EPSILON or (queued is not None and queued <= EPSILON):
+                raise ValueError(
+                    f"runtime checkpoint holds {symbol!r} at a quantity below its step of "
+                    f"{instrument.quantity_step!r}"
+                )
         self._positions = state.positions
         self._last_prices = state.last_prices
         self._last_cycle_ts = state.last_cycle_ts
@@ -2737,9 +2755,9 @@ class LiveTrader:
         the action's own error. Stamped with the wall clock, not a bar ts:
         several can fall in one bar, and the checkpoint or broker call each
         makes first keeps two from sharing a timestamp, which the table's
-        dedupe key would merge. A margin call and the decisions it discards
+        dedupe key would merge. A margin call and the entries it refuses
         pass ``ts``, the bar that decided them, as a backtest records them:
-        one call per bar, one skip per symbol.
+        one call per bar, one skip per refused intent.
 
         While the checkpoint is failing the event is held and offered once
         one lands, since a sink on the same database would drop it. The hold
@@ -2772,9 +2790,8 @@ class LiveTrader:
     def _enter_halt(self) -> None:
         """Mark the account halted, dropping work and any reset that must not outlive it.
 
-        A halt runs only engine-owned exits, as a margin call does, and
-        supersedes it; ``reset_halt`` restores the call while a reduction is
-        still queued.
+        A halt runs only engine-owned exits and supersedes a margin call;
+        ``reset_halt`` restores the call while a reduction is still queued.
         """
         self._halted = True
         self._margin_call_active = False
@@ -5543,6 +5560,8 @@ class LiveTrader:
                 validate_intent_prices=self._validate_intent_prices,
                 get_min_notional=self._get_min_notional,
                 marks=prepared_exposure_prices,
+                round_up_quantity=self._round_up_quantity,
+                quantity_step_of=self._quantity_step,
             )
             executable_quantity = sum(event.fill_quantity for event in validation_result.events)
             if abs(executable_quantity - prepared.quantity) > EPSILON:
@@ -5599,6 +5618,8 @@ class LiveTrader:
                     get_min_notional=self._get_min_notional,
                     reductions_only=withheld_entries is not None,
                     marks=exposure_prices,
+                    round_up_quantity=self._round_up_quantity,
+                    quantity_step_of=self._quantity_step,
                 )
             except ExecutionPriceUnavailableError as exc:
                 if unavailable_side_symbols:
@@ -5655,6 +5676,7 @@ class LiveTrader:
                         reason=event.reason,
                         group_id=event.group_id,
                         time_in_force=event.time_in_force,
+                        quantity_step=self._quantity_step(event.symbol),
                     )
                     replay_prices[event.symbol] = event.price
                     validate_exposure_transition(
@@ -5850,6 +5872,8 @@ class LiveTrader:
                         validate_intent_prices=self._validate_intent_prices,
                         get_min_notional=self._get_min_notional,
                         marks=unit_exposure_prices,
+                        round_up_quantity=self._round_up_quantity,
+                        quantity_step_of=self._quantity_step,
                     )
                     if not grouped:
                         log_opposite_side_refusals(
@@ -7002,7 +7026,10 @@ class LiveTrader:
             if report.average_price is not None
             else 0.0
         )
-        delta_quantity = report.filled_quantity - tracked.filled_quantity
+        # Float residue of two cumulative fills is not a fill of its own.
+        delta_quantity = on_quantity_grid(
+            report.filled_quantity - tracked.filled_quantity, self._quantity_step(report.symbol)
+        )
         if delta_quantity > EPSILON:
             if report.executed_at is None:
                 raise ValueError("new broker fill is missing execution time")
@@ -7036,6 +7063,7 @@ class LiveTrader:
                 reason=request.reason,
                 group_id=request.group_id,
                 time_in_force=request.time_in_force,
+                quantity_step=self._quantity_step(report.symbol),
             )
             self._record_adv_fill(report.symbol, delta_quantity, adv_session)
             self._failed_rebalance_symbols.discard(report.symbol)
@@ -7938,8 +7966,10 @@ class LiveTrader:
         )
         intent = self._without_halted_account(intent)
         if self._margin_call_active and intent:
-            self._record_margin_call_skips(ts, intent, primary_symbol=primary_symbol)
-            intent = []
+            intent, refusals = refuse_entries_in_margin_call(
+                ts, intent, primary_symbol=primary_symbol
+            )
+            self._record_margin_call_refusals(refusals)
         self._period_index += 1
         if self._executor.simulation:
             self._validate_resting_sessions(intent, primary_symbol=primary_symbol)
@@ -8027,7 +8057,7 @@ class LiveTrader:
                 if bar.get("open") is not None
             }
         )
-        if self._halted or self._margin_call_active:
+        if self._halted:
             step_result = check_stop_targets(
                 self._positions,
                 bars,
@@ -8085,6 +8115,8 @@ class LiveTrader:
                 validate_intent_prices=self._validate_intent_prices,
                 get_min_notional=self._get_min_notional,
                 round_up_quantity=self._round_up_quantity,
+                entries_refused=self._margin_call_active,
+                quantity_step_of=self._quantity_step,
             )
         self._commit_simulated_results(
             cash=staged_cash,
@@ -8211,6 +8243,9 @@ class LiveTrader:
 
     def _round_up_quantity(self, symbol: str, quantity: float) -> float:
         return self._instruments[symbol].round_up_quantity(quantity)
+
+    def _quantity_step(self, symbol: str) -> float | None:
+        return self._instruments[symbol].quantity_step
 
     def _validate_intent_prices(self, symbol: str, intent: OrderIntent) -> None:
         """Apply the shared authoritative price grid before broker preparation."""
@@ -8430,8 +8465,9 @@ class LiveTrader:
         """Simulation: judge this equity point for a margin call, as a backtest does.
 
         Queued reductions fill on each symbol's first bar that starts at or
-        after ``decided_at``; while the call lasts, only engine-owned exits
-        run and decisions are discarded. A bankrupt account is flattened and
+        after ``decided_at``; while the call lasts, entries are refused and
+        the strategy's closes still run (``refuse_entries_in_margin_call``).
+        A bankrupt account is flattened and
         halted like a drawdown breach. Live leaves margin calls to the broker:
         its ledger books no funding or borrow, so a call computed from it
         would drift from the venue's, and the broker's liquidation shows up
@@ -8469,10 +8505,11 @@ class LiveTrader:
                 self._record_runtime_event("margin_call", margin_call_detail(evaluation), ts=ts)
             self._refresh_performance()
             return
-        discarded: StrategyDecision = []
+        refusals: list[RuntimeEvent] = []
         if evaluation.in_margin_call and not self._margin_call_active:
-            discarded = self._pending_decision
-            self._pending_decision = []
+            self._pending_decision, refusals = refuse_entries_in_margin_call(
+                ts, self._pending_decision, primary_symbol=primary_symbol
+            )
             self._prune_pending_submissions(primary_symbol=primary_symbol)
         if evaluation.reductions:
             queue_margin_reductions(self._positions, evaluation.reductions)
@@ -8492,13 +8529,10 @@ class LiveTrader:
                 sorted(evaluation.reductions),
             )
             self._record_runtime_event("margin_call", margin_call_detail(evaluation), ts=ts)
-        if discarded:
-            self._record_margin_call_skips(ts, discarded, primary_symbol=primary_symbol)
+        self._record_margin_call_refusals(refusals)
 
-    def _record_margin_call_skips(
-        self, ts: datetime, decision: StrategyDecision, *, primary_symbol: str
-    ) -> None:
-        for event in margin_call_skips(ts, decision, primary_symbol=primary_symbol):
+    def _record_margin_call_refusals(self, refusals: list[RuntimeEvent]) -> None:
+        for event in refusals:
             self._record_runtime_event(
                 event.event_type, event.detail, symbol=event.symbol, ts=event.ts
             )

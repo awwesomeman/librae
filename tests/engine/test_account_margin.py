@@ -859,38 +859,20 @@ def test_the_perpetual_exit_costs_decide_whether_spot_is_sold_worst_first(
 CALL_PATH = [20_000.0, 20_000.0, 19_500.0, 18_100.0, 18_100.0, 18_100.0, 18_100.0]
 
 
-@pytest.mark.parametrize("pending", ["decision", "resting_limit", "rebalance_residual"])
-def test_a_call_discards_the_decisions_pending_on_its_bar(pending: str) -> None:
-    """While the account is in call only engine exits run: a decision made on
-    the call bar, a resting limit and a rebalance residual are skipped as
-    margin_call, so none meets the queued reduction on the next bar."""
+@pytest.mark.parametrize("pending", ["decision", "resting_limit"])
+def test_a_call_refuses_the_entries_pending_on_its_bar(pending: str) -> None:
+    """While the account is in call it opens and adds nothing: an entry made
+    on the call bar and a resting limit entry are skipped as margin_call, so
+    neither meets the queued reduction on the next bar."""
     bars: list = list(CALL_PATH)
-    execution = None
-    script: dict[int, object] = {0: [_long(3)]}
+    script: dict[int, list[OrderIntent]] = {0: [_long(3)]}
     if pending == "decision":
         script[3] = [_long(1)]
-    elif pending == "resting_limit":
+    else:
         # The next bar reaches the limit after the reduction's open fill.
         script[2] = [_long(1, limit_price=15_000.0, time_in_force="gtc")]
         bars[4] = (18_100.0, 18_100.0, 15_000.0, 18_100.0)
-    else:
-        # One contract a bar: the target of zero leaves two to reduce.
-        script[2] = PortfolioWeights({"TXF": 0.0})
-        execution = ExecutionPolicy(
-            max_bar_volume_participation_rate=0.1,
-            rebalance_residual_policy="defer_symbols",
-            max_rebalance_delay_bars=5,
-        )
-
-    class Scripted(Strategy):
-        def on_bar(self, ctx: Context):
-            decision = script.get(ctx.period_index, [])
-            return decision if isinstance(decision, PortfolioWeights) else list(decision)
-
-    volume = [100.0, 100.0, 10.0, 10.0, 100.0, 100.0, 100.0] if execution else 1e6
-    result = _backtest(
-        _frame(bars, volume=volume), Scripted(), _tx_costs(), execution=execution
-    ).run()
+    result = _backtest(_frame(bars), _Script(script), _tx_costs()).run()
     timestamps = sorted(_equity(result))
 
     assert [pd.Timestamp(call.ts) for call in _events(result, "margin_call")] == [timestamps[3]]
@@ -904,11 +886,13 @@ def test_a_call_discards_the_decisions_pending_on_its_bar(pending: str) -> None:
 
 def test_a_reduction_capped_by_participation_keeps_the_account_in_call_until_it_fills() -> None:
     """The bar after the call has volume for one of the two contracts queued:
-    the account stays in call, its decisions skipped, until the next bar fills
+    the account stays in call, its entries refused, until the next bar fills
     the remainder; the decision made on that bar then executes."""
-    script = {0: [_long(3)]}
-    for index in (4, 5):
-        script[index] = [OrderIntent(action="close", symbol="TXF", quantity=1.0)]
+    script = {
+        0: [_long(3)],
+        4: [_long(1)],
+        5: [OrderIntent(action="close", symbol="TXF", quantity=1.0)],
+    }
     result = _backtest(
         _frame(
             [*CALL_PATH, 18_100.0], volume=[100.0, 100.0, 100.0, 10.0, 10.0, 100.0, 100.0, 100.0]
@@ -1035,6 +1019,196 @@ def test_a_call_fills_no_earlier_than_the_bar_that_decided_it_was_published() ->
 
 
 # ---------------------------------------------------------------------------
+# Strategy exits during a call
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("quantity", "group_id", "expected"),
+    [
+        # One closed by the strategy counts toward the two queued: one is left to liquidate.
+        (1.0, None, [("reduce", 1.0, "exit", 2.0), ("reduce", 1.0, "liquidation", 1.0)]),
+        (1.0, "exit", [("reduce", 1.0, "exit", 2.0), ("reduce", 1.0, "liquidation", 1.0)]),
+        # Two meet the call: nothing is left to liquidate.
+        (2.0, None, [("reduce", 2.0, "exit", 1.0)]),
+        # The whole position leaves nothing for the queued reduction to close.
+        (None, None, [("close", 3.0, "exit", 0.0)]),
+    ],
+)
+def test_a_close_during_a_call_counts_toward_the_queued_reduction(
+    quantity: float | None, group_id: str | None, expected: list
+) -> None:
+    """The call on the 18,100 bar queues two of three contracts and the
+    strategy closes on the same bar. Its close fills first at the next open,
+    and the queued reduction closes only what is still owed: the position
+    ends where the larger of the two reductions leaves it, never below."""
+    close = OrderIntent(
+        action="close", symbol="TXF", quantity=quantity, reason="exit", group_id=group_id
+    )
+    result = _backtest(_frame(CALL_PATH), _Script({0: [_long(3)], 3: [close]}), _tx_costs()).run()
+    timestamps = sorted(_equity(result))
+
+    calls = _events(result, "margin_call")
+    assert [(pd.Timestamp(call.ts), call.detail["reductions"]) for call in calls] == [
+        (timestamps[3], [{"symbol": "TXF", "quantity": 2.0}])
+    ]
+    fills = [
+        (event.event_type, event.fill_quantity, event.reason, event.remaining_quantity)
+        for event in result.position_events
+        if pd.Timestamp(event.ts) == timestamps[4]
+    ]
+    assert fills == expected
+    assert not [skip for skip in _skip_reasons(result) if skip[2] == "margin_call"]
+
+
+def test_a_continuous_series_in_call_still_exits_before_its_contract_changes() -> None:
+    """The bars name their contract, which changes on the eighth bar. In call
+    from the fourth, its reduction held back by thin bars, the strategy exits
+    when ``exit_before_roll`` says so: the close fills on the old contract's
+    last bar, so no position is carried into the next contract's prices."""
+
+    class ExitBeforeRoll(Strategy):
+        def on_bar(self, ctx: Context) -> list[OrderIntent]:
+            if ctx.period_index == 0:
+                return [_long(3)]
+            if "TXF" in ctx.exit_before_roll and "TXF" in ctx.positions:
+                return [OrderIntent(action="close", symbol="TXF", reason="roll")]
+            return []
+
+    data = _frame(
+        [*CALL_PATH, 18_150.0, 18_150.0],
+        volume=[100.0, 100.0, 100.0, 5.0, 5.0, 100.0, 100.0, 100.0, 100.0],
+    )
+    data["contract"] = ["TXF202601"] * 7 + ["TXF202602"] * 2
+    result = _backtest(
+        data,
+        ExitBeforeRoll(),
+        _tx_costs(),
+        execution=ExecutionPolicy(max_bar_volume_participation_rate=0.1),
+    ).run()
+    timestamps = sorted(_equity(result))
+
+    assert [pd.Timestamp(call.ts) for call in _events(result, "margin_call")] == [timestamps[3]]
+    assert [
+        (pd.Timestamp(event.ts), event.event_type, event.fill_quantity, event.reason)
+        for event in result.position_events
+    ] == [(timestamps[1], "open", 3.0, ""), (timestamps[6], "close", 3.0, "roll")]
+
+
+@pytest.mark.parametrize(
+    ("quantity", "expected"),
+    [
+        # The two liquidated at the open already cover a close of one.
+        (1.0, [("reduce", 2.0, 18_100.0, "liquidation")]),
+        # A close of all three leaves one for the limit once the open took two.
+        (3.0, [("reduce", 2.0, 18_100.0, "liquidation"), ("close", 1.0, 18_500.0, "exit")]),
+        (None, [("reduce", 2.0, 18_100.0, "liquidation"), ("close", 1.0, 18_500.0, "exit")]),
+    ],
+)
+def test_a_limit_close_inside_the_bar_follows_the_reduction_at_its_open(
+    quantity: float | None, expected: list
+) -> None:
+    """The call queues two of three contracts and the strategy rests a limit
+    close at 18,500, which the next bar reaches only after its 18,100 open.
+    The reduction fills at the open, the limit inside the bar on what is
+    left, less what the reduction already took: an order, not an ambiguity."""
+    bars: list = list(CALL_PATH)
+    bars[4] = (18_100.0, 18_600.0, 18_100.0, 18_100.0)
+    close = OrderIntent(
+        action="close", symbol="TXF", quantity=quantity, limit_price=18_500.0, reason="exit"
+    )
+    result = _backtest(_frame(bars), _Script({0: [_long(3)], 3: [close]}), _tx_costs()).run()
+    timestamps = sorted(_equity(result))
+
+    assert [
+        (event.event_type, event.fill_quantity, event.price, event.reason)
+        for event in result.position_events
+        if pd.Timestamp(event.ts) == timestamps[4]
+    ] == expected
+    covered = [skip for skip in _skip_reasons(result) if skip[2] == "covered_by_liquidation"]
+    assert covered == (
+        [(timestamps[4], "TXF", "covered_by_liquidation")] if quantity == 1.0 else []
+    )
+
+
+def test_a_group_close_in_call_fills_as_far_as_its_bar_allows() -> None:
+    """In call, a grouped close of all three contracts meets a bar with volume
+    for one. Its group no longer makes it all or none: it closes the one,
+    which counts toward the two queued, instead of rolling back to none."""
+    script = {0: [_long(3)], 3: [OrderIntent(action="close", symbol="TXF", group_id="exit")]}
+    result = _backtest(
+        _frame(CALL_PATH, volume=[100.0, 100.0, 100.0, 10.0, 100.0, 100.0, 100.0]),
+        _Script(script),
+        _tx_costs(),
+        execution=ExecutionPolicy(max_bar_volume_participation_rate=0.1),
+    ).run()
+    timestamps = sorted(_equity(result))
+
+    assert [
+        (pd.Timestamp(event.ts), event.event_type, event.fill_quantity, event.reason)
+        for event in result.position_events
+        if event.reason != "force_close"
+    ] == [
+        (timestamps[1], "open", 3.0, ""),
+        (timestamps[4], "reduce", 1.0, ""),
+        (timestamps[5], "reduce", 1.0, "liquidation"),
+    ]
+    assert not [skip for skip in _skip_reasons(result) if skip[2] == "group_unfillable"]
+
+
+def _two_contract_config(policy: str) -> RunConfig:
+    costs = {"multiplier": MULTIPLIER, "commission_rate": 0.0, "slippage_ticks": 0.0}
+    return _test_cfg(
+        symbols=["TXF", "MXF"],
+        mode="backtest",
+        account=AccountConfig(currency="TWD", initial_cash=BALANCE),
+        execution=ExecutionPolicy(
+            max_bar_volume_participation_rate=None,
+            rebalance_residual_policy=policy,
+            max_rebalance_delay_bars=5,
+        ),
+        instrument_overrides={"TXF": TXF_ROUTE, "MXF": TXF_ROUTE},
+        symbol_cost_overrides={"TXF": costs, "MXF": costs},
+    )
+
+
+@pytest.mark.parametrize("policy", ["discard", "defer_symbols"])
+def test_a_whole_book_target_in_call_runs_its_reductions_and_refuses_its_additions(
+    policy: str,
+) -> None:
+    """On the call's bar the strategy moves its whole book out of TXF and into
+    MXF. Next bar, TXF is closed, which meets the reduction queued on it, and
+    the MXF addition is refused as margin_call."""
+    frames = [
+        _frame(CALL_PATH, symbol="TXF", freq="h"),
+        _frame([100.0] * len(CALL_PATH), symbol="MXF", freq="h"),
+    ]
+    data = pd.concat(frames).sort_index()
+    script = {0: [_long(3)], 3: PortfolioWeights({"TXF": 0.0, "MXF": 0.2})}
+
+    class Scripted(Strategy):
+        def on_bar(self, ctx: Context):
+            decision = script.get(ctx.period_index, [])
+            return decision if isinstance(decision, PortfolioWeights) else list(decision)
+
+    result = Backtest(data, Scripted(), config=_two_contract_config(policy)).run()
+    timestamps = sorted(_equity(result))
+
+    assert [
+        (pd.Timestamp(event.ts), event.symbol, event.event_type, event.fill_quantity, event.reason)
+        for event in result.position_events
+    ] == [(timestamps[1], "TXF", "open", 3.0, ""), (timestamps[4], "TXF", "close", 3.0, "")]
+    refused = [
+        (pd.Timestamp(event.ts), event.symbol, dict(event.detail))
+        for event in result.runtime_events
+        if event.event_type == "decision_skipped" and event.detail.get("reason") == "margin_call"
+    ]
+    assert refused == [
+        (timestamps[4], "MXF", {"reason": "margin_call", "decision": "portfolio_weights"})
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Simulation
 # ---------------------------------------------------------------------------
 
@@ -1089,6 +1263,8 @@ class _Simulation:
         visible: int = 1,
         closes: list[float] = _SIM_CLOSES,
         margin: dict[str, object] | None = None,
+        config: RunConfig | None = None,
+        frames: dict[str, pd.DataFrame] | None = None,
     ) -> None:
         from librae.live.engine import LiveTrader
         from librae.live.state import MemoryLiveStateStore
@@ -1099,13 +1275,18 @@ class _Simulation:
         self.position_events: list = []
         self.runtime_events: list = []
         self.store = state_store or MemoryLiveStateStore()
+
+        def adapter(symbol: str, _tf, limit, **_kw) -> pd.DataFrame:
+            if frames is None:
+                return _sim_bars(self.visible, closes).iloc[-limit:]
+            published = frames[symbol]
+            return published[published["ts"] <= _SIM_STARTS[self.visible - 1]].iloc[-limit:]
+
         self.trader = LiveTrader(
             strategy,
             _simple_feature_fn,
-            config=_contract_config("sim", margin),
-            adapter=lambda _symbol, _tf, limit, **_kw: _sim_bars(self.visible, closes).iloc[
-                -limit:
-            ],
+            config=config or _contract_config("sim", margin),
+            adapter=adapter,
             on_bar=None,
             on_position_event=lambda event, _sequence: self.position_events.append(event),
             on_heartbeat=None,
@@ -1164,6 +1345,160 @@ def test_backtest_and_simulation_run_one_margin_call_alike() -> None:
     assert simulated == (calls, fills, skips)
 
 
+# Two months of a TX-like contract as their own symbols. The expiring month's
+# last bar is the seventh. A fill may take a tenth of the previous bar's
+# volume, so the thin bars after the call leave its reduction unfilled until
+# the last bar. Simulation warms up on two bars (one gives no previous
+# volume), so the script is keyed by bar, not by decision index.
+_EXPIRING, _NEXT = "TXF202601", "TXF202602"
+_ROLL_BARS = {
+    _EXPIRING: ([*[20_000.0] * 3, *[18_100.0] * 4], [100.0, 100.0, 100.0, 5.0, 5.0, 100.0, 100.0]),
+    _NEXT: ([*[20_050.0] * 3, *[18_150.0] * 6], [100.0] * 9),
+}
+_ROLL_SCRIPT = {
+    1: [OrderIntent(action="long", symbol=_EXPIRING, quantity=3.0)],
+    # The roll, decided on the expiring month's next-to-last bar while in call.
+    5: [
+        OrderIntent(action="close", symbol=_EXPIRING, reason="roll", group_id="roll"),
+        OrderIntent(action="long", symbol=_NEXT, quantity=3.0, reason="roll", group_id="roll"),
+    ],
+    # The call is resolved on the expiring month's last bar: an entry is admitted again.
+    6: [OrderIntent(action="long", symbol=_NEXT, quantity=1.0, reason="entry")],
+}
+
+
+class _ByBar(Strategy):
+    """Return the intents scripted for each bar of ``_SIM_STARTS``."""
+
+    def __init__(self, script: dict[int, list[OrderIntent]]) -> None:
+        self.script = script
+
+    def on_bar(self, ctx: Context) -> list[OrderIntent]:
+        return list(self.script.get(_SIM_STARTS.get_loc(pd.Timestamp(ctx.ts)), []))
+
+
+def _roll_config(mode: str) -> RunConfig:
+    costs = {"multiplier": MULTIPLIER, "commission_rate": 0.0, "slippage_ticks": 0.0}
+    return _test_cfg(
+        mode=mode,
+        symbols=[_EXPIRING, _NEXT],
+        account=AccountConfig(currency="TWD", initial_cash=BALANCE),
+        execution=ExecutionPolicy(max_bar_volume_participation_rate=0.1, warmup_periods=2),
+        instrument_overrides={
+            symbol: {**TXF_ROUTE, "contract_month": symbol[-6:]} for symbol in _ROLL_BARS
+        },
+        symbol_cost_overrides={symbol: costs for symbol in _ROLL_BARS},
+    )
+
+
+def _roll_frames() -> dict[str, pd.DataFrame]:
+    return {
+        symbol: pd.DataFrame(
+            {
+                "ts": _SIM_STARTS[: len(closes)],
+                "open": closes,
+                "high": closes,
+                "low": closes,
+                "close": closes,
+                "volume": volume,
+            }
+        )
+        for symbol, (closes, volume) in _ROLL_BARS.items()
+    }
+
+
+def _roll_backtest() -> Backtest:
+    data = pd.concat(
+        frame.drop(columns="ts").set_index(
+            pd.MultiIndex.from_product([[symbol], frame["ts"]], names=["symbol", "datetime"])
+        )
+        for symbol, frame in _roll_frames().items()
+    ).sort_index()
+    return Backtest(data, _ByBar(_ROLL_SCRIPT), config=_roll_config("backtest"))
+
+
+def test_a_roll_during_a_call_closes_the_expiring_month_and_refuses_the_new_one() -> None:
+    """In call from the fourth bar, its reduction unfilled, the strategy rolls
+    on the expiring month's next-to-last bar. The roll's close fills on the
+    last bar, taking the reduction with it; its opening leg is refused, as an
+    entry in call is. No position is left in a month with no bar to close it
+    on, and the account trades again once the call is resolved."""
+    result = _roll_backtest().run()
+    position_events, runtime_events = result.position_events, result.runtime_events
+
+    calls = [event for event in runtime_events if event.event_type == "margin_call"]
+    assert [(pd.Timestamp(call.ts), call.detail["reductions"]) for call in calls] == [
+        (_SIM_STARTS[3], [{"symbol": _EXPIRING, "quantity": 2.0}])
+    ]
+    fills = [
+        (pd.Timestamp(event.ts), event.symbol, event.event_type, event.fill_quantity, event.reason)
+        for event in position_events
+    ]
+    assert fills == [
+        (_SIM_STARTS[2], _EXPIRING, "open", 3.0, ""),
+        (_SIM_STARTS[6], _EXPIRING, "close", 3.0, "roll"),
+        (_SIM_STARTS[7], _NEXT, "open", 1.0, "entry"),
+        (_SIM_STARTS[8], _NEXT, "close", 1.0, "force_close"),
+    ]
+    refused = [
+        (pd.Timestamp(event.ts), event.symbol, dict(event.detail))
+        for event in runtime_events
+        if event.event_type == "decision_skipped" and event.detail.get("reason") == "margin_call"
+    ]
+    assert refused == [
+        (_SIM_STARTS[5], _NEXT, {"reason": "margin_call", "action": "long", "group_id": "roll"})
+    ]
+
+
+def test_backtest_and_simulation_roll_through_a_call_alike() -> None:
+    """The roll through a call fills, refuses and clears the same in both runtimes."""
+    result = _roll_backtest().run()
+    simulation = _Simulation(
+        _ByBar(_ROLL_SCRIPT), config=_roll_config("sim"), frames=_roll_frames()
+    )
+    simulation.poll_through(len(_SIM_STARTS))
+
+    # The end-of-run close is backtest-only.
+    fills = [event for event in result.position_events if event.reason != "force_close"]
+    backtest = _margin_outcome(fills, result.runtime_events)
+    simulated = _margin_outcome(simulation.position_events, simulation.runtime_events)
+    assert backtest[1][1] == (_SIM_STARTS[6], "close", 3.0, 18_100.0, "roll")
+    assert simulated == backtest
+
+
+def test_a_simulation_refuses_an_entry_still_resting_when_the_call_starts() -> None:
+    """A gtc limit entry rests from the bar before the call. The call refuses
+    it, as a backtest does, so it never fills while the account is in call,
+    though the next bar reaches its price."""
+    closes = list(_SIM_CLOSES)
+    lows = list(closes)
+    lows[4] = 15_000.0
+    frame = pd.DataFrame(
+        {
+            "ts": _SIM_STARTS,
+            "open": closes,
+            "high": closes,
+            "low": lows,
+            "close": closes,
+            "volume": 1e6,
+        }
+    )
+    script = {0: [_long(3)], 2: [_long(1, limit_price=15_000.0, time_in_force="gtc")]}
+    simulation = _Simulation(_Script(script), frames={"TXF": frame})
+    simulation.poll_through(len(_SIM_STARTS))
+    data = frame.drop(columns="ts")
+    data.index = pd.MultiIndex.from_product([["TXF"], _SIM_STARTS], names=["symbol", "datetime"])
+    result = Backtest(data, _Script(script), config=_contract_config("backtest")).run()
+
+    calls, fills, skips = _margin_outcome(simulation.position_events, simulation.runtime_events)
+    assert [ts for ts, _ in calls] == [_SIM_STARTS[3]]
+    assert skips == [(_SIM_STARTS[3], "TXF")]
+    assert [fill[1] for fill in fills if fill[1] in ("open", "add")] == ["open"]
+    # The end-of-run close is backtest-only.
+    backtest_fills = [event for event in result.position_events if event.reason != "force_close"]
+    assert (calls, fills, skips) == _margin_outcome(backtest_fills, result.runtime_events)
+
+
 # A TX-like contract whose maintenance rises past 3,000,000 of notional: 3%
 # below, 6% less 90,000 above, continuous at the cap; initial 8% (12.5x).
 _TXF_BRACKETS = {
@@ -1219,6 +1554,8 @@ def test_a_restored_simulation_keeps_its_margin_call_and_fills_the_queued_reduct
     restarted = _Simulation(_Script({}), state_store=first.store, visible=4)
     assert restarted.trader._margin_call_active is True
     assert restarted.trader._positions["TXF"].pending_market_exit_quantity == 2.0
+    # The checkpoint keeps no step: the restored position takes the instrument's.
+    assert restarted.trader._positions["TXF"].quantity_step == TXF_ROUTE["quantity_step"]
     assert restarted.trader._halted is False
     restarted.poll_through(5)
 
@@ -1229,6 +1566,36 @@ def test_a_restored_simulation_keeps_its_margin_call_and_fills_the_queued_reduct
     assert restarted.trader._margin_call_active is False
     assert restarted.trader._halted is False
     assert not [event for event in restarted.runtime_events if event.event_type == "halted"]
+
+
+def test_a_restored_position_without_an_instrument_is_refused() -> None:
+    """A checkpoint carries no instrument spec, so a position in a symbol this
+    run does not trade has no step to take, and the restart is refused."""
+    first = _Simulation(_Script(_SIM_SCRIPT))
+    first.poll_through(4)
+    [state] = first.store._states.values()
+    state.positions["ZZZ"] = state.positions.pop("TXF")
+
+    with pytest.raises(ValueError, match="ZZZ"):
+        _Simulation(_Script({}), state_store=first.store, visible=4)
+
+
+@pytest.mark.parametrize("quantity", [2.5, 5e-7], ids=["off-the-grid", "noise-above-zero"])
+def test_a_restored_position_off_its_instrument_step_is_refused(quantity: float) -> None:
+    """A venue holds whole TXF contracts, so a checkpoint holding 2.5, or a
+    quantity that is only float noise above zero, is no state an engine
+    wrote: the restart is refused rather than trading on it."""
+    first = _Simulation(_Script(_SIM_SCRIPT))
+    first.poll_through(4)
+    [state] = first.store._states.values()
+    position = state.positions["TXF"]
+    position.quantity_step = None
+    position.pending_market_exit_reason = None
+    position.pending_market_exit_quantity = None
+    position.quantity = quantity
+
+    with pytest.raises(ValueError, match="step"):
+        _Simulation(_Script({}), state_store=first.store, visible=4)
 
 
 # ---------------------------------------------------------------------------
@@ -1281,6 +1648,136 @@ def test_a_capped_reduction_leaves_a_remainder_an_order_can_fill() -> None:
         if event.event_type == "close"
     ]
     assert closes == [(timestamps[6], "")]
+
+
+def test_a_strategy_close_leaves_a_queued_remainder_an_order_can_fill() -> None:
+    """Equity 4 needs 0.056 cut and the strategy closes 0.05 on the call's
+    bar. The 0.006 still owed is below the 0.01 minimum, which no order could
+    fill and would keep the account in call: 0.01 is closed instead."""
+    script = {0: [_long(0.1)], 2: [OrderIntent(action="close", symbol="TXF", quantity=0.05)]}
+    result = _fine_backtest(14.0, [10.0] * 7, script).run()
+    timestamps = sorted(_equity(result))
+
+    assert [
+        (pd.Timestamp(event.ts), event.fill_quantity, event.reason)
+        for event in result.position_events
+        if event.event_type == "reduce"
+    ] == [
+        (timestamps[3], pytest.approx(0.05), ""),
+        (timestamps[3], pytest.approx(0.01), "liquidation"),
+    ]
+    assert len(_events(result, "margin_call")) == 1
+
+
+def test_a_strategy_close_leaves_no_remainder_below_the_minimum() -> None:
+    """Closing 0.095 of 0.1 would leave 0.005, below the 0.01 minimum, which
+    no order could close and a later call could not reduce: the close stops
+    at 0.09 and leaves 0.01."""
+    script = {0: [_long(0.1)], 1: [OrderIntent(action="close", symbol="TXF", quantity=0.095)]}
+    result = Backtest(
+        _frame([1_000.0] * 5, volume=10.0),
+        _Script(script),
+        cost_model=_fine_costs(),
+        currency="TWD",
+        initial_balance=1_000.0,
+        instrument_overrides={"TXF": _FINE_ROUTE},
+    ).run()
+
+    assert [
+        (event.event_type, event.fill_quantity, event.remaining_quantity, event.reason)
+        for event in result.position_events
+    ] == [
+        ("open", 0.1, 0.1, ""),
+        ("reduce", 0.09, 0.01, ""),
+        ("close", 0.01, 0.0, "force_close"),
+    ]
+
+
+def test_a_target_of_zero_reached_over_two_bars_closes_the_whole_position() -> None:
+    """A target of zero sells 0.085 of 0.099 on a bar with volume for that, and
+    the 0.014 still to go on the next: what is left to sell stays on the step
+    grid, so the next bar sells all of it and the residual ends."""
+
+    class Scripted(Strategy):
+        def on_bar(self, ctx: Context):
+            if ctx.period_index == 0:
+                return [_long(0.099)]
+            if ctx.period_index == 1:
+                return PortfolioWeights({"TXF": 0.0})
+            return []
+
+    result = Backtest(
+        _frame([1_000.0] * 6, volume=[10.0, 0.85, 10.0, 10.0, 10.0, 10.0]),
+        Scripted(),
+        cost_model=_fine_costs(),
+        currency="TWD",
+        initial_balance=1_000.0,
+        instrument_overrides={"TXF": _FINE_ROUTE},
+        execution=ExecutionPolicy(
+            max_bar_volume_participation_rate=0.1,
+            rebalance_residual_policy="defer_symbols",
+            max_rebalance_delay_bars=3,
+        ),
+    ).run()
+    timestamps = sorted(_equity(result))
+
+    assert [
+        (pd.Timestamp(event.ts), event.event_type, event.fill_quantity, event.remaining_quantity)
+        for event in result.position_events
+    ] == [
+        (timestamps[1], "open", 0.099, 0.099),
+        (timestamps[2], "reduce", 0.085, 0.014),
+        (timestamps[3], "close", 0.014, 0.0),
+    ]
+
+
+def test_the_end_of_run_close_leaves_a_remainder_an_order_could_close() -> None:
+    """The final bar's volume allows 0.095 of 0.1: closing that would leave
+    0.005, below the 0.01 minimum, so the end-of-run close stops at 0.09 and
+    reports 0.01 still open, as every reduction does."""
+    result = Backtest(
+        _frame([1_000.0] * 5, volume=[10.0, 10.0, 10.0, 10.0, 0.95]),
+        _Script({0: [_long(0.1)]}),
+        cost_model=_fine_costs(),
+        currency="TWD",
+        initial_balance=1_000.0,
+        instrument_overrides={"TXF": _FINE_ROUTE},
+        execution=ExecutionPolicy(max_bar_volume_participation_rate=0.1),
+    ).run()
+
+    closes = [event for event in result.position_events if event.reason == "force_close"]
+    assert [(event.fill_quantity, event.remaining_quantity) for event in closes] == [(0.09, 0.01)]
+    [incomplete] = [
+        event
+        for event in result.runtime_events
+        if event.detail.get("reason") == "force_close_incomplete"
+    ]
+    assert incomplete.detail["remaining_quantity"] == 0.01
+
+
+def test_a_full_reduction_after_partial_closes_takes_the_whole_position() -> None:
+    """0.099 less a close of 0.085 is 0.013999999999999999 in binary floats.
+    Rounded down to the 0.001 step, the call's full reduction would close
+    0.013 and leave dust below the 0.01 minimum that no order fills, keeping
+    the account in call for good: the position holds 0.014 and is closed whole."""
+    closes = [1_000.0, 1_000.0, 1_000.0, 300.0, 300.0, 300.0]
+    script = {
+        0: [_long(0.099)],
+        1: [OrderIntent(action="close", symbol="TXF", quantity=0.085)],
+    }
+    result = Backtest(
+        _frame(closes, volume=10.0),
+        _Script(script),
+        cost_model=_fine_costs(),
+        currency="TWD",
+        initial_balance=10.0,
+        instrument_overrides={"TXF": _FINE_ROUTE},
+        execution=ExecutionPolicy(max_bar_volume_participation_rate=0.1),
+    ).run()
+    timestamps = sorted(_equity(result))
+
+    assert _liquidations(result) == [(timestamps[4], "TXF", "close", 0.014, 300.0)]
+    assert [pd.Timestamp(call.ts) for call in _events(result, "margin_call")] == [timestamps[3]]
 
 
 def test_a_reduction_that_would_leave_less_than_an_order_closes_the_position() -> None:
