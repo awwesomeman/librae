@@ -408,6 +408,12 @@ name their contract, the switch is where it changes; a registered TAIFEX
 alias read from its own source switches in its final settlement session; any
 other continuous series without contracts is refused (see the
 [backtest data contract](docs/guides/engine-usage.md#backtest-data-contract)).
+Neither runtime settles a contract at expiry: a dated contract still held
+once it has stopped trading, by its listed last trading day or a whole
+period of its calendar without a bar, fails a backtest; a simulation halts
+on one only when its listed day makes that certain, and alerts otherwise
+(see
+[which roll rule applies](docs/guides/engine-usage.md#which-roll-rule-applies)).
 
 For a `RunConfig`, use `candidate.canonical_symbol`,
 `candidate.instrument_override()`, and `candidate.cost_override()` to build the

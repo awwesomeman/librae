@@ -49,6 +49,7 @@ if TYPE_CHECKING:
         PositionSnapshotPoint,
         StrategyMetrics,
     )
+    from librae.config.symbols import SymbolInfo
     from librae.core.run_config import RunConfig
 
 from librae.core.cost_model import CostModel
@@ -136,6 +137,7 @@ from librae.core.trading_calendar import (
     ALWAYS_OPEN_CALENDAR,
     TAIFEX_INDEX_CALENDAR,
     bucket_geometry_is_known,
+    close_of_next_period,
     period_start,
     segment_closes,
     session_labels,
@@ -793,6 +795,81 @@ class _RollGuard:
                     "do not roll positions. Exit so the order fills no later than that "
                     "session's first open."
                 )
+
+
+def _contract_ends(
+    data: pd.DataFrame,
+    instruments: Mapping[str, SymbolInfo],
+    calendar_ids: Mapping[str, str | None],
+    timeframes: Mapping[str, str],
+) -> dict[str, tuple[pd.Timestamp, str, str]]:
+    """When each dated contract has surely stopped trading, how that is known, and its month.
+
+    Its listed last trading day where the instrument knows one
+    (``SymbolInfo.last_trading_close``); otherwise the close of the period,
+    by its calendar, after its last bar's (``close_of_next_period``): the next
+    session, or for a bar of several sessions the next such period, went by
+    without a bar. A contract with neither, or one its calendar cannot place,
+    gets no entry: nothing is assumed about when it ends.
+    """
+    ends: dict[str, tuple[pd.Timestamp, str, str]] = {}
+    last_bars = data.index.to_frame(index=False).groupby("symbol", sort=False)["datetime"].max()
+    for symbol, last in last_bars.items():
+        info = instruments[str(symbol)]
+        if info.contract_month is None:
+            continue
+        try:
+            listed = info.last_trading_close()
+        except ValueError as exc:  # a month past the calendar's range
+            logger.warning(
+                "%s: its last trading day is unknown (%s); judged by its bars instead", symbol, exc
+            )
+            listed = None
+        if listed is not None:
+            ends[str(symbol)] = (
+                listed,
+                f"its last trade was at {listed.isoformat()}",
+                info.contract_month,
+            )
+            continue
+        calendar_id = calendar_ids.get(str(symbol))
+        if calendar_id is None:
+            continue
+        try:
+            end = close_of_next_period(last, calendar_id, timeframes[str(symbol)])
+        except ValueError:  # outside the calendar: nothing to judge by
+            continue
+        ends[str(symbol)] = (
+            end,
+            f"it has had no bar for a whole period after its last, {last.isoformat()}",
+            info.contract_month,
+        )
+    return ends
+
+
+def _refuse_positions_past_contract_end(
+    ts: pd.Timestamp,
+    positions: Mapping[str, PositionState],
+    contract_ends: Mapping[str, tuple[pd.Timestamp, str, str]],
+) -> None:
+    """Refuse a dated contract still held once it has surely stopped trading.
+
+    Backtests neither settle nor roll a position, so one still open then has
+    no bar to close on, and an exit queued on it never fills: a margin call's
+    would refuse every entry for the rest of the run, and the end-of-run close
+    cannot take it. Any other symbol's bars may stop short of the run's end,
+    and the end-of-run close reports what it cannot take.
+    """
+    for symbol, position in positions.items():
+        end = contract_ends.get(symbol)
+        if end is None or ts < end[0]:
+            continue
+        raise ValueError(
+            f"{symbol!r} (contract month {end[2]}) is still held, a "
+            f"{position.quantity:g} {position.side} position, at {ts.isoformat()}, but "
+            f"{end[1]}: backtests neither settle nor roll an expired contract. Exit so the "
+            "order fills no later than its last bar."
+        )
 
 
 _INDEX_NAMES = ["symbol", "datetime"]
@@ -1983,6 +2060,13 @@ class Backtest:
         market_exit_origins: dict[str, pd.Timestamp] = {}
         contracts = _bar_contracts(self._data)
         roll_guard = _RollGuard(contracts, self._alias_rule_session_labels(contracts))
+        timeframe = self._timeframe
+        assert timeframe is not None  # resolved above
+        timeframes = dict.fromkeys(self._instruments, timeframe)
+        timeframes.update({item.symbol: item.timeframe for item in self._primary_subscriptions})
+        contract_ends = _contract_ends(
+            self._data, self._instruments, self._calendar_ids, timeframes
+        )
 
         events = _primary_events(
             self._data,
@@ -2013,6 +2097,7 @@ class Backtest:
                 bar_ts_by_symbol.update(dict.fromkeys(bars, ts))
                 latest_bar_starts.update(dict.fromkeys(bars, ts))
                 roll_guard.before_fills(ts, bars, positions)
+                _refuse_positions_past_contract_end(ts, positions, contract_ends)
                 lagged_adv = all_lagged_adv.get(ts, {})
                 current_session_labels = all_session_labels.get(ts, {})
                 for symbol, label in current_session_labels.items():

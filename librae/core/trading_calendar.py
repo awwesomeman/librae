@@ -1005,6 +1005,43 @@ def session_bounds(
     return segments[0][0], segments[-1][1]
 
 
+def close_of_next_period(value: object, calendar_id: str, timeframe: str) -> pd.Timestamp:
+    """The close of the period after the one a ``timeframe`` bar starting at ``value`` holds.
+
+    The next session for an intraday or daily bar; for a bar of several
+    sessions, such as ``D2``, ``W1`` or ``MN1``, the next such period, so a
+    whole bar may pass without one. A bar's session is read both ways it may
+    be stamped, at its session's open or at midnight of its date, and the
+    later of the two is taken, so the answer is never a period early. Raises
+    ``ValueError`` for an instant the calendar cannot place.
+    """
+    from librae.core.utils import to_canonical
+
+    timestamp = _timestamp(value)
+    canonical = to_canonical(timeframe)
+    calendar_sized = not canonical.startswith(("M", "H")) or canonical.startswith("MN")
+    if calendar_id == ALWAYS_OPEN_CALENDAR:
+        label = timestamp.date()
+    else:
+        dated = _first_session_on_or_after(timestamp.date(), calendar_id)
+        try:
+            label = max(session_label(timestamp, calendar_id), dated)
+        except ValueError:  # between sessions, where a bar stamped at midnight is
+            label = dated
+    if calendar_sized:
+        label = _final_period_label(label, canonical, calendar_id)
+    if calendar_id == ALWAYS_OPEN_CALENDAR:
+        following = label + timedelta(days=1)
+    else:
+        calendar = _exchange_calendar(calendar_id)
+        following = calendar.next_session(_calendar_session(calendar, label)).date()
+    if calendar_sized:
+        following = _final_period_label(following, canonical, calendar_id)
+    if calendar_id == ALWAYS_OPEN_CALENDAR:
+        return pd.Timestamp(following + timedelta(days=1), tz="UTC")
+    return session_bounds(following, calendar_id)[1]
+
+
 def next_session_open(value: date, calendar_id: str) -> pd.Timestamp:
     """Return the first open of the trading session after ``value``."""
     if type(value) is not date:
@@ -1188,30 +1225,30 @@ def period_close(
 
     timestamp = _timestamp(value)
     label = session_label(timestamp, calendar_id)
-    if canonical.startswith("D"):
-        count = int(canonical[1:])
-        if calendar_id == ALWAYS_OPEN_CALENDAR:
-            final_label = label + timedelta(days=count - 1)
-        else:
-            calendar = _exchange_calendar(calendar_id)
-            session = _calendar_session(calendar, label)
-            final_label = calendar.session_offset(session, count - 1).date()
-    elif canonical.startswith("W"):
-        count = int(canonical[1:])
-        period = pd.Period(label, freq="W-SUN") + count - 1
-        final_label = _last_session_on_or_before(period.end_time.date(), calendar_id)
-    elif canonical.startswith("MN"):
-        count = int(canonical[2:])
-        period = pd.Period(label, freq="M") + count - 1
-        final_label = _last_session_on_or_before(period.end_time.date(), calendar_id)
-    else:  # pragma: no cover - to_canonical owns supported prefixes
-        raise ValueError(f"unsupported session-aligned timeframe={canonical!r}")
+    final_label = _final_period_label(label, canonical, calendar_id)
 
     while not _session_segments(calendar_id, final_label, session_mode) and final_label > label:
         final_label = (
             _exchange_calendar(calendar_id).previous_session(pd.Timestamp(final_label)).date()
         )
     return _segments_in_mode(calendar_id, final_label, session_mode)[-1][1]
+
+
+def _final_period_label(label: date, canonical: str, calendar_id: str) -> date:
+    """The last session of the calendar-sized period ``label`` is in."""
+    if canonical.startswith("D"):
+        count = int(canonical[1:])
+        if calendar_id == ALWAYS_OPEN_CALENDAR:
+            return label + timedelta(days=count - 1)
+        calendar = _exchange_calendar(calendar_id)
+        return calendar.session_offset(_calendar_session(calendar, label), count - 1).date()
+    if canonical.startswith("W"):
+        period = pd.Period(label, freq="W-SUN") + int(canonical[1:]) - 1
+        return _last_session_on_or_before(period.end_time.date(), calendar_id)
+    if canonical.startswith("MN"):
+        period = pd.Period(label, freq="M") + int(canonical[2:]) - 1
+        return _last_session_on_or_before(period.end_time.date(), calendar_id)
+    raise ValueError(f"unsupported session-aligned timeframe={canonical!r}")  # pragma: no cover
 
 
 def _from_epoch_ns(values: np.ndarray) -> pd.DatetimeIndex:
