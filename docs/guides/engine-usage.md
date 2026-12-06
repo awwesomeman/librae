@@ -1679,6 +1679,9 @@ keys in `cost_overrides` or `symbol_cost_overrides` are refused.
   rate less that bracket's amount; a position grown past the last cap by
   price stays on the last bracket. The amounts must keep maintenance
   continuous at every cap (zero at zero), or the declaration is refused.
+  Live preflight refuses a table looser than the venue's up to the cap the
+  leverage allows and warns about a stricter one
+  ([which venues](../../architecture.md#broker-adapter-design-libraebrokers)).
 - **Leverage** (at least 1, rate basis only): the initial rate becomes one
   over it, never below the spec's (with brackets, one over the first
   bracket's maximum when unset); maintenance stays the spec's. A leverage
