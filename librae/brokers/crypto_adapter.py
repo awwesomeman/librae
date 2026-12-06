@@ -19,7 +19,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from math import isfinite
+from math import isclose, isfinite
 from numbers import Real
 from typing import Any, Concatenate
 
@@ -31,6 +31,7 @@ from librae.config.symbols import (
     canonicalize_price_to_increment,
 )
 from librae.core import EPSILON
+from librae.core.margin import MarginBracket, MarginTerms, compare_brackets, notional_cap_at
 from librae.core.utils import interval_to_timedelta, validate_contract_month
 from librae.live.execution_identity import ExecutionIdentity, account_fingerprint
 from librae.live.executor import (
@@ -420,11 +421,16 @@ class CryptoAdapter:
         instrument's initial rate, so an isolated-margin contract is refused,
         and so is one the venue holds at another leverage than the run sets,
         or, with none set, at a leverage whose initial rate exceeds the
-        engine's: the venue would refuse entries the engine admits.
+        engine's or, under notional brackets, whose cap is below the engine's:
+        the venue would refuse entries the engine admits. Declared
+        notional brackets looser than the venue's are refused for the same
+        reason, and because the engine would then hold a position on less
+        maintenance than the venue liquidates it at.
         """
         self._exchange.load_markets()
         contract_symbols: list[str] = []
         contracts: dict[str, SymbolInfo] = {}
+        markets: dict[str, Mapping[str, Any]] = {}
         for symbol, instrument in instruments.items():
             venue_symbol = instrument.venue_symbol
             try:
@@ -443,11 +449,15 @@ class CryptoAdapter:
             if listed_contract:
                 contract_symbols.append(venue_symbol)
                 contracts[venue_symbol] = instrument
+                markets[venue_symbol] = market
         if not contract_symbols:
             return
         self._verify_position_mode(contract_symbols)
         self._verify_cross_margin(contract_symbols)
-        self._verify_leverage(contracts)
+        # Before the leverage check: a declared max leverage the venue does
+        # not offer otherwise surfaces there as a leverage to set.
+        venue_brackets = self._verify_brackets(contracts, markets)
+        self._verify_leverage(contracts, venue_brackets)
 
     def _verify_position_mode(self, contract_symbols: list[str]) -> None:
         if not self._exchange.has.get("fetchPositionMode"):
@@ -496,7 +506,134 @@ class CryptoAdapter:
                     "contract to cross margin; trading did not start"
                 )
 
-    def _verify_leverage(self, contracts: Mapping[str, SymbolInfo]) -> None:
+    def _verify_brackets(
+        self, contracts: Mapping[str, SymbolInfo], markets: Mapping[str, Mapping[str, Any]]
+    ) -> dict[str, tuple[MarginBracket, ...]]:
+        """Compare declared brackets with the venue's; returns the venue's brackets it read."""
+        now = datetime.now(UTC)
+        bracketed: dict[str, MarginTerms] = {}
+        for venue_symbol, instrument in contracts.items():
+            if instrument.margin is None or instrument.margin.basis != "rate":
+                continue
+            terms = instrument.margin.terms_at(now)
+            if terms.brackets:
+                bracketed[venue_symbol] = terms
+        if not bracketed:
+            return {}
+        if not self._exchange.has.get("fetchLeverageTiers"):
+            logger.warning(
+                "%s does not report leverage tiers through ccxt; the declared margin brackets "
+                "of %s were not verified",
+                self._exchange_id,
+                sorted(bracketed),
+            )
+            return {}
+        comparable = sorted(
+            venue_symbol
+            for venue_symbol in bracketed
+            if self._reports_notional_tiers(markets[venue_symbol])
+        )
+        unverified = sorted(set(bracketed) - set(comparable))
+        if unverified:
+            logger.warning(
+                "the declared margin brackets of %s were not verified against %s: ccxt's "
+                "leverage tiers are read as notional brackets for Binance's linear contracts only",
+                unverified,
+                self._exchange_id,
+            )
+        if not comparable:
+            return {}
+        try:
+            reported = self._exchange.fetch_leverage_tiers(comparable)
+        except Exception as exc:
+            exc.add_note(f"{', '.join(comparable)}: margin brackets not verified at startup")
+            raise
+        if not isinstance(reported, Mapping):
+            reported = {}
+        venue_brackets: dict[str, tuple[MarginBracket, ...]] = {}
+        for venue_symbol in comparable:
+            venue = self._venue_brackets(venue_symbol, reported.get(venue_symbol))
+            venue_brackets[venue_symbol] = venue
+            comparison = compare_brackets(bracketed[venue_symbol], venue)
+            name = f"{contracts[venue_symbol].symbol} ({venue_symbol})"
+            if comparison.looser:
+                raise ValueError(
+                    f"{name}: the declared margin brackets are looser than {self._exchange_id}'s: "
+                    f"{'; '.join(comparison.looser)}. The engine would admit positions the venue "
+                    "refuses, or hold them on less maintenance than the venue liquidates at; "
+                    "declare the venue's brackets; trading did not start"
+                )
+            if comparison.stricter:
+                logger.warning(
+                    "%s: the declared margin brackets are stricter than %s's: %s. The engine "
+                    "admits less, or calls margin sooner, than the venue would",
+                    name,
+                    self._exchange_id,
+                    "; ".join(comparison.stricter),
+                )
+        return venue_brackets
+
+    def _reports_notional_tiers(self, market: Mapping[str, Any]) -> bool:
+        """Whether ccxt's leverage tiers for ``market`` are the venue's notional brackets.
+
+        ccxt 4.5.66 ``binance.parse_market_leverage_tiers`` maps a USDⓈ-M
+        bracket's ``notionalFloor``/``notionalCap``, ``initialLeverage`` and
+        ``maintMarginRatio`` to ``minNotional``/``maxNotional``,
+        ``maxLeverage`` and ``maintenanceMarginRate``, and keeps the
+        maintenance amount (``cum``) only in ``info``. The same fields carry
+        a COIN-M bracket's quantity (``qtyFloor``/``qtyCap``), and
+        ``okx.parse_market_leverage_tiers`` fills them with contract sizes
+        (``minSz``/``maxSz``), so only a Binance linear contract qualifies.
+        """
+        return self._exchange_id.startswith("binance") and market.get("linear") is True
+
+    def _venue_brackets(self, venue_symbol: str, tiers: Any) -> tuple[MarginBracket, ...]:
+        """The venue's brackets from ccxt's tiers of one market; refused unless they form a table."""
+        if not isinstance(tiers, list) or not tiers:
+            raise ValueError(
+                f"{self._exchange_id} reported no leverage tiers for {venue_symbol}; "
+                "trading did not start"
+            )
+        brackets: list[MarginBracket] = []
+        floor = 0.0
+        for number, tier in enumerate(tiers, start=1):
+            try:
+                start = tier.get("minNotional")
+                if isinstance(start, bool) or not isinstance(start, Real):
+                    raise ValueError(f"floor {start!r} is not a number")
+                if not isclose(start, floor, rel_tol=EPSILON):
+                    raise ValueError(
+                        f"floor {start:.12g} is not the {floor:.12g} the previous bracket ends at"
+                    )
+                bracket = MarginBracket(
+                    notional_cap=tier.get("maxNotional"),
+                    max_leverage=tier.get("maxLeverage"),
+                    maintenance=tier.get("maintenanceMarginRate"),
+                    maintenance_amount=(tier.get("info") or {}).get("cum"),
+                )
+                if bracket.notional_cap <= floor:
+                    raise ValueError(
+                        f"cap {bracket.notional_cap:.12g} is not above its floor {floor:.12g}"
+                    )
+                if brackets and bracket.max_leverage > brackets[-1].max_leverage:
+                    raise ValueError(
+                        f"max leverage {bracket.max_leverage:.12g} is above the previous "
+                        f"bracket's {brackets[-1].max_leverage:.12g}"
+                    )
+                brackets.append(bracket)
+            except (AttributeError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"{self._exchange_id} reported leverage tiers for {venue_symbol} that are no "
+                    f"notional bracket table: bracket {number}: {exc}; trading did not start"
+                ) from exc
+            floor = brackets[-1].notional_cap
+        return tuple(brackets)
+
+    def _verify_leverage(
+        self,
+        contracts: Mapping[str, SymbolInfo],
+        venue_brackets: Mapping[str, tuple[MarginBracket, ...]],
+    ) -> None:
         rated = {
             venue_symbol: instrument
             for venue_symbol, instrument in contracts.items()
@@ -541,7 +678,8 @@ class CryptoAdapter:
                     )
                 continue
             assert instrument.margin is not None
-            initial = instrument.margin.terms_at(now).initial
+            terms = instrument.margin.terms_at(now)
+            initial = terms.initial
             if any(1.0 / level > initial * (1 + EPSILON) for level in venue):
                 raise ValueError(
                     f"{self._exchange_id} holds {venue_symbol} at leverage "
@@ -549,6 +687,23 @@ class CryptoAdapter:
                     "rate the engine admits entries on; set the venue's leverage to at least "
                     f"{1.0 / initial:g}, or set instrument_overrides[symbol]['leverage'] to the "
                     "venue's; trading did not start"
+                )
+            # Under brackets a higher leverage reaches fewer of them, so the
+            # venue's own leverage, not the engine's, sets what it admits.
+            if venue_symbol not in venue_brackets:
+                continue
+            cap = terms.notional_cap()
+            assert cap is not None
+            allowed = min(
+                notional_cap_at(venue_brackets[venue_symbol], 1.0 / level) for level in venue
+            )
+            if allowed < cap * (1 - EPSILON):
+                raise ValueError(
+                    f"{self._exchange_id} holds {venue_symbol} at leverage "
+                    f"{sorted(venue, key=str)}, where it admits {allowed:.12g} of notional, below "
+                    f"the {cap:.12g} the engine admits at leverage {1.0 / initial:g}; set the "
+                    f"venue's leverage to {1.0 / initial:g}, or set "
+                    "instrument_overrides[symbol]['leverage'] to the venue's; trading did not start"
                 )
 
     # ------------------------------------------------------------------

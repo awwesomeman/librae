@@ -5,7 +5,9 @@ All tests use mocks — no real API calls.
 
 from __future__ import annotations
 
+import re
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -1827,5 +1829,328 @@ class TestVerifyVenueSetup:
             adapter.verify_venue_setup(
                 {"BTC": self._instrument("contract_perpetual", "BTC/USDT:USDT")}
             )
+
+        assert "BTC/USDT:USDT" in raised.value.__notes__[0]
+
+
+LINEAR_PERP_MARKET = {**PERP_MARKET, "linear": True, "inverse": False}
+# A Binance-shaped USDⓈ-M table (illustrative figures, not Binance's current
+# one): floor, cap, max leverage, maintenance rate and amount, each amount
+# keeping maintenance continuous at its floor.
+VENUE_TIERS = (
+    (0, 50_000, 125, 0.004, 0),
+    (50_000, 600_000, 100, 0.005, 50),
+    (600_000, 3_000_000, 75, 0.0065, 950),
+    (3_000_000, 12_000_000, 50, 0.01, 11_450),
+    (12_000_000, 70_000_000, 25, 0.02, 131_450),
+    (70_000_000, 100_000_000, 20, 0.025, 481_450),
+    (100_000_000, 230_000_000, 10, 0.05, 2_981_450),
+    (230_000_000, 480_000_000, 5, 0.1, 14_481_450),
+)
+
+
+def _with_row(rows: tuple, index: int, row: tuple) -> tuple:
+    return (*rows[:index], row, *rows[index + 1 :])
+
+
+def _ccxt_tiers(rows: tuple) -> list[dict]:
+    """``rows`` as ccxt 4.5.66 ``binance.parse_market_leverage_tiers`` returns them."""
+    return [
+        {
+            "tier": float(number),
+            "symbol": "BTC/USDT:USDT",
+            "currency": "USDT",
+            "minNotional": float(floor),
+            "maxNotional": float(cap),
+            "maintenanceMarginRate": rate,
+            "maxLeverage": float(leverage),
+            "info": {
+                "bracket": number,
+                "initialLeverage": leverage,
+                "notionalCap": cap,
+                "notionalFloor": floor,
+                "maintMarginRatio": rate,
+                "cum": float(amount),
+            },
+        }
+        for number, (floor, cap, leverage, rate, amount) in enumerate(rows, start=1)
+    ]
+
+
+class TestVerifyVenueBrackets:
+    """A live start is refused when declared brackets are looser than the venue's."""
+
+    @staticmethod
+    def _instrument(rows: tuple = VENUE_TIERS, *, leverage: float | None = 5.0) -> SymbolInfo:
+        margin = MarginSpec.declared(
+            {
+                "basis": "rate",
+                "brackets": [
+                    {
+                        "notional_cap": cap,
+                        "max_leverage": max_leverage,
+                        "maintenance": rate,
+                        "maintenance_amount": amount,
+                    }
+                    for _floor, cap, max_leverage, rate, amount in rows
+                ],
+            }
+        )
+        return SymbolInfo(
+            symbol="BTCPERP",
+            market="crypto",
+            data_source="binance",
+            instrument_type="contract_perpetual",
+            multiplier=1.0,
+            data_adapter="crypto",
+            venue_symbol="BTC/USDT:USDT",
+            currency="USDT",
+            margin=margin if leverage is None else margin.with_leverage(leverage),
+            leverage=leverage,
+        )
+
+    @staticmethod
+    def _adapter(
+        tiers: tuple = VENUE_TIERS,
+        *,
+        exchange_id: str = "binanceusdm",
+        market: dict = LINEAR_PERP_MARKET,
+        reports_tiers: bool = True,
+        leverage: int = 5,
+    ):
+        exchange = MagicMock()
+        exchange.market.return_value = market
+        exchange.has = {
+            "fetchPositionMode": True,
+            "fetchMarginMode": True,
+            "fetchLeverage": True,
+            "fetchLeverageTiers": reports_tiers,
+        }
+        exchange.fetch_position_mode.return_value = {"info": {}, "hedged": False}
+        exchange.fetch_margin_mode.return_value = {"info": {}, "marginMode": "cross"}
+        exchange.fetch_leverage.return_value = {
+            "info": {},
+            "marginMode": "cross",
+            "longLeverage": leverage,
+            "shortLeverage": leverage,
+        }
+        exchange.fetch_leverage_tiers.return_value = {"BTC/USDT:USDT": _ccxt_tiers(tiers)}
+        return build_crypto_adapter(exchange, exchange_id, api_key="k", api_secret="s"), exchange
+
+    def test_tiers_matching_the_declaration_pass_without_a_warning(self, caplog):
+        adapter, exchange = self._adapter()
+
+        with caplog.at_level("WARNING"):
+            adapter.verify_venue_setup({"BTCPERP": self._instrument()})
+
+        exchange.fetch_leverage_tiers.assert_called_once_with(["BTC/USDT:USDT"])
+        assert "bracket" not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("declared", "venue", "message"),
+        [
+            pytest.param(
+                _with_row(VENUE_TIERS, 7, (230_000_000, 480_000_000, 5, 0.09, 12_181_450)),
+                VENUE_TIERS,
+                r"brackets\[7\] holds 31018550 of maintenance margin at 480000000 .* 33518550",
+                id="lower maintenance rate",
+            ),
+            pytest.param(
+                VENUE_TIERS,
+                _with_row(VENUE_TIERS, 1, (50_000, 600_000, 100, 0.005, 40)),
+                r"brackets\[1\] holds 200 of maintenance margin at 50000 .* 210",
+                id="lower than the venue's own amount",
+            ),
+            pytest.param(
+                _with_row(VENUE_TIERS, 7, (230_000_000, 500_000_000, 5, 0.1, 14_481_450)),
+                VENUE_TIERS,
+                r"brackets\[7\]\.notional_cap .* 500000000 of notional at leverage 5, above the 480000000",
+                id="higher cap",
+            ),
+            pytest.param(
+                _with_row(VENUE_TIERS, 3, (3_000_000, 12_000_000, 75, 0.01, 11_450)),
+                VENUE_TIERS,
+                r"brackets\[3\]\.max_leverage 75 .* 50",
+                id="higher max leverage",
+            ),
+        ],
+    )
+    def test_a_declaration_looser_than_the_venue_is_refused(self, declared, venue, message):
+        adapter, _ = self._adapter(venue)
+
+        with pytest.raises(ValueError, match=rf"BTCPERP \(BTC/USDT:USDT\).*{message}"):
+            adapter.verify_venue_setup({"BTCPERP": self._instrument(declared)})
+
+    def test_differences_past_the_cap_the_leverage_allows_are_not_compared(self, caplog):
+        """At 20x no entry passes 100,000,000 of notional; the declared last
+        bracket's lower rate starts at 230,000,000."""
+        declared = _with_row(VENUE_TIERS, 7, (230_000_000, 480_000_000, 5, 0.09, 12_181_450))
+        adapter, exchange = self._adapter(leverage=20)
+
+        with caplog.at_level("WARNING"):
+            adapter.verify_venue_setup({"BTCPERP": self._instrument(declared, leverage=20.0)})
+
+        exchange.fetch_leverage_tiers.assert_called_once()
+        assert "bracket" not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("declared", "message"),
+        [
+            pytest.param(
+                _with_row(VENUE_TIERS, 7, (230_000_000, 480_000_000, 5, 0.11, 16_781_450)),
+                r"brackets\[7\] holds 36018550 of maintenance margin at 480000000 .* 33518550",
+                id="higher maintenance rate",
+            ),
+            pytest.param(VENUE_TIERS[:7], r"brackets\[6\]\.notional_cap", id="lower cap"),
+            pytest.param(
+                _with_row(VENUE_TIERS, 0, (0, 50_000, 100, 0.004, 0)),
+                r"brackets\[0\]\.max_leverage 100 .* 125",
+                id="lower max leverage",
+            ),
+        ],
+    )
+    def test_a_declaration_stricter_than_the_venue_starts_and_warns(
+        self, declared, message, caplog
+    ):
+        adapter, exchange = self._adapter()
+
+        with caplog.at_level("WARNING"):
+            adapter.verify_venue_setup({"BTCPERP": self._instrument(declared)})
+
+        exchange.fetch_leverage_tiers.assert_called_once()
+        assert re.search(rf"BTCPERP \(BTC/USDT:USDT\).*stricter.*{message}", caplog.text)
+
+    @pytest.mark.parametrize(
+        ("exchange_id", "market", "reports_tiers", "reason"),
+        [
+            pytest.param(
+                "binanceusdm",
+                LINEAR_PERP_MARKET,
+                False,
+                "binanceusdm does not report leverage tiers through ccxt",
+                id="no tiers",
+            ),
+            pytest.param(
+                "okx",
+                LINEAR_PERP_MARKET,
+                True,
+                "for Binance's linear contracts only",
+                id="tiers of another venue",
+            ),
+            pytest.param(
+                "binancecoinm",
+                {**PERP_MARKET, "linear": False, "inverse": True},
+                True,
+                "for Binance's linear contracts only",
+                id="quantity tiers of an inverse contract",
+            ),
+        ],
+    )
+    def test_a_venue_whose_tiers_cannot_be_compared_starts_and_warns(
+        self, exchange_id, market, reports_tiers, reason, caplog
+    ):
+        adapter, exchange = self._adapter(
+            exchange_id=exchange_id, market=market, reports_tiers=reports_tiers
+        )
+
+        with caplog.at_level("WARNING"):
+            adapter.verify_venue_setup({"BTCPERP": self._instrument()})
+
+        exchange.fetch_leverage_tiers.assert_not_called()
+        assert re.search(r"brackets of \['BTC/USDT:USDT'\] were not verified", caplog.text)
+        assert reason in caplog.text
+
+    @pytest.mark.parametrize(("venue_leverage", "refused"), [(125, True), (100, False)])
+    def test_without_a_configured_leverage_the_venue_s_leverage_must_reach_the_engine_s_cap(
+        self, venue_leverage, refused
+    ):
+        """Declared at most 100x, the engine admits up to 600,000 of notional;
+        Binance held at 125x admits only its first bracket's 50,000."""
+        declared = _with_row(VENUE_TIERS, 0, (0, 50_000, 100, 0.004, 0))
+        adapter, _ = self._adapter(leverage=venue_leverage)
+        instrument = self._instrument(declared, leverage=None)
+
+        if refused:
+            with pytest.raises(
+                ValueError,
+                match=r"leverage \[125\], where it admits 50000 of notional, below the 600000 "
+                r"the engine admits at leverage 100",
+            ):
+                adapter.verify_venue_setup({"BTCPERP": instrument})
+        else:
+            adapter.verify_venue_setup({"BTCPERP": instrument})
+
+    @pytest.mark.parametrize(
+        "margin",
+        [
+            pytest.param({"basis": "rate", "initial": 0.01, "maintenance": 0.005}, id="flat"),
+            pytest.param(
+                {"basis": "per_contract", "initial": 35_050.0, "maintenance": 26_900.0},
+                id="per contract",
+            ),
+        ],
+    )
+    def test_contracts_without_brackets_are_not_compared(self, margin, caplog):
+        adapter, exchange = self._adapter(leverage=100)
+        instrument = replace(self._instrument(), margin=MarginSpec.declared(margin), leverage=None)
+
+        with caplog.at_level("WARNING"):
+            adapter.verify_venue_setup({"BTCPERP": instrument})
+
+        exchange.fetch_leverage_tiers.assert_not_called()
+        assert "bracket" not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("reported", "message"),
+        [
+            pytest.param({}, "reported no leverage tiers for BTC/USDT:USDT", id="none"),
+            pytest.param(
+                {"BTC/USDT:USDT": [{**tier, "info": {}} for tier in _ccxt_tiers(VENUE_TIERS)]},
+                "bracket 1: MarginBracket.maintenance_amount must be a finite number",
+                id="no amount",
+            ),
+            pytest.param(
+                {"BTC/USDT:USDT": _ccxt_tiers((VENUE_TIERS[0], *VENUE_TIERS[2:]))},
+                "bracket 2: floor 600000 is not the 50000 the previous bracket ends at",
+                id="gap",
+            ),
+            pytest.param(
+                {
+                    "BTC/USDT:USDT": _ccxt_tiers(
+                        (
+                            (0, 50_000, 125, 0.004, 0),
+                            (50_000, 40_000, 100, 0.005, 50),
+                            (40_000, 600_000, 100, 0.005, 50),
+                        )
+                    )
+                },
+                "bracket 2: cap 40000 is not above its floor 50000",
+                id="backwards cap",
+            ),
+            pytest.param(
+                {
+                    "BTC/USDT:USDT": _ccxt_tiers(
+                        _with_row(VENUE_TIERS, 1, (50_000, 600_000, 150, 0.005, 50))
+                    )
+                },
+                "bracket 2: max leverage 150 is above the previous bracket's 125",
+                id="rising max leverage",
+            ),
+            pytest.param({"BTC/USDT:USDT": "tiers"}, "reported no leverage tiers", id="no list"),
+        ],
+    )
+    def test_tiers_that_are_no_bracket_table_are_refused(self, reported, message):
+        adapter, exchange = self._adapter()
+        exchange.fetch_leverage_tiers.return_value = reported
+
+        with pytest.raises(ValueError, match=message):
+            adapter.verify_venue_setup({"BTCPERP": self._instrument()})
+
+    def test_a_failed_tier_read_names_the_symbol(self):
+        adapter, exchange = self._adapter()
+        exchange.fetch_leverage_tiers.side_effect = errors.RequestTimeout("timed out")
+
+        with pytest.raises(errors.RequestTimeout) as raised:
+            adapter.verify_venue_setup({"BTCPERP": self._instrument()})
 
         assert "BTC/USDT:USDT" in raised.value.__notes__[0]

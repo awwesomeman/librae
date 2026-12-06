@@ -238,8 +238,9 @@ which may only tighten: initial rate = `max(spec initial, 1 / leverage)`.
 Under cross margin leverage limits only how much can be opened; maintenance
 comes from the spec, so no leverage setting can make a position
 unliquidatable (defect 6). Live preflight checks the venue agrees: cross
-margin mode and the configured leverage on each perpetual (today
-`verify_venue_setup` checks only position mode).
+margin mode and the configured leverage on each perpetual, and (*amended
+2026-12-06*) declared brackets no looser than the venue's, see
+[Amendment: notional brackets](#amendment-2026-12-06-notional-brackets).
 
 ### 3. Built-in specs
 
@@ -708,8 +709,23 @@ Decision:
   below the exit cost rate, closing more costs more than it releases. The
   call's sizing climbs to the peak before searching, so it does not close a
   whole position (and then cut the next) where part of it suffices.
-- Live preflight still compares only the venue's leverage with the run's; it
-  does not compare the declared brackets with the venue's.
+- Live preflight reads the venue's brackets (ccxt `fetch_leverage_tiers`,
+  which carries Binance's amount only in each tier's raw `info.cum` [27]) and
+  compares them with the declared ones over every notional an entry may reach
+  at the run's leverage. A declaration less conservative anywhere there
+  (lower maintenance at some notional, a higher cap at that leverage, a
+  higher `max_leverage`) refuses the start: the engine would admit positions
+  the venue refuses, or keep one the venue liquidates. A stricter one starts
+  with a warning, since it only admits less or calls sooner than the venue.
+  Without a configured `leverage` the venue may hold a higher one than the
+  engine's, which reaches fewer brackets, so the cap at the venue's own
+  leverage must also reach the engine's.
+- Only Binance's linear contracts are compared. ccxt fills the same unified
+  fields with a COIN-M bracket's quantity and with OKX's contract sizes [27],
+  so other tiers are not notional brackets; such a contract, or a ccxt class
+  that reports no tiers, starts with a warning.
+- Not compared: maintenance past that cap, which only a position grown there
+  by price reaches, and rate-basis contracts declared with flat rates.
 
 ## Sources
 
@@ -741,6 +757,7 @@ Pages fetched 2026-12; engine source read at each project's default branch.
 24. Binance, How to calculate liquidation price of USDⓈ-M futures contracts, https://www.binance.com/en/support/faq/b3c689c1f50a44cabb3a84e663b81d93
 25. Binance API, Change UM initial leverage (portfolio margin; the USDⓈ-M page would not render), https://developers.binance.com/docs/derivatives/portfolio-margin/account/Change-UM-Initial-Leverage
 26. ccxt, `python/ccxt/binance.py` (`parse_market_leverage_tiers`, `parse_account_position`, `load_leverage_brackets`), https://github.com/ccxt/ccxt
+27. ccxt 4.5.66 as installed (not the default branch): `python/ccxt/binance.py` (`fetch_leverage_tiers`, `parse_market_leverage_tiers`) and `python/ccxt/okx.py` (`parse_market_leverage_tiers`, which reads `minSz`/`maxSz` into `minNotional`/`maxNotional`), https://github.com/ccxt/ccxt
 
 Not obtained (待取得): IBKR's margin, margin-rate and liquidation pages on
 interactivebrokers.com (HTTP 403); the full text of TAIFEX business rule

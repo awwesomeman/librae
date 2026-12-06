@@ -39,6 +39,7 @@ from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from itertools import pairwise
 from math import isfinite
 from numbers import Real
 from typing import Literal
@@ -172,11 +173,7 @@ class MarginTerms:
             return None
         # The inequality validation admits ``initial`` by, so the first
         # bracket always qualifies.
-        return [
-            bracket.notional_cap
-            for bracket in self.brackets
-            if self.initial >= bracket.initial * (1 - EPSILON)
-        ][-1]
+        return notional_cap_at(self.brackets, self.initial)
 
     def rate_maintenance(self, notional: float) -> float:
         """Rate-basis maintenance margin of a position of ``notional``.
@@ -394,6 +391,115 @@ class MarginSpec:
             self,
             terms=tuple(replace(entry, initial=max(entry.initial, floor)) for entry in self.terms),
         )
+
+
+@dataclass(frozen=True)
+class BracketComparison:
+    """Where declared brackets differ from a venue's, each naming the declared bracket and field.
+
+    ``looser`` lists where the declaration is less conservative than the
+    venue (a higher cap at its leverage, a higher max leverage, lower
+    maintenance), ``stricter`` where it is more: at most one entry per field
+    and direction, at the lowest notional it occurs.
+    """
+
+    looser: tuple[str, ...]
+    stricter: tuple[str, ...]
+
+
+def notional_cap_at(brackets: Sequence[MarginBracket], initial: float) -> float:
+    """The notional a position at the initial rate ``initial`` may be opened to under ``brackets``.
+
+    It is the cap of the last bracket whose ``max_leverage`` reaches the
+    leverage ``initial`` stands for, zero when none does. The inequality is
+    taken on initial rates, the form ``MarginTerms`` validation admits by.
+    """
+    reaching = [b.notional_cap for b in brackets if initial >= b.initial * (1 - EPSILON)]
+    return reaching[-1] if reaching else 0.0
+
+
+def compare_brackets(terms: MarginTerms, venue: Sequence[MarginBracket]) -> BracketComparison:
+    """Compare ``terms``' brackets with the ``venue``'s, up to the cap their leverage allows.
+
+    That cap (``terms.notional_cap()``) bounds the notional an entry may
+    reach. Both maintenance margins are linear in notional wherever neither
+    table changes bracket, so comparing them at both ends of each such
+    stretch, under that stretch's brackets, covers every notional in range,
+    either side of a cap where the venue's maintenance jumps included. The
+    venue's brackets are read as ``MarginTerms.brackets`` are, each floor the
+    previous cap; caps that do not ascend or a max leverage that rises are
+    refused.
+    """
+    cap = terms.notional_cap()
+    if cap is None:
+        raise ValueError("compare_brackets needs terms with brackets")
+    if not venue:
+        raise ValueError("compare_brackets needs the venue's brackets")
+    # The stretches below are found by bisection, which needs ascending caps.
+    for number, (earlier, later) in enumerate(pairwise(venue), start=2):
+        if later.notional_cap <= earlier.notional_cap:
+            raise ValueError(f"venue bracket {number}: notional caps must ascend strictly")
+        if later.max_leverage > earlier.max_leverage:
+            raise ValueError(f"venue bracket {number}: max_leverage must not rise with notional")
+    declared_caps = list(terms._caps)
+    venue_caps = [bracket.notional_cap for bracket in venue]
+    looser: dict[str, str] = {}
+    stricter: dict[str, str] = {}
+
+    def record(
+        field_name: str,
+        ours: float,
+        theirs: float,
+        tolerance: float,
+        text: str,
+        *,
+        higher_is_looser: bool = True,
+    ) -> None:
+        if abs(ours - theirs) <= tolerance:
+            return
+        higher = ours > theirs
+        found = looser if higher == higher_is_looser else stricter
+        found.setdefault(field_name, text.format(side="above" if higher else "below"))
+
+    venue_cap = notional_cap_at(venue, terms.initial)
+    record(
+        "notional_cap",
+        cap,
+        venue_cap,
+        cap * EPSILON,
+        f"brackets[{declared_caps.index(cap)}].notional_cap lets an entry reach {cap:.12g} of "
+        f"notional at leverage {1.0 / terms.initial:.12g}, {{side}} the {venue_cap:.12g} the venue "
+        "allows at that leverage",
+    )
+    points = sorted({0.0, cap, *(c for c in (*declared_caps, *venue_caps) if c < cap)})
+    for start, end in pairwise(points):
+        position = bisect_left(venue_caps, end)
+        if position == len(venue_caps):
+            break  # past the venue's last cap, which the cap comparison reports
+        index = bisect_left(declared_caps, end)
+        ours, theirs = terms.brackets[index], venue[position]
+        record(
+            "max_leverage",
+            ours.max_leverage,
+            theirs.max_leverage,
+            theirs.max_leverage * EPSILON,
+            f"brackets[{index}].max_leverage {ours.max_leverage:.12g} between {start:.12g} and "
+            f"{end:.12g} of notional is {{side}} the {theirs.max_leverage:.12g} of venue bracket "
+            f"{position + 1}",
+        )
+        for notional in (start, end):
+            held, required = ours.maintenance_of(notional), theirs.maintenance_of(notional)
+            record(
+                "maintenance",
+                held,
+                required,
+                _CONTINUITY_TOLERANCE * max(1.0, abs(required)),
+                f"brackets[{index}] holds {held:.12g} of maintenance margin at {notional:.12g} of "
+                f"notional, {{side}} the {required:.12g} venue bracket {position + 1} requires "
+                f"(rate {theirs.maintenance:.12g}, amount {theirs.maintenance_amount:.12g})",
+                higher_is_looser=False,
+            )
+    return BracketComparison(looser=tuple(looser.values()), stricter=tuple(stricter.values()))
 
 
 _BISECTION_STEPS = 80

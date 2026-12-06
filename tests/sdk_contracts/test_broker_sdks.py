@@ -42,6 +42,35 @@ def test_ccxt_standin_matches_ccxt() -> None:
     assert {name: getattr(ccxt, name) for name in PRECISION_MODES} == PRECISION_MODES
 
 
+def test_ccxt_binance_usdm_tiers_carry_the_bracket_fields_the_venue_check_reads() -> None:
+    """``CryptoAdapter.verify_venue_setup`` reads Binance's brackets from these fields."""
+    from librae.brokers.crypto_adapter import _require_ccxt
+
+    exchange = _require_ccxt().binanceusdm()
+    bracket = {
+        "bracket": 2,
+        "initialLeverage": 100,
+        "notionalCap": 600000,
+        "notionalFloor": 50000,
+        "maintMarginRatio": 0.005,
+        "cum": 50.0,
+    }
+    market = {"id": "BTCUSDT", "symbol": "BTC/USDT:USDT", "quote": "USDT"}
+
+    (tier,) = exchange.parse_market_leverage_tiers(
+        {"symbol": "BTCUSDT", "brackets": [bracket]}, market
+    )
+
+    assert exchange.has["fetchLeverageTiers"] is True
+    assert (
+        tier["minNotional"],
+        tier["maxNotional"],
+        tier["maxLeverage"],
+        tier["maintenanceMarginRate"],
+        tier["info"]["cum"],
+    ) == (50000, 600000, 100, 0.005, 50.0)
+
+
 def test_ccxt_cancel_in_progress_reads_as_pending() -> None:
     from librae.brokers.crypto_adapter import _require_ccxt
     from librae.live.executor import LiveExecutor

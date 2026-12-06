@@ -25,6 +25,7 @@ from librae.core.margin import (
     MarginSpec,
     MarginTerms,
     calc_account_margin,
+    compare_brackets,
     initial_requirement,
 )
 from librae.core.run_config import AccountConfig, RunConfig
@@ -555,6 +556,118 @@ def test_an_initial_rate_validation_admits_has_a_cap() -> None:
     )
 
     assert terms.notional_cap() == 100_000.0
+
+
+# A venue's first two brackets, as live preflight reads them.
+_VENUE = (
+    MarginBracket(**bracket(50_000, 125, 0.004, 0)),
+    MarginBracket(**bracket(600_000, 100, 0.005, 50)),
+)
+
+
+def _declared_terms(*brackets: dict[str, float], leverage: float | None = None) -> MarginTerms:
+    spec = MarginSpec.declared({"basis": "rate", "brackets": list(brackets)})
+    return (spec if leverage is None else spec.with_leverage(leverage)).terms[0]
+
+
+def test_brackets_are_compared_at_the_venue_s_caps_too() -> None:
+    """A declared cap one below the venue's leaves a one-unit stretch where the
+    declared second bracket meets the venue's first."""
+    terms = _declared_terms(
+        bracket(49_999, 125, 0.004, 0), bracket(600_000, 100, 0.005, 49.999), leverage=100
+    )
+
+    comparison = compare_brackets(terms, _VENUE)
+
+    assert comparison.looser == ()
+    assert (
+        "brackets[1].max_leverage 100 between 49999 and 50000 of notional is below the 125 of "
+        "venue bracket 1"
+    ) in comparison.stricter
+
+
+def test_maintenance_stricter_early_does_not_offset_looser_later() -> None:
+    """Declared maintenance crosses the venue's inside one stretch: above it at
+    50,000 of notional, below it at 600,000."""
+    terms = _declared_terms(
+        bracket(30_000, 125, 0.004, 0), bracket(600_000, 100, 0.0046, 18), leverage=100
+    )
+
+    comparison = compare_brackets(terms, _VENUE)
+
+    assert len(comparison.looser) == 1
+    assert comparison.looser[0].startswith(
+        "brackets[1] holds 2742 of maintenance margin at 600000 of notional, below the 2950"
+    )
+    assert any(
+        entry.startswith("brackets[1] holds 212 of maintenance margin at 50000 of notional, above")
+        for entry in comparison.stricter
+    )
+
+
+@pytest.mark.parametrize(
+    ("declared", "leverage", "message"),
+    [
+        pytest.param(
+            (
+                bracket(50_000, 125, 0.004, 0),
+                bracket(600_000, 100, 0.005, 50),
+                bracket(1_000_000, 100, 0.005, 50),
+            ),
+            100,
+            "brackets[2].notional_cap lets an entry reach 1000000 of notional at leverage 100, "
+            "above the 600000",
+            id="past the venue's last cap",
+        ),
+        pytest.param(
+            (bracket(50_000, 150, 0.004, 0),),
+            None,
+            "brackets[0].notional_cap lets an entry reach 50000 of notional at leverage 150, "
+            "above the 0",
+            id="no venue bracket reaches the leverage",
+        ),
+    ],
+)
+def test_a_cap_the_venue_does_not_allow_is_looser(
+    declared: tuple[dict[str, float], ...], leverage: float | None, message: str
+) -> None:
+    comparison = compare_brackets(_declared_terms(*declared, leverage=leverage), _VENUE)
+
+    assert comparison.looser[0].startswith(message)
+
+
+@pytest.mark.parametrize(
+    ("terms", "venue", "message"),
+    [
+        pytest.param(
+            MarginTerms(effective_at=START_OF_TIME, initial=0.01, maintenance=0.005),
+            _VENUE,
+            "needs terms with brackets",
+            id="flat terms",
+        ),
+        pytest.param(_declared_terms(bracket(50_000, 125, 0.004, 0)), (), "venue's", id="empty"),
+        pytest.param(
+            _declared_terms(bracket(50_000, 125, 0.004, 0)),
+            (_VENUE[0], MarginBracket(**bracket(40_000, 100, 0.005, 50))),
+            "venue bracket 2: notional caps must ascend strictly",
+            id="caps descend",
+        ),
+        pytest.param(
+            _declared_terms(bracket(50_000, 125, 0.004, 0)),
+            (
+                MarginBracket(**bracket(50_000, 100, 0.004, 0)),
+                MarginBracket(**bracket(600_000, 125, 0.005, 50)),
+            ),
+            "venue bracket 2: max_leverage must not rise",
+            id="max leverage rises",
+        ),
+    ],
+)
+def test_venue_brackets_that_are_no_table_are_refused(
+    terms: MarginTerms, venue: tuple[MarginBracket, ...], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        compare_brackets(terms, venue)
 
 
 @pytest.mark.parametrize(("quantity", "placed"), [(10.0, True), (10.5, False)])
