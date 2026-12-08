@@ -412,7 +412,7 @@ else:
 | `build_push.sh` | Builds the image, pushes it, and prints the digest-qualified `TRADE_IMAGE_REF` |
 | `docker-compose.yml` | The reference TimescaleDB service |
 | `cloud_deploy.sh` | Copies the compose file and schema to a host and starts TimescaleDB there |
-| `trade.sh` | Starts, inspects, halts, and stops one container per deployment |
+| `trade.sh` | Starts, inspects, halts, and stops one container per deployment; `check-image` runs the database-free configuration check |
 | `db_backup.sh`, `db_restore.sh` | Backup and restore of that TimescaleDB ([runbook](operational-runbook.md#db-backup-and-restore)) |
 
 CI builds the image and runs each script against the compose service. A test
@@ -448,6 +448,25 @@ operator-selected configuration read-only and passes it through the runner's
 existing `--config` option. Strategy helpers may live beside the required
 files. The source directory does not have to use Git; it should have its own
 `.dockerignore` when it contains files that must not enter the image.
+
+A sim or live deployment's `config.yaml` must set `strategy.description` to a
+non-empty string: one to three plain lines saying what the strategy trades, its
+entry, its exit and how it sizes positions; the run stores it and the console
+shows it. A configuration check embedded in `deploy/trade.sh`, which `trade.sh
+start` runs in the image before it touches the database or replaces a
+container, enforces this. `trade.sh` streams it to the image's Python, which
+needs only PyYAML, so `trade.sh` stays the one file a deployment target needs
+and the check runs on an image built with any Librae version. It also fails
+when the runner module is missing, the config cannot be read, or its
+`strategy.account` differs from the deployment's account and currency; it lists
+every problem at once.
+
+The same check needs no database, network or credentials, so a repository that
+owns strategies can fail a pull request on it. After pulling the pinned image,
+run `./deploy/trade.sh check-image <account_id> <currency> <strategy> [sim|live]
+--config <path> --image <repository>@sha256:<digest>`, which takes no
+credentials, starts no
+deployment and exits non-zero with the problems.
 
 Run `deploy/build_push.sh` from `librae/`; it fails before invoking Docker when
 the selected source directory is absent. The shared image installs the
@@ -571,14 +590,17 @@ Each selected configuration must explicitly bind the deployment account:
 
 ```yaml
 strategy:
+  description: |
+    Trades one index future. Enters on a breakout, exits at the close;
+    fixed size.
   account:
     account_id: ibkr_main
     currency: USD
     initial_cash: 100000
 ```
 
-The image preflight rejects a missing or different `account_id` or `currency`
-before an existing container is replaced. Container names derive from
+The image preflight rejects a missing or different `account_id` or `currency`,
+and a missing `description`, before an existing container is replaced. Container names derive from
 `deployment_id`, so the same image and strategy can run for multiple accounts:
 
 ```bash

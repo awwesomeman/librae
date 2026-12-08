@@ -5,6 +5,8 @@
 #   ./deploy/trade.sh start <deployment_id> <account_id> <currency> <strategy> \
 #       [mode] [poll_seconds] [--config <path>] [--credentials <path>]... \
 #       [--image <repository>@sha256:<digest>]
+#   ./deploy/trade.sh check-image <account_id> <currency> <strategy> \
+#       [mode] [--config <path>] [--image <repository>@sha256:<digest>]
 #   ./deploy/trade.sh inspect <deployment_id>
 #   ./deploy/trade.sh restart <deployment_id>
 #   ./deploy/trade.sh halt <deployment_id>
@@ -26,6 +28,19 @@
 #   ./deploy/trade.sh halt momentum-live
 #   ./deploy/trade.sh reset momentum-live
 #   ./deploy/trade.sh stop momentum-live
+#
+# check-image runs only the database-free configuration check in the image
+# start would use, and starts no deployment. The check is Python embedded in
+# this script and streamed to the image's interpreter, so this file is all a
+# deployment target or a CI job needs, whatever Librae version the image
+# carries. It takes start's account, currency, strategy, mode, --config and
+# --image, and has no --credentials: the check container has no network and
+# receives no credentials or DSN, and the check needs no TRADE_TIMESCALE_DSN,
+# so a pull-request CI job can run it after pulling the pinned image. It
+# fails, listing every problem, when the strategy module is missing, the
+# config cannot be read, its strategy.account differs from the account and
+# currency given, or sim or live mode has no strategy.description. start runs
+# the same check before it touches the database or replaces a container.
 #
 # Strategy code comes from the immutable image selected by --image, else the
 # TRADE_IMAGE_REF in the process environment, else TRADE_IMAGE_REF in .env (see
@@ -345,6 +360,333 @@ validate_existing_binding() {
     fi
 }
 
+# Select the immutable trade image from the first argument (the --image
+# value, possibly empty), else TRADE_IMAGE_REF, pull it only when it is not
+# local, and print what was selected. Sets SELECTED_IMAGE and
+# SELECTED_RUNTIME_REVISION for the caller.
+select_trade_image() {
+    local image="" image_source="TRADE_IMAGE_REF"
+    local requested_image="${TRADE_IMAGE_REF:-}"
+    if [[ -n "${1:-}" ]]; then
+        requested_image="${1:-}"
+        image_source="--image"
+    fi
+    if [[ -n "${requested_image}" ]]; then
+        if [[ ! "${requested_image}" =~ ^[^[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "${image_source} must be digest-qualified: <repository>@sha256:<64 hex>" >&2
+            exit 1
+        fi
+        image="${requested_image}"
+        # A digest names exact bytes, so a local copy is the selected image and
+        # needs no registry access; only a missing one is pulled.
+        if docker image inspect "${image}" >/dev/null 2>&1; then
+            echo "Using local trade image ${image}"
+        else
+            echo "Pulling immutable trade image ${image}..."
+            docker pull -q "${image}" >/dev/null
+        fi
+    else
+        if [[ -n "${TRADE_IMAGE:-}" ]]; then
+            echo "TRADE_IMAGE is a publish repository, not a deployable reference." >&2
+        fi
+        echo "Set TRADE_IMAGE_REF to the digest printed by build_push.sh." >&2
+        exit 1
+    fi
+
+    local selected_revision runtime_revision
+    selected_revision="$(
+        docker image inspect \
+            --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' \
+            "${image}"
+    )"
+    runtime_revision="$(
+        docker image inspect \
+            --format '{{.Id}}' \
+            "${image}"
+    )"
+    if [[ -z "${runtime_revision}" ]]; then
+        echo "Cannot resolve runtime revision from selected image: ${image}" >&2
+        exit 1
+    fi
+    echo "Selected trade image: ${image}"
+    echo "Runtime revision: ${runtime_revision}"
+    if [[ -n "${selected_revision}" && "${selected_revision}" != "<no value>" ]]; then
+        echo "Librae revision: ${selected_revision}"
+    fi
+    SELECTED_IMAGE="${image}"
+    SELECTED_RUNTIME_REVISION="${runtime_revision}"
+}
+
+# Run the database-free configuration check in the image: strategy module
+# present, config readable, account and currency matching the deployment,
+# description written for sim and live. The Python below is streamed to the
+# image's interpreter on stdin, so this script stays the only file a
+# deployment target needs and the check does not depend on the Librae version
+# the image carries; it imports only the standard library and PyYAML. The
+# container has no network. Extra arguments after the seventh go to
+# `docker run` ahead of the image (config mount, credentials); a seventh
+# argument of "true" also checks the live broker credentials those carry.
+run_image_check() {
+    local image="$1" strategy="$2" container_config="$3" account_id="$4"
+    local currency="$5" mode="$6" check_credentials="$7"
+    shift 7
+    local check_args=()
+    if [[ "${check_credentials}" == "true" ]]; then
+        check_args+=(--check-live-credentials)
+    fi
+    docker run --rm -i \
+        --network none \
+        ${@+"$@"} \
+        -e TRADE_RUN_MODULE="strategies.${strategy}.run" \
+        -e TRADE_CONFIG_PATH="${container_config}" \
+        -e TRADE_ACCOUNT_ID="${account_id}" \
+        -e TRADE_CURRENCY="${currency}" \
+        -e TRADE_MODE="${mode}" \
+        "${image}" \
+        python - "${check_args[@]+"${check_args[@]}"}" <<'PY'
+"""Pre-start check of a strategy image's configuration, with no database.
+
+Runs inside the image that will trade and reads its inputs from the
+environment:
+
+- ``TRADE_RUN_MODULE``: the strategy's runner module, e.g. ``strategies.x.run``
+- ``TRADE_CONFIG_PATH``: the strategy config file the runner will read
+- ``TRADE_ACCOUNT_ID``, ``TRADE_CURRENCY``: the account the deployment binds to
+- ``TRADE_MODE``: ``backtest``, ``sim`` or ``live``
+
+It lists every problem it finds and exits non-zero, so one run reports all of
+them.
+
+This text is embedded in ``deploy/trade.sh`` and streamed to the image's
+interpreter on stdin, so ``trade.sh`` stays the one file a deployment target
+needs and the check does not depend on which Librae version the image carries;
+images built before it existed are checked the same way. It therefore imports
+only the standard library and PyYAML, never ``librae``; keep it that way.
+
+``--check-live-credentials`` also validates the broker credentials in the
+environment for a live run; it is meant for the start path, where Docker has
+loaded the account's credential files, and is a no-op for other modes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import os
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+import yaml
+
+DESCRIPTION_HINT = (
+    "strategy.description must be a non-empty string in sim and live mode: "
+    "write 1-3 plain lines saying what the strategy trades, its entry rule, "
+    "its exit rule and how it sizes positions"
+)
+
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+MODES = ("backtest", "sim", "live")
+
+
+def _module_problem(module: str) -> str | None:
+    try:
+        found = importlib.util.find_spec(module) is not None
+    except ValueError:
+        found = False
+    except ModuleNotFoundError as exc:
+        # A parent package of the module is absent, or the package imports
+        # something that is: only the first is a missing strategy module.
+        found = False
+        if exc.name is not None and not (module + ".").startswith(exc.name + "."):
+            return f"cannot import strategy module {module}: {exc}"
+    except ImportError as exc:
+        return f"cannot import strategy module {module}: {exc}"
+    return None if found else f"missing strategy module: {module}"
+
+
+def _load_config(config_path: Path) -> tuple[dict[str, object], str | None]:
+    try:
+        text = config_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return {}, f"cannot read strategy config {config_path}: {exc.strerror or exc}"
+    try:
+        loaded = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        return {}, f"strategy config {config_path} is not valid YAML: {exc}"
+    if loaded is None:
+        return {}, None
+    if not isinstance(loaded, dict):
+        return {}, f"strategy config {config_path} must be a mapping at the top level"
+    return loaded, None
+
+
+def config_problems(config_path: Path, *, account_id: str, currency: str, mode: str) -> list[str]:
+    """Problems in the strategy config for this account, currency and mode."""
+    config, problem = _load_config(config_path)
+    if problem is not None:
+        return [problem]
+
+    strategy = config.get("strategy")
+    strategy = strategy if isinstance(strategy, dict) else {}
+    account = strategy.get("account")
+    account = account if isinstance(account, dict) else {}
+
+    problems: list[str] = []
+    if account.get("account_id") != account_id:
+        problems.append(
+            f"strategy account_id mismatch: expected {account_id!r}, "
+            f"found {account.get('account_id')!r} in {config_path}"
+        )
+    if account.get("currency") != currency:
+        problems.append(
+            f"strategy currency mismatch: expected {currency!r}, "
+            f"found {account.get('currency')!r} in {config_path}"
+        )
+    if mode in ("sim", "live"):
+        description = strategy.get("description")
+        if not isinstance(description, str) or not description.strip():
+            problems.append(f"{DESCRIPTION_HINT} ({config_path})")
+    return problems
+
+
+def live_credential_problems(environ: Mapping[str, str]) -> list[str]:
+    """Problems in the broker credentials a live run reads from the environment."""
+    if not any(environ.get(name) for name in ("BINANCE_API_KEY", "SHIOAJI_API_KEY", "IBKR_HOST")):
+        return ["live credentials must define BINANCE_API_KEY, SHIOAJI_API_KEY, or IBKR_HOST"]
+    problems: list[str] = []
+    if environ.get("BINANCE_API_KEY") and not environ.get("BINANCE_API_SECRET"):
+        problems.append("BINANCE_API_SECRET is required alongside BINANCE_API_KEY")
+    if environ.get("SHIOAJI_API_KEY") and not environ.get("SHIOAJI_SECRET_KEY"):
+        problems.append("SHIOAJI_SECRET_KEY is required alongside SHIOAJI_API_KEY")
+    if environ.get("IBKR_HOST") in _LOOPBACK_HOSTS:
+        problems.append(
+            "IBKR_HOST cannot use container loopback; use host.docker.internal or a service name"
+        )
+    return problems
+
+
+def check(environ: Mapping[str, str], *, live_credentials: bool = False) -> list[str]:
+    """Every problem for the deployment the environment describes."""
+    names = (
+        "TRADE_RUN_MODULE",
+        "TRADE_CONFIG_PATH",
+        "TRADE_ACCOUNT_ID",
+        "TRADE_CURRENCY",
+        "TRADE_MODE",
+    )
+    absent = [name for name in names if not environ.get(name)]
+    if absent:
+        return [f"missing environment variable: {name}" for name in absent]
+
+    mode = environ["TRADE_MODE"]
+    problems: list[str] = []
+    if mode not in MODES:
+        problems.append(f"TRADE_MODE must be one of {', '.join(MODES)}, got: {mode!r}")
+    module_problem = _module_problem(environ["TRADE_RUN_MODULE"])
+    if module_problem is not None:
+        problems.append(module_problem)
+    problems += config_problems(
+        Path(environ["TRADE_CONFIG_PATH"]),
+        account_id=environ["TRADE_ACCOUNT_ID"],
+        currency=environ["TRADE_CURRENCY"],
+        mode=mode,
+    )
+    if live_credentials and mode == "live":
+        problems += live_credential_problems(environ)
+    return problems
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="trade.sh check-image",
+        description=__doc__.split("\n\n", 1)[0],
+    )
+    parser.add_argument(
+        "--check-live-credentials",
+        action="store_true",
+        help="also validate the live broker credentials in the environment",
+    )
+    args = parser.parse_args(argv)
+
+    problems = check(os.environ, live_credentials=args.check_live_credentials)
+    if not problems:
+        return 0
+    print(f"deploy check failed with {len(problems)} problem(s):", file=sys.stderr)
+    for problem in problems:
+        print(f"  - {problem}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PY
+}
+
+cmd_check_image() {
+    local usage="Usage: trade.sh check-image <account_id> <currency> <strategy> [mode] [--config <path>] [--image <repository>@sha256:<digest>]"
+    local account_id="${1:?${usage}}"
+    local currency="${2:?${usage}}"
+    local strategy="${3:?${usage}}"
+    shift 3
+
+    local mode="sim"
+    if [[ $# -gt 0 && "${1}" != --* ]]; then
+        mode="$1"
+        shift
+    fi
+
+    local config_file="" image_flag=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --config)
+                [[ $# -ge 2 ]] || { echo "${usage}" >&2; exit 1; }
+                config_file="$2"
+                shift 2
+                ;;
+            --image)
+                [[ $# -ge 2 ]] || { echo "${usage}" >&2; exit 1; }
+                image_flag="$2"
+                shift 2
+                ;;
+            *)
+                echo "Unknown check-image option: $1" >&2
+                echo "${usage}" >&2
+                exit 1
+                ;;
+        esac
+    done
+
+    if [[ "${mode}" != "sim" && "${mode}" != "live" ]]; then
+        echo "mode must be 'sim' or 'live', got: ${mode}" >&2
+        exit 1
+    fi
+    validate_account_id "${account_id}"
+    validate_currency "${currency}"
+    validate_strategy_name "${strategy}"
+
+    local container_config="/app/strategies/${strategy}/config.yaml"
+    local config_mount_args=()
+    if [[ -n "${config_file}" ]]; then
+        config_file="$(resolve_project_path "${config_file}")"
+        if [[ ! -f "${config_file}" ]]; then
+            echo "Strategy config file not found: ${config_file}" >&2
+            exit 1
+        fi
+        container_config="/app/deployment/config.yaml"
+        config_mount_args+=(-v "${config_file}:${container_config}:ro")
+    fi
+
+    select_trade_image "${image_flag}"
+    echo "Checking strategy configuration in ${SELECTED_IMAGE}..."
+    run_image_check "${SELECTED_IMAGE}" "${strategy}" "${container_config}" \
+        "${account_id}" "${currency}" "${mode}" false \
+        "${config_mount_args[@]+"${config_mount_args[@]}"}"
+    echo "Image check passed."
+}
+
 cmd_start() {
     local usage="Usage: trade.sh start <deployment_id> <account_id> <currency> <strategy> [mode] [poll_seconds] [--config <path>] [--credentials <path>]... [--image <repository>@sha256:<digest>]"
     local deployment_id="${1:?${usage}}"
@@ -496,56 +838,18 @@ cmd_start() {
         runner_config_args+=(--config "${container_config}")
     fi
 
-    local image="" image_source="TRADE_IMAGE_REF"
-    local requested_image="${TRADE_IMAGE_REF:-}"
-    if [[ -n "${image_flag}" ]]; then
-        requested_image="${image_flag}"
-        image_source="--image"
-    fi
-    if [[ -n "${requested_image}" ]]; then
-        if [[ ! "${requested_image}" =~ ^[^[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
-            echo "${image_source} must be digest-qualified: <repository>@sha256:<64 hex>" >&2
-            exit 1
-        fi
-        image="${requested_image}"
-        # A digest names exact bytes, so a local copy is the selected image and
-        # needs no registry access; only a missing one is pulled.
-        if docker image inspect "${image}" >/dev/null 2>&1; then
-            echo "Using local trade image ${image}"
-        else
-            echo "Pulling immutable trade image ${image}..."
-            docker pull -q "${image}" >/dev/null
-        fi
-    else
-        if [[ -n "${TRADE_IMAGE:-}" ]]; then
-            echo "TRADE_IMAGE is a publish repository, not a deployable reference." >&2
-        fi
-        echo "Set TRADE_IMAGE_REF to the digest printed by build_push.sh." >&2
-        exit 1
-    fi
+    local image runtime_revision
+    select_trade_image "${image_flag}"
+    image="${SELECTED_IMAGE}"
+    runtime_revision="${SELECTED_RUNTIME_REVISION}"
 
-    local selected_revision runtime_revision
-    selected_revision="$(
-        docker image inspect \
-            --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' \
-            "${image}"
-    )"
-    runtime_revision="$(
-        docker image inspect \
-            --format '{{.Id}}' \
-            "${image}"
-    )"
-    if [[ -z "${runtime_revision}" ]]; then
-        echo "Cannot resolve runtime revision from selected image: ${image}" >&2
-        exit 1
-    fi
-    echo "Selected trade image: ${image}"
-    echo "Runtime revision: ${runtime_revision}"
-    if [[ -n "${selected_revision}" && "${selected_revision}" != "<no value>" ]]; then
-        echo "Librae revision: ${selected_revision}"
-    fi
+    echo "Checking strategy configuration in ${image}..."
+    run_image_check "${image}" "${strategy}" "${container_config}" \
+        "${account_id}" "${currency}" "${mode}" true \
+        "${credential_args[@]+"${credential_args[@]}"}" \
+        "${config_mount_args[@]+"${config_mount_args[@]}"}"
 
-    echo "Checking strategy account and TimescaleDB schema revision from ${image} on ${network}..."
+    echo "Checking TimescaleDB schema revision from ${image} on ${network}..."
     # WHY the DSN is passed by name only: the assignment in front of the
     # command puts it in this script's environment for Docker to read, so it
     # never reaches /proc/<pid>/cmdline, which every local user can read. The
@@ -556,66 +860,13 @@ cmd_start() {
     TIMESCALE_DSN="${trade_timescale_dsn}" \
     docker run --rm \
         --network "${network}" \
-        "${credential_args[@]+"${credential_args[@]}"}" \
-        "${config_mount_args[@]+"${config_mount_args[@]}"}" \
-        "${secret_mount_args[@]+"${secret_mount_args[@]}"}" \
         -e TIMESCALE_DSN \
-        -e TRADE_RUN_MODULE="strategies.${strategy}.run" \
-        -e TRADE_CONFIG_PATH="${container_config}" \
-        -e TRADE_ACCOUNT_ID="${account_id}" \
-        -e TRADE_CURRENCY="${currency}" \
-        -e TRADE_MODE="${mode}" \
         "${image}" \
         python -c '
-import importlib.util
 import os
-from pathlib import Path
 
 import psycopg2
-import yaml
 from librae.db.schema import require_current_schema
-
-module = os.environ["TRADE_RUN_MODULE"]
-if importlib.util.find_spec(module) is None:
-    raise SystemExit(f"missing strategy module: {module}")
-
-config_path = Path(os.environ["TRADE_CONFIG_PATH"])
-config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-strategy_config = config.get("strategy")
-account = strategy_config.get("account") if isinstance(strategy_config, dict) else None
-actual_account_id = account.get("account_id") if isinstance(account, dict) else None
-expected_account_id = os.environ["TRADE_ACCOUNT_ID"]
-if actual_account_id != expected_account_id:
-    raise SystemExit(
-        f"strategy account_id mismatch: expected {expected_account_id!r}, "
-        f"found {actual_account_id!r} in {config_path}"
-    )
-
-actual_currency = account.get("currency") if isinstance(account, dict) else None
-expected_currency = os.environ["TRADE_CURRENCY"]
-if actual_currency != expected_currency:
-    raise SystemExit(
-        f"strategy currency mismatch: expected {expected_currency!r}, "
-        f"found {actual_currency!r} in {config_path}"
-    )
-
-if os.environ["TRADE_MODE"] == "live":
-    if not any(
-        os.environ.get(name)
-        for name in ("BINANCE_API_KEY", "SHIOAJI_API_KEY", "IBKR_HOST")
-    ):
-        raise SystemExit(
-            "live credentials must define BINANCE_API_KEY, SHIOAJI_API_KEY, or IBKR_HOST"
-        )
-    if os.environ.get("BINANCE_API_KEY") and not os.environ.get("BINANCE_API_SECRET"):
-        raise SystemExit("BINANCE_API_SECRET is required alongside BINANCE_API_KEY")
-    if os.environ.get("SHIOAJI_API_KEY") and not os.environ.get("SHIOAJI_SECRET_KEY"):
-        raise SystemExit("SHIOAJI_SECRET_KEY is required alongside SHIOAJI_API_KEY")
-    if os.environ.get("IBKR_HOST") in {"localhost", "127.0.0.1", "::1"}:
-        raise SystemExit(
-            "IBKR_HOST cannot use container loopback; "
-            "use host.docker.internal or a service name"
-        )
 
 connection = psycopg2.connect(os.environ["TIMESCALE_DSN"])
 try:
@@ -980,7 +1231,7 @@ cmd_stop() {
     fi
 }
 
-SUBCOMMAND="${1:?Usage: trade.sh <start|stop|inspect|restart|halt|reset> ...}"
+SUBCOMMAND="${1:?Usage: trade.sh <start|stop|inspect|restart|halt|reset|check-image> ...}"
 shift
 
 # Load non-trading deployment settings from the project root. Live credentials
@@ -1014,8 +1265,9 @@ case "${SUBCOMMAND}" in
     restart) cmd_restart "$@" ;;
     halt) cmd_halt "$@" ;;
     reset) cmd_reset "$@" ;;
+    check-image) cmd_check_image "$@" ;;
     *)
-        echo "Unknown subcommand: ${SUBCOMMAND} (expected start|stop|inspect|restart|halt|reset)" >&2
+        echo "Unknown subcommand: ${SUBCOMMAND} (expected start|stop|inspect|restart|halt|reset|check-image)" >&2
         exit 1
         ;;
 esac

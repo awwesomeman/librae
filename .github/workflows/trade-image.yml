@@ -130,6 +130,7 @@ jobs:
             'strategy:' \
             '  symbol: MU' \
             '  timeframe: D1' \
+            '  description: Acceptance fixture that trades nothing.' \
             '  account:' \
             '    account_id: ci' \
             '    currency: USD' \
@@ -142,6 +143,7 @@ jobs:
             'strategy:' \
             '  symbol: MU' \
             '  timeframe: D1' \
+            '  description: Acceptance fixture that exits at once.' \
             '  account:' \
             '    account_id: ci-fail' \
             '    currency: USD' \
@@ -273,6 +275,26 @@ jobs:
           source .env.example
           source .env.secrets
           set +a
+          ./deploy/trade.sh check-image ci USD smoke sim
+          ./deploy/trade.sh check-image ci-fail USD failing sim
+          # A config without strategy.description, or for another account, is
+          # refused before any deployment starts.
+          printf '%s\n' \
+            'strategy:' \
+            '  account:' \
+            '    account_id: ci' \
+            '    currency: USD' \
+            > "${RUNNER_TEMP}/no-description.yaml"
+          if ./deploy/trade.sh check-image ci USD smoke sim \
+              --config "${RUNNER_TEMP}/no-description.yaml" 2> "${RUNNER_TEMP}/check.err"; then
+            echo "a config without a description passed check-image" >&2
+            exit 1
+          fi
+          grep -F "strategy.description" "${RUNNER_TEMP}/check.err"
+          if ./deploy/trade.sh check-image other USD smoke sim 2>/dev/null; then
+            echo "an account the config does not bind passed check-image" >&2
+            exit 1
+          fi
           ./deploy/trade.sh start smoke-ci ci USD smoke sim 60
           test "$(
             docker inspect \

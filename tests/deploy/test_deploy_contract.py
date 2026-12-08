@@ -4,10 +4,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 from pathlib import Path, PurePosixPath
 from typing import get_args, get_type_hints
 
+import check_script
 import pytest
 import yaml
 from librae.config.env import DECLARED, ENV_VARS, SECRET_NAMES, Where
@@ -191,6 +193,9 @@ def test_trade_image_workflow_builds_and_runs_the_real_image() -> None:
         assert f'"{distribution_name}"' in workflow
     assert "strategy-fixture/smoke/run.py" in workflow
     assert "TRADE_STRATEGY_PATH: ../strategy-fixture" in workflow
+    assert "./deploy/trade.sh check-image ci USD smoke sim" in workflow
+    assert "./deploy/trade.sh check-image ci-fail USD failing sim" in workflow
+    assert workflow.count("  description: Acceptance fixture") == 2
     assert "./deploy/trade.sh start smoke-ci ci USD smoke sim 60" in workflow
     assert "./deploy/trade.sh start smoke-registry ci USD smoke sim 1" in workflow
     assert "./deploy/trade.sh restart smoke-ci" in workflow
@@ -233,7 +238,7 @@ def test_registry_trade_deploy_uses_one_immutable_image_reference() -> None:
     assert "quant-trade:local" not in trade_script
     assert 'org.opencontainers.image.revision" }}' in trade_script
 
-    database_preflight = trade_script.index('echo "Checking strategy account and TimescaleDB')
+    database_preflight = trade_script.index('echo "Checking TimescaleDB schema revision')
     container_replacement = trade_script.index('docker rm "${container}"')
     assert trade_script.index('image="${requested_image}"') < database_preflight
     assert database_preflight < container_replacement
@@ -364,13 +369,53 @@ elif [[ "$1" == "inspect" ]]; then
 elif [[ "$1" == "run" && "$2" == "--rm" ]]; then
     expected_account_id=""
     expected_currency=""
+    is_check=""
+    previous=""
+    mount=""
+    check_env=()
+    script_args=()
     for argument in "$@"; do
-        if [[ "${argument}" == TRADE_ACCOUNT_ID=* ]]; then
-            expected_account_id="${argument#TRADE_ACCOUNT_ID=}"
-        elif [[ "${argument}" == TRADE_CURRENCY=* ]]; then
-            expected_currency="${argument#TRADE_CURRENCY=}"
+        if [[ -n "${is_check}" ]]; then
+            script_args+=("${argument}")
+        elif [[ "${argument}" == "-" && "${previous}" == "python" ]]; then
+            is_check=1
+        elif [[ "${previous}" == "-v" ]]; then
+            mount="${argument}"
+        elif [[ "${previous}" == "-e" && "${argument}" == *=* ]]; then
+            check_env+=("${argument}")
+            if [[ "${argument}" == TRADE_ACCOUNT_ID=* ]]; then
+                expected_account_id="${argument#TRADE_ACCOUNT_ID=}"
+            elif [[ "${argument}" == TRADE_CURRENCY=* ]]; then
+                expected_currency="${argument#TRADE_CURRENCY=}"
+            fi
         fi
+        previous="${argument}"
     done
+    # Only the configuration check is streamed a script on stdin; the schema
+    # check is not.
+    if [[ -z "${is_check}" ]]; then
+        exit 0
+    fi
+    cat > "${FAKE_DOCKER_STATE_FILE}.check-stdin"
+    if [[ -n "${FAKE_RUN_CHECK:-}" ]]; then
+        # Run the streamed script as the image would, with the mounted config
+        # taken from the host and the strategy package from FAKE_PYTHONPATH.
+        env_for_check=()
+        for entry in "${check_env[@]}"; do
+            if [[ "${entry}" == TRADE_CONFIG_PATH=* && "${mount}" == *":${entry#TRADE_CONFIG_PATH=}:"* ]]; then
+                entry="TRADE_CONFIG_PATH=${mount%%:*}"
+            fi
+            env_for_check+=("${entry}")
+        done
+        PYTHONPATH="${FAKE_PYTHONPATH}" env "${env_for_check[@]}" \
+            "${FAKE_PYTHON}" - "${script_args[@]+"${script_args[@]}"}" \
+            < "${FAKE_DOCKER_STATE_FILE}.check-stdin"
+        exit $?
+    fi
+    if [[ -n "${FAKE_CHECK_FAILURE:-}" ]]; then
+        printf '%s\n' "${FAKE_CHECK_FAILURE}" >&2
+        exit 1
+    fi
     if [[ "${expected_account_id}" != "${FAKE_IMAGE_ACCOUNT_ID}" ]]; then
         printf '%s\\n' \
             "strategy account_id mismatch: expected '${expected_account_id}', found '${FAKE_IMAGE_ACCOUNT_ID}'" \
@@ -543,8 +588,11 @@ def test_trade_script_joins_the_default_network_unless_overridden(tmp_path: Path
     assert override.returncode == 0, override.stderr
     for calls, network in ((default_calls, "quant_network"), (override_calls, "other_net")):
         runs = [call for call in calls if call.startswith("run ")]
-        assert len(runs) == 2
-        assert all(f"--network {network} " in call for call in runs)
+        assert len(runs) == 3
+        # The configuration check has no network; the schema check and the
+        # deployment join the selected one.
+        assert "--network none " in runs[0]
+        assert all(f"--network {network} " in call for call in runs[1:])
 
 
 def test_trade_script_labels_the_container_with_its_credentials_argument(
@@ -605,9 +653,12 @@ def test_trade_script_passes_every_credentials_file_in_order_and_labels_the_list
 
     assert result.returncode == 0, result.stderr
     selection = f"--env-file {paths[0]} --env-file {paths[1]} "
-    for call in (c for c in docker_calls if c.startswith(("run --rm ", "run -d "))):
-        assert selection in call
-    final_run = next(call for call in docker_calls if call.startswith("run -d "))
+    configuration_check, schema_check = [c for c in docker_calls if c.startswith("run --rm ")]
+    final_run = next(c for c in docker_calls if c.startswith("run -d "))
+    assert selection in configuration_check
+    assert selection in final_run
+    # The schema check needs the database and no broker login.
+    assert "--env-file" not in schema_check
     assert f"--label io.librae.credentials={paths[0]},{paths[1]} " in final_run
 
 
@@ -792,8 +843,11 @@ def test_trade_script_reads_the_network_from_dotenv_and_the_process_env_wins(
     assert both.returncode == 0, both.stderr
     for calls, network in ((dotenv_calls, "dotenv_net"), (both_calls, "process_net")):
         runs = [call for call in calls if call.startswith("run ")]
-        assert len(runs) == 2
-        assert all(f"--network {network} " in call for call in runs)
+        assert len(runs) == 3
+        # The configuration check has no network; the schema check and the
+        # deployment join the selected one.
+        assert "--network none " in runs[0]
+        assert all(f"--network {network} " in call for call in runs[1:])
 
 
 def test_trade_script_image_flag_beats_process_env_beats_dotenv(tmp_path: Path) -> None:
@@ -819,7 +873,7 @@ def test_trade_script_image_flag_beats_process_env_beats_dotenv(tmp_path: Path) 
 
         assert result.returncode == 0, f"{name}: {result.stderr}"
         runs = [call for call in calls if call.startswith("run ")]
-        assert len(runs) == 2
+        assert len(runs) == 3
         assert all(f" {expected} " in f"{call} " for call in runs), name
         assert not any(call.startswith("pull ") for call in calls), name
 
@@ -1262,20 +1316,26 @@ def test_trade_script_uses_account_specific_identity_config_and_credentials(
 
     assert result.returncode == 0, result.stderr
     final_run = next(call for call in docker_calls if call.startswith("run -d "))
-    preflight = next(call for call in docker_calls if call.startswith("run --rm "))
+    configuration_check, schema_check = [
+        call for call in docker_calls if call.startswith("run --rm ")
+    ]
     dsn = "postgresql://quant_app:secret@quant_timescaledb:5432/quant"
-    for call in (preflight, final_run):
+    for call in (configuration_check, final_run):
         assert f"--env-file {credentials_file}" in call
+    for call in (schema_check, final_run):
         assert " -e TIMESCALE_DSN " in f"{call} "
+    assert "TIMESCALE_DSN" not in configuration_check
     # The DSN still reaches Docker, but through the environment rather than
     # the command line: /proc/<pid>/cmdline is world-readable and the DSN
     # carries POSTGRES_APP_PASSWORD. Both halves are asserted, so "passed
-    # safely" cannot be confused with "not passed at all".
+    # safely" cannot be confused with "not passed at all". The configuration
+    # check, which has no use for it, gets none.
     notes = [call for call in docker_calls if call.startswith("envnote ")]
     arguments = "\n".join(call for call in docker_calls if not call.startswith("envnote "))
     assert dsn not in arguments
-    assert len(notes) == 2
-    assert all(f"TIMESCALE_DSN={dsn}" in note for note in notes)
+    assert len(notes) == 3
+    assert f"TIMESCALE_DSN={dsn}" not in notes[0]
+    assert all(f"TIMESCALE_DSN={dsn}" in note for note in notes[1:])
     assert "--name quant_momentum-main" in final_run
     assert "--label io.librae.deployment_id=momentum-main" in final_run
     assert "--label io.librae.account_id=account-main" in final_run
@@ -1563,7 +1623,7 @@ def test_trade_container_uses_reachable_service_endpoints() -> None:
     assert "IBKR_HOST=127.0.0.1" not in secrets_env
     assert "host.docker.internal" in secrets_env
 
-    preflight = script.index('echo "Checking strategy account and TimescaleDB')
+    preflight = script.index('echo "Checking TimescaleDB schema revision')
     replacement = script.index('docker rm "${container}"')
     assert preflight < replacement
     # The last check before the old container goes: a revision mismatch must
@@ -1580,13 +1640,14 @@ def test_trade_container_uses_reachable_service_endpoints() -> None:
     assert script.count("-e TIMESCALE_DSN\n") == 1
     assert "        -e TIMESCALE_DSN \\\n" in script
     assert '--add-host "host.docker.internal:host-gateway"' in script
-    assert "IBKR_HOST cannot use container loopback" in script
     # .env.secrets (shared infra secrets, e.g. TRADE_TIMESCALE_DSN) is sourced
     # into trade.sh's own shell; per-account credential files are not — those
     # are only ever passed to Docker via --env-file, never sourced.
     assert 'source "${PROJECT_ROOT}/.env.secrets"' in script
     assert 'credential_args+=(--env-file "${credentials_file}")' in script
     assert '--filter "label=io.librae.managed=true"' in script
+    # An empty "$@" is an unbound variable under `set -u` on Bash 3.2.
+    assert '        ${@+"$@"} \\\n        -e TRADE_RUN_MODULE' in script
     assert "container_ready_file()" in script
     assert "container_ready_token()" in script
     assert "valid_ready_marker()" in script
@@ -1966,3 +2027,244 @@ def test_cloud_deploy_preflight_suffixes_are_the_registry_suffixes() -> None:
     assert alternation
 
     assert alternation.group(1) == "|".join(SECRET_NAME_SUFFIXES)
+
+
+def _check_image_arguments(*extra: str, mode: str = "sim") -> list[str]:
+    return ["check-image", "account-main", "USD", "smoke", mode, *extra]
+
+
+def test_check_image_runs_only_the_database_free_check_without_network_or_credentials(
+    tmp_path: Path,
+) -> None:
+    image_reference = f"registry.example/librae-trade@sha256:{'d' * 64}"
+    config_file = tmp_path / "strategy.yaml"
+    config_file.write_text("strategy: {}\n", encoding="utf-8")
+
+    result, docker_calls = _run_trade_script(
+        tmp_path,
+        image_reference=image_reference,
+        arguments=_check_image_arguments("--config", str(config_file)),
+        # No TRADE_TIMESCALE_DSN anywhere: the check must not need one.
+        extra_env={"TRADE_TIMESCALE_DSN": ""},
+    )
+
+    assert result.returncode == 0, result.stderr
+    runs = [call for call in docker_calls if call.startswith("run ")]
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.startswith("run --rm -i --network none ")
+    assert f"-v {config_file}:/app/deployment/config.yaml:ro" in run
+    assert "-e TRADE_CONFIG_PATH=/app/deployment/config.yaml" in run
+    assert "-e TRADE_RUN_MODULE=strategies.smoke.run" in run
+    assert "-e TRADE_ACCOUNT_ID=account-main" in run
+    assert "-e TRADE_CURRENCY=USD" in run
+    assert "-e TRADE_MODE=sim" in run
+    # The check is streamed on stdin, so it asks nothing of the image's librae.
+    assert run.endswith(f"{image_reference} python -")
+    assert "-m librae" not in run
+    assert (tmp_path / "docker-state.check-stdin").read_text(encoding="utf-8") == (
+        check_script.source()
+    )
+    assert "--check-live-credentials" not in run
+    assert "--env-file" not in run
+    assert "TIMESCALE_DSN" not in run
+    assert not any(call.startswith(("rm ", "stop ", "ps ")) for call in docker_calls)
+
+
+def test_check_image_uses_the_packaged_config_without_a_config_flag(tmp_path: Path) -> None:
+    result, docker_calls = _run_trade_script(
+        tmp_path,
+        image_reference=f"registry.example/librae-trade@sha256:{'e' * 64}",
+        arguments=_check_image_arguments(),
+    )
+
+    assert result.returncode == 0, result.stderr
+    run = next(call for call in docker_calls if call.startswith("run "))
+    assert "-e TRADE_CONFIG_PATH=/app/strategies/smoke/config.yaml" in run
+    assert "/app/deployment/config.yaml" not in run
+
+
+def test_check_image_fails_with_the_reasons_the_check_printed(tmp_path: Path) -> None:
+    result, docker_calls = _run_trade_script(
+        tmp_path,
+        image_reference=f"registry.example/librae-trade@sha256:{'f' * 64}",
+        arguments=_check_image_arguments(mode="live"),
+        extra_env={"FAKE_CHECK_FAILURE": "strategy.description must be a non-empty string"},
+    )
+
+    assert result.returncode != 0
+    assert "strategy.description must be a non-empty string" in result.stderr
+    assert "Image check passed." not in result.stdout
+    assert not any(call.startswith("run -d ") for call in docker_calls)
+
+
+def test_check_image_refuses_a_mutable_tag_before_docker(tmp_path: Path) -> None:
+    result, docker_calls = _run_trade_script(
+        tmp_path,
+        image_reference=None,
+        arguments=_check_image_arguments("--image", "registry.example/librae-trade:latest"),
+    )
+
+    assert result.returncode != 0
+    assert "must be digest-qualified" in result.stderr
+    assert docker_calls == []
+
+
+@pytest.mark.parametrize("image_present", [False, True])
+def test_check_image_pulls_the_digest_only_when_it_is_not_local(
+    tmp_path: Path, image_present: bool
+) -> None:
+    image_reference = f"registry.example/librae-trade@sha256:{'9' * 64}"
+
+    result, docker_calls = _run_trade_script(
+        tmp_path,
+        image_reference=None,
+        arguments=_check_image_arguments("--image", image_reference),
+        image_present=image_present,
+    )
+
+    assert result.returncode == 0, result.stderr
+    pulled = any(call.startswith(f"pull -q {image_reference}") for call in docker_calls)
+    assert pulled is not image_present
+
+
+def test_check_image_takes_no_credentials_and_does_not_check_live_credentials(
+    tmp_path: Path,
+) -> None:
+    refused, refused_calls = _run_trade_script(
+        tmp_path / "refused",
+        image_reference=f"registry.example/librae-trade@sha256:{'a' * 64}",
+        arguments=_check_image_arguments("--credentials", str(tmp_path / "absent.env")),
+    )
+    live, live_calls = _run_trade_script(
+        tmp_path / "live",
+        image_reference=f"registry.example/librae-trade@sha256:{'b' * 64}",
+        arguments=_check_image_arguments(mode="live"),
+    )
+
+    assert refused.returncode != 0
+    assert "Unknown check-image option: --credentials" in refused.stderr
+    assert refused_calls == []
+    assert live.returncode == 0, live.stderr
+    run = next(call for call in live_calls if call.startswith("run "))
+    assert "-e TRADE_MODE=live" in run
+    assert "--check-live-credentials" not in run
+
+
+def test_check_image_refuses_a_mode_start_does_not_run(tmp_path: Path) -> None:
+    result, docker_calls = _run_trade_script(
+        tmp_path,
+        image_reference=f"registry.example/librae-trade@sha256:{'1' * 64}",
+        arguments=_check_image_arguments(mode="backtest"),
+    )
+
+    assert result.returncode != 0
+    assert "mode must be 'sim' or 'live'" in result.stderr
+    assert docker_calls == []
+
+
+def test_start_runs_the_shared_check_before_the_database_check(tmp_path: Path) -> None:
+    image_reference = f"registry.example/librae-trade@sha256:{'3' * 64}"
+    credentials_file = tmp_path / "account-main.env"
+    credentials_file.write_text("IBKR_HOST=gateway\n", encoding="utf-8")
+
+    result, docker_calls = _run_trade_script(
+        tmp_path,
+        image_reference=image_reference,
+        mode="live",
+        credentials_file=credentials_file,
+    )
+
+    assert result.returncode == 0, result.stderr
+    runs = [call for call in docker_calls if call.startswith("run --rm ")]
+    assert len(runs) == 2
+    configuration_check, schema_check = runs
+    assert configuration_check.endswith("python - --check-live-credentials")
+    assert "--network none" in configuration_check
+    assert f"--env-file {credentials_file}" in configuration_check
+    assert "-e TRADE_MODE=live" in configuration_check
+    assert "python -c" in schema_check
+    assert "-e TIMESCALE_DSN" in schema_check
+    assert docker_calls.index(configuration_check) < docker_calls.index(schema_check)
+
+
+def test_start_stops_before_the_database_when_the_shared_check_fails(tmp_path: Path) -> None:
+    result, docker_calls = _run_trade_script(
+        tmp_path,
+        image_reference=f"registry.example/librae-trade@sha256:{'4' * 64}",
+        all_containers="quant_smoke-main",
+        extra_env={"FAKE_CHECK_FAILURE": "strategy.description must be a non-empty string"},
+    )
+
+    assert result.returncode != 0
+    assert "strategy.description" in result.stderr
+    assert len([c for c in docker_calls if c.startswith("run --rm ")]) == 1
+    assert not any(call.startswith(("rm ", "run -d ")) for call in docker_calls)
+
+
+def test_the_check_is_streamed_to_the_image_and_needs_nothing_else_on_the_host(
+    tmp_path: Path,
+) -> None:
+    """trade.sh is installed alone on a deployment target, and old images lack the check."""
+    image_reference = f"registry.example/librae-trade@sha256:{'c' * 64}"
+
+    check, check_calls = _run_trade_script(
+        tmp_path / "check",
+        image_reference=image_reference,
+        arguments=_check_image_arguments(),
+    )
+    start, start_calls = _run_trade_script(tmp_path / "start", image_reference=image_reference)
+
+    for result, calls, root in (
+        (check, check_calls, tmp_path / "check"),
+        (start, start_calls, tmp_path / "start"),
+    ):
+        assert result.returncode == 0, result.stderr
+        assert [path.name for path in root.iterdir() if path.is_dir()] == ["deploy"]
+        run = next(call for call in calls if call.startswith("run --rm -i "))
+        assert " -v " not in run
+        assert "-m librae" not in run
+        stdin = (root / "docker-state.check-stdin").read_text(encoding="utf-8")
+        assert stdin == check_script.source()
+
+
+def test_check_image_runs_the_streamed_check_against_the_selected_config(
+    tmp_path: Path,
+) -> None:
+    strategies = tmp_path / "image" / "strategies"
+    (strategies / "smoke").mkdir(parents=True)
+    (strategies / "__init__.py").write_text("", encoding="utf-8")
+    (strategies / "smoke" / "__init__.py").write_text("", encoding="utf-8")
+    (strategies / "smoke" / "run.py").write_text("", encoding="utf-8")
+    config_body = "strategy:\n  account:\n    account_id: account-main\n    currency: USD\n"
+    described = tmp_path / "described.yaml"
+    described.write_text(
+        "strategy:\n  description: Trades one future.\n" + config_body[len("strategy:\n") :],
+        encoding="utf-8",
+    )
+    bare = tmp_path / "bare.yaml"
+    bare.write_text(config_body, encoding="utf-8")
+    environment = {
+        "FAKE_RUN_CHECK": "1",
+        "FAKE_PYTHON": sys.executable,
+        "FAKE_PYTHONPATH": str(tmp_path / "image"),
+    }
+    image_reference = f"registry.example/librae-trade@sha256:{'e' * 64}"
+
+    passed, _ = _run_trade_script(
+        tmp_path / "passed",
+        image_reference=image_reference,
+        arguments=_check_image_arguments("--config", str(described)),
+        extra_env=environment,
+    )
+    refused, _ = _run_trade_script(
+        tmp_path / "refused",
+        image_reference=image_reference,
+        arguments=_check_image_arguments("--config", str(bare)),
+        extra_env=environment,
+    )
+
+    assert passed.returncode == 0, passed.stderr
+    assert refused.returncode != 0
+    assert "strategy.description must be a non-empty string" in refused.stderr
+    assert "1 problem(s)" in refused.stderr
