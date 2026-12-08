@@ -445,10 +445,15 @@ class TestWarmupFetcher:
         strategy.on_bar.assert_not_called()
         assert trader._last_bar_ts == {}
         assert trader._last_cycle_ts is None
-        assert len(runtime_events) == 1
-        assert runtime_events[0].event_type == "decision_skipped"
-        assert runtime_events[0].symbol == "ETHUSDT"
-        assert runtime_events[0].detail == {
+        # BTCUSDT is warmed up and its bars are two days old by the clock,
+        # so it is reported stale; that is not under test here.
+        warmup_events = [
+            event for event in runtime_events if event.detail["reason"] != "market_data_stale"
+        ]
+        assert len(warmup_events) == 1
+        assert warmup_events[0].event_type == "decision_skipped"
+        assert warmup_events[0].symbol == "ETHUSDT"
+        assert warmup_events[0].detail == {
             "reason": "warmup_backfill_exhausted",
             "gap_reason": "warmup_incomplete",
             "usable_periods": 2,
@@ -471,7 +476,11 @@ class TestWarmupFetcher:
         trader._ohlcv_cache["BTCUSDT"] = short.copy()
         trader._report_incomplete_warmup()
 
-        btc_events = [event for event in runtime_events if event.symbol == "BTCUSDT"]
+        btc_events = [
+            event
+            for event in runtime_events
+            if event.symbol == "BTCUSDT" and event.detail["reason"] != "market_data_stale"
+        ]
         assert len(btc_events) == 2
         assert len(alerts) == 2
 

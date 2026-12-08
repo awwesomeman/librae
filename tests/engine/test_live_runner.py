@@ -38,7 +38,6 @@ from librae.core.strategy import (
 from librae.live.engine import LiveTrader, _market_data_calendar_id, _market_data_route_owner
 from librae.live.execution_identity import ExecutionIdentity
 from librae.live.executor import (
-    BrokerSessionLostError,
     BrokerUnavailableError,
     ExecutionReport,
     LiveExecutor,
@@ -46,6 +45,7 @@ from librae.live.executor import (
     OrderRequest,
     PositionRequest,
 )
+from librae.live.interfaces import BrokerSessionLostError
 from librae.live.state import LiveRebalance, MemoryLiveStateStore, TrackedOrder
 from librae.orchestration.live import build_live_trader
 
@@ -684,11 +684,12 @@ class TestLiveTrader:
             config=_test_cfg(symbols=["AAA", "BBB"], market_data_workers=2),
         )
 
-        with pytest.raises(BrokerSessionLostError):
-            runner._fetch_runtime_frames()
-        with pytest.raises(BrokerSessionLostError):
-            runner._fetch_with_cache("BBB")
-        assert runner._market_data_fetch_failures == {}
+        results = runner._fetch_runtime_frames()
+
+        assert results["BBB"].outcome == "error"
+        assert runner._market_data_fetch_failures == {"BBB": 1}
+        with pytest.raises(BrokerSessionLostError, match="session gone"):
+            runner._exit_on_session_lost()
 
     def test_concrete_market_data_adapter_uses_resolved_route(self):
         calls: list[tuple[tuple, dict]] = []
@@ -1580,7 +1581,7 @@ class TestLiveTrader:
 
         runner._on_stop.assert_not_called()
         released.assert_called_once()
-        assert runner._market_data_fetch_failures == {}, "not counted as a failed fetch"
+        assert runner._market_data_fetch_failures == {"BTCUSDT": 1}
 
     def test_a_failing_stop_sink_does_not_stop_the_shutdown(self):
         runner = make_live_runner(fetcher=lambda *_args, **_kwargs: _make_ohlcv_df())

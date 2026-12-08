@@ -135,6 +135,18 @@ Order placement alerts (rules in
 | Order Stuck | The named order is still tracked with nothing ending it, and no strategy decision runs while it is. One of: the venue has not confirmed a cancel the engine sent, a cycle after the one that first found it so, and the message says what the venue last answered or which status read and cancel failed; the venue has not finished a cancel it started itself, past the order's timeout or, with none, a bar after placement; or the order is still working a bar after placement with no `live_order_timeout_seconds`. Not halted: the engine keeps waiting, and resends its own cancel each cycle unless the venue reports it pending. Repeats as a [lasting problem](#lasting-problems) | Check the order at the venue: whether it is still working, and whether the venue answers for it at all. Cancel it there if it must not fill, or `halt()` to stop the account. An order without a timeout may rest by design, such as a `gtc` limit; set `live_order_timeout_seconds` if the strategy should not wait on one |
 | Insufficient Free Balance, Free Balance Unavailable, Unpriced Entry | An entry, or a whole group with an entry leg, was not submitted: the broker's free balance was below its requirement, could not be read, or the requirement could not be priced (the alert names the amounts or the error). The other queued orders still went out, and a target rebalance stopped until the next bar's decision; not halted. The alert repeats for a cause and symbol only after a check for that symbol passes or `reset_halt()`; every refusal is still a `decision_skipped` event | Restore the balance, or stop flat and start from the broker balance (see the `reset_halt()` step of [Kill-switch rehearsal](#kill-switch-rehearsal)); for an unreadable balance or price, fix what the error names. A rotation refused for want of cash its own exit would free must list that exit first |
 
+### Market data stalls
+
+A feed that stops advancing alerts; only an adapter that reports its
+session lost restarts the run (rules in
+[Engine usage → data readiness](engine-usage.md#data-readiness-and-staleness-live-and-sim)):
+
+| Alert title | Meaning | Action |
+|---|---|---|
+| Stale Data | The symbol's next bar is overdue against its calendar plus the publication grace; its frames are skipped, and a `market_data_stale` runtime event is recorded | Check the feed; nothing to do if it recovers. If it stays stale with the market open, restart the deployment |
+| Market Data Fetch Failed | Three fetches failed since an answer not judged stale; a stale answer between them does not reset the count | Check the venue or the adapter's session |
+| Broker Session Lost | The adapter reported its session gone for good. A pending flatten became a halt, saying so, and pending halts were applied. The process exits without a clean stop, and the container's `--restart unless-stopped` starts a new one, which logs in again and recovers state ([Restart recovery](#restart-recovery)). If the message says the checkpoint is not written, the exit waits for the store up to the time it names; `exiting anyway` lists the orders the checkpoint lacks | None if a startup notice follows and the data resumes. After a flatten became a halt, review the book and `reset_halt()`. After `exiting anyway`, check the listed orders at the broker against the restored state ([Halt not persisted](#halt-not-persisted)) |
+
 ### Lasting problems
 
 **Order Report Not Applied**, **Order Stuck**, **Operator Flatten Waiting**

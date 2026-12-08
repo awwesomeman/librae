@@ -2045,6 +2045,44 @@ its expected close means the same thing there. Backtest is unaffected — it
 replays history, where staleness relative to wall clock has no meaning, and
 never reaches the poll cycle.
 
+A stalled feed is judged the same way whatever adapter serves it, and only
+judged: the engine never restarts a run for staleness or failing fetches.
+From the engine a frozen connection looks like a quiet market, and a
+stateless source failing through a venue outage or a rate limit would gain
+nothing from a restart but a startup reconciliation against a venue still
+down.
+
+- Freshness is judged every poll once a symbol is warmed up, a failed fetch
+  on the cached frame it falls back to. The crossing into stale alerts
+  **Stale Data** and records a `decision_skipped` runtime event with reason
+  `market_data_stale`, once per episode.
+- Only an answer not judged stale resets the failure count, so a feed that
+  alternates errors with its last good frame still reaches **Market Data
+  Fetch Failed**.
+
+A restart is the fetcher's call. One whose stateful session or stream is
+gone for good raises `BrokerSessionLostError` (`librae.integrations`). The
+first one from a required symbol, primary or auxiliary, locks the run: no
+later answer unlocks it, since a cache, a warmup or a backoff says nothing
+about the session. From that cycle on no strategy decision is made and
+no order is placed: queued orders, and the exits of a flatten waiting on its
+halt's cancels, stay in the checkpoint for the next process to send after
+startup reconciliation. Periodic reconciliation stops too: a read failing on
+the dead session would halt an account the next process reconciles anyway.
+Between poll cycles the run then exits: **Broker Session Lost** alerts, no
+clean stop is recorded, and the supervisor starts a new process, which logs
+in afresh and restores state as after any crash. Before exiting:
+
+- an operator's pending flatten, which cannot go out on a lost session,
+  becomes a halt (`flatten not executed: broker session lost — <reason>`),
+  and pending halts are applied, both to the halt file and the checkpoint;
+- a failing checkpoint is written again. While it still fails the run keeps
+  going, alerting once, until `LiveTrader.SESSION_LOST_EXIT_DEADLINE` after
+  the loss, and then exits anyway, its alert listing the orders the
+  checkpoint lacks.
+
+An optional symbol's lost session is only a failed fetch.
+
 `RunConfig.optional_symbols` names the subscriptions a strategy can run
 without. Every other subscription is required and blocks strategy evaluation
 until it has a usable observation; reconciliation, order monitoring and

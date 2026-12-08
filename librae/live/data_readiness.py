@@ -10,7 +10,7 @@ alert-latch state; nothing here reads the engine.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Container, MutableMapping, MutableSet, Sequence
+from collections.abc import Callable, Container, Mapping, MutableMapping, MutableSet, Sequence
 from datetime import datetime, timedelta
 
 from librae.core.market_data import MarketDataSubscription
@@ -45,6 +45,7 @@ def check_staleness(
     stale_alerted: MutableMapping[MarketDataSubscription, bool],
     unanchored_reported: MutableSet[MarketDataSubscription],
     notify: Callable[..., None],
+    record: Callable[[Mapping[str, object]], None],
     strategy_name: str,
 ) -> bool:
     """Alert if the next observation is overdue against its own calendar.
@@ -55,7 +56,8 @@ def check_staleness(
     and calendar, so a closed market is not mistaken for a dead feed and a
     same-symbol H1 input is not judged on a D1 cadence. Edge-triggered:
     alerts once when crossing into stale and re-arms once fresh data
-    resumes. Returns whether the frame is stale so live fails closed.
+    resumes; ``record`` gets the same crossing as a runtime event detail.
+    Returns whether the frame is stale so live fails closed.
     """
     status = evaluate_observation(
         latest_ts,
@@ -92,6 +94,13 @@ def check_staleness(
                 f"Latest bar is {latest_ts}; the next observation was due "
                 f"{status.due_at} — feed may have stopped updating."
             ),
+        )
+        record(
+            {
+                "reason": "market_data_stale",
+                "latest_bar": latest_ts.isoformat(),
+                "due_at": status.due_at.isoformat() if status.due_at else None,
+            }
         )
     elif not is_stale and was_stale:
         stale_alerted[subscription] = False

@@ -16,7 +16,6 @@ from librae.live.executor import (
     BrokerBalance,
     BrokerOrderReport,
     BrokerPosition,
-    BrokerSessionLostError,
     BrokerUnavailableError,
     ExecutionReport,
     OrderAdapter,
@@ -28,6 +27,7 @@ from librae.live.executor import (
 )
 from librae.live.interfaces import (
     BarDataFetcher,
+    BrokerSessionLostError,
     MarketDataCalendarProvider,
     MarketDataRouteOwner,
     Notifier,

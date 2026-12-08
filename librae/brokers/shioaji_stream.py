@@ -61,7 +61,7 @@ from typing import Any
 import pandas as pd
 
 from librae.core.trading_calendar import next_segment_open_after, period_start, segment_closes
-from librae.live.executor import BrokerSessionLostError
+from librae.live.interfaces import BrokerSessionLostError
 
 from .base import SEGMENT_END_SETTLE
 

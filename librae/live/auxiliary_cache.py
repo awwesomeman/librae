@@ -18,8 +18,7 @@ import pandas as pd
 from librae.core.market_data import MarketDataSubscription
 from librae.core.readiness import evaluate_observation, next_expected_close
 
-from .executor import BrokerSessionLostError
-from .interfaces import BarDataFetcher
+from .interfaces import BarDataFetcher, BrokerSessionLostError
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +35,7 @@ def refresh(
     stale_alerted: MutableMapping[MarketDataSubscription, bool],
     staleness_grace: Callable[[MarketDataSubscription], timedelta],
     notify: Callable[..., None],
+    session_lost: Callable[[str, BrokerSessionLostError], None],
     strategy_name: str,
 ) -> None:
     """Refresh every auxiliary input through its symbol's own source.
@@ -46,6 +46,7 @@ def refresh(
     failed fetch, or a frame that fails normalization, logs and keeps the
     previous frame. Freshness is still evaluated and alerted; it just never
     holds the run, because an auxiliary is not an input the run executes on.
+    A lost broker session goes to ``session_lost`` instead.
     """
     for subscription, owner in subscriptions.items():
         if not _fetch_due(subscription, now, cache=cache):
@@ -60,8 +61,13 @@ def refresh(
             if fetched is None or fetched.empty:
                 continue
             normalized = normalize(owner, fetched, subscription=subscription)
-        except BrokerSessionLostError:
-            raise
+        except BrokerSessionLostError as error:
+            # The run decides whether this ends it, between cycles.
+            logger.error(
+                "Lost broker session refreshing auxiliary %s %s", owner, subscription.timeframe
+            )
+            session_lost(owner, error)
+            continue
         except Exception:
             logger.exception(
                 "Failed to refresh auxiliary %s %s; keeping the previous frame",
