@@ -470,7 +470,7 @@ class TestAHaltWithTheStoreUp:
         trader._poll_cycle()
 
         [halt] = _alerts_titled(alerts, "Manual Halt")
-        assert halt["message"] == "desk asked to stop; trading halted."
+        assert halt["message"] == "Manual Halt: desk asked to stop; trading halted."
         assert adapter.cancel_order.call_count == 1
         assert store.load(trader._state_key).halted is True
         assert halt_file_of(store).exists()

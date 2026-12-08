@@ -22,7 +22,7 @@ from librae.live.executor import BrokerUnavailableError, LiveExecutor
 from librae.live.state import MemoryLiveStateStore
 
 from tests.ccxt_standin import build_crypto_adapter, errors
-from tests.engine.live_factories import TEST_CLOCK_NOW
+from tests.engine.live_factories import TEST_CLOCK_NOW, exactly, headline
 from tests.engine.test_halt_runtime_events import _Crash, _timeout_trader
 from tests.engine.test_live_flatten import (
     _adapter,
@@ -64,7 +64,7 @@ def _buy_aaa(trader):
 
 
 def _exactly(alerts, title: str) -> list[dict]:
-    return [alert for alert in alerts if alert["title"].endswith(f"] {title}")]
+    return exactly(alerts, title)
 
 
 def _unread_span(trader) -> timedelta:
@@ -188,7 +188,7 @@ class TestAReportThatCannotBeAppliedOnAPoll:
         assert adapter.cancel_order.call_count == 4, "one attempt per cycle"
         assert trader._halted is False
         assert trader._flatten_request is not None
-        [waiting] = _exactly(alerts, "Operator Flatten Waiting")
+        [waiting] = _exactly(alerts, "Flatten Waiting")
         assert f"AAA order_id={aaa.order_id} (accepted)" in waiting["message"]
 
     @pytest.mark.parametrize("failure", ["lookup", "quantity"])
@@ -536,7 +536,7 @@ class TestAFillPastARiskLimitHaltsWhicheverReportCarriesIt:
         assert aaa.filled_quantity == pytest.approx(0.5)
         assert trader._halted is True
         assert trader._positions == {}
-        assert [alert["title"] for alert in alerts] == ["[test] Operator Flatten"]
+        assert [headline(alert) for alert in alerts] == ["Operator Flatten"]
 
     def test_one_a_halt_books_does_not_halt_the_first_exit_after_a_reset(self):
         adapter = _resting_adapter()
@@ -579,7 +579,7 @@ class TestAFillPastARiskLimitHaltsWhicheverReportCarriesIt:
         assert aaa.filled_quantity == pytest.approx(0.5)
         assert trader._halted is True
         assert trader._positions == {}
-        assert [alert["title"] for alert in alerts] == ["[test] Operator Flatten"]
+        assert [headline(alert) for alert in alerts] == ["Operator Flatten"]
 
 
 def _unsupported(order_id: str, _symbol) -> dict:
@@ -826,7 +826,7 @@ class TestAnOrderWhoseStatusCannotBeRead:
 
         restarted.run(max_iterations=4)
 
-        [poll_error] = _exactly(alerts, "Poll Error")
+        [poll_error] = _exactly(alerts, "Poll Failing")
         assert (
             f"AAA order_id={aaa.order_id} status unavailable (BrokerUnavailableError: "
             "GET /fapi/v1/order timed out)"
@@ -861,10 +861,12 @@ class TestAnOrderWhoseStatusCannotBeRead:
         restarted.run(max_iterations=5)
 
         assert restarted._halted is True
-        assert [alert["title"] for alert in alerts] == [
-            "[test] Poll Error",
-            "[test] Order Status Unavailable",
-            "[test] Order Stuck",
+        alerts = [alert for alert in alerts if alert["kind"] not in ("run_started", "run_stopped")]
+        assert [headline(alert) for alert in alerts] == [
+            "Poll Failing",
+            "Order Status Unavailable",
+            "Poll Failing Resolved",
+            "Order Stuck",
         ], "three failed polls alert; the fourth, a whole span after the first, halts"
         halt = alerts[1]["message"]
         assert (
@@ -874,7 +876,7 @@ class TestAnOrderWhoseStatusCannotBeRead:
         assert f"awaiting cancel confirmation for AAA order_id={aaa.order_id}" in halt
         assert adapter.cancel_order.call_args.args[0] == aaa.order_id
         assert [tracked.order_id for tracked in restarted._active_orders] == [aaa.order_id]
-        assert "cancel failed (DDoSProtection: binance" in alerts[2]["message"]
+        assert "cancel failed (DDoSProtection: binance" in alerts[3]["message"]
 
     def test_an_answered_read_starts_the_span_over(self):
         adapter = _resting_adapter()
@@ -937,7 +939,7 @@ class TestAnOrderWhoseStatusCannotBeRead:
             f"the last RuntimeError: AAA order_id={aaa.order_id} status unavailable "
             "(PermissionError: API key may not read orders)"
         ) in halt["message"]
-        assert _exactly(alerts, "Poll Error") == []
+        assert _exactly(alerts, "Poll Failing") == []
         assert restarted._halted is True
         assert adapter.cancel_order.call_args.args[0] == aaa.order_id
 

@@ -46,7 +46,7 @@ def evaluate_reset_readiness(
             ready=False,
             reason="halt_not_persisted",
             required_action=(
-                "wait for the Halt Persisted alert: the engine retries the halt "
+                "wait for Halt Persisted in the log: the engine retries the halt "
                 "checkpoint every poll cycle until the state store accepts it"
             ),
         )

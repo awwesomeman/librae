@@ -18,6 +18,8 @@ from datetime import UTC, datetime
 import pytest
 from librae.core.run_config import AccountConfig, AuxiliarySubscription, RunConfig
 
+from tests.engine.live_factories import capture_alerts
+
 
 def _config(**overrides) -> RunConfig:
     base = {
@@ -526,12 +528,12 @@ class TestStalledAuxiliaryIsReported:
             clock=lambda: clock["now"],
         )
         runner.STALE_DATA_TOLERANCE_BARS = 2
-        runner._notify = lambda method, **kwargs: alerts.append(kwargs)
+        capture_alerts(runner, alerts)
 
         runner._poll_cycle()
-        assert not [a for a in alerts if "Stale Auxiliary" in a.get("title", "")], (
-            "the warm-up cycle must not alert, or the test proves nothing"
-        )
+        assert not [
+            a for a in alerts if a["kind"] == "stale_data" and "auxiliary" in a["message"]
+        ], "the warm-up cycle must not alert, or the test proves nothing"
 
         warmed["done"] = True
         clock["now"] = self.LATER_CLOCK
@@ -539,7 +541,7 @@ class TestStalledAuxiliaryIsReported:
             runner._poll_cycle()
 
         assert evaluated, "a stalled auxiliary must not hold the primary cadence"
-        return [a for a in alerts if "Stale Auxiliary Data" in a.get("title", "")]
+        return [a for a in alerts if a["kind"] == "stale_data" and "auxiliary" in a["message"]]
 
     def test_a_raising_feed_still_reports_the_ageing_cache(self) -> None:
         """The cache goes on ageing while the strategy reads it as context."""
@@ -596,12 +598,12 @@ class TestStalledAuxiliaryIsReported:
             clock=lambda: self.LATER_CLOCK,
         )
         runner.STALE_DATA_TOLERANCE_BARS = 2
-        runner._notify = lambda method, **kwargs: alerts.append(kwargs)
+        capture_alerts(runner, alerts)
 
         for _ in range(3):
             runner._poll_cycle()
 
-        assert not [a for a in alerts if "Stale Auxiliary" in a.get("title", "")]
+        assert not [a for a in alerts if a["kind"] == "stale_data" and "auxiliary" in a["message"]]
 
 
 def test_a_malformed_auxiliary_entry_reports_the_key(tmp_path, monkeypatch) -> None:

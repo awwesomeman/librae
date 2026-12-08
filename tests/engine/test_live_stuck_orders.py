@@ -23,7 +23,7 @@ from librae.core.strategy import OrderIntent, PortfolioWeights
 from librae.live.engine import ReportNotAppliedError
 from librae.live.state import MemoryLiveStateStore, StateStoreUnavailableError
 
-from tests.engine.live_factories import TEST_CLOCK_NOW
+from tests.engine.live_factories import TEST_CLOCK_NOW, exactly
 from tests.engine.test_halt_runtime_events import (
     _continue_on_the_next_bar,
     _Crash,
@@ -50,7 +50,7 @@ REFUSED = "contract not found"
 
 
 def _exactly(alerts, title: str) -> list[dict]:
-    return [alert for alert in alerts if alert["title"].endswith(f"] {title}")]
+    return exactly(alerts, title)
 
 
 def _next_poll(trader) -> None:
@@ -123,7 +123,7 @@ class TestACancelTheVenueDoesNotConfirm:
             trader._poll_cycle()
 
         [alert] = _exactly(alerts, STUCK)
-        assert f"AAA order_id={aaa.order_id}" in alert["message"]
+        assert f"AAA: order_id={aaa.order_id}" in alert["message"]
         assert "has not confirmed the engine's cancel" in alert["message"]
         assert "status unavailable (ConnectionError: venue did not answer)" in alert["message"]
         assert "cancel failed (ConnectionError: venue did not answer)" in alert["message"]
@@ -148,7 +148,7 @@ class TestACancelTheVenueDoesNotConfirm:
         trader._poll_cycle()
 
         [alert] = _exactly(alerts, STUCK)
-        assert f"AAA order_id={aaa.order_id}" in alert["message"]
+        assert f"AAA: order_id={aaa.order_id}" in alert["message"]
 
     def test_it_resolves_once_the_order_ends(self):
         adapter = _resting_adapter()
@@ -164,7 +164,8 @@ class TestACancelTheVenueDoesNotConfirm:
 
         assert trader._active_orders == []
         [resolved] = _exactly(alerts, "Resolved")
-        assert resolved["message"].startswith(f"{STUCK} cleared after")
+        assert resolved["name"] == f"{STUCK} Resolved"
+        assert resolved["message"].startswith("AAA: cleared after")
 
 
 class TestATimeoutCancelTheVenueOnlyAcknowledges:
@@ -215,7 +216,7 @@ class TestATimeoutCancelTheVenueOnlyAcknowledges:
         assert trader._halted is False
         adapter.cancel_order.assert_called_once()
         [alert] = _exactly(alerts, STUCK)
-        assert f"AAA order_id={aaa.order_id} (cancel_pending)" in alert["message"]
+        assert f"AAA: order_id={aaa.order_id} (cancel_pending)" in alert["message"]
         assert "cancel already pending" in alert["message"]
 
 
@@ -240,7 +241,7 @@ class TestAnOrderWorkingPastItsBound:
         trader._poll_cycle()
 
         [alert] = _exactly(alerts, STUCK)
-        assert f"AAA order_id={aaa.order_id} (cancel_pending)" in alert["message"]
+        assert f"AAA: order_id={aaa.order_id} (cancel_pending)" in alert["message"]
         assert "the venue has not finished a cancel it started" in alert["message"]
         adapter.cancel_order.assert_not_called()
         assert trader._halted is False
@@ -264,7 +265,7 @@ class TestAnOrderWorkingPastItsBound:
             trader._poll_cycle()
 
         [alert] = _exactly(alerts, STUCK)
-        assert f"AAA order_id={aaa.order_id} (accepted)" in alert["message"]
+        assert f"AAA: order_id={aaa.order_id} (accepted)" in alert["message"]
         assert "no live_order_timeout_seconds" in alert["message"]
         assert "no strategy decision runs while it is tracked" in alert["message"]
         adapter.cancel_order.assert_not_called()
@@ -274,7 +275,8 @@ class TestAnOrderWorkingPastItsBound:
 
         assert trader._active_orders == []
         [resolved] = _exactly(alerts, "Resolved")
-        assert resolved["message"].startswith(f"{STUCK} cleared after")
+        assert resolved["name"] == f"{STUCK} Resolved"
+        assert resolved["message"].startswith("AAA: cleared after")
 
     def test_one_under_its_timeout_does_not_alert(self):
         adapter = _resting_adapter()

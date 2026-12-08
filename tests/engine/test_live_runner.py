@@ -35,6 +35,7 @@ from librae.core.strategy import (
     PositionState,
     Strategy,
 )
+from librae.live.alerts import Alerts
 from librae.live.engine import LiveTrader, _market_data_calendar_id, _market_data_route_owner
 from librae.live.execution_identity import ExecutionIdentity
 from librae.live.executor import (
@@ -58,7 +59,9 @@ from tests.engine.live_factories import (
     _test_cfg,
     _test_execution_identity,
     _zero_cost_model,
+    capture_alerts,
     halt_file_of,
+    headline,
     make_live_runner,
     make_live_trader,
     with_run_leases,
@@ -600,6 +603,16 @@ class TestLiveExecutor:
 # ---------------------------------------------------------------------------
 
 
+class _RecordingNotifier:
+    enabled = True
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str, bool]] = []
+
+    def send_message(self, text: str, *, audience: str, silent: bool) -> None:
+        self.sent.append((audience, text, silent))
+
+
 class TestLiveTrader:
     @pytest.mark.parametrize(
         ("field", "value", "message"),
@@ -947,7 +960,7 @@ class TestLiveTrader:
         runtime_events = []
         runner._on_heartbeat = heartbeat
         runner._on_runtime_event = runtime_events.append
-        runner._notify = MagicMock()
+        notified = capture_alerts(runner)
 
         for _ in range(4):
             runner._poll_cycle()
@@ -960,11 +973,7 @@ class TestLiveTrader:
         ]
         assert len(failures) == 1
         assert failures[0].detail["consecutive_failures"] == 3
-        alerts = [
-            call
-            for call in runner._notify.call_args_list
-            if call.args == ("send_alert",) and "Market Data Fetch Failed" in call.kwargs["title"]
-        ]
+        alerts = [alert for alert in notified if alert["name"] == "Fetch Failed"]
         assert len(alerts) == 1
 
         state["fail"] = False
@@ -982,11 +991,7 @@ class TestLiveTrader:
             if event.detail.get("reason") == "market_data_fetch_failed"
         ]
         assert len(failures) == 1
-        alerts = [
-            call
-            for call in runner._notify.call_args_list
-            if call.args == ("send_alert",) and "Market Data Fetch Failed" in call.kwargs["title"]
-        ]
+        alerts = [alert for alert in notified if alert["name"] == "Fetch Failed"]
         assert len(alerts) == 1
 
         state["fail"] = False
@@ -1035,7 +1040,7 @@ class TestLiveTrader:
         )
         runtime_events = []
         runner._on_runtime_event = runtime_events.append
-        runner._notify = MagicMock()
+        notified = capture_alerts(runner)
 
         for _ in range(6):
             runner._poll_cycle()
@@ -1062,21 +1067,18 @@ class TestLiveTrader:
 
         assert runner._market_data_fetch_degraded == set()
         assert strategy.on_bar.call_count == 1
-        health_titles = [
-            call.kwargs["title"]
-            for call in runner._notify.call_args_list
-            if call.args == ("send_alert",) and "Market Data Fetch" in call.kwargs["title"]
-        ]
-        assert health_titles == [
-            "[test] Market Data Fetch Degraded: BTCUSDT",
-            "[test] Market Data Fetch Recovered: BTCUSDT",
+        assert [
+            (alert["name"], alert["symbol"]) for alert in notified if "Fetch" in alert["name"]
+        ] == [
+            ("Fetch Degraded", "BTCUSDT"),
+            ("Fetch Degraded Resolved", "BTCUSDT"),
         ]
 
     def test_consecutive_and_rolling_failures_share_one_incident(self):
         runner = make_live_runner(config=_test_cfg(warmup_periods=1))
         runtime_events = []
         runner._on_runtime_event = runtime_events.append
-        runner._notify = MagicMock()
+        notified = capture_alerts(runner)
 
         for _ in range(6):
             runner._record_market_data_fetch_failure("BTCUSDT", RuntimeError("offline"))
@@ -1084,11 +1086,7 @@ class TestLiveTrader:
         assert runner._market_data_fetch_degraded == {"BTCUSDT"}
         reasons = [event.detail["reason"] for event in runtime_events]
         assert reasons == ["market_data_fetch_failed"]
-        failure_alerts = [
-            call
-            for call in runner._notify.call_args_list
-            if call.args == ("send_alert",) and "Fetch Failed" in call.kwargs["title"]
-        ]
+        failure_alerts = [alert for alert in notified if alert["name"] == "Fetch Failed"]
         assert len(failure_alerts) == 1
 
         for _ in range(3):
@@ -1101,14 +1099,14 @@ class TestLiveTrader:
 
     def test_single_transient_fetch_failure_does_not_alert(self):
         runner = make_live_runner(config=_test_cfg(warmup_periods=1))
-        runner._notify = MagicMock()
+        notified = capture_alerts(runner)
 
         runner._record_market_data_fetch_failure("BTCUSDT", RuntimeError("transient"))
         for _ in range(5):
             runner._record_market_data_fetch_success("BTCUSDT")
 
         assert runner._market_data_fetch_degraded == set()
-        runner._notify.assert_not_called()
+        assert notified == []
 
     def test_required_symbol_fetch_failure_skips_partial_universe_and_commit(self):
         t0 = datetime(2025, 1, 1, 1, tzinfo=UTC)
@@ -3279,56 +3277,44 @@ class TestLiveTrader:
         # Bar 1: held=0 (just entered). Bar 2: held=1. Bar 3: held=2.
         assert periods_held_values == [0, 1, 2]
 
-    def test_entry_and_exit_use_injected_notifier(self):
+    def test_entry_and_exit_are_announced_to_the_strategy_channel(self):
         call_num = 0
-        notifier = MagicMock(enabled=True)
 
         def fetcher(*args, **kwargs):
             nonlocal call_num
             call_num += 1
             return _make_ohlcv_df(n=5, start_hour=call_num)
 
-        runner = make_live_runner(
-            strategy=_AlwaysBuyStrategy(),
-            fetcher=fetcher,
-            notifier=notifier,
-        )
+        runner = make_live_runner(strategy=_AlwaysBuyStrategy(), fetcher=fetcher)
+        runner._alerts.entry = MagicMock()
+        runner._alerts.exit = MagicMock()
         runner.run(max_iterations=3)
 
-        assert notifier.send_signal.call_count == 1
-        notifier.send_signal.assert_called_once_with(
-            strategy="test",
+        runner._alerts.entry.assert_called_once_with(
             symbol="BTCUSDT",
             side="LONG",
             price=103.5,
             quantity=1.0,
             notional=103.5,
         )
-        assert notifier.send_exit.call_count == 1
-        exit_call = notifier.send_exit.call_args
-        assert exit_call.kwargs["strategy"] == "test"
+        exit_call = runner._alerts.exit.call_args
         assert exit_call.kwargs["symbol"] == "BTCUSDT"
         assert exit_call.kwargs["side"] == "long"
         assert exit_call.kwargs["exit_price"] == 103.5
 
     def test_open_calls_notify_entry(self):
         call_num = 0
-        notifier = MagicMock(enabled=True)
 
         def fetcher(*args, **kwargs):
             nonlocal call_num
             call_num += 1
             return _make_ohlcv_df(n=5, start_hour=call_num)
 
-        runner = make_live_runner(
-            strategy=_AlwaysBuyStrategy(),
-            fetcher=fetcher,
-            notifier=notifier,
-        )
+        runner = make_live_runner(strategy=_AlwaysBuyStrategy(), fetcher=fetcher)
+        runner._alerts.entry = MagicMock()
         runner.run(max_iterations=2)
 
-        notifier.send_signal.assert_called_once_with(
-            strategy="test",
+        runner._alerts.entry.assert_called_once_with(
             symbol="BTCUSDT",
             side="LONG",
             price=103.5,
@@ -3348,14 +3334,14 @@ class TestLiveTrader:
             call_num += 1
             return _make_ohlcv_df(n=5, start_hour=call_num)
 
-        notifier = MagicMock(enabled=True)
-        runner = make_live_runner(strategy=ShortStrategy(), fetcher=fetcher, notifier=notifier)
+        runner = make_live_runner(strategy=ShortStrategy(), fetcher=fetcher)
+        runner._alerts.entry = MagicMock()
         with caplog.at_level(logging.ERROR, logger="librae.live.engine"):
             runner.run(max_iterations=3)
 
         assert runner._consecutive_errors == 3
         assert "cannot open or add to a short" in caplog.text
-        notifier.send_signal.assert_not_called()
+        runner._alerts.entry.assert_not_called()
         assert runner._positions == {}
 
     def _checkpoint(self, store: MemoryLiveStateStore) -> None:
@@ -3434,39 +3420,50 @@ class TestLiveTrader:
         assert runner._positions == {}
         assert runner._trade_count == 1
 
-    def test_status_interval_requires_notifier(self):
-        with pytest.raises(ValueError, match="requires a notifier"):
-            make_live_runner(status_interval_periods=12)
-
-    @pytest.mark.parametrize("interval", [True, 0, -1, 1.5])
-    def test_status_interval_must_be_positive_integer(self, interval):
-        with pytest.raises(ValueError, match="positive integer"):
-            make_live_runner(
-                notifier=MagicMock(enabled=True),
-                status_interval_periods=interval,
-            )
-
-    def test_status_notification_accumulates_pnl_over_the_full_window(self):
-        """period_pnl must be the change over all `num_periods` bars since
-        the last status notification, not just the most recent bar — a
-        constant per-bar accounting update (like _prev_equity) must not
-        reset the window early."""
-        notifier = MagicMock(enabled=True)
-        runner = make_live_runner(
-            notifier=notifier,
-            status_interval_periods=3,
-        )
-        equity_sequence = iter([100_010.0, 100_005.0, 100_030.0, 999_999.0])
+    def test_the_daily_digest_reports_the_equity_window_once_its_hour_passes(self):
+        """The window's equity change is over every bar since the last digest,
+        not just the latest; a digest starts the next window."""
+        now = [datetime(2025, 1, 1, 7, tzinfo=UTC)]
+        notifier = _RecordingNotifier()
+        runner = make_live_runner(alerts=Alerts(notifier), clock=lambda: now[0])
+        equity_sequence = iter([100_010.0, 100_005.0, 100_030.0])
         runner._calc_account_snapshot = lambda: (next(equity_sequence), {})
 
-        ts = datetime(2025, 1, 1, tzinfo=UTC)
+        runner._send_digest_if_due()
         for _ in range(3):
-            runner._record_equity(ts)
+            runner._record_equity(datetime(2025, 1, 1, tzinfo=UTC))
+        runner._send_digest_if_due()
+        assert notifier.sent == []
 
-        notifier.send_status.assert_called_once()
-        kwargs = notifier.send_status.call_args.kwargs
-        assert kwargs["period_pnl"] == pytest.approx(100_030.0 - 100_000.0)
-        assert kwargs["num_periods"] == 3
+        now[0] = datetime(2025, 1, 1, 8, tzinfo=UTC)
+        runner._send_digest_if_due()
+        runner._alerts.close()
+
+        [(strategy_audience, strategy, _), (ops_audience, ops, _)] = notifier.sent
+        assert (strategy_audience, ops_audience) == ("strategy", "ops")
+        assert "Daily Digest" in strategy.split("\n")[0]
+        assert "(+30.00 over 3 bars)" in strategy
+        assert "State: running" in ops
+        assert runner._status_window_equity == pytest.approx(100_030.0)
+        assert runner._status_period_count == 0
+
+    def test_a_halt_tells_the_strategy_channel_once_and_a_reset_resumes_it(self):
+        runner = make_live_runner()
+        announced = capture_alerts(runner, audience="strategy")
+
+        runner._halt_live(title="Persistent Poll Error", message="boom")
+        runner._halt_live(title="Order Reconciliation Failed", message="again")
+        runner.reset_halt()
+
+        assert [alert["name"] for alert in announced] == [
+            "Stopped Trading",
+            "Stopped Trading Resolved",
+            "Resumed Trading",
+        ]
+        assert announced[0]["message"] == (
+            "Persistent Poll Error; positions kept: none. "
+            "Trading resumes once an operator resets the halt."
+        )
 
     def test_cash_deducted_on_entry(self):
         """Cash should decrease after a buy."""
@@ -3587,13 +3584,11 @@ class TestLiveTrader:
             order_adapter=mock_order_adapter,
         )
         alerts: list[tuple[str, dict]] = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
 
         runner.run(max_iterations=1)
 
-        assert not any(
-            method == "send_alert" and "Order" in kwargs["title"] for method, kwargs in alerts
-        )
+        assert not any("Order" in kwargs["text"] for kwargs in alerts)
         assert runner._halted is False
         assert runner._positions == {}
         assert len(runner._active_orders) == 1
@@ -3670,12 +3665,12 @@ class TestLiveTrader:
             order_adapter=mock_order_adapter,
         )
         alerts: list[tuple[str, dict]] = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
         runner.run(max_iterations=1)
 
         assert runner._halted is True
         assert runner._positions == {}
-        assert any("Non-flat First-run Broker State" in item[1]["title"] for item in alerts)
+        assert any("Non-flat First-run Broker State" in item["text"] for item in alerts)
 
     def test_first_run_short_broker_state_halts_without_adoption(self):
         mock_order_adapter = _mock_order_adapter()
@@ -3751,12 +3746,12 @@ class TestLiveTrader:
 
         runner = make_live_runner(config=_test_cfg(mode="live"), order_adapter=mock_order_adapter)
         alerts: list[tuple[str, dict]] = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
         runner.run(max_iterations=1)  # must not raise
 
         assert runner._positions == {}
         assert runner._halted is True
-        assert any("Position Reconciliation Failed" in item[1]["title"] for item in alerts)
+        assert any("Position Reconciliation Failed" in item["text"] for item in alerts)
 
     @pytest.mark.parametrize(
         ("broker_position", "message"),
@@ -3865,18 +3860,14 @@ class TestLiveTrader:
         cfg = _test_cfg(mode="live", symbols=["BTC/USDT"])
         runner = make_live_runner(config=cfg, order_adapter=mock_order_adapter)
         alerts: list[tuple[str, dict]] = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
 
         runner.run(max_iterations=1)
 
-        drift_alerts = [
-            kw
-            for m, kw in alerts
-            if m == "send_alert" and "Cash Reconciliation Drift" in kw["title"]
-        ]
+        drift_alerts = [kw for kw in alerts if "Reconciliation Drift" in kw["text"]]
         assert len(drift_alerts) == 1
-        assert "local_cash=100000.00" in drift_alerts[0]["message"]
-        assert "broker_balance=50000.00" in drift_alerts[0]["message"]
+        assert "ledger cash 100,000.00" in drift_alerts[0]["message"]
+        assert "broker balance 50,000.00" in drift_alerts[0]["message"]
         assert runner._cash == 100_000.0
 
     def test_cash_drift_within_tolerance_does_not_alert(self):
@@ -3891,13 +3882,11 @@ class TestLiveTrader:
         cfg = _test_cfg(mode="live", symbols=["BTC/USDT"])
         runner = make_live_runner(config=cfg, order_adapter=mock_order_adapter)
         alerts: list[tuple[str, dict]] = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
 
         runner.run(max_iterations=1)
 
-        assert not [
-            kw for m, kw in alerts if m == "send_alert" and "Cash Reconciliation" in kw["title"]
-        ]
+        assert not [kw for kw in alerts if "Reconciliation Drift" in kw["text"]]
 
     def test_cash_drift_is_measured_against_the_size_of_a_negative_wallet_balance(self):
         """Contract losses and funding can take the wallet balance below zero
@@ -3911,14 +3900,12 @@ class TestLiveTrader:
         cfg = _test_cfg(mode="live", symbols=["BTC/USDT"])
         runner = make_live_runner(config=cfg, order_adapter=mock_order_adapter)
         alerts: list[tuple[str, dict]] = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
         runner._cash = -1_000.0
 
         runner._reconcile_cash()
 
-        assert not [
-            kw for m, kw in alerts if m == "send_alert" and "Cash Reconciliation" in kw["title"]
-        ]
+        assert not [kw for kw in alerts if "Reconciliation Drift" in kw["text"]]
 
     def test_tw_futures_market_reconciles_via_market_currency_map(self):
         """Regression test: tw_futures/us_equity symbols don't contain '/'
@@ -3935,16 +3922,12 @@ class TestLiveTrader:
         cfg = _test_cfg(mode="live", symbols=["TXFR1"], market="tw_futures", data_source="shioaji")
         runner = make_live_runner(config=cfg, order_adapter=mock_order_adapter)
         alerts: list[tuple[str, dict]] = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
 
         runner.run(max_iterations=1)
 
         mock_order_adapter.get_balance.assert_called_once_with("TWD")
-        drift_alerts = [
-            kw
-            for m, kw in alerts
-            if m == "send_alert" and "Cash Reconciliation Drift" in kw["title"]
-        ]
+        drift_alerts = [kw for kw in alerts if "Reconciliation Drift" in kw["text"]]
         assert len(drift_alerts) == 1
 
     def test_adapter_without_get_balance_reports_unavailable_reconciliation(self, caplog):
@@ -3955,14 +3938,12 @@ class TestLiveTrader:
         cfg = _test_cfg(mode="live", symbols=["BTC/USDT"])
         runner = make_live_runner(config=cfg, order_adapter=mock_order_adapter)
         alerts: list[tuple[str, dict]] = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
 
         with caplog.at_level(logging.WARNING, logger="librae.live.engine"):
             runner.run(max_iterations=1)  # must not raise
 
-        assert not [
-            kw for m, kw in alerts if m == "send_alert" and "Cash Reconciliation" in kw["title"]
-        ]
+        assert not [kw for kw in alerts if "Reconciliation Drift" in kw["text"]]
         assert "Cash reconciliation unavailable" in caplog.text
 
     def test_cash_reconciliation_failure_does_not_crash_startup(self):
@@ -3984,11 +3965,11 @@ class TestLiveTrader:
         )
         runner.STALE_DATA_TOLERANCE_BARS = 2
         alerts: list[tuple[str, dict]] = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
 
         runner.run(max_iterations=3)
 
-        stale_alerts = [kw for m, kw in alerts if m == "send_alert" and "Stale Data" in kw["title"]]
+        stale_alerts = [kw for kw in alerts if "Stale Data" in kw["text"]]
         assert len(stale_alerts) == 1
 
     def test_stale_live_data_never_reaches_strategy_or_broker(self):
@@ -4017,11 +3998,11 @@ class TestLiveTrader:
             clock=lambda: datetime.now(UTC),
         )
         alerts: list[tuple[str, dict]] = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
 
         runner.run(max_iterations=3)
 
-        assert not [kw for m, kw in alerts if m == "send_alert" and "Stale Data" in kw["title"]]
+        assert not [kw for kw in alerts if "Stale Data" in kw["text"]]
 
     def test_stale_data_realerts_after_recovery(self):
         """Recovery must re-arm the alert — a second, independent staleness
@@ -4036,7 +4017,7 @@ class TestLiveTrader:
         runner = make_live_runner(clock=lambda: datetime.now(UTC))
         runner.STALE_DATA_TOLERANCE_BARS = 2
         alerts: list[tuple[str, dict]] = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
 
         stale_ts = datetime.now(UTC) - timedelta(hours=10)
         fresh_ts = datetime.now(UTC)
@@ -4045,7 +4026,7 @@ class TestLiveTrader:
         runner._check_staleness("BTCUSDT", fresh_ts)  # recovers -> no alert
         runner._check_staleness("BTCUSDT", stale_ts)  # stale again -> alert #2
 
-        stale_alerts = [kw for m, kw in alerts if m == "send_alert" and "Stale Data" in kw["title"]]
+        stale_alerts = [kw for kw in alerts if kw["name"] == "Stale Data"]
         assert len(stale_alerts) == 2
         # Keyed per subscription, not per symbol: one symbol can carry several
         # subscriptions whose freshness is judged independently.
@@ -4269,15 +4250,11 @@ class TestLiveTrader:
             order_adapter=mock_order_adapter,
         )
         alerts: list[tuple[str, dict]] = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
 
         runner.run(max_iterations=2)  # must not raise / not be swallowed as a poll error
 
-        order_failed = [
-            kw
-            for m, kw in alerts
-            if m == "send_alert" and "Ambiguous Order Placement" in kw["title"]
-        ]
+        order_failed = [kw for kw in alerts if "Ambiguous Order Placement" in kw["text"]]
         assert order_failed
         assert "qty=1.0000" in order_failed[0]["message"]
         assert runner._halted is True
@@ -4316,7 +4293,7 @@ class TestLiveTrader:
         )
         runner = make_live_runner(strategy=BuyOnceStrategy(), fetcher=fetcher, config=cfg)
         alerts: list[tuple[str, dict]] = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
 
         # bar1: buy queued. bar2: buy fills (~all cash). bar3: price craters
         # -> breach detected before the strategy sees the bar -> flattened +
@@ -4325,9 +4302,7 @@ class TestLiveTrader:
 
         assert runner._halted is True
         assert runner._positions == {}
-        breach_alerts = [
-            kw for m, kw in alerts if m == "send_alert" and "Max Drawdown Breach" in kw["title"]
-        ]
+        breach_alerts = [kw for kw in alerts if "Max Drawdown Breach" in kw["text"]]
         assert len(breach_alerts) == 1
 
     def test_drawdown_callback_queues_next_bar_exit(self):
@@ -5009,7 +4984,7 @@ class TestLiveExecutionLifecycle:
         )
         alerts = []
         events: list[PositionEvent] = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
         runner._on_position_event = lambda event, _sequence: events.append(event)
         runner._last_prices = {"SPOT": 100.0, "PERP": 100.0}
 
@@ -5036,7 +5011,7 @@ class TestLiveExecutionLifecycle:
         assert runner._positions["SPOT"].group_id == "basis"
         assert "PERP" not in runner._positions
         assert [(event.symbol, event.group_id) for event in events] == [("SPOT", "basis")]
-        assert any(m == "send_alert" and "'basis'" in kw["message"] for m, kw in alerts)
+        assert any("'basis'" in kw["message"] for kw in alerts)
 
     def test_live_group_failure_does_not_block_other_groups(self):
         """A failed group's rejection only cancels its own siblings — an
@@ -5387,11 +5362,7 @@ class TestLiveExecutionLifecycle:
 
     @staticmethod
     def _send_alerts(runner: LiveTrader) -> list[dict]:
-        alerts: list[dict] = []
-        runner._notify = lambda method, **kwargs: (
-            alerts.append(kwargs) if method == "send_alert" else None
-        )
-        return alerts
+        return capture_alerts(runner)
 
     @staticmethod
     def _bars(*symbols: str) -> dict[str, dict[str, float]]:
@@ -5459,7 +5430,7 @@ class TestLiveExecutionLifecycle:
         assert runner._active_orders == []
         assert runner._positions == {}
         [alert] = alerts
-        assert alert["title"].endswith("Insufficient Free Balance: BTCUSDT")
+        assert alert["message"].startswith("BTCUSDT: Insufficient Free Balance")
         assert "needs 100.00 USDT" in alert["message"]
         assert "free balance is 50.00 USDT" in alert["message"]
         assert runtime_events[-1].detail["reason"] == "insufficient_free_balance"
@@ -5557,7 +5528,7 @@ class TestLiveExecutionLifecycle:
         assert self._placed(adapter) == [("AAA", "open")]
         assert adapter.get_balance.call_count == 2
         [alert] = alerts
-        assert alert["title"].endswith("Insufficient Free Balance: BBB")
+        assert alert["message"].startswith("BBB: Insufficient Free Balance")
         assert "free balance is 50.00 USDT" in alert["message"]
 
     @pytest.mark.parametrize(
@@ -5580,7 +5551,7 @@ class TestLiveExecutionLifecycle:
         adapter.place_order.assert_not_called()
         assert runner._halted is False
         [alert] = alerts
-        assert alert["title"].endswith("Free Balance Unavailable: BTCUSDT")
+        assert alert["message"].startswith("BTCUSDT: Free Balance Unavailable")
         assert f"{type(balance).__name__}: {balance}" in alert["message"]
         assert runtime_events[-1].detail["reason"] == "free_balance_unavailable"
 
@@ -5620,7 +5591,7 @@ class TestLiveExecutionLifecycle:
         assert runner._halted is False
         assert runner._positions == {}
         [alert] = alerts
-        assert alert["title"].endswith(": AAA")
+        assert alert["symbol"] == "AAA"
         assert "needs 100.00 USDT" in alert["message"]
 
     def test_an_unpriceable_entry_is_withheld_without_blocking_the_exit_behind_it(self):
@@ -5644,7 +5615,7 @@ class TestLiveExecutionLifecycle:
         assert self._placed(adapter) == [("BBB", "close")]
         assert complete is True
         [alert] = alerts
-        assert alert["title"].endswith("Unpriced Entry: AAA")
+        assert alert["message"].startswith("AAA: Unpriced Entry")
         assert "could not be priced (KeyError: 'AAA')" in alert["message"]
         assert "free balance" not in alert["message"]
         [skip] = [event for event in runtime_events if event.event_type == "decision_skipped"]
@@ -5672,7 +5643,7 @@ class TestLiveExecutionLifecycle:
         assert runner._halted is False
         assert runner._active_orders == []
         [alert] = alerts
-        assert alert["title"].endswith("Insufficient Free Balance: group 'pair'")
+        assert alert["message"].startswith("group 'pair': Insufficient Free Balance")
         assert "2 legs need 200.00 USDT" in alert["message"]
         assert "group 'pair' cancelled" in alert["message"]
         [skip] = [event for event in runtime_events if event.event_type == "decision_skipped"]
@@ -5869,9 +5840,9 @@ class TestLiveExecutionLifecycle:
                 TEST_CLOCK_NOW + timedelta(hours=hour),
             )
 
-        assert [alert["title"].split("] ")[1] for alert in alerts] == [
-            "Insufficient Free Balance: BTCUSDT",
-            "Free Balance Unavailable: BTCUSDT",
+        assert [alert["message"].split(": ", 2)[:2] for alert in alerts] == [
+            ["BTCUSDT", "Insufficient Free Balance"],
+            ["BTCUSDT", "Free Balance Unavailable"],
         ]
 
     def test_refusals_under_fresh_group_ids_alert_once_and_stay_bounded(self):
@@ -6116,7 +6087,7 @@ class TestLiveExecutionLifecycle:
             config=_test_cfg(mode="live", symbols=["SPOT", "PERP"]),
         )
         alerts = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
         runner._last_prices = {"SPOT": 100.0, "PERP": 100.0}
 
         complete = runner._execute_live_decision(
@@ -6137,9 +6108,7 @@ class TestLiveExecutionLifecycle:
 
         assert complete is False
         assert runner._halted is True
-        assert any(
-            m == "send_alert" and "Ambiguous Order Placement" in kw["title"] for m, kw in alerts
-        )
+        assert any("Ambiguous Order Placement" in kw["text"] for kw in alerts)
 
     def test_definite_placement_refusal_resolves_the_order_without_lookup(self):
         adapter = _mock_order_adapter()
@@ -6149,7 +6118,7 @@ class TestLiveExecutionLifecycle:
         store = MemoryLiveStateStore(restart_durable_for_tests=True)
         runner = with_run_leases(make_live_trader(_HoldStrategy(), adapter, state_store=store))
         alerts = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
         runner._last_prices = {"BTCUSDT": 100.0}
 
         complete = runner._execute_live_decision(
@@ -6165,8 +6134,8 @@ class TestLiveExecutionLifecycle:
         assert runner._active_orders == []
         assert store.load(runner._state_key).active_orders == []
         assert runner.halt_reset_readiness().ready is True
-        [alert] = [kw for m, kw in alerts if m == "send_alert"]
-        assert alert["title"].endswith("Order Rejected")
+        [alert] = list(alerts)
+        assert headline(alert) == "Order Rejected"
         assert "ReduceOnly Order is rejected." in alert["message"]
 
     def test_definite_group_leg_refusal_keeps_group_scoping(self):
@@ -6181,7 +6150,7 @@ class TestLiveExecutionLifecycle:
             config=_test_cfg(mode="live", symbols=["SPOT", "PERP"]),
         )
         alerts = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
         runner._last_prices = {"SPOT": 100.0, "PERP": 100.0}
 
         complete = runner._execute_live_decision(
@@ -6204,7 +6173,7 @@ class TestLiveExecutionLifecycle:
         assert runner._halted is False
         assert runner._active_orders == []
         adapter.find_order.assert_not_called()
-        [alert] = [kw for m, kw in alerts if m == "send_alert"]
+        [alert] = list(alerts)
         assert "'basis'" in alert["message"]
         assert "Margin is insufficient." in alert["message"]
 
@@ -6219,7 +6188,7 @@ class TestLiveExecutionLifecycle:
             config=_test_cfg(mode="live", symbols=["SPOT", "PERP", "SOLO"]),
         )
         alerts = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
         runner._last_prices = {"SPOT": 100.0, "PERP": 100.0, "SOLO": 100.0}
 
         complete = runner._execute_live_decision(
@@ -6237,8 +6206,8 @@ class TestLiveExecutionLifecycle:
         assert adapter.place_order.call_count == 1
         assert runner._active_orders == []
         adapter.find_order.assert_not_called()
-        [alert] = [kw for m, kw in alerts if m == "send_alert"]
-        assert alert["title"].endswith("Order Rejected")
+        [alert] = list(alerts)
+        assert headline(alert) == "Order Rejected"
         assert "Invalid API-key" in alert["message"]
 
     def test_post_fill_risk_uses_broker_price_and_halts(self):
@@ -6296,11 +6265,7 @@ class TestLiveExecutionLifecycle:
             )
         )
         runner._last_reconciliation_at = TEST_CLOCK_NOW - timedelta(seconds=1)
-        alerts: list[str] = []
-        # Titles without the "[strategy] " prefix.
-        runner._notify = lambda method, **kwargs: alerts.append(
-            kwargs.get("title", "").split("] ", 1)[-1]
-        )
+        alerts: list[str] = capture_alerts(runner, headlines=True)
 
         def reconcile_round() -> None:
             runner._maybe_reconcile_runtime()
@@ -6310,7 +6275,11 @@ class TestLiveExecutionLifecycle:
 
     @staticmethod
     def _reconciliation_alerts(alerts: list[str]) -> list[str]:
-        return [title for title in alerts if title.startswith("Periodic Reconciliation")]
+        return [
+            title
+            for title in alerts
+            if title.startswith(("Periodic Reconciliation", "Reconciliation Skipped"))
+        ]
 
     @pytest.mark.parametrize("read", ["get_position", "list_open_orders"])
     def test_periodic_unavailable_broker_skips_round_without_halting(self, read):
@@ -6348,7 +6317,7 @@ class TestLiveExecutionLifecycle:
         )
         assert self._reconciliation_alerts(alerts) == []
         self._run_rounds(adapter, reconcile_round, "S")
-        assert self._reconciliation_alerts(alerts) == ["Periodic Reconciliation Skipped"]
+        assert self._reconciliation_alerts(alerts) == ["Reconciliation Skipped"]
 
         remaining = (
             LiveTrader.RECONCILIATION_UNAVAILABLE_HALT_ROUNDS
@@ -6360,7 +6329,7 @@ class TestLiveExecutionLifecycle:
 
         assert runner._halted is True
         assert self._reconciliation_alerts(alerts) == [
-            "Periodic Reconciliation Skipped",
+            "Reconciliation Skipped",
             "Periodic Reconciliation Unavailable",
         ]
 
@@ -6371,22 +6340,22 @@ class TestLiveExecutionLifecycle:
         self._run_rounds(adapter, reconcile_round, "SSA" * 6)
 
         assert runner._halted is False
-        assert self._reconciliation_alerts(alerts) == ["Periodic Reconciliation Skipped"]
+        assert self._reconciliation_alerts(alerts) == ["Reconciliation Skipped"]
 
     def test_periodic_recovery_waits_for_window_to_clear(self):
         adapter = _mock_order_adapter()
         runner, alerts, reconcile_round = self._periodic_reconciliation_runner(adapter)
         self._run_rounds(adapter, reconcile_round, "SSASS")
-        assert self._reconciliation_alerts(alerts) == ["Periodic Reconciliation Skipped"]
+        assert self._reconciliation_alerts(alerts) == ["Reconciliation Skipped"]
 
         # Window SASSAA still holds three skips: above the recovery count.
         self._run_rounds(adapter, reconcile_round, "AA")
-        assert self._reconciliation_alerts(alerts)[-1] == "Periodic Reconciliation Skipped"
+        assert self._reconciliation_alerts(alerts)[-1] == "Reconciliation Skipped"
         # Window ASSAAA: two skips, so the alert clears once.
         self._run_rounds(adapter, reconcile_round, "A")
         assert self._reconciliation_alerts(alerts) == [
-            "Periodic Reconciliation Skipped",
-            "Periodic Reconciliation Recovered",
+            "Reconciliation Skipped",
+            "Reconciliation Skipped Resolved",
         ]
         # A lone skip after recovery does not re-alert.
         self._run_rounds(adapter, reconcile_round, "SAA")
@@ -6449,7 +6418,7 @@ class TestLiveExecutionLifecycle:
         )
         assert self._reconciliation_alerts(alerts) == []
         self._run_rounds(adapter, reconcile_round, "S")
-        assert self._reconciliation_alerts(alerts) == ["Periodic Reconciliation Skipped"]
+        assert self._reconciliation_alerts(alerts) == ["Reconciliation Skipped"]
         remaining = (
             LiveTrader.RECONCILIATION_UNAVAILABLE_HALT_ROUNDS
             - LiveTrader.FETCH_HEALTH_ALERT_FAILURES
@@ -6472,7 +6441,7 @@ class TestLiveExecutionLifecycle:
 
         assert runner._halted is True
         assert alerts[-1] == "Periodic Position Reconciliation Mismatch"
-        assert "Periodic Reconciliation Recovered" not in alerts
+        assert "Reconciliation Skipped Resolved" not in alerts
 
     @pytest.mark.parametrize("error", [RuntimeError("boom"), PermissionError("key revoked")])
     def test_periodic_unclassified_read_failure_halts_immediately(self, error):
@@ -6496,10 +6465,7 @@ class TestLiveExecutionLifecycle:
             config=_test_cfg(mode=mode, reconciliation_interval_seconds=3600),
             clock=lambda: clock[0],
         )
-        alerts: list[str] = []
-        runner._notify = lambda method, **kwargs: alerts.append(
-            kwargs.get("title", "").split("] ", 1)[-1]
-        )
+        alerts: list[str] = capture_alerts(runner, headlines=True)
         runner._initialize_run()
         runner.halt("operator check")
         runner.reset_halt()
@@ -6574,12 +6540,7 @@ class TestLiveExecutionLifecycle:
     def test_resume_outage_halts_at_the_consecutive_bound_without_deciding(self):
         adapter = _mock_order_adapter()
         runner, strategy, alerts, clock = self._resumed_runner(adapter)
-        messages: list[str] = []
-        record_title = runner._notify
-        runner._notify = lambda method, **kwargs: (
-            messages.append(kwargs.get("message", "")),
-            record_title(method, **kwargs),
-        )
+        recorded = capture_alerts(runner)
         adapter.get_position.side_effect = BrokerUnavailableError("timeout")
 
         for _ in range(LiveTrader.RECONCILIATION_UNAVAILABLE_HALT_ROUNDS):
@@ -6588,10 +6549,10 @@ class TestLiveExecutionLifecycle:
 
         assert runner._halted is True
         assert self._reconciliation_alerts(alerts) == [
-            "Periodic Reconciliation Skipped",
+            "Reconciliation Skipped",
             "Periodic Reconciliation Unavailable",
         ]
-        assert "new decisions wait for an answered round" in messages[0]
+        assert "new decisions wait for an answered round" in recorded[0]["message"]
         strategy.on_bar.assert_not_called()
 
     def test_resume_in_simulation_decides_without_broker_reads(self):
@@ -8027,14 +7988,14 @@ class TestLiveExecutionLifecycle:
         runner = make_live_trader(Buy(), adapter)
         runner._risk_policy = risk_policy
         alerts: list[tuple[str, dict]] = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
 
         runner.run(max_iterations=1)
 
         assert runner._halted is True
         assert runner._active_orders == []
         adapter.place_order.assert_not_called()
-        assert any(message in kwargs.get("message", "") for _, kwargs in alerts)
+        assert any(message in kwargs.get("message", "") for kwargs in alerts)
 
     def test_downward_lot_rounding_is_submitted_at_the_rounded_size(self):
         adapter = _mock_order_adapter()
@@ -8225,13 +8186,13 @@ class TestLiveExecutionLifecycle:
 
         runner = make_live_trader(InvalidIntent(), adapter)
         alerts: list[tuple[str, dict]] = []
-        runner._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(runner, alerts)
         runner.run(max_iterations=1)
 
         assert runner._halted is True
         assert adapter.place_order.call_count == 0
         assert any(
-            "broker-native protective orders" in kwargs.get("message", "") for _, kwargs in alerts
+            "broker-native protective orders" in kwargs.get("message", "") for kwargs in alerts
         )
 
 

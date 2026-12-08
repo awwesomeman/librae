@@ -792,8 +792,9 @@ Sharpe, drawdown, and reporting-currency conversion remain caller-owned.
 Source: behavior is configured from the caller's `config.yaml` `telegram:`
 block (held by `RunOptions.telegram_config` and passed explicitly to the
 orchestration factory), and secrets come from environment variables.
-`librae.orchestration.live.build_live_trader()` builds this reference notifier;
-`LiveTrader` only receives the resulting object.
+`librae.orchestration.live.build_live_trader()` builds this reference notifier
+and wraps it in the run's `Alerts`, with the time zone and console link the
+environment names; `LiveTrader` only receives the resulting object.
 
 ```python
 from librae.notifications.config import TelegramConfig
@@ -804,14 +805,13 @@ creds = TelegramCredentials.from_env("TELEGRAM")
 adapter = TelegramAdapter(config=config, credentials=creds)
 ```
 
-`TelegramAdapter` methods and their corresponding flags (defined in `librae/notifications/config.py`):
-
-| Method | Flag | Default |
-|------|------|------|
-| `send_signal()` | `notifications.signal` | `True` |
-| `send_startup()` / `send_shutdown()` | `notifications.startup` | `True` |
-| `send_alert()` | `notifications.error` | `True` |
-| `send_status()` | `notifications.status.enabled` | `False` |
+`TelegramAdapter` is only the transport: it sends plain text to the strategy
+chat (`telegram.chat_id`, else `TELEGRAM_CHAT_ID`) or the ops chat
+(`TELEGRAM_OPS_CHAT_ID`, else the strategy chat), silently when asked.
+Which events are pushed, to which audience, how loud and in what words is
+the engine's `librae/live/alerts.py`, behaviour the
+[operational runbook](docs/guides/operational-runbook.md#alert-delivery)
+describes; it is not configuration.
 
 #### LiveTrader callback signatures (writing your own db sink or notifier)
 
@@ -836,18 +836,7 @@ adapter = TelegramAdapter(config=config, credentials=creds)
 | `state_store` | `load(state_key) -> LiveRuntimeState \| None`; `save(state, orders=())` atomically checkpoints state and upserts changed order facts; `restart_durable` declares whether those writes survive the process, and live requires `True`. The checkpoint leaves out an order's placement `error`, so an upsert that carries none keeps the one already recorded |
 | `runtime_revision` | caller-owned opaque code/image identity; required in live mode and checked against restored state before broker access |
 | `halt_file` | path of the file a live halt is written to before it acts, and a `request_halt()` before it returns, in a writable directory that outlives the process; required in live mode, refused in sim. A start finding a halt there that its checkpoint lacks starts halted, and only `reset_halt()` removes it ([engine usage](docs/guides/engine-usage.md#execution-policy-risk-controls-and-portfolio-diagnostics)) |
-| `notifier` | not a plain callable — needs an `.enabled: bool` attribute plus the 5 methods below, each invoked via `getattr(notifier, method_name)(**kwargs)` on a background thread (fire-and-forget) |
-| `status_interval_periods` | optional positive polling-period count for status notifications; scheduling is independent of notifier transport configuration |
-
-`notifier`'s 5 methods, with their exact kwargs:
-
-| Method | kwargs |
-|---|---|
-| `send_signal` | `strategy, symbol, side, price` |
-| `send_startup` | `strategy, symbol, mode, run_id` |
-| `send_shutdown` | `strategy, symbol, reason` |
-| `send_alert` | `title, message` |
-| `send_status` | `strategy, symbol, equity, drawdown, period_pnl, num_periods, position` |
+| `alerts` | an `Alerts` (`librae/live/alerts.py`) wrapping a `Notifier`: an `.enabled: bool` attribute and `send_message(text, *, audience, silent)`, `audience` being `"strategy"` or `"ops"`, called on one background thread in push order (fire-and-forget). The engine binds the run's name, account, mode, clock and halt state to it; the same instance may be shared with sinks built before the trader, as the reference factory does. Without one, events are only logged |
 
 All integrations default to `None` in direct `LiveTrader` construction except
 the required market-data adapter. Live mode rejects construction without an

@@ -1,50 +1,344 @@
 #!/usr/bin/env python3
-"""Alert-delivery rehearsal: exercises alert delivery (Telegram, database,
-stale-data) end to end with an injected failure, confirming the operator
-actually receives the alert.
+"""Notification rehearsal: what every event kind looks like, and that delivery works.
 
-Drives a real ``LiveTrader`` (mode=sim, no broker/DB needed) through the same
-``_notify``/``_check_staleness`` engine code paths production uses, plus
-``librae.orchestration.live``'s DB-write-failure wrapper, with a real
-``TelegramAdapter`` so the alert is an actual message in the configured chat
-— not a mocked assertion. Each scenario is independent and injects one
-failure mode:
+By default it renders one message per event kind in ``librae/live/alerts.py``,
+plus a grouped burst, a resolution and both daily digests, as Telegram would
+show them, each marked as ringing or silent. It needs no credentials;
+``--send`` also pushes them through the configured Telegram chats.
+
+``--scenario`` instead drives a real ``LiveTrader`` (mode=sim, no broker or
+DB) or ``librae.orchestration.live``'s DB-write wrapper through one injected
+failure, with a real ``TelegramAdapter``, so the alert is an actual message
+in the configured chat, not a mocked assertion:
 
 - stale-data:  fetcher returns a bar older than the staleness threshold.
 - poll-error:  fetcher raises on every call for 3 consecutive cycles.
-- db-write:    calls the orchestration DB-write wrapper with a failing sink,
-               3 times, the same way analytics callbacks fail in production.
+- db-write:    the orchestration DB-write wrapper with a failing sink, 3 times.
 
 Usage:
-    uv run python scripts/rehearse_alerts.py                  # all 3 scenarios
+    uv run python scripts/rehearse_alerts.py                  # print every kind
+    uv run python scripts/rehearse_alerts.py --send           # and push them
+    uv run python scripts/rehearse_alerts.py --scenario all   # end-to-end delivery
     uv run python scripts/rehearse_alerts.py --scenario stale-data
-    uv run python scripts/rehearse_alerts.py --scenario poll-error
-    uv run python scripts/rehearse_alerts.py --scenario db-write
 
-Requires TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in the environment (.env).
-Keep the dated result (message received? title/content correct?) with the
-strategy release's readiness evidence (docs/guides/strategy-readiness.md).
+Sending needs TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (and TELEGRAM_OPS_CHAT_ID
+for a separate ops chat) in the environment; NOTIFY_TZ and CONSOLE_URL apply
+as they do in a run. Keep the dated result (message received? event name and
+reason correct?) with the strategy release's readiness evidence
+(docs/guides/strategy-readiness.md).
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
+import threading
+import time
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 from librae.core.run_config import AccountConfig, ExecutionPolicy, RunConfig, RuntimePolicy
 from librae.core.strategy import Context, OrderIntent, Strategy
+from librae.live.alerts import EVENTS, Alerts, DigestSnapshot, Level, _Out
 from librae.live.engine import LiveTrader
 from librae.live.state import MemoryLiveStateStore
-from librae.notifications.config import TelegramConfig
-from librae.notifications.telegram import TelegramAdapter, TelegramCredentials
-from librae.orchestration.live import _DB_FAILURE_ALERT_THRESHOLD, _TimescaleCallbacks
 
 SYMBOL = "BTCUSDT"
 TIMEFRAME = "M1"
+SAMPLE_NOW = datetime(2026, 1, 6, 0, 0, tzinfo=UTC)
+
+# One sample per event kind ``fire`` reports, worded as the engine words it:
+# its reason and symbol. Trades and digests have calls of their own.
+SAMPLES: dict[str, tuple[str, str | None]] = {
+    "trading_stopped": (
+        "Order Timeout Unresolved; positions kept: TXFR1 +1. "
+        "Trading resumes once an operator resets the halt.",
+        None,
+    ),
+    "trading_resumed": ("halt reset by an operator; the next decision trades as usual.", None),
+    "halted": (
+        "Order Timeout Unresolved: TXFR1 order_id=7f3a did not end after its cancel; "
+        "trading halted; awaiting cancel confirmation for TXFR1 order_id=7f3a (submitted).",
+        None,
+    ),
+    "broker_session_lost": (
+        "shioaji session gone: token expired. Exiting so the process supervisor restarts the run.",
+        None,
+    ),
+    "order_stuck": (
+        "order_id=7f3a (submitted): still working; past a M1 bar with no "
+        "live_order_timeout_seconds to cancel it; no strategy decision runs while it is tracked",
+        "TXFR1",
+    ),
+    "order_report_not_applied": (
+        "order_id=7f3a: fill of 2 exceeds the remaining 1; the order stays tracked",
+        "TXFR1",
+    ),
+    "reconciliation_drift": (
+        "ledger cash 1,000,000.00 vs broker balance 985,000.00 TWD (1.50%); "
+        "not adjusted, trading continues.",
+        None,
+    ),
+    "flatten_waiting": (
+        "desk asked to close — no exit goes out until the venue confirms these orders "
+        "ended: TXFR1 order_id=7f3a (cancelling)",
+        None,
+    ),
+    "flatten_failed": (
+        "Max Drawdown Breach: equity drawdown -21.00% <= -20.00% — exit submission failed "
+        "(ConnectionError: venue unreachable) once the working orders ended; still halted",
+        None,
+    ),
+    "flatten_refused": (
+        "desk asked to close — the account is halted, so its book may not be safe to "
+        "trade from; nothing was submitted.",
+        None,
+    ),
+    "poll_failing": (
+        "3 cycles in a row failed, the last TimeoutError: order status read timed out",
+        None,
+    ),
+    "exit_skipped": (
+        "Close Without Mark: exit of 1 skipped: no current valuation mark to price the "
+        "exit; 1 stays open in the ledger, other orders remain eligible.",
+        "TXFR1",
+    ),
+    "contract_overdue": (
+        "contract month 202601 holds 1 long with no bar for a whole period after "
+        "2026-01-21 13:45 UTC+8; it may have stopped trading, and a simulation neither "
+        "settles nor rolls it. Not halted.",
+        "TXFR1",
+    ),
+    "run_crashed": ("KeyError: 'close'; positions kept: TXFR1 +1.", None),
+    "startup_failed": (
+        "run metadata for run-1 not stored (OperationalError: connection refused); "
+        "trading did not start.",
+        None,
+    ),
+    "stale_data": (
+        "latest M1 bar 2026-01-06 07:58 UTC+8, the next was due 2026-01-06 08:01 UTC+8; "
+        "the feed may have stopped. Its frames are skipped.",
+        "TXFR1",
+    ),
+    "fetch_failed": (
+        "3 failed fetches since an answer not judged stale; the strategy skips its "
+        "frames: ConnectionError: read timed out",
+        "TXFR1",
+    ),
+    "fetch_degraded": (
+        "12/48 recent polls failed (25%); each failed poll skips strategy evaluation.",
+        "TXFR1",
+    ),
+    "market_data_not_ready": (
+        "no usable observation for required TXFR1; strategy evaluation is held until "
+        "the feed recovers.",
+        None,
+    ),
+    "warmup_incomplete": (
+        "missing=40 periods (usable=60/100, requested up to 200); strategy evaluation "
+        "is held; exhausted sources are re-probed at growing intervals, while a replay "
+        "overflow needs a restart",
+        "TXFR1",
+    ),
+    "reconciliation_skipped": (
+        "4/48 recent rounds got no broker answer (timeout); trading continues, halts "
+        "after 6 in a row.",
+        None,
+    ),
+    "entries_paused": (
+        "operator paused entries; orders that open or add are dropped, exits keep working.",
+        None,
+    ),
+    "store_write_failing": (
+        "write_equity_curve_point: 3 failures in a row (OperationalError: connection "
+        "refused); trading continues.",
+        None,
+    ),
+    "group_failed": (
+        "Order Rejected: TXFR1 order_id=9c1 filled=0/1; venue: insufficient margin; "
+        "group 'spread-12' cancelled, other groups unaffected.",
+        None,
+    ),
+    "entry_unfunded": (
+        "Insufficient Free Balance: long 1 to open needs 184,000.00 TWD but the broker "
+        "free balance is 120,000.00 TWD; not submitted, other orders went out.",
+        "TXFR1",
+    ),
+    "halt_reset_refused": ("unresolved_broker_orders; nothing was reset.", None),
+    "run_started": ("run run-1 on TXFR1 M1", None),
+    "run_stopped": ("run run-1: normal", None),
+    "state_recovered": ("restored the checkpoint of run run-1", None),
+    "catch_up_bars": (
+        "skipped older uncommitted bars (TXFR1=3); only the latest are tradable.",
+        None,
+    ),
+    "bar_rejected": (
+        "1 of 1 timestamps are not M1 bar starts. Those bars were not stored; trading continues.",
+        "TXFR1",
+    ),
+    "halt_progress": ("Halt Persisted: the halt is now recorded; a restart resumes halted.", None),
+}
+# Kinds with calls of their own rather than ``fire``.
+OWN_CALLS = frozenset(
+    {"entry_long", "entry_short", "exit", "fills", "strategy_digest", "ops_digest"}
+)
+
+
+class _PrintNotifier:
+    """Prints each message as Telegram would show it, then forwards it when sending.
+
+    A heading the script queued between messages prints as itself, so the
+    output keeps the order the sender thread delivers in.
+    """
+
+    enabled = True
+
+    def __init__(self, forward=None, gate: threading.Event | None = None) -> None:
+        self._forward = forward
+        # With a gate, each send waits for it: a slow Telegram, behind which
+        # later pushes queue up.
+        self.gate = gate
+        self.sending = threading.Event()
+
+    def send_message(self, text: str, *, audience: str, silent: bool) -> None:
+        if self.gate is not None:
+            self.sending.set()
+            self.gate.wait(10)
+        if text.startswith(HEADING):
+            print(text[len(HEADING) :] + "\n")
+            return
+        print(f"--- {audience} channel, {'silent' if silent else 'RINGS'} ---")
+        print(text)
+        print()
+        if self._forward is not None:
+            self._forward.send_message(text, audience=audience, silent=silent)
+
+
+HEADING = "\x00"
+
+
+def _heading(alerts: Alerts, text: str) -> None:
+    alerts._post(_Out("ops", text=HEADING + f"=== {text} ==="))
+
+
+def _taken(alerts: Alerts) -> None:
+    """Wait until the sender has taken every queued push, as it would between real events."""
+    while alerts._outbox:
+        time.sleep(0.01)
+
+
+def _sample_alerts(strategy, account, live, notifier, now) -> Alerts:
+    alerts = Alerts(
+        notifier,
+        timezone=ZoneInfo(os.environ.get("NOTIFY_TZ") or "Asia/Taipei"),
+        console_url=os.environ.get("CONSOLE_URL") or "https://console.example/runs",
+    )
+    alerts.bind(
+        strategy=strategy,
+        account=account,
+        live=live,
+        currency="TWD",
+        clock=lambda: now[0],
+        inhibited=lambda: False,
+    )
+    return alerts
+
+
+def print_samples(*, strategy: str, account: str, live: bool, forward=None) -> None:
+    """Render one message per event kind, a resolution, both digests and a grouped burst."""
+    missing = set(EVENTS) - set(SAMPLES) - OWN_CALLS
+    if missing:
+        raise SystemExit(f"no sample for {sorted(missing)}")
+    now = [SAMPLE_NOW]
+    # Each sample waits until the sender has taken the last, so each is a
+    # message of its own, as events far apart are.
+    alerts = _sample_alerts(strategy, account, live, _PrintNotifier(forward), now)
+
+    _heading(alerts, "Strategy channel")
+    alerts.digest_due()  # opens the digest window
+    alerts.entry(symbol="TXFR1", side="LONG", price=23_450.0, quantity=1.0, notional=4_690_000.0)
+    _taken(alerts)
+    alerts.entry(symbol="TXFR1", side="SHORT", price=23_450.0, quantity=1.0, notional=None)
+    _taken(alerts)
+    alerts.exit(
+        symbol="TXFR1",
+        side="long",
+        entry_price=23_450.0,
+        exit_price=23_520.0,
+        net_pnl=13_600.0,
+        net_return=0.0029,
+        periods_held=42,
+    )
+    _taken(alerts)
+    alerts.fills(
+        [
+            {
+                "type": "exit",
+                "symbol": "TXFR1",
+                "side": "long",
+                "entry_price": 23_450.0,
+                "exit_price": 23_400.0,
+                "net_pnl": -10_400.0,
+                "net_return": -0.0022,
+                "periods_held": 3,
+            },
+            {"type": "entry", "symbol": "TXFR1", "side": "SHORT", "price": 23_400.0},
+            {"type": "entry", "symbol": "MXFR1", "side": "SHORT", "price": 23_400.0},
+        ]
+    )
+    _taken(alerts)
+    for audience in ("strategy", "ops"):
+        if audience == "ops":
+            _heading(alerts, "Ops channel")
+        for kind, (reason, symbol) in SAMPLES.items():
+            spec = EVENTS[kind]
+            if spec.audience != audience:
+                continue
+            if spec.level is Level.RECORD:
+                _heading(alerts, f"not pushed (record): {spec.name} — {reason}")
+                continue
+            alerts.fire(kind, reason, symbol=symbol)
+            _taken(alerts)
+
+    _heading(alerts, "A resolution: the stuck order ended 1h 12m later")
+    now[0] += timedelta(hours=1, minutes=12)
+    alerts.resolve("order_stuck", symbol=SAMPLES["order_stuck"][1])
+
+    _heading(alerts, "Both daily digests")
+    now[0] = SAMPLE_NOW + timedelta(days=1)
+    alerts.digest_due()
+    alerts.send_digest(
+        DigestSnapshot(
+            positions={"TXFR1": -1.0},
+            equity=1_003_200.0,
+            equity_change=3_200.0,
+            bars=1_140,
+            state="halted",
+        )
+    )
+    _taken(alerts)
+    alerts.close()
+
+    # The first goes out at once; the rest queue up behind its slow send
+    # and go out together.
+    gate = threading.Event()
+    slow = _PrintNotifier(forward, gate)
+    burst = _sample_alerts(strategy, account, live, slow, now)
+    print("=== A burst: the first goes out, the rest queued behind it as one message ===\n")
+    burst.fire("order_stuck", "order_id=9c1 (submitted): still working", symbol="MXFR1")
+    slow.sending.wait(5)
+    burst.fire("halted", SAMPLES["halted"][0])
+    burst.fire("fetch_failed", SAMPLES["fetch_failed"][0], symbol="MXFR1")
+    burst.fire("exit_skipped", SAMPLES["exit_skipped"][0], symbol="MXFR1")
+    gate.set()
+    burst.close()
+
+
+# --- End-to-end delivery scenarios ---
 
 
 class _HoldStrategy(Strategy):
@@ -90,7 +384,10 @@ def _build_config() -> RunConfig:
     )
 
 
-def _build_notifier() -> TelegramAdapter:
+def _build_notifier():
+    from librae.notifications.config import TelegramConfig
+    from librae.notifications.telegram import TelegramAdapter, TelegramCredentials
+
     adapter = TelegramAdapter(
         config=TelegramConfig(enabled=True),
         credentials=TelegramCredentials.from_env("TELEGRAM"),
@@ -103,40 +400,43 @@ def _build_notifier() -> TelegramAdapter:
     return adapter
 
 
-def _build_trader(fetcher, notifier: TelegramAdapter) -> LiveTrader:
+def _run_alerts(notifier) -> Alerts:
+    from librae.orchestration.live import _build_alerts
+
+    return _build_alerts(notifier)
+
+
+def _trader(fetcher, notifier) -> LiveTrader:
     return LiveTrader(
         _HoldStrategy(),
         _feature_fn,
         config=_build_config(),
         adapter=fetcher,
-        notifier=notifier,
+        alerts=_run_alerts(notifier),
         state_store=MemoryLiveStateStore(),
     )
 
 
-def rehearse_stale_data(notifier: TelegramAdapter) -> None:
+def rehearse_stale_data(notifier) -> None:
     """A feed that stops updating: every fetch returns the same old bar."""
-    print(f"[stale-data] expect '[ops_rehearsal] Stale Data: {SYMBOL}' in Telegram...")
+    print(f"[stale-data] expect 'Stale Data' for {SYMBOL} in the ops chat...")
     stale_end = datetime.now(UTC) - timedelta(minutes=10)
-    fetcher = lambda *a, **kw: _make_ohlcv(stale_end)  # noqa: E731
-    trader = _build_trader(fetcher, notifier)
-    trader.run(max_iterations=1)
+    _trader(lambda *a, **kw: _make_ohlcv(stale_end), notifier).run(max_iterations=1)
     print("[stale-data] done — check the chat.")
 
 
-def rehearse_poll_error(notifier: TelegramAdapter) -> None:
+def rehearse_poll_error(notifier) -> None:
     """A feed/broker that raises on every call — 3 consecutive failures alert."""
-    print("[poll-error] expect '[ops_rehearsal] Poll Error' in Telegram after 3 cycles...")
+    print("[poll-error] expect 'Poll Failing' in the ops chat after 3 cycles...")
 
     def fetcher(*_a, **_kw):
         raise ConnectionError("synthetic feed outage (rehearsal)")
 
-    trader = _build_trader(fetcher, notifier)
-    trader.run(max_iterations=LiveTrader.CONSECUTIVE_ERROR_THRESHOLD)
+    _trader(fetcher, notifier).run(max_iterations=LiveTrader.CONSECUTIVE_ERROR_THRESHOLD)
     print("[poll-error] done — check the chat.")
 
 
-def rehearse_db_write(notifier: TelegramAdapter) -> None:
+def rehearse_db_write(notifier) -> None:
     """A failing analytics sink — 3 consecutive DB-write failures alert.
 
     The DB-write retry/alert threshold lives in
@@ -144,14 +444,27 @@ def rehearse_db_write(notifier: TelegramAdapter) -> None:
     not own analytics persistence), so this drives that wrapper directly
     instead of standing up a real broken DB connection.
     """
-    print("[db-write] expect '[ops_rehearsal] DB Write Failing' in Telegram...")
-    callbacks = _TimescaleCallbacks(_build_config(), instruments={}, notifier=notifier)
+    from librae.orchestration.live import _DB_FAILURE_ALERT_THRESHOLD, _TimescaleCallbacks
+
+    print("[db-write] expect 'Store Write Failing' in the ops chat...")
+    config = _build_config()
+    alerts = _run_alerts(notifier)
+    alerts.bind(
+        strategy=config.strategy_name,
+        account=config.account_id,
+        live=False,
+        currency=config.account.currency,
+        clock=lambda: datetime.now(UTC),
+        inhibited=lambda: False,
+    )
+    callbacks = _TimescaleCallbacks(config, instruments={}, alerts=alerts)
 
     def failing_sink(*_a, **_kw):
         raise ConnectionError("synthetic DB outage (rehearsal)")
 
     for _ in range(_DB_FAILURE_ALERT_THRESHOLD):
         callbacks._write(failing_sink)
+    alerts.close()
     print("[db-write] done — check the chat.")
 
 
@@ -163,18 +476,32 @@ SCENARIOS = {
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scenario", choices=[*SCENARIOS, "all"], default="all")
+    parser.add_argument("--send", action="store_true", help="also push the samples")
+    parser.add_argument("--scenario", choices=[*SCENARIOS, "all"])
+    parser.add_argument("--strategy", default="demo_strategy")
+    parser.add_argument("--account", default="demo-account")
+    parser.add_argument("--live", action="store_true", help="render as a live run")
     args = parser.parse_args()
 
+    if args.scenario is None:
+        # The samples are the output; their log lines would only repeat them.
+        logging.disable(logging.CRITICAL)
+        print_samples(
+            strategy=args.strategy,
+            account=args.account,
+            live=args.live,
+            forward=_build_notifier() if args.send else None,
+        )
+        return
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
     notifier = _build_notifier()
     scenarios = SCENARIOS if args.scenario == "all" else {args.scenario: SCENARIOS[args.scenario]}
     for fn in scenarios.values():
         fn(notifier)
     print(
         f"\nSent {len(scenarios)} rehearsal alert(s). Confirm each arrived with the expected "
-        "title/content, then keep the dated result with the strategy release evidence."
+        "event name and reason, then keep the dated result with the strategy release evidence."
     )
 
 

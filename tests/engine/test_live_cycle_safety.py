@@ -24,6 +24,8 @@ from tests.engine.live_factories import (
     TEST_CLOCK_NOW,
     _make_ohlcv_df,
     _test_cfg,
+    capture_alerts,
+    exactly,
     make_live_runner,
     make_live_trader,
     with_run_leases,
@@ -46,7 +48,7 @@ _FIVE_HOURS = timedelta(hours=5)
 
 
 def _alerts_titled(alerts: list[dict], title: str) -> list[dict]:
-    return [alert for alert in alerts if alert["title"].endswith(f"] {title}")]
+    return exactly(alerts, title)
 
 
 def _bars_closing_at(close: float):
@@ -234,7 +236,7 @@ def _successor(adapter, store: MemoryLiveStateStore, close: float):
             state_store=store,
         )
     )
-    trader._notify = lambda method, **kw: alerts.append(kw) if method == "send_alert" else None
+    capture_alerts(trader, alerts)
     trader._risk_policy = RiskPolicy(max_drawdown_rate=0.2)
     return trader, alerts
 
@@ -671,7 +673,7 @@ def _live_runner(strategy: Strategy, **kwargs):
         on_runtime_event=events.append,
         **kwargs,
     )
-    runner._notify = lambda method, **kw: alerts.append(kw) if method == "send_alert" else None
+    capture_alerts(runner, alerts)
     return runner, events, alerts
 
 
@@ -685,7 +687,7 @@ class TestPersistentPollErrors:
         [halt] = _alerts_titled(alerts, "Persistent Poll Error")
         assert "3 poll cycles in a row failed, the last ValueError:" in halt["message"]
         assert "cannot open or add to a short" in halt["message"]
-        assert _alerts_titled(alerts, "Poll Error") == []
+        assert _alerts_titled(alerts, "Poll Failing") == []
         [halted] = [event for event in events if event.event_type == "halted"]
         assert halted.detail["reason"] == "Persistent Poll Error"
         assert "cannot open or add to a short" in halted.detail["message"]
@@ -719,8 +721,10 @@ class TestPersistentPollErrors:
         runner.run(max_iterations=4)
 
         assert runner._halted is False
-        [poll_error] = _alerts_titled(alerts, "Poll Error")
-        assert f"3 consecutive failures, the last {type(outage).__name__}" in poll_error["message"]
+        [poll_error] = _alerts_titled(alerts, "Poll Failing")
+        assert (
+            f"3 cycles in a row failed, the last {type(outage).__name__}" in poll_error["message"]
+        )
         assert _alerts_titled(alerts, "Persistent Poll Error") == []
 
     def test_a_market_data_fetch_that_keeps_failing_only_alerts(self):
@@ -737,7 +741,7 @@ class TestPersistentPollErrors:
         runner.run(max_iterations=5)
 
         assert runner._halted is False
-        assert len(_alerts_titled(alerts, "Market Data Fetch Failed: BTCUSDT")) == 1
+        assert len(_alerts_titled(alerts, "Fetch Failed: BTCUSDT")) == 1
         assert _alerts_titled(alerts, "Persistent Poll Error") == []
 
 

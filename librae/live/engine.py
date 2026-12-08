@@ -133,6 +133,7 @@ from . import (
     halt_recovery,
     ohlcv_audit,
 )
+from .alerts import Alerts, DigestSnapshot
 from .execution_identity import (
     ExecutionIdentity,
     account_lease_key,
@@ -153,7 +154,6 @@ from .interfaces import (
     BrokerSessionLostError,
     FinancingCashFlowCallback,
     HeartbeatCallback,
-    Notifier,
     OhlcvBatchCallback,
     OhlcvCallback,
     PerformanceCallback,
@@ -163,7 +163,6 @@ from .interfaces import (
     StopCallback,
     WarmupFetcher,
 )
-from .persistent_alerts import PersistentAlerts
 from .state import (
     MAX_PENDING_OHLCV,
     HaltResetReadiness,
@@ -740,9 +739,9 @@ class LiveTrader:
         execution_identity: Optional factory-observed broker identity. In live
             mode the order adapter is still queried and must report the exact
             same value before checkpoint lookup.
-        notifier: Optional operational notifier implementing ``Notifier``.
-        status_interval_periods: Optional polling-period cadence for status
-            notifications. Scheduling is separate from the transport.
+        alerts: Optional ``Alerts`` pushing this run's notifications through
+            its notifier; the engine binds the run's identity, clock and halt
+            state to it. Without one, events are only logged.
         on_ready: Optional deployment hook called after state restoration,
             durable ownership, and startup broker reconciliation.
         on_run_registered: Optional hook called with the resolved run_id on
@@ -766,8 +765,7 @@ class LiveTrader:
         adapter: object | Mapping[str, object] | None = None,
         order_adapter: object | Mapping[str, object] | None = None,
         cost_model: CostModel | Mapping[str, CostModel] | None = None,
-        notifier: Notifier | None = None,
-        status_interval_periods: int | None = None,
+        alerts: Alerts | None = None,
         on_bar: BarCallback | None = None,
         on_position_event: PositionEventCallback | None = None,
         on_ohlcv: OhlcvCallback | None = None,
@@ -1105,6 +1103,17 @@ class LiveTrader:
         self._positions: dict[str, PositionState] = {}
         self._cash = config.account.initial_cash
         self._halted: bool = False
+        self._alerts = alerts or Alerts()
+        self._alerts.bind(
+            strategy=config.strategy_name,
+            account=config.account_id,
+            live=config.mode == "live",
+            currency=config.account.currency,
+            clock=self._utc_now,
+            # A feed problem says nothing a person can act on while the
+            # account is stopped anyway.
+            inhibited=lambda: self._halted or self._session_lost is not None,
+        )
         # Simulation only: the account is in margin call and opens or adds
         # nothing until it is resolved. Unlike a halt it ends by itself, so it
         # writes no halt file and needs no reset.
@@ -1133,14 +1142,6 @@ class LiveTrader:
         # The pass that first left each tracked order's engine cancel
         # unconfirmed. Not checkpointed: after a restart the count starts over.
         self._cancel_unconfirmed_since: dict[str, int] = {}
-        # Alerts that would otherwise repeat every cycle while the venue's
-        # answers about an order do not apply, keyed by client order id, or
-        # while a flatten waits for the venue to confirm its cancels.
-        self._report_alerts = PersistentAlerts(self._send_alert, self._utc_now)
-        self._flatten_alert = PersistentAlerts(self._send_alert, self._utc_now)
-        # Orders tracked past their bound that no other alert speaks for,
-        # keyed by client order id (``_alert_stuck``).
-        self._stuck_alerts = PersistentAlerts(self._send_alert, self._utc_now)
         # The order pass of each tracked order's latest unappliable answer,
         # alerted or not.
         self._report_failed_pass: dict[str, int] = {}
@@ -1286,7 +1287,6 @@ class LiveTrader:
         self._on_performance = on_performance
         self._on_ready = on_ready
         self._warmup_fetcher = warmup_fetcher
-        self._notifier = notifier
 
         self._max_bar_volume_participation_rate = config.execution.max_bar_volume_participation_rate
         self._adv_lookback_sessions = config.execution.adv_lookback_sessions
@@ -1294,17 +1294,6 @@ class LiveTrader:
         self._risk_policy = config.risk
         self._running: bool = False
 
-        if status_interval_periods is not None and (
-            isinstance(status_interval_periods, bool)
-            or not isinstance(status_interval_periods, int)
-            or status_interval_periods <= 0
-        ):
-            raise ValueError("status_interval_periods must be a positive integer or None")
-        if status_interval_periods is not None and notifier is None:
-            raise ValueError("status_interval_periods requires a notifier")
-        self._status_interval = status_interval_periods
-
-        self._notify_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="notify")
         # Wakes the sleep between cycles. SimpleQueue.put is reentrant, so a
         # signal handler may call it even while it interrupts a get or put on
         # this thread; Event.set takes a lock the interrupted code may hold.
@@ -1743,6 +1732,17 @@ class LiveTrader:
         # _TimescaleCallbacks cache run_id from on_run_registered alone.
         if on_run_registered is not None:
             on_run_registered(self._run_id)
+        if self._halted:
+            # Its halt alerted in the process that is gone; a reset here must
+            # still resolve it in the ops chat.
+            self._alerts.adopt("halted", "restored halted from the checkpoint")
+            self._alerts.adopt("trading_stopped", "restored halted from the checkpoint")
+        self._alerts.fire(
+            "state_recovered",
+            f"run {self._run_id}: {len(self._active_orders)} orders tracked"
+            + (", halted" if self._halted else "")
+            + (", entries paused" if self._entries_paused else ""),
+        )
         if self._on_runtime_event:
             self._on_runtime_event(
                 RuntimeEvent(
@@ -1807,6 +1807,8 @@ class LiveTrader:
             return
         self._unpersisted_orders.clear()
         self._checkpoint_failing = False
+        # A reset this process could not record is recorded now.
+        self._alerts.resolve("store_write_failing", subject="halt_reset")
 
     @contextmanager
     def _acting_through_store_outage(self) -> Iterator[None]:
@@ -1898,16 +1900,13 @@ class LiveTrader:
         )
         if not self._order_ledger_degraded:
             self._order_ledger_degraded = True
-            self._notify(
-                "send_alert",
-                title=f"[{self._executor.strategy_name}] Order Row Rejected",
-                message=(
-                    f"The state store refused the broker_orders row of "
-                    f"{request.client_order_id} ({tracked.status}; {type(exc).__name__}: "
-                    f"{exc}); it was dropped and each refused row is recorded as a runtime "
-                    "event. Trading continues; the ledger may show an older state for it "
-                    "until the row is restored."
-                ),
+            self._alerts.fire(
+                "store_write_failing",
+                f"broker_orders refused the row of {request.client_order_id} "
+                f"({tracked.status}; {type(exc).__name__}: {exc}); each refused row is a "
+                "runtime event. Trading continues; the ledger may show an older state.",
+                symbol=request.symbol,
+                subject="broker_orders",
             )
         if self._on_runtime_event:
             self._on_runtime_event(
@@ -2034,13 +2033,6 @@ class LiveTrader:
             raise ValueError("clock must return a timezone-aware datetime")
         return now.astimezone(UTC)
 
-    def _notify(self, method: str, **kwargs: object) -> None:
-        """Submit an operational notification to the background thread pool."""
-        if self._notifier is None or not self._notifier.enabled:
-            return
-        fn = getattr(self._notifier, method)
-        self._notify_pool.submit(fn, **kwargs)
-
     def _check_staleness(self, symbol: str, latest_ts: datetime) -> bool:
         subscription = self._market_data_subscriptions[symbol]
         return data_readiness.check_staleness(
@@ -2051,11 +2043,10 @@ class LiveTrader:
             grace=self._staleness_grace(subscription),
             stale_alerted=self._stale_alerted,
             unanchored_reported=self._unanchored_reported,
-            notify=self._notify,
+            alerts=self._alerts,
             record=lambda detail: self._record_runtime_event(
                 "decision_skipped", detail, symbol=symbol
             ),
-            strategy_name=self._executor.strategy_name,
         )
 
     def _judge_freshness(self, symbol: str, result: _MarketDataFetchResult) -> bool:
@@ -2138,10 +2129,12 @@ class LiveTrader:
             if self._utc_now() < deadline:
                 if not self._session_lost_deferral_alerted:
                     self._session_lost_deferral_alerted = True
-                    self._send_alert(
-                        "Broker Session Lost",
+                    self._alerts.fire(
+                        "broker_session_lost",
                         f"{error}. The checkpoint is not written, so the run keeps going "
-                        f"until it is, or until {deadline.isoformat()}, then exits for a restart",
+                        f"until it is, or until {self._alerts.format_time(deadline)}, "
+                        "then exits for a restart",
+                        content="deferred",
                     )
                 return
             unwritten = ", ".join(sorted(self._unpersisted_orders)) or "none"
@@ -2158,7 +2151,7 @@ class LiveTrader:
         if request is not None:
             self._clear_flatten_request(request)
             self._flatten_waits = 0
-            self._flatten_alert.retain(())
+            self._alerts.retain("flatten_waiting", ())
             self._halt_requests.put(f"flatten not executed: broker session lost — {request[1]}")
         if self._halt_requests.empty():
             return
@@ -2316,16 +2309,13 @@ class LiveTrader:
             return
         self._contract_overdue_alerted[symbol] = watermark
         position = self._positions[symbol]
-        self._notify(
-            "send_alert",
-            title=f"[{self._executor.strategy_name}] Contract Bars Overdue",
-            message=(
-                f"{symbol} (contract month {self._instruments[symbol].contract_month}) holds "
-                f"a {position.quantity:g} {position.side} position and has had no bar for a "
-                f"whole period after its last, {watermark.isoformat()}: it may have stopped "
-                "trading, and a simulation neither settles nor rolls an expired contract. "
-                "Its last trading day is unknown, so the run is not halted"
-            ),
+        self._alerts.fire(
+            "contract_overdue",
+            f"contract month {self._instruments[symbol].contract_month} holds "
+            f"{position.quantity:g} {position.side} with no bar for a whole period after "
+            f"{self._alerts.format_time(watermark)}; it may have stopped trading, and a "
+            "simulation neither settles nor rolls it. Not halted.",
+            symbol=symbol,
         )
 
     def _warn_contract_unjudged(self, symbol: str, exc: Exception) -> None:
@@ -2354,8 +2344,7 @@ class LiveTrader:
             missing,
             optional_symbols=self._optional_symbols,
             alerted=self._data_gap_alerted,
-            notify=self._notify,
-            strategy_name=self._executor.strategy_name,
+            alerts=self._alerts,
         )
         return blocking
 
@@ -2370,9 +2359,8 @@ class LiveTrader:
             never_delivered=self._auxiliary_never_delivered,
             stale_alerted=self._stale_alerted,
             staleness_grace=self._staleness_grace,
-            notify=self._notify,
+            alerts=self._alerts,
             session_lost=self._note_session_lost,
-            strategy_name=self._executor.strategy_name,
         )
 
     def _deliver_ohlcv(self, audit_bars: Mapping[str, dict[str, object]], ts: datetime) -> None:
@@ -2396,11 +2384,11 @@ class LiveTrader:
             degraded=self._ohlcv_audit_degraded,
             utc_now=self._utc_now,
             on_runtime_event=self._on_runtime_event,
-            notify=self._notify,
-            strategy_name=self._executor.strategy_name,
+            alerts=self._alerts,
         )
 
     def _flush_pending_ohlcv(self) -> None:
+        was_degraded = self._ohlcv_audit_degraded
         self._ohlcv_audit_degraded = ohlcv_audit.flush_pending(
             self._pending_ohlcv,
             on_ohlcv=self._on_ohlcv,
@@ -2408,6 +2396,8 @@ class LiveTrader:
             degraded=self._ohlcv_audit_degraded,
             persist=self._persist_audit_queue,
         )
+        if was_degraded and not self._ohlcv_audit_degraded:
+            self._alerts.resolve("store_write_failing", subject="ohlcv_audit")
 
     def _persist_audit_queue(self) -> None:
         """Checkpoint the audit rows a sink took off the queue; hold a store outage.
@@ -2606,10 +2596,11 @@ class LiveTrader:
                     },
                 )
             )
-        self._notify(
-            "send_alert",
-            title=f"[{self._executor.strategy_name}] Market Data Fetch Failed: {symbol}",
-            message=f"{failures} failed fetches since an answer not judged stale: {error}",
+        self._alerts.fire(
+            "fetch_failed",
+            f"{failures} failed fetches since an answer not judged stale; the strategy "
+            f"skips its frames: {type(error).__name__}: {error}",
+            symbol=symbol,
         )
         self._record_market_data_fetch_health(symbol, failed=True, error=error)
 
@@ -2662,14 +2653,11 @@ class LiveTrader:
                         },
                     )
                 )
-            self._notify(
-                "send_alert",
-                title=f"[{self._executor.strategy_name}] Market Data Fetch Degraded: {symbol}",
-                message=(
-                    f"{failure_count}/{self.FETCH_HEALTH_WINDOW} recent polls failed "
-                    f"({failure_rate:.0%}); failed polls remain cycle-atomic and "
-                    "skip strategy evaluation."
-                ),
+            self._alerts.fire(
+                "fetch_degraded",
+                f"{failure_count}/{self.FETCH_HEALTH_WINDOW} recent polls failed "
+                f"({failure_rate:.0%}); each failed poll skips strategy evaluation.",
+                symbol=symbol,
             )
         elif is_degraded and not failed and failure_count <= self.FETCH_HEALTH_RECOVERY_FAILURES:
             self._market_data_fetch_degraded.remove(symbol)
@@ -2679,14 +2667,8 @@ class LiveTrader:
                 failure_count,
                 self.FETCH_HEALTH_WINDOW,
             )
-            self._notify(
-                "send_alert",
-                title=f"[{self._executor.strategy_name}] Market Data Fetch Recovered: {symbol}",
-                message=(
-                    f"Recent fetch failures fell to {failure_count}/"
-                    f"{self.FETCH_HEALTH_WINDOW}; degradation alert cleared."
-                ),
-            )
+            self._alerts.resolve("fetch_degraded", symbol=symbol)
+            self._alerts.resolve("fetch_failed", symbol=symbol)
 
     def _reconcile_positions(self) -> None:
         """Adopt real broker positions into local state at startup.
@@ -2892,6 +2874,7 @@ class LiveTrader:
         # Wallet cash can be negative (contract losses, funding) while equity is not.
         drift_pct = abs(broker_total - self._cash) / max(abs(self._cash), EPSILON)
         if drift_pct <= self.CASH_RECONCILE_TOLERANCE_PCT:
+            self._alerts.resolve("reconciliation_drift", subject="cash")
             return
         logger.warning(
             "Cash drift: account=%s local=%.2f broker=%.2f (%s), not auto-adjusted",
@@ -2900,14 +2883,11 @@ class LiveTrader:
             broker_total,
             self._currency,
         )
-        self._notify(
-            "send_alert",
-            title=f"[{self._executor.strategy_name}] Cash Reconciliation Drift",
-            message=(
-                f"account_id={self._account_id} local_cash={self._cash:.2f} "
-                f"broker_balance={broker_total:.2f} ({self._currency}) "
-                f"drift={drift_pct:.2%}, review manually"
-            ),
+        self._alerts.fire(
+            "reconciliation_drift",
+            f"ledger cash {self._cash:,.2f} vs broker balance {broker_total:,.2f} "
+            f"{self._currency} ({drift_pct:.2%}); not adjusted, trading continues.",
+            subject="cash",
         )
 
     def _maybe_reconcile_runtime(self) -> None:
@@ -2998,14 +2978,11 @@ class LiveTrader:
                 if self._resume_unverified
                 else "trading continues"
             )
-            self._notify(
-                "send_alert",
-                title=f"[{self._executor.strategy_name}] Periodic Reconciliation Skipped",
-                message=(
-                    f"{skipped_rounds}/{len(history)} recent rounds got no broker answer "
-                    f"({error}); {trading}, halts after "
-                    f"{self.RECONCILIATION_UNAVAILABLE_HALT_ROUNDS} consecutive."
-                ),
+            self._alerts.fire(
+                "reconciliation_skipped",
+                f"{skipped_rounds}/{len(history)} recent rounds got no broker answer "
+                f"({error}); {trading}, halts after "
+                f"{self.RECONCILIATION_UNAVAILABLE_HALT_ROUNDS} in a row.",
             )
         elif (
             self._reconciliation_degraded
@@ -3018,11 +2995,7 @@ class LiveTrader:
                 skipped_rounds,
                 len(history),
             )
-            self._notify(
-                "send_alert",
-                title=f"[{self._executor.strategy_name}] Periodic Reconciliation Recovered",
-                message=f"Skipped rounds fell to {skipped_rounds}/{len(history)}; alert cleared.",
-            )
+            self._alerts.resolve("reconciliation_skipped")
 
     def _halt_live(
         self,
@@ -3058,6 +3031,7 @@ class LiveTrader:
         A halt naming ``keep_closes_of`` keeps their pending closes
         (``_enter_halt``).
         """
+        was_halted = self._halted
         keep_exits = (
             not book_differs
             and (self._halted or self._flatten_at is not None)
@@ -3089,14 +3063,38 @@ class LiveTrader:
             if dropped is not None:
                 note += f"; the {dropped.title} exits not yet sent are dropped"
             logger.error("%s: %s", title, message)
-            self._notify(
-                "send_alert",
-                title=f"[{self._executor.strategy_name}] {title}",
-                message=f"{message}; trading halted{note}.",
+            self._alert_halt(
+                title,
+                f"{message}; trading halted{note}.",
+                stopped=None if was_halted else f"positions kept: {self._positions_summary()}",
             )
             self._record_runtime_event("halted", {"reason": title, "message": message})
             if failure is not None:
                 raise failure
+
+    def _alert_halt(self, title: str, detail: str, *, stopped: str | None) -> None:
+        """Alert ops to a halt named ``title``; a fresh one (``stopped``) also tells the strategy chat.
+
+        ``title`` makes a later halt a new alert, so a second cause on a
+        halted account is pushed too. ``stopped`` says what became of the
+        positions, for the one plain line the strategy chat gets.
+        """
+        self._alerts.fire("halted", f"{title}: {detail}", content=title)
+        if stopped is not None:
+            self._alerts.fire(
+                "trading_stopped",
+                f"{title}; {stopped}. Trading resumes once an operator resets the halt.",
+            )
+
+    def _positions_summary(self) -> str:
+        """Each open position as its symbol and signed quantity, or ``none``."""
+        return (
+            ", ".join(
+                f"{symbol} {position.quantity if position.side == 'long' else -position.quantity:+g}"
+                for symbol, position in sorted(self._positions.items())
+            )
+            or "none"
+        )
 
     def _record_runtime_event(
         self,
@@ -3267,9 +3265,10 @@ class LiveTrader:
         self._enter_halt()
         self._persist_state()
         logger.error("Halt Restored: %s", recorded)
-        self._send_alert(
+        self._alert_halt(
             "Halt Restored",
             f"restarted halted on a halt the state store never recorded: {recorded}",
+            stopped=f"positions kept: {self._positions_summary()}",
         )
         self._record_runtime_event("halted", {"reason": "Halt Restored", "message": recorded})
 
@@ -3300,21 +3299,15 @@ class LiveTrader:
             for tracked in self._active_orders
         )
 
-    def _send_alert(self, title: str, message: str) -> None:
-        self._notify(
-            "send_alert",
-            title=f"[{self._executor.strategy_name}] {title}",
-            message=message,
-        )
-
     def _alert_report_not_applied(
         self, tracked: TrackedOrder, message: str, *, content: str | None = None
     ) -> None:
-        self._report_alerts.fire(
-            tracked.request.client_order_id,
-            "Order Report Not Applied",
+        self._alerts.fire(
+            "order_report_not_applied",
             message,
-            content=content,
+            symbol=tracked.request.symbol,
+            subject=tracked.request.client_order_id,
+            content=message if content is None else content,
         )
 
     def _alert_unapplied(self, exc: ReportNotAppliedError, note: str = "") -> None:
@@ -3364,10 +3357,9 @@ class LiveTrader:
             cancelled = self._halt_cancels_pending
             if cancelled:
                 failure, note = self._cancel_for_halt()
-            self._notify(
-                "send_alert",
-                title=f"[{self._executor.strategy_name}] Halt Persisted",
-                message=f"The halt is now recorded; a restart resumes halted{note}.",
+            self._alerts.fire(
+                "halt_progress",
+                f"Halt Persisted: the halt is now recorded; a restart resumes halted{note}.",
             )
             if failure is not None:
                 raise failure
@@ -3381,10 +3373,10 @@ class LiveTrader:
             self._halt_cancels_pending = False
             logger.warning("Halt cancellation completed")
             pending = self._pending_flatten
-            self._notify(
-                "send_alert",
-                title=f"[{self._executor.strategy_name}] Halt Cancellation Completed",
-                message="The venue confirmed every cancel the halt owed; no order is tracked"
+            self._alerts.fire(
+                "halt_progress",
+                "Halt Cancellation Completed: the venue confirmed every cancel the halt owed; "
+                "no order is tracked"
                 + (f"; the {pending.title} exits go out now." if pending else "."),
             )
             self._send_pending_flatten()
@@ -3499,11 +3491,7 @@ class LiveTrader:
         if failure is not None:
             outcome += f"; not recorded yet ({type(failure).__name__}: {failure})"
         logger.error("%s: %s", title, outcome)
-        self._notify(
-            "send_alert",
-            title=f"[{self._executor.strategy_name}] {title}",
-            message=f"{outcome}.",
-        )
+        self._alerts.fire("group_failed", f"{title}: {outcome}.", symbol=request.symbol)
         self._record_runtime_event(
             "group_failed",
             {
@@ -3583,10 +3571,9 @@ class LiveTrader:
                 cancelled = self._retry_halt()
             except ReportNotAppliedError as exc:
                 # A signalled halt gets no other answer: the cycle goes on.
-                self._notify(
-                    "send_alert",
-                    title=f"[{self._executor.strategy_name}] Manual Halt",
-                    message=f"{reason}; already halted; cancellation owed: {exc}",
+                self._alerts.fire(
+                    "halt_progress",
+                    f"Manual Halt: {reason}; already halted; cancellation owed: {exc}",
                 )
                 raise
             if self._halt_cancels_pending:
@@ -3597,20 +3584,12 @@ class LiveTrader:
                 if self._active_orders:
                     message += f": {self._tracked_orders_summary()}"
                 logger.warning("Manual Halt: %s", message)
-                self._notify(
-                    "send_alert",
-                    title=f"[{self._executor.strategy_name}] Manual Halt",
-                    message=message,
-                )
+                self._alerts.fire("halt_progress", f"Manual Halt: {message}")
             return cancelled
         exits = sum(1 for tracked in self._active_orders if _is_recovery_exit(tracked.request))
         message = f"{reason}; already halted; {exits} recovery exits keep working"
         logger.warning("Manual Halt: %s", message)
-        self._notify(
-            "send_alert",
-            title=f"[{self._executor.strategy_name}] Manual Halt",
-            message=message,
-        )
+        self._alerts.fire("halt_progress", f"Manual Halt: {message}")
         return False
 
     def _initialize_run(self) -> None:
@@ -3641,16 +3620,16 @@ class LiveTrader:
                     # The halt that owed these cancels alerted in the process
                     # that is gone, so this one says how its own pass ended.
                     if self._halt_cancels_pending:
-                        self._send_alert(
-                            "Halt Cancellation Owed",
-                            "restarted halted; awaiting cancel confirmation for "
-                            f"{self._tracked_orders_summary()}",
+                        self._alerts.fire(
+                            "halt_progress",
+                            "Halt Cancellation Owed: restarted halted; awaiting cancel "
+                            f"confirmation for {self._tracked_orders_summary()}",
                         )
                     elif restored_orders:
-                        self._send_alert(
-                            "Halt Cancellation Completed",
-                            "restarted halted; the venue confirmed every cancel the halt "
-                            "owed; no order is tracked.",
+                        self._alerts.fire(
+                            "halt_progress",
+                            "Halt Cancellation Completed: restarted halted; the venue "
+                            "confirmed every cancel the halt owed; no order is tracked.",
                         )
                 else:
                     self._advance_live_orders(submit_planned=False, restoring=True)
@@ -3677,9 +3656,9 @@ class LiveTrader:
                 outcome = "its exits go out once the venue confirms the cancels owed"
             else:
                 outcome = "its exits go out next cycle"
-            self._send_alert(
-                restored_flatten.title,
-                f"account_id={self._account_id} restarted halted with "
+            self._alerts.fire(
+                "halt_progress",
+                f"{restored_flatten.title}: restarted halted with "
                 f"{', '.join(sorted(self._positions)) or 'no position'} open; {outcome}",
             )
         try:
@@ -3730,10 +3709,11 @@ class LiveTrader:
             self._running = False
             with self._cycle_lock:
                 self._close()
+            # After the account is released and outside the lock: the wait
+            # for unsent notifications must not hold either.
+            self._alerts.close()
             raise
         iteration = 0
-        strategy_name = self._executor.strategy_name
-        symbols_str = ",".join(self._symbols)
 
         logger.info(
             "LiveTrader started: symbols=%s, timeframe=%s, poll=%ss",
@@ -3741,12 +3721,9 @@ class LiveTrader:
             self._timeframe,
             self._poll_seconds,
         )
-        self._notify(
-            "send_startup",
-            strategy=strategy_name,
-            symbol=symbols_str,
-            mode=self._config.mode,
-            run_id=self._run_id,
+        self._alerts.fire(
+            "run_started",
+            f"run {self._run_id} on {', '.join(self._symbols)} {self._timeframe}",
         )
 
         shutdown_reason = "normal"
@@ -3763,6 +3740,7 @@ class LiveTrader:
                         self._poll_cycle()
                         self._consecutive_errors = 0
                         self._unclassified_cycle_errors = 0
+                        self._alerts.resolve("poll_failing")
                     except Exception as exc:
                         self._consecutive_errors += 1
                         logger.exception(
@@ -3773,6 +3751,7 @@ class LiveTrader:
                     finally:
                         self._finish_cycle_diagnostics(cycle_started_at, cycle_started)
                     self._exit_on_session_lost()
+                    self._send_digest_if_due()
 
                 iteration += 1
                 if max_iterations is not None and iteration >= max_iterations:
@@ -3787,32 +3766,31 @@ class LiveTrader:
         except BrokerSessionLostError as exc:
             shutdown_reason = "broker session lost"
             logger.critical("LiveTrader stopped: the broker session is gone", exc_info=True)
-            self._notify(
-                "send_alert",
-                title=f"[{strategy_name}] Broker Session Lost",
-                message=(
-                    f"{exc}. {self._session_lost_exit_note}"
-                    "Exiting so the process supervisor restarts the run."
-                ),
+            self._alerts.fire(
+                "broker_session_lost",
+                f"{exc}. {self._session_lost_exit_note}"
+                "Exiting so the process supervisor restarts the run.",
+                content="exiting",
             )
             raise
-        except Exception:
+        except Exception as exc:
             shutdown_reason = "unhandled exception"
             logger.exception("LiveTrader crashed")
+            self._alerts.fire(
+                "run_crashed",
+                f"{type(exc).__name__}: {exc}; positions kept: {self._positions_summary()}.",
+            )
         finally:
             # Under the lock, so an operator call waiting on the last cycle
             # finds the run closed instead of acting after the lease is gone.
             with self._cycle_lock:
                 try:
-                    self._notify(
-                        "send_shutdown",
-                        strategy=strategy_name,
-                        symbol=symbols_str,
-                        reason=shutdown_reason,
-                    )
-                    self._notify_pool.shutdown(wait=True)
+                    self._alerts.fire("run_stopped", f"run {self._run_id}: {shutdown_reason}")
                 finally:
                     self._close()
+            # After the account is released and outside the lock: the wait
+            # for unsent notifications must not hold either.
+            self._alerts.close()
             logger.info("LiveTrader stopped (reason: %s)", shutdown_reason)
             if stopped_cleanly:
                 self._record_stop()
@@ -3852,15 +3830,52 @@ class LiveTrader:
                     # Its alert named the failure, and the next cycle retries it.
                     logger.exception("Persistent Poll Error halt not finished")
                 return
-        if self._consecutive_errors == self.CONSECUTIVE_ERROR_THRESHOLD:
-            self._notify(
-                "send_alert",
-                title=f"[{self._executor.strategy_name}] Poll Error",
-                message=(
-                    f"{self._consecutive_errors} consecutive failures, the "
-                    f"last {type(error).__name__}: {error}. Check logs."
-                ),
+        # Every failing cycle from the threshold on, so the alert repeats on
+        # its schedule and its resolution counts every cycle.
+        if self._consecutive_errors >= self.CONSECUTIVE_ERROR_THRESHOLD:
+            self._alerts.fire(
+                "poll_failing",
+                f"{self._consecutive_errors} cycles in a row failed, the last "
+                f"{type(error).__name__}: {error}",
             )
+
+    def _send_digest_if_due(self) -> None:
+        """Push the daily digests once due, then start the next window.
+
+        The equity window lives in the checkpoint, so a restart keeps it;
+        trade and event counts are the process's own.
+        """
+        if not self._alerts.digest_due():
+            return
+        if self._halted:
+            state = "halted"
+        elif self._session_lost is not None:
+            state = "broker session lost"
+        elif self._entries_paused:
+            state = "entries paused"
+        elif self._margin_call_active:
+            state = "margin call"
+        else:
+            state = "running"
+        equity = self._prev_equity
+        try:
+            self._alerts.send_digest(
+                DigestSnapshot(
+                    positions={
+                        symbol: position.quantity if position.side == "long" else -position.quantity
+                        for symbol, position in sorted(self._positions.items())
+                    },
+                    equity=equity,
+                    equity_change=equity - self._status_window_equity,
+                    bars=self._status_period_count,
+                    state=state,
+                )
+            )
+        except Exception:
+            # A digest is a summary; it must not cost a cycle.
+            logger.exception("Daily digest not sent")
+        self._status_window_equity = equity
+        self._status_period_count = 0
 
     def _close(self) -> None:
         """Refuse further operator calls and release the account; hold the cycle lock."""
@@ -4193,6 +4208,20 @@ class LiveTrader:
             self._prev_equity_ts = self._prev_equity_base = None
             self._prev_equity_traded_notional = 0.0
             self._status_window_equity = equity
+            if was_halted:
+                # Announced before the checkpoint: the reset already applies.
+                self._alerts.resolve("halted")
+                self._alerts.resolve("trading_stopped")
+                self._alerts.resolve("reconciliation_skipped")
+                self._alerts.fire(
+                    "trading_resumed",
+                    "halt reset by an operator; "
+                    + (
+                        "the broker is reconciled before any new decision."
+                        if not self._executor.simulation
+                        else "the next decision trades as usual."
+                    ),
+                )
             detail = {"was_halted": was_halted, "equity": equity}
             try:
                 self._persist_state()
@@ -4207,9 +4236,10 @@ class LiveTrader:
 
         Live mode only, since it gates broker submission. It takes the cycle
         lock, as ``halt`` does, so it never lands mid-submission, and raises
-        unless ``run`` holds the account, as ``halt`` does. Every successful
-        call alerts, so a pause whose first write failed is still announced
-        once a repeat lands. Behavior: the runbook's Pausing entries.
+        unless ``run`` holds the account, as ``halt`` does. A successful call
+        alerts unless the same pause is already announced, so one whose first
+        write failed is still announced once a repeat lands. Behavior: the
+        runbook's Pausing entries.
         """
         reason = _validated_reason(reason, "pause")
         if self._executor.simulation:
@@ -4219,10 +4249,10 @@ class LiveTrader:
             self._entries_paused = True
             self._persist_state()
             logger.warning("Entries paused: %s", reason)
-            self._notify(
-                "send_alert",
-                title=f"[{self._executor.strategy_name}] Entries Paused",
-                message=f"{reason}; orders that open or add are dropped, exits keep working.",
+            self._alerts.fire(
+                "entries_paused",
+                f"{reason}; orders that open or add are dropped, exits keep working.",
+                content=reason,
             )
 
     def resume_entries(self) -> None:
@@ -4242,11 +4272,7 @@ class LiveTrader:
                 self._entries_paused = True
                 raise
             logger.warning("Entries resumed")
-            self._notify(
-                "send_alert",
-                title=f"[{self._executor.strategy_name}] Entries Resumed",
-                message="Orders that open or add go out again.",
-            )
+            self._alerts.resolve("entries_paused")
 
     def _setup_signal_handlers(self) -> None:
         """Map SIGTERM/SIGINT to shutdown, SIGUSR1 to a halt request, SIGUSR2 to a reset request."""
@@ -4294,7 +4320,7 @@ class LiveTrader:
         # An order that ended once its answers applied again resolves; one
         # that ended in the pass an answer failed was alerted as such.
         tracked_ids = {tracked.request.client_order_id for tracked in self._active_orders}
-        self._report_alerts.retain(tracked_ids)
+        self._alerts.retain("order_report_not_applied", tracked_ids)
         self._report_failed_pass = {
             client_order_id: failed_in
             for client_order_id, failed_in in self._report_failed_pass.items()
@@ -4302,7 +4328,7 @@ class LiveTrader:
         }
         # An order's end resolves its stuck alert; this drops one whose end
         # was not recorded, as in a store outage.
-        self._stuck_alerts.retain(tracked_ids)
+        self._alerts.retain("order_stuck", tracked_ids)
         # A halt's cancel pass that meets an answer it cannot apply alerts
         # instead of failing the cycle, so reconciliation still runs. A
         # requested halt has already alerted it, naming the order.
@@ -4383,6 +4409,8 @@ class LiveTrader:
                 self._warmup_periods,
                 {symbol: len(self._ohlcv_cache.get(symbol, ())) for symbol in self._symbols},
             )
+            for symbol in self._reported_warmup_reasons:
+                self._alerts.resolve("warmup_incomplete", symbol=symbol)
             self._reported_warmup_reasons.clear()
 
         if self._auxiliary_subscriptions:
@@ -4456,10 +4484,9 @@ class LiveTrader:
                 f"{symbol}={count}" for symbol, count in sorted(skipped_by_symbol.items())
             )
             logger.warning("Skipped superseded live bars: %s", summary)
-            self._notify(
-                "send_alert",
-                title=f"[{self._executor.strategy_name}] Live Catch-up Bars Skipped",
-                message=f"Skipped older uncommitted bars ({summary}); only latest bars are tradable.",
+            self._alerts.fire(
+                "catch_up_bars",
+                f"skipped older uncommitted bars ({summary}); only the latest are tradable.",
             )
 
         # Events in decision order, each with its symbols' bar starts, oldest
@@ -5385,7 +5412,7 @@ class LiveTrader:
 
     def _report_incomplete_warmup(self) -> None:
         """Publish an edge-triggered diagnostic after bounded backfill fails."""
-        changed: list[str] = []
+        changed: list[tuple[str, str]] = []
         for symbol in self._symbols:
             frame = self._ohlcv_cache.get(symbol)
             gap_reason = self._warmup_gap(symbol, frame)
@@ -5398,7 +5425,8 @@ class LiveTrader:
             else:
                 reason = gap_reason
             if reason is None:
-                self._reported_warmup_reasons.pop(symbol, None)
+                if self._reported_warmup_reasons.pop(symbol, None) is not None:
+                    self._alerts.resolve("warmup_incomplete", symbol=symbol)
                 continue
             usable_periods = len(frame) if frame is not None else 0
             previous_reason = self._reported_warmup_reasons.get(symbol)
@@ -5410,21 +5438,20 @@ class LiveTrader:
             missing_periods = self._warmup_missing_periods(symbol, frame)
             if backlog is not None:
                 summary = (
-                    f"{symbol} replay queue of {backlog[0]} periods exceeded its "
-                    f"{backlog[1]}-period bound"
+                    f"replay queue of {backlog[0]} periods exceeded its {backlog[1]}-period bound"
                 )
             elif gap_reason == "warmup_replay_history_incomplete":
                 summary = (
-                    f"{symbol} missing={missing_periods} periods before its next replay candidate "
+                    f"missing={missing_periods} periods before its next replay candidate "
                     f"(cached total={usable_periods}, requested up to {requested_periods})"
                 )
             else:
                 summary = (
-                    f"{symbol} missing={missing_periods} periods "
+                    f"missing={missing_periods} periods "
                     f"(usable={usable_periods}/{self._warmup_periods}, "
                     f"requested up to {requested_periods})"
                 )
-            changed.append(summary)
+            changed.append((symbol, summary))
             max_attempts = len(self._warmup_request_sizes(symbol, gap_reason or ""))
             logger.warning(
                 "Live warmup unavailable for %s: reason=%s missing=%d usable_total=%d "
@@ -5465,16 +5492,13 @@ class LiveTrader:
                         },
                     )
                 )
-        if changed:
-            self._notify(
-                "send_alert",
-                title=f"[{self._executor.strategy_name}] Live Warmup Incomplete",
-                message=(
-                    ", ".join(changed)
-                    + "; strategy evaluation is disabled; exhausted sources are re-probed "
-                    "at growing intervals, while replay overflow requires "
-                    "restart/resynchronization"
-                ),
+        for symbol, summary in changed:
+            self._alerts.fire(
+                "warmup_incomplete",
+                f"{summary}; strategy evaluation is held; exhausted sources are re-probed at "
+                "growing intervals, while a replay overflow needs a restart",
+                symbol=symbol,
+                content=summary,
             )
 
     def _warmup_missing_periods(
@@ -5593,18 +5617,12 @@ class LiveTrader:
             logger.info("Position closed: %s @ %.2f", trade.symbol, trade.exit_price)
 
         if len(fills) > self.SIGNAL_BATCH_THRESHOLD:
-            self._notify(
-                "send_batch",
-                strategy=self._executor.strategy_name,
-                fills=fills,
-            )
-            return
+            self._alerts.fills(fills)
+            fills = []
 
         for fill in fills:
             if fill["type"] == "entry":
-                self._notify(
-                    "send_signal",
-                    strategy=self._executor.strategy_name,
+                self._alerts.entry(
                     symbol=fill["symbol"],
                     side=fill["side"],
                     price=fill["price"],
@@ -5612,9 +5630,7 @@ class LiveTrader:
                     notional=fill["notional"],
                 )
             else:
-                self._notify(
-                    "send_exit",
-                    strategy=self._executor.strategy_name,
+                self._alerts.exit(
                     symbol=fill["symbol"],
                     side=fill["side"],
                     entry_price=fill["entry_price"],
@@ -5689,15 +5705,12 @@ class LiveTrader:
             return
         self._position_event_delivery_degraded = True
         logger.error("Position event delivery failing: %s", cause)
-        self._notify(
-            "send_alert",
-            title=f"[{self._executor.strategy_name}] Position Event Delivery Failing",
-            message=(
-                f"{cause}. Undelivered events are retried every cycle; one refused for "
-                f"{self.MAX_POSITION_EVENT_ATTEMPTS} cycles, or beyond "
-                f"{self.MAX_PENDING_POSITION_EVENTS} queued, is dropped and its sequence "
-                "logged. Trading continues — the checkpoint and broker still hold every fill."
-            ),
+        self._alerts.fire(
+            "store_write_failing",
+            f"position events: {cause}. Retried every cycle, dropped after "
+            f"{self.MAX_POSITION_EVENT_ATTEMPTS} cycles; trading continues, the checkpoint "
+            "and broker hold every fill.",
+            subject="position_events",
         )
 
     def _pop_head_position_event(self) -> None:
@@ -5740,6 +5753,7 @@ class LiveTrader:
         if self._clean_position_event_cycles >= self.POSITION_EVENT_RECOVERY_CYCLES:
             self._position_event_delivery_degraded = False
             logger.info("Position event delivery recovered")
+            self._alerts.resolve("store_write_failing", subject="position_events")
 
     def _commit_simulated_results(
         self,
@@ -5809,10 +5823,10 @@ class LiveTrader:
                     },
                 )
             )
-        self._notify(
-            "send_alert",
-            title=f"[{self._executor.strategy_name}] Live Group Preflight Rejected",
-            message=f"{message}; no leg was submitted, unrelated orders remain eligible.",
+        self._alerts.fire(
+            "group_failed",
+            f"Live Group Preflight Rejected: {message}; no leg was submitted, unrelated "
+            "orders remain eligible.",
         )
 
     def _report_skipped_close(
@@ -5853,10 +5867,10 @@ class LiveTrader:
             if held is None
             else f"{held:g} stays open in the ledger"
         )
-        self._notify(
-            "send_alert",
-            title=f"[{self._executor.strategy_name}] {title}: {symbol}",
-            message=(f"exit of {quantity:g} skipped: {cause}; {remaining}, {others}."),
+        self._alerts.fire(
+            "exit_skipped",
+            f"{title}: exit of {quantity:g} skipped: {cause}; {remaining}, {others}.",
+            symbol=symbol,
         )
 
     def _plan_live_orders(
@@ -6923,11 +6937,12 @@ class LiveTrader:
         details may change between cycles without alerting again.
         """
         request = tracked.request
-        self._stuck_alerts.fire(
-            request.client_order_id,
-            "Order Stuck",
-            f"{request.symbol} order_id={tracked.order_id or 'unassigned'} ({tracked.status}): "
+        self._alerts.fire(
+            "order_stuck",
+            f"order_id={tracked.order_id or 'unassigned'} ({tracked.status}): "
             f"{problem}; {detail}; no strategy decision runs while it is tracked",
+            symbol=request.symbol,
+            subject=request.client_order_id,
             content=problem,
         )
 
@@ -7241,11 +7256,7 @@ class LiveTrader:
         alert_keys = {(title, symbol) for symbol in entry_symbols}
         if not alert_keys <= self._unfunded_entry_alerts:
             self._unfunded_entry_alerts |= alert_keys
-            self._notify(
-                "send_alert",
-                title=f"[{self._executor.strategy_name}] {title}: {subject}",
-                message=message,
-            )
+            self._alerts.fire("entry_unfunded", f"{title}: {message}", symbol=subject)
         if write_failure is not None:
             raise write_failure
         return True
@@ -7427,7 +7438,9 @@ class LiveTrader:
         """
         client_order_id = tracked.request.client_order_id
         self._report_failed_pass[client_order_id] = self._order_pass
-        self._report_alerts.hold(client_order_id)
+        self._alerts.hold(
+            "order_report_not_applied", symbol=tracked.request.symbol, subject=client_order_id
+        )
 
     def _apply_order_report(
         self,
@@ -7538,9 +7551,15 @@ class LiveTrader:
         # answer that applies in the pass where another failed has not shown
         # the failure gone, such as a cancel's after an unappliable read.
         if self._report_failed_pass.get(request.client_order_id) != self._order_pass:
-            self._report_alerts.clear(request.client_order_id)
+            self._alerts.clear(
+                "order_report_not_applied",
+                symbol=request.symbol,
+                subject=request.client_order_id,
+            )
         if ended:
-            self._stuck_alerts.resolve(request.client_order_id)
+            self._alerts.resolve(
+                "order_stuck", symbol=request.symbol, subject=request.client_order_id
+            )
 
     def _cancel_tracked_order(self, tracked: TrackedOrder) -> None:
         """Reconcile and cancel one tracked order without resubmitting it.
@@ -9029,7 +9048,7 @@ class LiveTrader:
 
     def _record_equity(self, ts: datetime, *, decided_at: datetime | None = None) -> None:
         """Calculate equity + drawdown, check the max-drawdown circuit
-        breaker, call on_bar callback, and send periodic status."""
+        breaker, call on_bar callback, and count the bar into the digest window."""
         equity, drawdown = self._check_drawdown(ts, decided_at=decided_at)
 
         # A point written again, when its bar is decided again or its cycle
@@ -9074,30 +9093,8 @@ class LiveTrader:
         # The current equity point must exist before KPI recomputation.
         self._refresh_performance()
 
-        # Periodic status notification (flags cached at init)
-        if self._status_interval is not None:
-            self._status_period_count += 1
-            if self._status_period_count >= self._status_interval:
-                num_periods = self._status_period_count
-                self._status_period_count = 0
-                pos_str = "flat"
-                if self._positions:
-                    pos_str = ", ".join(
-                        f"{position.side} {symbol}" for symbol, position in self._positions.items()
-                    )
-                self._notify(
-                    "send_status",
-                    strategy=(
-                        f"{self._executor.strategy_name}:{self._account_id}({self._currency})"
-                    ),
-                    symbol=",".join(self._positions),
-                    equity=equity,
-                    drawdown=drawdown,
-                    period_pnl=equity - self._status_window_equity,
-                    num_periods=num_periods,
-                    position=pos_str,
-                )
-                self._status_window_equity = equity
+        # Bars in the daily digest's window (_send_digest_if_due).
+        self._status_period_count += 1
 
     def _refresh_performance(self) -> None:
         """Recompute the stored KPIs when a fill, payment or bankruptcy changed them."""
@@ -9216,14 +9213,19 @@ class LiveTrader:
         else:
             outcome = "flatten attempt failed"
         ending = "once the working orders ended; still halted" if halted else "and halted"
-        self._notify(
-            "send_alert",
-            title=f"[{self._executor.strategy_name}] {title}",
-            message=(
-                f"account_id={self._account_id} {detail} — {outcome} {ending}"
-                f"{cancel_note}{disk_note}{note}"
-            ),
+        message = f"{detail} — {outcome} {ending}{cancel_note}{disk_note}{note}"
+        # On an account already halted, exits that went out or still wait are
+        # a step of the halt alerted before; exits that failed, or positions
+        # left open with nothing working to close them, need a person.
+        unclosed = submit_failure is not None or (
+            bool(self._positions) and not exits_owed and not exit_queued and not self._active_orders
         )
+        if halted and unclosed:
+            self._alerts.fire("flatten_failed", f"{title}: {message}")
+        elif halted:
+            self._alerts.fire("halt_progress", f"{title}: {message}")
+        else:
+            self._alert_halt(title, message, stopped=outcome)
         logger.warning(
             "LiveTrader account %s halted at %s: %s %s — %s",
             self._account_id,
@@ -9277,8 +9279,6 @@ class LiveTrader:
             # A reset would re-base a running account's drawdown peak unasked.
             self._refuse_requested_reset("the account is not halted")
             return False
-        title = f"[{self._executor.strategy_name}] Halt Reset"
-        resumed = "halt reset; live mode reconciles with the broker before any new decision"
         try:
             self.reset_halt()
         except halt_recovery.HaltResetRefusedError as exc:
@@ -9290,17 +9290,14 @@ class LiveTrader:
                 self._refuse_requested_reset(f"{type(exc).__name__}: {exc}")
             else:
                 # Applied in memory; only its checkpoint failed.
-                self._notify(
-                    "send_alert",
-                    title=title,
-                    message=(
-                        f"{resumed}; checkpoint not written ({type(exc).__name__}: {exc}), "
-                        "so a restart now would resume halted."
-                    ),
+                self._alerts.fire(
+                    "store_write_failing",
+                    f"halt reset checkpoint not written ({type(exc).__name__}: {exc}), "
+                    "so a restart now would resume halted.",
+                    subject="halt_reset",
                 )
             raise
         logger.warning("Halt reset by request")
-        self._notify("send_alert", title=title, message=f"{resumed}.")
         return True
 
     def _drop_pending_halt_reset(self) -> None:
@@ -9310,11 +9307,7 @@ class LiveTrader:
 
     def _refuse_requested_reset(self, cause: str) -> None:
         logger.error("Halt reset request refused: %s", cause)
-        self._notify(
-            "send_alert",
-            title=f"[{self._executor.strategy_name}] Halt Reset Refused",
-            message=f"{cause}; nothing was reset.",
-        )
+        self._alerts.fire("halt_reset_refused", f"{cause}; nothing was reset.")
 
     def _drain_halt_reset_requests(self) -> bool:
         requested = False
@@ -9341,16 +9334,13 @@ class LiveTrader:
         if self._halted:
             # The refusal says how the wait ended; a resolved one would read as done.
             self._flatten_waits = 0
-            self._flatten_alert.retain(())
+            self._alerts.retain("flatten_waiting", ())
             self._clear_flatten_request(request)
             logger.error("Operator flatten refused while halted: %s", reason)
-            self._notify(
-                "send_alert",
-                title=f"[{self._executor.strategy_name}] Operator Flatten Refused",
-                message=(
-                    f"account_id={self._account_id} {reason} — the account is halted, so "
-                    "its book may not be safe to trade from; nothing was submitted."
-                ),
+            self._alerts.fire(
+                "flatten_refused",
+                f"{reason} — the account is halted, so its book may not be safe to trade "
+                "from; nothing was submitted.",
             )
             return
         if self._resume_unverified:
@@ -9396,15 +9386,15 @@ class LiveTrader:
                     return
                 # Neither a cycle error nor a timeout will speak for it: the
                 # venue may be down, or never confirm a cancel it answered.
-                self._flatten_alert.fire(
-                    None,
-                    "Operator Flatten Waiting",
-                    f"account_id={self._account_id} {reason} — no exit goes out until the "
-                    f"venue confirms these orders ended: {summary}",
+                self._alerts.fire(
+                    "flatten_waiting",
+                    f"{reason} — no exit goes out until the venue confirms these orders "
+                    f"ended: {summary}",
+                    content=summary,
                 )
                 return
         self._flatten_waits = 0
-        self._flatten_alert.resolve(None)
+        self._alerts.resolve("flatten_waiting")
         self._clear_flatten_request(request)
         self._flatten_account_and_halt(
             self._utc_now(),

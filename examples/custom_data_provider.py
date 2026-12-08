@@ -172,7 +172,6 @@ def main() -> None:
         config=config,
         adapter=provider,
         cost_model=CostModel.zero(),
-        notifier=None,
         on_bar=None,
         on_position_event=None,
         on_ohlcv=None,

@@ -323,7 +323,6 @@ def _live_trader(adapter):
             _LongThenReverse(), adapter, config=_config("live"), on_runtime_event=events.append
         )
     )
-    trader._notify = lambda *_args, **_kwargs: None
     trader._positions = _held("long")
     trader._last_prices = {SYMBOL: 100.0}
     return trader, events

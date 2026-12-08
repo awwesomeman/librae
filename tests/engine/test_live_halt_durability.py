@@ -98,7 +98,7 @@ def _halt_by(trader, adapter, path: str) -> None:
 
 
 def _halt_alerts(alerts) -> list[dict]:
-    return [alert for alert in alerts if "Halt Persisted" not in alert["title"]]
+    return [alert for alert in alerts if not alert["message"].startswith("Halt Persisted")]
 
 
 class TestHaltCheckpointFailure:
@@ -204,7 +204,7 @@ class TestHaltCheckpointFailure:
             trader._maybe_reconcile_runtime()
 
         [halt] = _halt_alerts(alerts)
-        assert "Periodic Position Reconciliation Mismatch" in halt["title"]
+        assert halt["message"].startswith("Periodic Position Reconciliation Mismatch")
         assert "not persisted" in halt["message"]
 
     def test_a_startup_reconciliation_halt_alerts_once(self):
@@ -232,7 +232,7 @@ class TestHaltCheckpointFailure:
             trader._initialize_run()
 
         [halt] = _halt_alerts(alerts)
-        assert "Ambiguous Restored Order" in halt["title"]
+        assert halt["message"].startswith("Ambiguous Restored Order")
 
     def test_a_cancellation_failure_is_not_reported_as_unpersisted(self):
         adapter = _resting_adapter()

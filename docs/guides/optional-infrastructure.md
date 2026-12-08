@@ -19,7 +19,7 @@ execution, notifications, monitoring, or deployment.
 |---|---|---|
 | TimescaleDB analytics and runtime state | `librae/db/` | callbacks and `state_store` |
 | Broker market data and order routing | `librae/brokers/` | `adapter` and `order_adapter` |
-| Telegram notifications | `librae/notifications/` | `notifier` |
+| Telegram notifications | `librae/notifications/` | `alerts` wrapping a `Notifier` |
 | Strategy CLI/config wiring | `librae/orchestration/` | strategy-owned `run.py` helpers |
 | Monitoring console | `librae/console/` | reads the reference DB schema |
 | Docker and VM scripts | `deploy/` | process/infrastructure examples |
@@ -55,7 +55,7 @@ see [Schema revisions](#schema-revisions) for an existing database.
 new write requires a complete non-empty identity list. The reference
 live factory treats `backtest_runs` registration as a startup precondition: if the
 foreign-key parent cannot be written, construction fails before polling or
-order execution and emits a distinct `DB Startup Failed` alert when a notifier
+order execution and emits a distinct **Startup Failed** alert when a notifier
 is configured. That alert means persistence startup failed, not that a run
 started without a run row. Other analytics callbacks remain best-effort
 after successful registration.
@@ -383,6 +383,17 @@ secrets from environment variables and behavior from
 `RunOptions.telegram_config`. Database persistence and notifications are
 independent options. You can instead inject your own notifier or persistence
 callbacks without installing that extra.
+
+The reference factory also reads, from the environment:
+
+| Variable | Effect | Unset |
+|---|---|---|
+| `TELEGRAM_OPS_CHAT_ID` | Chat for every operational alert | The strategy chat |
+| `NOTIFY_TZ` | IANA time zone of every time shown and of the 08:00 daily digest; an unknown name fails the start | UTC |
+| `CONSOLE_URL` | Link ending every message | No link |
+
+What each audience gets, how loud and how it reads is in the
+[operational runbook](operational-runbook.md#alert-delivery).
 
 See the LiveTrader callback signatures in `architecture.md` for the exact
 callable contracts. Callbacks such as `on_bar`, `on_position_event`, and

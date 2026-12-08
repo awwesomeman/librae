@@ -22,6 +22,7 @@ from librae.core.market_data import (
     MarketDataSubscription,
 )
 
+from .alerts import Alerts
 from .interfaces import OhlcvBatchCallback, OhlcvCallback, RuntimeEventCallback
 from .state import MAX_PENDING_OHLCV, PendingOhlcvDelivery
 
@@ -72,8 +73,7 @@ def queue(
     degraded: bool,
     utc_now: Callable[[], datetime],
     on_runtime_event: RuntimeEventCallback | None,
-    notify: Callable[..., None],
-    strategy_name: str,
+    alerts: Alerts,
 ) -> bool:
     """Accept this event's audit rows, before the checkpoint that lands
     the watermark they belong to.
@@ -95,8 +95,7 @@ def queue(
             degraded=degraded,
             utc_now=utc_now,
             on_runtime_event=on_runtime_event,
-            notify=notify,
-            strategy_name=strategy_name,
+            alerts=alerts,
         )
     return degraded
 
@@ -110,8 +109,7 @@ def _enqueue(
     degraded: bool,
     utc_now: Callable[[], datetime],
     on_runtime_event: RuntimeEventCallback | None,
-    notify: Callable[..., None],
-    strategy_name: str,
+    alerts: Alerts,
 ) -> bool:
     """Record an accepted row before the watermark can forget it."""
     available_at = bar.get(AVAILABLE_AT_COLUMN)
@@ -136,8 +134,7 @@ def _enqueue(
             degraded=degraded,
             utc_now=utc_now,
             on_runtime_event=on_runtime_event,
-            notify=notify,
-            strategy_name=strategy_name,
+            alerts=alerts,
         )
     pending.append(row)
     return degraded
@@ -149,8 +146,7 @@ def _drop_audit_row(
     degraded: bool,
     utc_now: Callable[[], datetime],
     on_runtime_event: RuntimeEventCallback | None,
-    notify: Callable[..., None],
-    strategy_name: str,
+    alerts: Alerts,
 ) -> bool:
     """Drop one audit row loudly, without stopping the book.
 
@@ -190,14 +186,11 @@ def _drop_audit_row(
             "dropped and must be backfilled from the data source",
             MAX_PENDING_OHLCV,
         )
-        notify(
-            "send_alert",
-            title=f"[{strategy_name}] OHLCV Audit Backlog",
-            message=(
-                f"{MAX_PENDING_OHLCV} unacknowledged audit rows; further rows are "
-                "dropped and recorded individually. Trading continues — these bars "
-                "are re-fetchable and the book does not depend on them."
-            ),
+        alerts.fire(
+            "store_write_failing",
+            f"OHLCV audit: {MAX_PENDING_OHLCV} unacknowledged rows; further rows are dropped "
+            "and recorded one by one. Trading continues; the bars are re-fetchable.",
+            subject="ohlcv_audit",
         )
     return degraded
 

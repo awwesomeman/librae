@@ -18,6 +18,7 @@ import pandas as pd
 from librae.core.market_data import MarketDataSubscription
 from librae.core.readiness import evaluate_observation, next_expected_close
 
+from .alerts import Alerts
 from .interfaces import BarDataFetcher, BrokerSessionLostError
 
 logger = logging.getLogger(__name__)
@@ -34,9 +35,8 @@ def refresh(
     never_delivered: MutableSet[MarketDataSubscription],
     stale_alerted: MutableMapping[MarketDataSubscription, bool],
     staleness_grace: Callable[[MarketDataSubscription], timedelta],
-    notify: Callable[..., None],
+    alerts: Alerts,
     session_lost: Callable[[str, BrokerSessionLostError], None],
-    strategy_name: str,
 ) -> None:
     """Refresh every auxiliary input through its symbol's own source.
 
@@ -92,8 +92,7 @@ def refresh(
             never_delivered=never_delivered,
             stale_alerted=stale_alerted,
             staleness_grace=staleness_grace,
-            notify=notify,
-            strategy_name=strategy_name,
+            alerts=alerts,
         )
 
 
@@ -133,8 +132,7 @@ def _check_freshness(
     never_delivered: MutableSet[MarketDataSubscription],
     stale_alerted: MutableMapping[MarketDataSubscription, bool],
     staleness_grace: Callable[[MarketDataSubscription], timedelta],
-    notify: Callable[..., None],
-    strategy_name: str,
+    alerts: Alerts,
 ) -> None:
     """Alert on a stalled auxiliary feed without ever holding the run.
 
@@ -176,14 +174,15 @@ def _check_freshness(
             last_ts,
             status.due_at,
         )
-        notify(
-            "send_alert",
-            title=(f"[{strategy_name}] Stale Auxiliary Data: {owner} {subscription.timeframe}"),
-            message=(
-                f"Latest {subscription.timeframe} bar is {last_ts}; the next was due "
-                f"{status.due_at}. Strategy execution continues on the primary cadence."
-            ),
+        due = alerts.format_time(status.due_at) if status.due_at else "unknown"
+        alerts.fire(
+            "stale_data",
+            f"auxiliary {subscription.timeframe} bar {alerts.format_time(last_ts)}, the next "
+            f"was due {due}. Trading continues on the primary cadence.",
+            symbol=owner,
+            subject=subscription,
         )
     elif status.fresh and was_stale:
         stale_alerted[subscription] = False
         logger.info("Auxiliary data recovered: %s %s", owner, subscription.timeframe)
+        alerts.resolve("stale_data", symbol=owner, subject=subscription)

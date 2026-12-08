@@ -23,6 +23,7 @@ from tests.engine.live_factories import (
     TEST_CLOCK_NOW,
     _HoldStrategy,
     _test_cfg,
+    capture_alerts,
     make_live_runner,
     make_live_trader,
     with_run_leases,
@@ -682,7 +683,7 @@ class TestPauseDurability:
             trader.resume_entries()
 
         assert trader._entries_paused is True
-        assert _titled(alerts, "Entries Resumed") == []
+        assert _titled(alerts, "Entries Paused Resolved") == []
 
     def test_a_resume_whose_order_row_fails_after_the_snapshot_stays_paused_in_memory(self):
         store = _StoreDownAfterOneSnapshot()
@@ -765,7 +766,7 @@ class TestOperatorCalls:
         assert _skips(events) == []
         [paused] = _titled(alerts, "Entries Paused")
         assert "desk review" in paused["message"]
-        assert len(_titled(alerts, "Entries Resumed")) == 1
+        assert len(_titled(alerts, "Entries Paused Resolved")) == 1
 
     def test_simulation_refuses_a_pause(self):
         runner = make_live_runner()
@@ -814,7 +815,7 @@ class TestOperatorCalls:
         running._persist_state()
         second = make_live_trader(_HoldStrategy(), _mock_order_adapter(), state_store=store)
         alerts: list = []
-        second._notify = lambda _method, **kwargs: alerts.append(kwargs)
+        capture_alerts(second, alerts, audience=None)
         stored = store.load(second._state_key)
 
         try:

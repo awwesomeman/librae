@@ -920,11 +920,15 @@ finally:
 
     # The DSN and the bot token are named here and assigned in front of
     # `docker run` below, for the reason given at the preflight run above. A
-    # chat id names a destination rather than an identity, so it stays inline.
+    # chat id, a time zone and a console link name a destination or a
+    # presentation rather than an identity, so they stay inline.
     local env_args=(
         -e TIMESCALE_DSN
         -e TELEGRAM_BOT_TOKEN
         -e TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
+        -e TELEGRAM_OPS_CHAT_ID="${TELEGRAM_OPS_CHAT_ID:-}"
+        -e NOTIFY_TZ="${NOTIFY_TZ:-}"
+        -e CONSOLE_URL="${CONSOLE_URL:-}"
         -e LIBRAE_READY_FILE="${ready_file}"
         -e LIBRAE_READY_TOKEN="${ready_token}"
     )
@@ -1185,7 +1189,7 @@ cmd_halt() {
 cmd_reset() {
     local deployment_id="${1:?Usage: trade.sh reset <deployment_id>}"
     signal_ready_runner "${deployment_id}" SIGUSR2 || return 1
-    echo "Halt reset requested for $(container_name "${deployment_id}"); the Halt Reset alert confirms it, or Halt Reset Refused gives the reason. If the container restarts before either, run reset again."
+    echo "Halt reset requested for $(container_name "${deployment_id}"); the Halted Resolved alert confirms it, or Halt Reset Refused gives the reason. If the container restarts before either, run reset again."
 }
 
 cmd_stop() {

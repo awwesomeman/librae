@@ -1,172 +1,122 @@
-"""Tests for the Telegram notification adapter."""
+"""Tests for the Telegram notification transport."""
 
 from __future__ import annotations
 
-import html
+import logging
 import os
 from unittest.mock import MagicMock, patch
 
-from librae.notifications.config import NotificationConfig, TelegramConfig
+import pytest
+from librae.notifications.config import TelegramConfig
 from librae.notifications.telegram import TelegramAdapter, TelegramCredentials
+
+
+def _adapter(
+    *, enabled: bool = True, chat_id: str = "", env_chat: str = "env", ops: str = ""
+) -> TelegramAdapter:
+    adapter = TelegramAdapter(
+        config=TelegramConfig(enabled=enabled, chat_id=chat_id),
+        credentials=TelegramCredentials(bot_token="tok", chat_id=env_chat, ops_chat_id=ops),
+    )
+    adapter._client = MagicMock()
+    adapter._client.post.return_value = MagicMock(status_code=200)
+    return adapter
+
+
+def _payload(adapter: TelegramAdapter) -> dict:
+    return adapter._client.post.call_args.kwargs["json"]
 
 
 class TestTelegramCredentials:
     def test_from_env(self):
-        env = {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"}
+        env = {
+            "TELEGRAM_BOT_TOKEN": "tok",
+            "TELEGRAM_CHAT_ID": "123",
+            "TELEGRAM_OPS_CHAT_ID": "456",
+        }
         with patch.dict(os.environ, env, clear=True):
             creds = TelegramCredentials.from_env("TELEGRAM")
-            assert creds.bot_token == "tok"
-            assert creds.chat_id == "123"
+        assert creds.bot_token == "tok"
+        assert creds.chat_id == "123"
+        assert creds.ops_chat_id == "456"
 
     def test_from_env_empty(self):
         with patch.dict(os.environ, {}, clear=True):
             creds = TelegramCredentials.from_env("TELEGRAM")
-            assert creds.bot_token == ""
-            assert creds.chat_id == ""
+        assert creds.bot_token == ""
+        assert creds.chat_id == ""
+        assert creds.ops_chat_id == ""
 
 
 class TestTelegramAdapter:
-    def _make_adapter(
-        self,
-        enabled: bool = False,
-        signal: bool = True,
-        startup: bool = True,
-        error: bool = True,
-        status_enabled: bool = False,
-        bot_token: str = "tok",
-        chat_id: str = "123",
-    ) -> TelegramAdapter:
-        """Helper to build adapter with explicit config."""
-        from librae.notifications.config import StatusConfig
-
-        config = TelegramConfig(
-            enabled=enabled,
-            notifications=NotificationConfig(
-                signal=signal,
-                startup=startup,
-                error=error,
-                status=StatusConfig(enabled=status_enabled),
-            ),
-        )
-        creds = TelegramCredentials(bot_token=bot_token, chat_id=chat_id)
-        return TelegramAdapter(config=config, credentials=creds)
-
     def test_disabled_by_default(self):
         with patch.dict(os.environ, {}, clear=True):
-            adapter = TelegramAdapter()
-            assert adapter.enabled is False
+            assert TelegramAdapter().enabled is False
 
     def test_enabled_requires_credentials(self):
-        config = TelegramConfig(enabled=True)
-        creds = TelegramCredentials(bot_token="", chat_id="")
-        adapter = TelegramAdapter(config=config, credentials=creds)
+        adapter = TelegramAdapter(
+            config=TelegramConfig(enabled=True),
+            credentials=TelegramCredentials(bot_token="", chat_id=""),
+        )
         assert adapter.enabled is False
 
-    def test_enabled_with_credentials(self):
-        adapter = self._make_adapter(enabled=True)
-        assert adapter.enabled is True
+    def test_disabled_adapter_sends_nothing(self):
+        adapter = _adapter(enabled=False)
+        assert adapter.send_message("hi", audience="ops", silent=True) is False
+        adapter._client.post.assert_not_called()
 
-    def test_send_text_noop_when_disabled(self):
-        adapter = self._make_adapter(enabled=False)
-        assert adapter.send_text("test") is False
+    def test_config_chat_id_overrides_env_for_the_strategy_audience(self):
+        adapter = _adapter(chat_id="strategy-chat")
+        assert adapter.send_message("hi", audience="strategy", silent=True)
+        assert _payload(adapter)["chat_id"] == "strategy-chat"
 
-    # --- Notification flag tests ---
+    @pytest.mark.parametrize(("ops", "expected"), [("ops-chat", "ops-chat"), ("", "strategy-chat")])
+    def test_ops_audience_goes_to_the_ops_chat_else_the_strategy_chat(self, ops, expected):
+        adapter = _adapter(chat_id="strategy-chat", ops=ops)
+        adapter.send_message("hi", audience="ops", silent=False)
+        assert _payload(adapter)["chat_id"] == expected
 
-    def test_send_signal_noop_when_flag_off(self):
-        adapter = self._make_adapter(enabled=True, signal=False)
-        assert adapter.send_signal("s", "BTC", "buy", 100.0) is False
+    @pytest.mark.parametrize("silent", [True, False])
+    def test_silent_maps_to_disable_notification(self, silent):
+        adapter = _adapter()
+        adapter.send_message("hi", audience="ops", silent=silent)
+        payload = _payload(adapter)
+        assert payload["disable_notification"] is silent
+        assert payload["text"] == "hi"
+        assert "parse_mode" not in payload
 
-    def test_send_alert_noop_when_flag_off(self):
-        adapter = self._make_adapter(enabled=True, error=False)
-        assert adapter.send_alert("title", "msg") is False
-
-    def test_send_startup_noop_when_flag_off(self):
-        adapter = self._make_adapter(enabled=True, startup=False)
-        assert adapter.send_startup("s", "BTC", "sim") is False
-
-    def test_send_shutdown_noop_when_flag_off(self):
-        adapter = self._make_adapter(enabled=True, startup=False)
-        assert adapter.send_shutdown("s", "BTC") is False
-
-    def test_send_status_noop_when_flag_off(self):
-        adapter = self._make_adapter(enabled=True, status_enabled=False)
-        assert adapter.send_status("s", "BTC", 100_000, -0.05, 500, 12) is False
-
-    # --- Disabled adapter always returns False ---
-
-    def test_send_signal_noop_when_disabled(self):
-        adapter = self._make_adapter(enabled=False)
-        assert adapter.send_signal("test", "BTCUSDT", "buy", 65000.0) is False
-
-    def test_send_startup_noop_when_disabled(self):
-        adapter = self._make_adapter(enabled=False)
-        assert adapter.send_startup("trendpullback", "BTCUSDT", "sim") is False
-
-    def test_send_shutdown_noop_when_disabled(self):
-        adapter = self._make_adapter(enabled=False)
-        assert adapter.send_shutdown("trendpullback", "BTCUSDT") is False
-
-    def test_send_status_noop_when_disabled(self):
-        adapter = self._make_adapter(enabled=False)
-        assert adapter.send_status("s", "BTC", 100_000, -0.05, 500, 12) is False
-
-    # --- chat_id override from config ---
-
-    def test_config_chat_id_overrides_env(self):
-        config = TelegramConfig(enabled=True, chat_id="override_id")
-        creds = TelegramCredentials(bot_token="tok", chat_id="env_id")
-        adapter = TelegramAdapter(config=config, credentials=creds)
-        assert adapter._chat_id == "override_id"
-
-    def test_env_chat_id_used_when_config_empty(self):
-        config = TelegramConfig(enabled=True, chat_id="")
-        creds = TelegramCredentials(bot_token="tok", chat_id="env_id")
-        adapter = TelegramAdapter(config=config, credentials=creds)
-        assert adapter._chat_id == "env_id"
+    def test_an_overlong_message_is_cut_to_what_telegram_accepts(self):
+        adapter = _adapter()
+        adapter.send_message("x" * 5000, audience="ops", silent=True)
+        assert len(_payload(adapter)["text"]) == 4096
 
 
 class TestTokenNeverReachesLogs:
     """The bot token rides in the URL path; neither httpx's per-request INFO
     line nor our own failure logging may write it into container logs."""
 
-    def _enabled_adapter(self) -> TelegramAdapter:
-        config = TelegramConfig(enabled=True)
-        creds = TelegramCredentials(bot_token="SECRET-TOKEN", chat_id="123")
-        return TelegramAdapter(config=config, credentials=creds)
-
     def test_init_silences_httpx_request_logging(self):
-        import logging
-
         logging.getLogger("httpx").setLevel(logging.NOTSET)
-        self._enabled_adapter()
+        TelegramAdapter(
+            config=TelegramConfig(enabled=True),
+            credentials=TelegramCredentials(bot_token="SECRET-TOKEN", chat_id="123"),
+        )
         assert logging.getLogger("httpx").level == logging.WARNING
 
     def test_send_failure_log_redacts_token(self, caplog):
-        adapter = self._enabled_adapter()
+        adapter = TelegramAdapter(
+            config=TelegramConfig(enabled=True),
+            credentials=TelegramCredentials(bot_token="SECRET-TOKEN", chat_id="123"),
+        )
         adapter._client = MagicMock()
         adapter._client.post.side_effect = RuntimeError(
             "POST https://api.telegram.org/botSECRET-TOKEN/sendMessage failed"
         )
 
         with patch("librae.notifications.telegram.time.sleep"), caplog.at_level("WARNING"):
-            assert adapter.send_text("hi") is False
+            assert adapter.send_message("hi", audience="ops", silent=True) is False
 
         assert caplog.records
         for record in caplog.records:
             assert "SECRET-TOKEN" not in record.getMessage()
         assert any("<bot-token>" in r.getMessage() for r in caplog.records)
-
-
-def test_an_alert_carrying_a_long_venue_error_keeps_its_cause_and_its_orders():
-    adapter = TestTelegramAdapter()._make_adapter(enabled=True)
-    adapter._client = MagicMock()
-    adapter._client.post.return_value = MagicMock(status_code=200)
-
-    message = "503 Service Unavailable " + "<html>" * 2_000 + "; awaiting cancel for AAA order_id=1"
-    assert adapter.send_alert("Order Reconciliation Failed", message)
-
-    text = adapter._client.post.call_args.kwargs["json"]["text"]
-    assert len(html.unescape(text)) < 4096
-    assert text.startswith("<b>Order Reconciliation Failed</b>\n503 Service Unavailable")
-    assert " … [cut] … " in text
-    assert "awaiting cancel for AAA order_id=1" in text

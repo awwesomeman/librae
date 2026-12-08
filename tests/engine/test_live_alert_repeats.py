@@ -18,13 +18,15 @@ from datetime import timedelta
 import pytest
 from librae.core.run_config import ExecutionPolicy
 from librae.core.strategy import OrderIntent
-from librae.live.persistent_alerts import PersistentAlerts
+from librae.live.persistent_alerts import Firing, PersistentAlerts
 from librae.live.state import MemoryLiveStateStore
 
 from tests.engine.live_factories import (
     TEST_CLOCK_NOW,
     _HoldStrategy,
     _test_cfg,
+    capture_alerts,
+    exactly,
     make_live_trader,
     with_run_leases,
 )
@@ -35,7 +37,7 @@ from tests.engine.test_live_operator_halt import _resting
 
 HOUR = timedelta(hours=1)
 NOT_APPLIED = "Order Report Not Applied"
-WAITING = "Operator Flatten Waiting"
+WAITING = "Flatten Waiting"
 
 
 def _trader(adapter):
@@ -53,7 +55,7 @@ def _trader(adapter):
         state_store=MemoryLiveStateStore(restart_durable_for_tests=True),
         clock=lambda: now[0],
     )
-    trader._notify = lambda method, **kw: alerts.append(kw) if method == "send_alert" else None
+    capture_alerts(trader, alerts)
     trader._last_prices = {symbol: 100.0 for symbol in SYMBOLS}
     return with_run_leases(trader), alerts, now
 
@@ -67,7 +69,7 @@ def _buy_aaa(trader):
 
 
 def _exactly(alerts, title: str) -> list[dict]:
-    return [alert for alert in alerts if alert["title"].endswith(f"] {title}")]
+    return exactly(alerts, title)
 
 
 def _flatten_waiting_on_aaa(cancel_status: str):
@@ -144,7 +146,8 @@ class TestAFlattenWaitingForCancelConfirmation:
         trader._poll_cycle()
 
         [resolved] = _exactly(alerts, "Resolved")
-        assert resolved["message"].startswith(f"{WAITING} cleared after 1h 30m, seen 5 times")
+        assert resolved["name"] == f"{WAITING} Resolved"
+        assert resolved["message"].startswith("cleared after 1h 30m, seen 5 times")
         assert alerts.index(resolved) < alerts.index(_exactly(alerts, "Operator Flatten")[0])
         assert trader._halted is True
         assert _submitted(adapter) == ["AAA", "AAA"]
@@ -161,7 +164,7 @@ class TestAFlattenWaitingForCancelConfirmation:
         trader._poll_cycle()
 
         assert trader._flatten_request is None
-        assert len(_exactly(alerts, "Operator Flatten Refused")) == 1
+        assert len(_exactly(alerts, "Flatten Refused")) == 1
         assert _exactly(alerts, "Resolved") == []
         assert _submitted(adapter) == ["AAA"], "only the entry"
 
@@ -226,7 +229,8 @@ class TestAReportThatKeepsFailingToApply:
 
         assert len(_titled_not_applied(alerts)) == 1
         [resolved] = _exactly(alerts, "Resolved")
-        assert resolved["message"].startswith(f"{NOT_APPLIED} cleared after 3m 0s, seen 2 times")
+        assert resolved["name"] == f"{NOT_APPLIED} Resolved"
+        assert resolved["message"].startswith("AAA: cleared after 3m 0s, seen 2 times")
         assert f"AAA order_id={aaa.order_id} broker report not applied" in resolved["message"]
         assert trader._active_orders == [aaa], "a working order stays tracked"
 
@@ -277,7 +281,7 @@ class TestAReportThatKeepsFailingToApply:
 
         trader._poll_cycle()
         [resolved] = _exactly(alerts, "Resolved")
-        assert resolved["message"].startswith(f"{NOT_APPLIED} cleared after 1h 5m, seen 13 times")
+        assert resolved["message"].startswith("AAA: cleared after 1h 5m, seen 13 times")
 
     def test_a_cancel_error_whose_text_differs_every_time_stays_one_problem(self):
         """A venue error names its own request, so its text is new on every cancel."""
@@ -349,14 +353,14 @@ class TestAReportThatKeepsFailingToApply:
         trader._poll_cycle()
         now[0] += HOUR
         adapter.get_order.side_effect = answer
-        notify = trader._notify
+        emit = trader._alerts._emit
 
-        def refuse_resolved(method, **kw):
-            if kw.get("title", "").endswith("] Resolved"):
+        def refuse_resolved(kind, symbol, message, *, repeat=False, resolved=False):
+            if resolved:
                 raise RuntimeError("notifier down")
-            notify(method, **kw)
+            emit(kind, symbol, message, repeat=repeat, resolved=resolved)
 
-        trader._notify = refuse_resolved
+        trader._alerts._emit = refuse_resolved
         trader._poll_cycle()
         return trader, alerts, aaa
 
@@ -495,19 +499,17 @@ def _titled_not_applied(alerts) -> list[dict]:
 class TestARepeatBetweenAlerts:
     def _alerts(self):
         now = [TEST_CLOCK_NOW]
-        sent: list[tuple[str, str]] = []
-        alerts = PersistentAlerts(
-            lambda title, message: sent.append((title, message)), lambda: now[0]
-        )
+        sent: list[Firing] = []
+        alerts = PersistentAlerts(sent.append, lambda: now[0])
         return alerts, sent, now
 
     def test_is_logged_at_the_default_level(self, caplog):
         alerts, sent, _ = self._alerts()
-        alerts.fire("key", "Stuck", "still stuck")
+        alerts.fire("key", "still stuck")
         caplog.clear()
 
         with caplog.at_level(logging.INFO, logger="librae.live.persistent_alerts"):
-            alerts.fire("key", "Stuck", "still stuck")
+            alerts.fire("key", "still stuck")
 
         assert len(sent) == 1
         [record] = caplog.records
@@ -516,11 +518,11 @@ class TestARepeatBetweenAlerts:
 
     def test_after_the_clock_steps_back_reports_no_negative_duration(self):
         alerts, sent, now = self._alerts()
-        alerts.fire("key", "Stuck", "still stuck")
+        alerts.fire("key", "still stuck")
         now[0] -= 2 * HOUR
 
         alerts.resolve("key")
 
-        [_, (title, message)] = sent
-        assert title == "Resolved"
-        assert message.startswith("Stuck cleared after 0s, seen once")
+        [_, resolved] = sent
+        assert resolved.resolved
+        assert resolved.message.startswith("cleared after 0s, seen once")

@@ -214,7 +214,7 @@ class TestPositionEventBacklog:
         assert _dropped(events) == [1]
         assert [sequence for _, sequence in trader._pending_position_events] == [2]
         assert trader.position_event_delivery_degraded is True
-        assert len(_titled(alerts, "Position Event Delivery Failing")) == 1
+        assert len(_titled(alerts, "position events")) == 1
 
         sink.fail = False
         trader._poll_cycle()
@@ -247,7 +247,7 @@ class TestPositionEventBacklog:
         trader._poll_cycle()
 
         assert trader.position_event_delivery_degraded is True
-        assert len(_titled(alerts, "Position Event Delivery Failing")) == 1
+        assert len(_titled(alerts, "position events")) == 1
         assert [sequence for _, sequence in trader._pending_position_events] == [1, 2]
         assert _dropped(events) == []
 
@@ -260,7 +260,7 @@ class TestPositionEventBacklog:
         assert sink.accepted == [("BBB", 2)]
         assert trader._pending_position_events == []
         assert trader.position_event_delivery_degraded is False
-        assert len(_titled(alerts, "Position Event Delivery Failing")) == 1
+        assert len(_titled(alerts, "position events")) == 1
 
     def test_a_drop_the_runtime_sink_cannot_record_stays_queryable(self):
         adapter = _resting_adapter()
@@ -316,7 +316,7 @@ class TestPositionEventBacklog:
             trader._flush_pending_position_events()
 
         assert trader.position_event_delivery_degraded is True
-        assert len(_titled(alerts, "Position Event Delivery Failing")) == 1
+        assert len(_titled(alerts, "position events")) == 1
 
         sink.fail = False
         for _ in range(3):
@@ -327,7 +327,7 @@ class TestPositionEventBacklog:
         sink.fail = True
         trader._queue_position_event(event, 6)
         trader._flush_pending_position_events()
-        assert len(_titled(alerts, "Position Event Delivery Failing")) == 2
+        assert len(_titled(alerts, "position events")) == 2
 
     def test_a_sink_that_recovers_within_the_attempts_loses_nothing(self):
         adapter = _resting_adapter()
@@ -346,7 +346,7 @@ class TestPositionEventBacklog:
         assert sink.accepted == [("AAA", 1), ("BBB", 2)]
         assert _dropped(events) == []
         assert trader.position_event_delivery_degraded is False
-        assert len(_titled(alerts, "Position Event Delivery Failing")) == 1
+        assert len(_titled(alerts, "position events")) == 1
 
     def test_a_backlog_under_the_bound_drops_nothing(self):
         adapter = _resting_adapter()
@@ -360,7 +360,7 @@ class TestPositionEventBacklog:
         assert len(trader._pending_position_events) == 2
         # The first refusal already reports itself, before anything is dropped.
         assert trader.position_event_delivery_degraded is True
-        assert len(_titled(alerts, "Position Event Delivery Failing")) == 1
+        assert len(_titled(alerts, "position events")) == 1
 
 
 REJECTED = "numeric field overflow"
@@ -426,7 +426,7 @@ class TestRejectedOrderRow:
         assert _ledger(trader, bbb).status == "cancelled"
         assert _rejected(events) == [aaa.request.client_order_id]
         assert trader.order_ledger_degraded is True
-        assert len(_titled(alerts, "Order Row Rejected")) == 1
+        assert len(_titled(alerts, "broker_orders refused")) == 1
         assert not any("not persisted" in alert["message"] for alert in alerts)
 
     def test_the_snapshot_lands_and_the_other_rows_are_written(self):
@@ -451,7 +451,7 @@ class TestRejectedOrderRow:
         assert trader._unpersisted_orders == {}
         assert trader._state_store.load(trader._state_key).active_orders == [bbb]
         assert _rejected(events) == [aaa_id]
-        assert len(_titled(alerts, "Order Row Rejected")) == 1
+        assert len(_titled(alerts, "broker_orders refused")) == 1
 
     def test_an_outage_still_keeps_every_row_and_raises(self):
         adapter = _resting_adapter()
@@ -466,7 +466,7 @@ class TestRejectedOrderRow:
         assert list(trader._unpersisted_orders) == [aaa.request.client_order_id]
         assert _rejected(events) == []
         assert trader.order_ledger_degraded is False
-        assert _titled(alerts, "Order Row Rejected") == []
+        assert _titled(alerts, "broker_orders refused") == []
         outage["down"] = False
         trader._poll_cycle()
         assert _ledger(trader, aaa).status == "filled"
@@ -501,7 +501,7 @@ class TestRejectedOrderRow:
         assert list(trader._unpersisted_orders) == [aaa_id]
         assert _rejected(events) == []
         assert trader.order_ledger_degraded is False
-        assert _titled(alerts, "Order Row Rejected") == []
+        assert _titled(alerts, "broker_orders refused") == []
         lock["held"] = False
         trader._poll_cycle()
         assert _ledger(trader, aaa).status == "filled"
@@ -560,7 +560,7 @@ class TestRejectedOrderRow:
         assert _ledger(trader, aaa).status == "filled"
         assert _rejected(events) == []
         assert trader.order_ledger_degraded is False
-        assert _titled(alerts, "Order Row Rejected") == []
+        assert _titled(alerts, "broker_orders refused") == []
 
     def test_several_refused_rows_alert_once_even_if_the_event_sink_fails(self):
         adapter = _resting_adapter()
@@ -581,7 +581,7 @@ class TestRejectedOrderRow:
             trader._advance_live_orders()
 
         assert trader.order_ledger_degraded is True
-        assert len(_titled(alerts, "Order Row Rejected")) == 1
+        assert len(_titled(alerts, "broker_orders refused")) == 1
 
         _reject_row_of(trader, bbb)
         trader._on_runtime_event = events.append
@@ -590,4 +590,4 @@ class TestRejectedOrderRow:
 
         assert _rejected(events) == [bbb.request.client_order_id]
         assert trader._unpersisted_orders == {}
-        assert len(_titled(alerts, "Order Row Rejected")) == 1
+        assert len(_titled(alerts, "broker_orders refused")) == 1

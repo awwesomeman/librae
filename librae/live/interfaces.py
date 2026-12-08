@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from datetime import datetime
-from typing import Protocol
+from typing import Literal, Protocol
 
 import pandas as pd
 
@@ -59,73 +59,21 @@ class MarketDataCalendarProvider(Protocol):
     market_data_calendar_id: str
 
 
+type Audience = Literal["strategy", "ops"]
+
+
 class Notifier(Protocol):
-    """Operational notification transport used by ``LiveTrader``."""
+    """Delivers a rendered operator message; ``LiveTrader`` decides what, to whom, how loud.
+
+    ``audience`` is ``"strategy"`` for the strategy's own followers (trades,
+    stops, the daily digest) or ``"ops"`` for whoever runs the platform.
+    ``silent`` asks for delivery without a sound.
+    """
 
     @property
     def enabled(self) -> bool: ...
 
-    def send_signal(
-        self,
-        *,
-        strategy: str,
-        symbol: str,
-        side: str,
-        price: float,
-        quantity: float | None = None,
-        notional: float | None = None,
-    ) -> object: ...
-
-    def send_exit(
-        self,
-        *,
-        strategy: str,
-        symbol: str,
-        side: str,
-        entry_price: float,
-        exit_price: float,
-        net_pnl: float,
-        net_return: float,
-        periods_held: int,
-    ) -> object: ...
-
-    def send_batch(
-        self,
-        *,
-        strategy: str,
-        fills: list[dict[str, object]],
-    ) -> object: ...
-
-    def send_startup(
-        self,
-        *,
-        strategy: str,
-        symbol: str,
-        mode: str,
-        run_id: str,
-    ) -> object: ...
-
-    def send_shutdown(
-        self,
-        *,
-        strategy: str,
-        symbol: str,
-        reason: str,
-    ) -> object: ...
-
-    def send_alert(self, *, title: str, message: str) -> object: ...
-
-    def send_status(
-        self,
-        *,
-        strategy: str,
-        symbol: str,
-        equity: float,
-        drawdown: float,
-        period_pnl: float,
-        num_periods: int,
-        position: str,
-    ) -> object: ...
+    def send_message(self, text: str, *, audience: Audience, silent: bool) -> object: ...
 
 
 type BarCallback = Callable[

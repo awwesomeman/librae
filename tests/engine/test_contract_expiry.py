@@ -18,7 +18,7 @@ from librae.core.run_config import AccountConfig, RiskPolicy, RunConfig
 from librae.core.strategy import Context, OrderIntent, Strategy
 from librae.core.trading_calendar import session_bounds
 
-from tests.engine.live_factories import _simple_feature_fn, _test_cfg
+from tests.engine.live_factories import _simple_feature_fn, _test_cfg, capture_alerts, exactly
 
 pytest.importorskip("exchange_calendars")
 
@@ -276,12 +276,12 @@ def test_a_contract_month_past_the_calendar_is_judged_by_its_bars() -> None:
 
 def _recording(trader) -> list[dict]:
     alerts: list[dict] = []
-    trader._notify = lambda method, **kw: alerts.append(kw) if method == "send_alert" else None
+    capture_alerts(trader, alerts)
     return alerts
 
 
 def _titled(alerts: list[dict], title: str) -> list[dict]:
-    return [alert for alert in alerts if alert["title"].endswith(f"] {title}")]
+    return exactly(alerts, title)
 
 
 def _simulation():
@@ -354,7 +354,7 @@ def test_a_contract_without_a_listed_end_never_halts_and_alerts_once_overdue() -
         trader._poll_cycle()
 
     [overdue] = _titled(alerts, "Contract Bars Overdue")
-    assert "ESZ6 (contract month 202612)" in overdue["message"]
+    assert "ESZ6: contract month 202612" in overdue["message"]
     assert trader._halted is False
     assert not [event for event in runtime_events if event.event_type == "halted"]
 

@@ -29,6 +29,7 @@ from tests.engine.live_factories import (
     TEST_CLOCK_NOW,
     _HoldStrategy,
     _test_cfg,
+    capture_alerts,
     make_live_trader,
     with_run_leases,
 )
@@ -74,7 +75,7 @@ def _live_trader(adapter, *symbols: str):
         on_runtime_event=events.append,
     )
     alerts: list[dict] = []
-    trader._notify = lambda method, **kw: alerts.append(kw) if method == "send_alert" else None
+    capture_alerts(trader, alerts)
     trader._last_prices = {symbol: 100.0 for symbol in symbols}
     return trader, events, alerts
 
@@ -492,7 +493,7 @@ class TestGroupFailureIsRecorded:
             for record in caplog.records
             if record.name == "librae.live.engine" and record.levelname == "ERROR"
         ]
-        assert logged.getMessage() == f"Order {outcome.title()}: {alert['message'][:-1]}"
+        assert logged.getMessage() == alert["cause"][:-1]
 
     @pytest.mark.parametrize("restored", [False, True])
     @pytest.mark.parametrize("outcome", ["rejected", "cancelled"])
@@ -685,7 +686,7 @@ def _timeout_trader(adapter, store, now: list[datetime]):
         clock=lambda: now[0],
         on_runtime_event=events.append,
     )
-    trader._notify = lambda method, **kw: alerts.append(kw) if method == "send_alert" else None
+    capture_alerts(trader, alerts)
     trader._last_prices = {symbol: 100.0 for symbol in SYMBOLS}
     return with_run_leases(trader), events, alerts
 

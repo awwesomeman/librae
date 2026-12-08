@@ -23,6 +23,7 @@ from librae.live.state import MemoryLiveStateStore, StateStoreUnavailableError
 from tests.engine.live_factories import (
     _HoldStrategy,
     _test_cfg,
+    capture_alerts,
     make_live_runner,
     make_live_trader,
 )
@@ -74,7 +75,7 @@ def _runner(clock: _Clock, fetcher, *, config=None, state_store=None):
     )
     runner.STALE_DATA_TOLERANCE_BARS = 2
     alerts: list[dict] = []
-    runner._notify = lambda method, **kwargs: alerts.append({"method": method, **kwargs})
+    capture_alerts(runner, alerts)
     events = []
     runner._on_runtime_event = events.append
     return runner, alerts, events
@@ -90,7 +91,13 @@ def _seeded(clock: _Clock, *, config=None):
 
 
 def _titled(alerts: list[dict], title: str) -> list[dict]:
-    return [alert for alert in alerts if title in alert.get("title", "")]
+    """Alerts named ``title``, or ``name: SYMBOL`` for one symbol's."""
+    name, _, symbol = title.partition(": ")
+    return [
+        alert
+        for alert in alerts
+        if alert["name"] == name and (not symbol or alert["symbol"] == symbol)
+    ]
 
 
 def _stale_events(events) -> list:
@@ -164,7 +171,7 @@ def test_a_stale_answer_between_failed_fetches_does_not_reset_their_count():
         runner._poll_cycle()
 
     assert runner._market_data_fetch_failures["BTCUSDT"] == 3
-    [failed] = _titled(alerts, "Market Data Fetch Failed: BTCUSDT")
+    [failed] = _titled(alerts, "Fetch Failed: BTCUSDT")
     assert "consecutive" not in failed["message"]
     assert not _titled(alerts, "Recovered")
 
@@ -184,7 +191,7 @@ def test_failing_fetches_judge_the_cached_frame_and_never_end_the_run():
 
     assert len(_titled(alerts, "Stale Data: BTCUSDT")) == 1
     assert len(_stale_events(events)) == 1
-    assert _titled(alerts, "Market Data Fetch Failed: BTCUSDT")
+    assert _titled(alerts, "Fetch Failed: BTCUSDT")
     assert stops == [runner._run_id]
 
 
@@ -237,7 +244,7 @@ def test_a_lost_session_ends_a_live_run_without_a_clean_stop():
         fetcher=feed,
     )
     alerts: list[dict] = []
-    trader._notify = lambda method, **kwargs: alerts.append({"method": method, **kwargs})
+    capture_alerts(trader, alerts)
     stops = []
     trader._on_stop = stops.append
     lost = BrokerSessionLostError("session gone")
@@ -713,7 +720,7 @@ def _locked_live_flat(store: _Store):
         )
     )
     alerts: list[dict] = []
-    trader._notify = lambda method, **kwargs: alerts.append({"method": method, **kwargs})
+    capture_alerts(trader, alerts)
     store.down = True
     with pytest.raises(StateStoreUnavailableError):
         trader._persist_state()
@@ -732,7 +739,7 @@ def test_no_periodic_reconciliation_runs_on_a_lost_session():
     adapter.get_position.assert_not_called()
     assert trader._halted is False
     assert not trader._halt_file.exists()
-    assert not _titled(alerts, "Reconciliation")
+    assert not [alert for alert in alerts if "Reconciliation" in alert["text"]]
 
 
 def test_a_flatten_requested_while_locked_and_flat_places_nothing():
@@ -825,7 +832,7 @@ def test_a_pending_halt_request_is_applied_and_written_before_the_exit():
 
     assert runner._halted is True
     assert store.load(runner._state_key).halted is True
-    assert _titled(alerts, "Manual Halt")
+    assert [alert for alert in alerts if alert["message"].startswith("Manual Halt:")]
 
 
 def test_close_flushes_position_events_and_logs_the_ones_dropped(caplog):

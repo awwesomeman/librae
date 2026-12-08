@@ -1474,7 +1474,7 @@ adapter at submission.
 - Persistent poll errors: a poll cycle that raises is retried on the next
   poll, in sim and live. An outage, an error that is or is chained from
   `BrokerUnavailableError` or `StateStoreUnavailableError` (the venue or the
-  state store gave no answer), only alerts **Poll Error** once
+  state store gave no answer), only alerts **Poll Failing** once
   `LiveTrader.CONSECUTIVE_ERROR_THRESHOLD` cycles in a row have failed. A
   state store outage that fails the order poll's writes fails the cycle only
   after its risk checks: the poll still reads and books each order's answer
@@ -1529,7 +1529,7 @@ adapter at submission.
   because queueing writes them first, halts and alerts the same way. Each
   later cycle retries the checkpoint before any order work and stops there
   while it fails; so does a repeated `halt()`, which raises until the write
-  succeeds. On success a **Halt Persisted** alert follows, a plain halt's
+  succeeds. On success the log records **Halt Persisted**, a plain halt's
   cancellations go out, and a flatten's exits, sent or still queued, keep
   working. `reset_halt()` refuses with `halt_not_persisted` until then. A
   process that exits first restarts halted from the halt file. No halt waits for a store outage (`StateStoreUnavailableError`):
@@ -1603,10 +1603,10 @@ adapter at submission.
   waiting and wakes it; `run()` maps `SIGUSR2` to it on POSIX. The next cycle
   applies it after the halt retry above, even one that fails, and before any
   order work, and alerts the outcome, since no caller waits for an error.
-  **Halt Reset** means it reset, and live mode re-verifies the broker before
-  any new decision as above; if the checkpoint write failed, the alert says
-  so, the reset holds only in memory, and the error propagates as a
-  poll-cycle error. **Halt Reset Refused** names why nothing changed: the
+  A reset resolves the **Halted** alert, and live mode re-verifies the
+  broker before any new decision as above; if the checkpoint write failed,
+  **Store Write Failing** says so, the reset holds only in memory, and the
+  error propagates as a poll-cycle error. **Halt Reset Refused** names why nothing changed: the
   readiness refusal, recorded as for `reset_halt()`; another error, which
   also propagates; an account that is not halted, left alone rather than
   having its drawdown peak re-based; or a halt applied while the reset was
@@ -2232,7 +2232,7 @@ trader.run()
 
 The factory composes built-in adapters and, when enabled, TimescaleDB and
 Telegram. Advanced callers construct `LiveTrader` directly and inject
-`adapter`, `order_adapter`, analytics callbacks, `notifier`, and `state_store`
+`adapter`, `order_adapter`, analytics callbacks, `alerts`, and `state_store`
 independently. The engine never selects these implementations from config.
 
 ## Mode comparison

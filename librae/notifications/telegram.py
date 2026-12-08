@@ -1,54 +1,47 @@
-"""Telegram notification adapter — secrets from env, behavior from YAML config.
+"""Telegram transport for the engine's notifications — secrets from env, chat from YAML.
 
-Secrets (bot_token, chat_id): loaded via TelegramCredentials.from_env("TELEGRAM").
-Behavior (enabled, notification toggles): loaded via TelegramConfig.from_dict().
+Secrets and the ops chat: ``TelegramCredentials.from_env("TELEGRAM")`` reads
+``TELEGRAM_BOT_TOKEN``, ``TELEGRAM_CHAT_ID`` and ``TELEGRAM_OPS_CHAT_ID``.
+The strategy audience goes to ``TelegramConfig.chat_id``, else
+``TELEGRAM_CHAT_ID``; the ops audience goes to ``TELEGRAM_OPS_CHAT_ID``, else
+the strategy chat.
 
 Usage:
     from librae.notifications.config import TelegramConfig
     config = TelegramConfig.from_dict({"enabled": True})
     creds = TelegramCredentials.from_env("TELEGRAM")
     adapter = TelegramAdapter(config=config, credentials=creds)
-    adapter.send_signal("strat", "BTCUSDT", "BUY", 65000.0)
+    adapter.send_message("text", audience="ops", silent=False)
 """
 
 from __future__ import annotations
 
-import html
 import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
 from librae.config.env import CredentialConfig, Secret
-from librae.notifications.config import NotificationConfig, TelegramConfig
+from librae.integrations import Audience
+from librae.notifications.config import TelegramConfig
 
 logger = logging.getLogger(__name__)
 
 MAX_RETRIES = 3
-# Telegram refuses a message over 4096 characters (Bot API sendMessage), and
-# an alert can carry a venue's error text, which for ccxt includes the whole
-# HTTP response body. Refused, the alert would be lost, so its middle is cut:
-# the cause comes first and the orders still owing a cancel come last.
-ALERT_MESSAGE_HEAD_CHARS = 500
-ALERT_MESSAGE_TAIL_CHARS = 3000
+# sendMessage takes "1-4096 characters after entities parsing"
+# (https://core.telegram.org/bots/api#sendmessage, read 2026-12-08). The
+# engine keeps messages far shorter; this cut only guards one that is not.
+MAX_MESSAGE_CHARS = 4096
 BACKOFF_BASE = 1.0  # seconds
-EMOJI_WARNING = "\u26a0\ufe0f"  # ⚠️
-EMOJI_SUCCESS = "\u2714\ufe0f"  # ✔️
-EMOJI_BUY = "\U0001f7e2"  # 🟢
-EMOJI_SELL = "\U0001f534"  # 🔴
-RUN_ID_SUFFIX_LEN = 8
-
-
-def _timestamp() -> str:
-    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
 
 
 @dataclass
 class TelegramCredentials(CredentialConfig):
-    """Env vars: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID."""
+    """Env vars: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_OPS_CHAT_ID."""
 
     bot_token: Secret = field(default_factory=Secret)
     chat_id: str = ""
+    ops_chat_id: str = ""
 
 
 class TelegramAdapter:
@@ -62,13 +55,12 @@ class TelegramAdapter:
         config = config or TelegramConfig()
         creds = credentials or TelegramCredentials.from_env("TELEGRAM")
 
-        # WHY: config.chat_id (from YAML) can override the env-var chat_id,
-        # allowing per-strategy routing to different Telegram chats.
+        # config.chat_id (from YAML) overrides the env-var chat_id, so each
+        # strategy can have its own chat; the ops chat is the platform's.
         self._token = creds.bot_token
         self._chat_id = config.chat_id or creds.chat_id
+        self._ops_chat_id = creds.ops_chat_id or self._chat_id
         self._enabled = config.enabled
-        self._notifications = config.notifications
-        self._templates = config.templates
 
         if self._enabled and (not self._token or not self._chat_id):
             logger.warning(
@@ -97,18 +89,23 @@ class TelegramAdapter:
     def enabled(self) -> bool:
         return self._enabled
 
-    @property
-    def notifications(self) -> NotificationConfig:
-        return self._notifications
-
-    def send_text(self, text: str, parse_mode: str = "HTML") -> bool:
-        """Send a plain text message. Returns True if sent successfully."""
+    def send_message(self, text: str, *, audience: Audience, silent: bool) -> bool:
+        """Send ``text`` as plain text to ``audience``'s chat. Returns True if sent."""
         if not self._enabled:
             logger.debug("Telegram disabled, skipping message")
             return False
 
         url = f"https://api.telegram.org/bot{self._token.reveal()}/sendMessage"
-        payload = {"chat_id": self._chat_id, "text": text, "parse_mode": parse_mode}
+        # Plain text, so nothing in an error message needs escaping; a link
+        # preview of the console would bury the alert under a page card.
+        # disable_notification "Sends the message silently" and
+        # link_preview_options.is_disabled turns the preview off (same page).
+        payload = {
+            "chat_id": self._ops_chat_id if audience == "ops" else self._chat_id,
+            "text": text[:MAX_MESSAGE_CHARS],
+            "disable_notification": silent,
+            "link_preview_options": {"is_disabled": True},
+        }
 
         for attempt in range(MAX_RETRIES):
             try:
@@ -137,268 +134,3 @@ class TelegramAdapter:
                 time.sleep(BACKOFF_BASE * (2**attempt))
 
         return False
-
-    def _render(self, key: str, default_lines: list[str], fields: dict[str, Any]) -> str:
-        """Render via config.templates[key].format(**fields) if set, else default_lines."""
-        template = self._templates.get(key)
-        if not template:
-            return "\n".join(default_lines)
-        try:
-            return template.format(**fields)
-        except (KeyError, IndexError, ValueError):
-            logger.warning("Invalid Telegram template for %r, using default format", key)
-            return "\n".join(default_lines)
-
-    def send_signal(
-        self,
-        strategy: str,
-        symbol: str,
-        side: str,
-        price: float,
-        quantity: float | None = None,
-        notional: float | None = None,
-        extra: dict[str, Any] | None = None,
-    ) -> bool:
-        """Send an open/add fill notification."""
-        if not self._notifications.signal:
-            return False
-        safe_strategy = html.escape(strategy)
-        safe_symbol = html.escape(symbol)
-        side_upper = side.upper()
-        direction = "LONG" if "LONG" in side_upper else "SHORT"
-        emoji = EMOJI_BUY if direction == "LONG" else EMOJI_SELL
-        verb = "added" if "ADD" in side_upper else "opened"
-        size_str = ""
-        if quantity is not None:
-            size_str = f"{quantity:+.4f}" if "ADD" in side_upper else f"{quantity:.4f}"
-            if notional is not None:
-                size_str += f" (~${notional:,.0f})"
-        lines = [
-            f"<b>{emoji} {safe_strategy} · {safe_symbol}</b>",
-            f"{direction} {verb}",
-            f"Fill: <code>{price:,.2f}</code>"
-            + (f"   Size: <code>{size_str}</code>" if size_str else ""),
-        ]
-        if extra:
-            for k, v in extra.items():
-                lines.append(f"{html.escape(str(k))}: <code>{html.escape(str(v))}</code>")
-        lines.append(f"<i>{_timestamp()}</i>")
-        text = self._render(
-            "signal",
-            lines,
-            {
-                "emoji": emoji,
-                "strategy": safe_strategy,
-                "symbol": safe_symbol,
-                "side": side_upper,
-                "direction": direction,
-                "verb": verb,
-                "price": f"{price:,.2f}",
-                "quantity": f"{quantity:.4f}" if quantity is not None else "",
-                "notional": f"{notional:,.0f}" if notional is not None else "",
-                "timestamp": _timestamp(),
-            },
-        )
-        return self.send_text(text)
-
-    def send_exit(
-        self,
-        strategy: str,
-        symbol: str,
-        side: str,
-        entry_price: float,
-        exit_price: float,
-        net_pnl: float,
-        net_return: float,
-        periods_held: int,
-    ) -> bool:
-        """Send a position-close notification with realized P&L."""
-        if not self._notifications.signal:
-            return False
-        safe_strategy = html.escape(strategy)
-        safe_symbol = html.escape(symbol)
-        direction = side.upper()
-        emoji = EMOJI_BUY if net_pnl >= 0 else EMOJI_SELL
-        pnl_str = f"{net_return:+.2%} (${net_pnl:+,.2f})"
-        lines = [
-            f"<b>{emoji} {safe_strategy} · {safe_symbol}</b>",
-            f"{html.escape(direction)} closed  {pnl_str}",
-            f"Entry: <code>{entry_price:,.2f}</code> → Exit: <code>{exit_price:,.2f}</code>",
-            f"Held: <code>{periods_held}</code> periods",
-        ]
-        lines.append(f"<i>{_timestamp()}</i>")
-        text = self._render(
-            "exit",
-            lines,
-            {
-                "emoji": emoji,
-                "strategy": safe_strategy,
-                "symbol": safe_symbol,
-                "side": direction,
-                "entry_price": f"{entry_price:,.2f}",
-                "exit_price": f"{exit_price:,.2f}",
-                "net_pnl": f"{net_pnl:+,.2f}",
-                "net_return": f"{net_return:+.2%}",
-                "periods_held": str(periods_held),
-                "timestamp": _timestamp(),
-            },
-        )
-        return self.send_text(text)
-
-    def send_batch(self, strategy: str, fills: list[dict[str, Any]]) -> bool:
-        """Send a digest of many fills from one decision cycle (e.g. a rebalance)."""
-        if not self._notifications.signal:
-            return False
-        safe_strategy = html.escape(strategy)
-        lines = [f"<b>{safe_strategy} · rebalance ({len(fills)} fills)</b>"]
-        for fill in fills:
-            symbol = html.escape(str(fill["symbol"]))
-            if fill["type"] == "exit":
-                direction = str(fill["side"]).upper()
-                net_pnl = float(fill["net_pnl"])
-                net_return = float(fill["net_return"])
-                emoji = EMOJI_BUY if net_pnl >= 0 else EMOJI_SELL
-                lines.append(
-                    f"{emoji} {direction} {symbol} closed  {net_return:+.2%} (${net_pnl:+,.2f})"
-                )
-            else:
-                side_upper = str(fill["side"]).upper()
-                direction = "LONG" if "LONG" in side_upper else "SHORT"
-                emoji = EMOJI_BUY if direction == "LONG" else EMOJI_SELL
-                verb = "added" if "ADD" in side_upper else "opened"
-                price = float(fill["price"])
-                lines.append(f"{emoji} {direction} {verb} {symbol} @ {price:,.2f}")
-        lines.append(f"<i>{_timestamp()}</i>")
-        return self.send_text("\n".join(lines))
-
-    def send_alert(self, title: str, message: str) -> bool:
-        """Send a system alert (e.g. consecutive poll errors)."""
-        if not self._notifications.error:
-            return False
-        if len(message) > ALERT_MESSAGE_HEAD_CHARS + ALERT_MESSAGE_TAIL_CHARS:
-            message = (
-                f"{message[:ALERT_MESSAGE_HEAD_CHARS]} … [cut] … "
-                f"{message[-ALERT_MESSAGE_TAIL_CHARS:]}"
-            )
-        safe_title = html.escape(title)
-        safe_message = html.escape(message)
-        lines = [f"<b>{safe_title}</b>", safe_message, f"<i>{_timestamp()}</i>"]
-        text = self._render(
-            "alert",
-            lines,
-            {"title": safe_title, "message": safe_message, "timestamp": _timestamp()},
-        )
-        return self.send_text(text)
-
-    def send_startup(
-        self,
-        strategy: str,
-        symbol: str,
-        mode: str,
-        run_id: str = "",
-    ) -> bool:
-        """Send service startup notification."""
-        if not self._notifications.startup:
-            return False
-        safe_strategy = html.escape(strategy)
-        safe_symbol = html.escape(symbol)
-        safe_mode = html.escape(mode)
-        run_id_short = (
-            ("…" + run_id[-RUN_ID_SUFFIX_LEN:]) if len(run_id) > RUN_ID_SUFFIX_LEN else run_id
-        )
-        lines = [
-            f"<b>[{safe_strategy}] Started</b>",
-            f"Symbol: <code>{safe_symbol}</code>",
-            f"Mode: <code>{safe_mode}</code>",
-        ]
-        if run_id_short:
-            lines.append(f"Run ID: <code>{html.escape(run_id_short)}</code>")
-        lines.append(f"<i>{_timestamp()}</i>")
-        text = self._render(
-            "startup",
-            lines,
-            {
-                "strategy": safe_strategy,
-                "symbol": safe_symbol,
-                "mode": safe_mode,
-                "run_id": html.escape(run_id_short),
-                "timestamp": _timestamp(),
-            },
-        )
-        return self.send_text(text)
-
-    def send_shutdown(
-        self,
-        strategy: str,
-        symbol: str,
-        reason: str = "normal",
-    ) -> bool:
-        """Send service shutdown notification."""
-        if not self._notifications.startup:
-            return False
-        icon = EMOJI_WARNING if reason != "normal" else EMOJI_SUCCESS
-        safe_strategy = html.escape(strategy)
-        safe_symbol = html.escape(symbol)
-        safe_reason = html.escape(reason)
-        lines = [
-            f"<b>{icon} [{safe_strategy}] Stopped</b>",
-            f"Symbol: <code>{safe_symbol}</code>",
-            f"Reason: <code>{safe_reason}</code>",
-            f"<i>{_timestamp()}</i>",
-        ]
-        text = self._render(
-            "shutdown",
-            lines,
-            {
-                "icon": icon,
-                "strategy": safe_strategy,
-                "symbol": safe_symbol,
-                "reason": safe_reason,
-                "timestamp": _timestamp(),
-            },
-        )
-        return self.send_text(text)
-
-    def send_status(
-        self,
-        strategy: str,
-        symbol: str,
-        equity: float,
-        drawdown: float,
-        period_pnl: float,
-        num_periods: int,
-        position: str = "flat",
-    ) -> bool:
-        """Send periodic status summary."""
-        if not self._notifications.status.enabled:
-            return False
-        safe_strategy = html.escape(strategy)
-        safe_symbol = html.escape(symbol)
-        safe_position = html.escape(position)
-        equity_str = f"{equity:,.0f}"
-        drawdown_str = f"{drawdown:+.2%}"
-        period_pnl_str = f"{period_pnl:+,.2f}"
-        lines = [
-            f"<b>[{safe_strategy}] Status</b>",
-            f"Symbol: <code>{safe_symbol}</code>",
-            f"Equity: <code>{equity_str}</code>",
-            f"Drawdown: <code>{drawdown_str}</code>",
-            f"PnL (last {num_periods} periods): <code>{period_pnl_str}</code>",
-            f"Position: <code>{safe_position}</code>",
-            f"<i>{_timestamp()}</i>",
-        ]
-        text = self._render(
-            "status",
-            lines,
-            {
-                "strategy": safe_strategy,
-                "symbol": safe_symbol,
-                "equity": equity_str,
-                "drawdown": drawdown_str,
-                "period_pnl": period_pnl_str,
-                "num_periods": str(num_periods),
-                "position": safe_position,
-                "timestamp": _timestamp(),
-            },
-        )
-        return self.send_text(text)

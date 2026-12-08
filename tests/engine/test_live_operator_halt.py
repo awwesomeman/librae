@@ -26,6 +26,8 @@ from tests.engine.live_factories import (
     TEST_CLOCK_NOW,
     _HoldStrategy,
     _test_cfg,
+    capture_alerts,
+    headline,
     make_live_trader,
 )
 from tests.engine.test_live_flatten import (
@@ -281,7 +283,7 @@ class TestHaltRequest:
         assert set(trader._positions) == set(SYMBOLS)
         assert trader._halted is True
         assert len(_titled(alerts, "Manual Halt")) == 1
-        assert len(_titled(alerts, "Operator Flatten Refused")) == 1
+        assert len(_titled(alerts, "Flatten Refused")) == 1
 
     def test_request_arriving_while_one_is_handled_is_kept(self):
         trader, _, alerts = _trader(_adapter(below_minimum=""))
@@ -561,7 +563,7 @@ class TestBeforeRun:
     def test_a_halt_refused_before_run_keeps_a_requested_one_and_both_apply(self):
         trader = _single_symbol_trader(_HoldStrategy(), _mock_order_adapter())
         alerts: list = []
-        trader._notify = lambda method, **kw: alerts.append(kw) if method == "send_alert" else None
+        capture_alerts(trader, alerts)
         trader.request_halt("signalled before the start")
 
         with pytest.raises(RuntimeError, match="stays queued"):
@@ -587,7 +589,7 @@ def _halted_flat_trader(strategy: Strategy | None = None):
         config=_test_cfg(mode="live", reconciliation_interval_seconds=3600),
         on_runtime_event=events.append,
     )
-    trader._notify = lambda method, **kw: alerts.append(kw) if method == "send_alert" else None
+    capture_alerts(trader, alerts)
     trader._initialize_run()
     trader.halt("operator check")
     events.clear()
@@ -597,7 +599,7 @@ def _halted_flat_trader(strategy: Strategy | None = None):
 
 
 def _titles(alerts) -> list[str]:
-    return [alert["title"].split("] ", 1)[-1] for alert in alerts]
+    return [headline(alert) for alert in alerts]
 
 
 def _reset_refusals(events) -> list:
@@ -627,6 +629,7 @@ class TestHaltResetRequest:
     def test_next_cycle_resets_and_reconciles_before_any_decision(self):
         strategy = MagicMock(spec=Strategy)
         trader, adapter, _, alerts = _halted_flat_trader(strategy)
+        resumed = capture_alerts(trader, audience="strategy")
         steps: list[str] = []
         flat = adapter.get_position.return_value
         adapter.get_position.side_effect = lambda request: steps.append("reconcile") or flat
@@ -637,8 +640,13 @@ class TestHaltResetRequest:
 
         assert trader._halted is False
         assert steps == ["reconcile", "decide"]
-        assert _titles(alerts) == ["Halt Reset"]
-        assert "reconciles with the broker before any new decision" in alerts[0]["message"]
+        assert _titles(alerts) == ["Halted Resolved"]
+        assert [alert["name"] for alert in resumed] == [
+            "Stopped Trading Resolved",
+            "Resumed Trading",
+        ]
+        resume = resumed[1]
+        assert "the broker is reconciled before any new decision" in resume["message"]
 
     def test_an_accepted_reset_holds_decisions_until_the_broker_answers(self):
         strategy = MagicMock(spec=Strategy)
@@ -681,7 +689,7 @@ class TestHaltResetRequest:
 
         assert trader._halted is False
         assert trader._entries_paused is True
-        assert _titles(alerts) == ["Halt Reset"]
+        assert _titles(alerts) == ["Halted Resolved"]
 
     def test_a_reset_of_a_running_account_changes_nothing(self):
         trader, _, events, alerts = _halted_flat_trader()
@@ -696,8 +704,8 @@ class TestHaltResetRequest:
 
         trader.reset_halt.assert_not_called()
         assert trader._halted is False
-        assert _titles(alerts) == ["Halt Reset Refused"]
-        assert "not halted" in alerts[0]["message"]
+        assert _titles(alerts) == ["Halted Resolved", "Halt Reset Refused"]
+        assert "not halted" in alerts[1]["message"]
         assert _reset_refusals(events) == []
 
     def test_a_reset_whose_checkpoint_fails_still_reports_the_resume(self):
@@ -713,8 +721,8 @@ class TestHaltResetRequest:
             trader._poll_cycle()
 
         assert trader._halted is False
-        assert _titles(alerts) == ["Halt Reset"]
-        assert "a restart now would resume halted" in alerts[0]["message"]
+        assert _titles(alerts) == ["Halted Resolved", "Store Write Failing"]
+        assert "a restart now would resume halted" in alerts[1]["message"]
 
     # RuntimeError included: only the readiness refusal's own subclass is swallowed.
     @pytest.mark.parametrize("error", [OSError, RuntimeError])
@@ -779,8 +787,8 @@ class TestHaltResetOrdering:
         trader._poll_cycle()
 
         assert trader._halted is True
-        assert _titles(alerts) == ["Halt Reset Refused", "Manual Halt"]
-        assert "a halt was applied while the reset was pending" in alerts[0]["message"]
+        assert _titles(alerts) == ["Halted Resolved", "Halt Reset Refused", "Manual Halt"]
+        assert "a halt was applied while the reset was pending" in alerts[1]["message"]
 
     def test_a_synchronous_halt_drops_a_pending_reset(self):
         trader, _, _, alerts = _halted_flat_trader()
@@ -809,7 +817,7 @@ class TestHaltResetOrdering:
         trader._poll_cycle()
 
         assert trader._halted is True
-        assert _titles(alerts) == ["Halt Reset", "Manual Halt"]
+        assert _titles(alerts) == ["Halted Resolved", "Manual Halt"]
         strategy.on_bar.assert_not_called()
         adapter.get_position.assert_not_called()
 
@@ -827,8 +835,8 @@ class TestHaltResetOrdering:
         trader._poll_cycle()
 
         assert trader._halted is True
-        assert _titles(alerts) == ["Halt Reset Refused", "Order Rejected"]
-        assert "a halt was applied while the reset was pending" in alerts[0]["message"]
+        assert _titles(alerts) == ["Halted Resolved", "Halt Reset Refused", "Order Rejected"]
+        assert "a halt was applied while the reset was pending" in alerts[1]["message"]
 
     def test_a_reset_pending_when_a_flatten_halts_is_dropped(self):
         adapter = _adapter(below_minimum="")
@@ -858,7 +866,7 @@ class TestHaltResetOrdering:
         trader._poll_cycle()
 
         assert trader._halted is False
-        assert _titles(alerts) == ["Manual Halt", "Halt Reset"]
+        assert _titles(alerts) == ["Manual Halt", "Halted Resolved"]
 
 
 def _without_cycle_lock():
@@ -901,7 +909,7 @@ class TestHaltResetSignal:
         trader._poll_cycle()
 
         assert trader._halted is False
-        assert _titles(alerts) == ["Halt Reset"]
+        assert _titles(alerts) == ["Halted Resolved"]
 
     def test_sigusr2_wakes_a_sleeping_loop(self):
         strategy = _CountingStrategy()
@@ -927,13 +935,15 @@ class TestAfterShutdown:
         trader = _single_symbol_trader(_HoldStrategy(), _mock_order_adapter())
         trader._halted = True
         trader.reset_halt = MagicMock()
-        pool_shutdown = trader._notify_pool.shutdown
+        fire = trader._alerts.fire
 
-        def request_then_shut_down(*args, **kwargs):
-            trader.request_halt_reset()
-            return pool_shutdown(*args, **kwargs)
+        # The run's last step under the cycle lock before it closes.
+        def request_then_shut_down(kind, *args, **kwargs):
+            if kind == "run_stopped":
+                trader.request_halt_reset()
+            return fire(kind, *args, **kwargs)
 
-        trader._notify_pool.shutdown = request_then_shut_down
+        trader._alerts.fire = request_then_shut_down
         loop = _run_in_background(trader)
         loop.join(5)
 
@@ -1011,17 +1021,19 @@ class TestAfterShutdown:
                 persisted_after.append(orders)
             persist(*orders)
 
-        pool_shutdown = trader._notify_pool.shutdown
+        fire = trader._alerts.fire
 
-        def start_halt_then_shut_down(*args, **kwargs):
-            shutting_down.append(True)
-            operator.start()
-            _wait_until(lambda: not trader._halt_requests.empty())
-            operator.join(PARK_SECONDS)
-            return pool_shutdown(*args, **kwargs)
+        # The run's last step under the cycle lock before it closes.
+        def start_halt_then_shut_down(kind, *args, **kwargs):
+            if kind == "run_stopped":
+                shutting_down.append(True)
+                operator.start()
+                _wait_until(lambda: not trader._halt_requests.empty())
+                operator.join(PARK_SECONDS)
+            return fire(kind, *args, **kwargs)
 
         trader._persist_state = recording_persist
-        trader._notify_pool.shutdown = start_halt_then_shut_down
+        trader._alerts.fire = start_halt_then_shut_down
         loop = _run_in_background(trader)
         loop.join(5)
         operator.join(5)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -16,17 +17,19 @@ import pytest
 from librae.config.symbols import resolve_symbol
 from librae.core.run_config import ExecutionPolicy
 from librae.core.strategy import PortfolioWeights
+from librae.live.alerts import Alerts
 from librae.live.execution_identity import ExecutionIdentity
 from librae.live.state import LiveRuntimeState, MemoryLiveStateStore, TrackedOrder
 from librae.orchestration.live import (
     _build_adapter,
+    _build_alerts,
     _ready_callback_from_env,
-    _status_interval_periods,
     _TimescaleCallbacks,
     build_live_trader,
 )
 
 from tests.conftest import FULL_MARGIN_DECLARATION, make_test_cfg
+from tests.engine.live_factories import capture_alerts
 
 
 def _execution_adapter() -> MagicMock:
@@ -37,6 +40,20 @@ def _execution_adapter() -> MagicMock:
     return adapter
 
 
+def _alerting_callbacks(config, clock=None) -> tuple[_TimescaleCallbacks, list[dict]]:
+    alerts = Alerts()
+    alerts.bind(
+        strategy=config.strategy_name,
+        account=config.account_id,
+        live=False,
+        currency="USDT",
+        clock=clock or (lambda: datetime.now(UTC)),
+        inhibited=lambda: False,
+    )
+    callbacks = _TimescaleCallbacks(config, {"BTCUSDT": resolve_symbol(config, "BTCUSDT")}, alerts)
+    return callbacks, capture_alerts(alerts)
+
+
 def test_disabled_notifier_does_not_load_optional_integration(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "librae.notifications.telegram", None)
     from librae.orchestration.live import _build_notifier
@@ -45,19 +62,30 @@ def test_disabled_notifier_does_not_load_optional_integration(monkeypatch) -> No
     assert _build_notifier({"enabled": False}) is None
 
 
-def test_status_schedule_is_separate_from_notifier_transport() -> None:
-    assert _status_interval_periods(None) is None
-    assert (
-        _status_interval_periods(
-            {
-                "enabled": True,
-                "notifications": {
-                    "status": {"enabled": True, "interval_periods": 6},
-                },
-            }
-        )
-        == 6
-    )
+def test_alerts_take_their_time_zone_and_console_link_from_the_environment(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("NOTIFY_TZ", "Asia/Taipei")
+    monkeypatch.setenv("CONSOLE_URL", "https://console.example")
+    alerts = _build_alerts(None)
+
+    assert alerts.format_time(datetime(2026, 1, 2, 0, 30, tzinfo=UTC)) == "2026-01-02 08:30 UTC+8"
+    assert alerts._console_url == "https://console.example"
+
+
+def test_alerts_default_to_utc_without_a_console_link(monkeypatch) -> None:
+    monkeypatch.delenv("NOTIFY_TZ", raising=False)
+    monkeypatch.delenv("CONSOLE_URL", raising=False)
+    alerts = _build_alerts(None)
+
+    assert alerts.format_time(datetime(2026, 1, 2, 0, 30, tzinfo=UTC)) == "2026-01-02 00:30 UTC"
+    assert alerts._console_url is None
+
+
+def test_an_unknown_notification_time_zone_fails_the_start(monkeypatch) -> None:
+    monkeypatch.setenv("NOTIFY_TZ", "Mars/Olympus")
+    with pytest.raises(Exception, match="Mars/Olympus"):
+        _build_alerts(None)
 
 
 def test_ready_callback_publishes_run_id_to_supervisor_file(
@@ -338,7 +366,7 @@ def test_database_and_telegram_wiring_are_independent() -> None:
     build_notifier.assert_called_once_with({"enabled": True})
     build_state_store.assert_not_called()
     build_callbacks.assert_not_called()
-    assert trader._notifier is notifier
+    assert trader._alerts._notifier is notifier
 
 
 def test_factory_builds_external_data_adapter() -> None:
@@ -803,13 +831,11 @@ def test_factory_accepts_injected_notifier_and_state_store() -> None:
         database_enabled=False,
         adapter_factories={"crypto": MagicMock(return_value=adapter)},
         notifier=notifier,
-        status_interval_periods=5,
         state_store=state_store,
     )
 
-    assert trader._notifier is notifier
+    assert trader._alerts._notifier is notifier
     assert trader._state_store is state_store
-    assert trader._status_interval == 5
 
 
 def test_factory_rejects_two_notifier_sources() -> None:
@@ -1135,12 +1161,7 @@ def test_one_misstamped_bar_does_not_cost_the_rest_of_a_batch() -> None:
     """The writer refuses a whole batch for one bad stamp, and a batch can be
     a decision's whole window; the good bars are written without it."""
     config = make_test_cfg(mode="sim")
-    notifier = MagicMock(enabled=True)
-    callbacks = _TimescaleCallbacks(
-        config,
-        {"BTCUSDT": resolve_symbol(config, "BTCUSDT")},
-        notifier,
-    )
+    callbacks, alerts = _alerting_callbacks(config)
     callbacks._run_id = "run-1"
     bar = {"open": 99.0, "high": 101.0, "low": 98.0, "close": 100.0, "volume": 10.0}
     stamps = [
@@ -1161,19 +1182,14 @@ def test_one_misstamped_bar_does_not_cost_the_rest_of_a_batch() -> None:
         callbacks.on_ohlcv_batch("BTCUSDT", "H1", [(ts, dict(bar)) for ts in stamps])
 
     assert written == [[stamps[0], stamps[2]]]
-    assert "OHLCV Bar Rejected" in notifier.send_alert.call_args.kwargs["title"]
+    assert [alert["kind"] for alert in alerts] == ["bar_rejected"]
 
 
 def test_failing_bar_writes_alert_once_per_streak_and_never_stop_propagating() -> None:
     """The engine keeps each refused row queued, so every failure must reach
     it; the person needs one alert for the outage, not one per bar."""
     config = make_test_cfg(mode="sim")
-    notifier = MagicMock(enabled=True)
-    callbacks = _TimescaleCallbacks(
-        config,
-        {"BTCUSDT": resolve_symbol(config, "BTCUSDT")},
-        notifier,
-    )
+    callbacks, alerts = _alerting_callbacks(config)
     bar = {"open": 99.0, "high": 101.0, "low": 98.0, "close": 100.0, "volume": 10.0}
 
     with patch(
@@ -1185,8 +1201,8 @@ def test_failing_bar_writes_alert_once_per_streak_and_never_stop_propagating() -
             with pytest.raises(RuntimeError, match="database unavailable"):
                 callbacks.on_ohlcv("BTCUSDT", "H1", bar, datetime(2025, 1, 1, hour, tzinfo=UTC))
 
-    titles = [call.kwargs["title"] for call in notifier.send_alert.call_args_list]
-    assert titles == [f"[{config.strategy_name}] DB Write Failing"]
+    assert [alert["kind"] for alert in alerts] == ["store_write_failing"]
+    assert alerts[0]["message"].startswith("write_run_bars: 3 failures in a row")
     assert callbacks._failures["write_run_bars"] == 5
 
 
@@ -1197,12 +1213,7 @@ def test_live_ohlcv_bar_with_a_rejected_timestamp_is_alerted_and_acknowledged() 
     from librae.core.market_data import BarTimestampError
 
     config = make_test_cfg(mode="sim")
-    notifier = MagicMock(enabled=True)
-    callbacks = _TimescaleCallbacks(
-        config,
-        {"BTCUSDT": resolve_symbol(config, "BTCUSDT")},
-        notifier,
-    )
+    callbacks, alerts = _alerting_callbacks(config)
 
     with patch(
         "librae.db.timescale_writer.write_run_bars",
@@ -1216,65 +1227,44 @@ def test_live_ohlcv_bar_with_a_rejected_timestamp_is_alerted_and_acknowledged() 
             datetime(2025, 1, 1, 0, 30, tzinfo=UTC),
         )
 
-    notifier.send_alert.assert_called_once()
-    assert "OHLCV Bar Rejected" in notifier.send_alert.call_args.kwargs["title"]
-    assert "not H1 bar starts" in notifier.send_alert.call_args.kwargs["message"]
+    [alert] = alerts
+    assert alert["kind"] == "bar_rejected"
+    assert "not H1 bar starts" in alert["message"]
     # The database did not fail, so this must not build toward "DB Write Failing".
     assert callbacks._failures.get("write_run_bars", 0) == 0
 
 
-def test_live_ohlcv_bars_rejected_for_hours_alert_hourly_and_resolve_once() -> None:
-    """A feed that misstamps every bar is one problem, not one per bar: it
-    alerts at the first bar, reminds once an hour with how long and how many,
-    and says once when its bars have been stored for an hour. A bad bar among
-    good ones before then is the same problem, not a new alert."""
+def test_live_ohlcv_bars_rejected_for_hours_record_once_and_resolve_once() -> None:
+    """A feed that misstamps every bar is one problem, not one per bar: it is
+    recorded at the first bar and resolved once its bars have been stored for
+    an hour. A bad bar among good ones before then is the same problem."""
     from librae.core.market_data import BarTimestampError
 
     config = make_test_cfg(mode="sim")
-    notifier = MagicMock(enabled=True)
-    callbacks = _TimescaleCallbacks(
-        config,
-        {"BTCUSDT": resolve_symbol(config, "BTCUSDT")},
-        notifier,
-    )
     start = datetime(2025, 1, 1, tzinfo=UTC)
+    now = [start]
+    callbacks, alerts = _alerting_callbacks(config, clock=lambda: now[0])
     bar = {"open": 99.0, "high": 101.0, "low": 98.0, "close": 100.0, "volume": 10.0}
 
-    class _Clock(datetime):
-        at = start
-
-        @classmethod
-        def now(cls, tz=None):
-            return cls.at
-
-    with (
-        patch("librae.orchestration.live.datetime", _Clock),
-        patch(
-            "librae.db.timescale_writer.write_run_bars",
-            autospec=True,
-            side_effect=BarTimestampError("1 of 1 timestamps are not M1 bar starts"),
-        ) as write,
-    ):
+    with patch(
+        "librae.db.timescale_writer.write_run_bars",
+        autospec=True,
+        side_effect=BarTimestampError("1 of 1 timestamps are not M1 bar starts"),
+    ) as write:
         rejected = write.side_effect
         for minute in range(163):
-            _Clock.at = start + timedelta(minutes=minute)
+            now[0] = start + timedelta(minutes=minute)
             write.side_effect = None if minute == 100 or minute >= 102 else rejected
-            callbacks.on_ohlcv("BTCUSDT", "M1", bar, _Clock.at)
+            callbacks.on_ohlcv("BTCUSDT", "M1", bar, now[0])
             if minute == 161:
-                assert notifier.send_alert.call_count == 2, "not yet clear for an hour"
+                assert len(alerts) == 1, "not yet clear for an hour"
 
-    sent = [call.kwargs for call in notifier.send_alert.call_args_list]
-    assert [alert["title"] for alert in sent] == [
-        f"[{config.strategy_name}] OHLCV Bar Rejected",
-        f"[{config.strategy_name}] OHLCV Bar Rejected",
-        f"[{config.strategy_name}] Resolved",
+    assert [(alert["kind"], alert["resolved"]) for alert in alerts] == [
+        ("bar_rejected", False),
+        ("bar_rejected", True),
     ]
-    first, reminder, resolved = (alert["message"] for alert in sent)
-    assert "not M1 bar starts" in first
-    assert "still so" not in first
-    assert "not M1 bar starts" in reminder
-    assert "still so after 1h 0m, seen 61 times" in reminder
-    assert resolved.startswith("OHLCV Bar Rejected cleared after 1h 42m, seen 101 times")
+    assert "not M1 bar starts" in alerts[0]["message"]
+    assert "cleared after 1h 42m, seen 101 times" in alerts[1]["message"]
 
 
 def test_timescale_callbacks_writes_runtime_event() -> None:
@@ -1316,18 +1306,20 @@ def test_timescale_callbacks_store_a_signals_inputs() -> None:
 
 def test_timescale_callbacks_alert_after_repeated_write_failures() -> None:
     config = make_test_cfg(mode="sim")
-    notifier = MagicMock(enabled=True)
-    callbacks = _TimescaleCallbacks(
-        config, {"BTCUSDT": resolve_symbol(config, "BTCUSDT")}, notifier
-    )
+    callbacks, alerts = _alerting_callbacks(config)
     failing_write = MagicMock(side_effect=RuntimeError("db down"))
     failing_write.__name__ = "failing_write"
+    succeeding = MagicMock()
+    succeeding.__name__ = "failing_write"
 
     for _ in range(3):
         callbacks._write(failing_write)
+    callbacks._write(succeeding)
 
-    notifier.send_alert.assert_called_once()
-    assert "DB Write Failing" in notifier.send_alert.call_args.kwargs["title"]
+    assert [(alert["kind"], alert["resolved"]) for alert in alerts] == [
+        ("store_write_failing", False),
+        ("store_write_failing", True),
+    ]
 
 
 def test_timescale_callbacks_track_failures_per_callback() -> None:
@@ -1335,10 +1327,7 @@ def test_timescale_callbacks_track_failures_per_callback() -> None:
     must not reset another callback's consecutive-failure streak (e.g.
     trade_event writes failing every time) — each is tracked independently."""
     config = make_test_cfg(mode="sim")
-    notifier = MagicMock(enabled=True)
-    callbacks = _TimescaleCallbacks(
-        config, {"BTCUSDT": resolve_symbol(config, "BTCUSDT")}, notifier
-    )
+    callbacks, alerts = _alerting_callbacks(config)
 
     failing_write = MagicMock(side_effect=RuntimeError("db down"))
     failing_write.__name__ = "failing_write"
@@ -1351,7 +1340,7 @@ def test_timescale_callbacks_track_failures_per_callback() -> None:
     callbacks._write(succeeding_write)
     callbacks._write(failing_write)
 
-    notifier.send_alert.assert_called_once()
+    assert len(alerts) == 1
     assert callbacks._failures["failing_write"] == 3
     assert callbacks._failures["succeeding_write"] == 0
 
@@ -1359,16 +1348,13 @@ def test_timescale_callbacks_track_failures_per_callback() -> None:
 def test_timescale_callbacks_critical_write_alerts_on_first_failure() -> None:
     """Critical event writes alert immediately but remain best-effort."""
     config = make_test_cfg(mode="sim")
-    notifier = MagicMock(enabled=True)
-    callbacks = _TimescaleCallbacks(
-        config, {"BTCUSDT": resolve_symbol(config, "BTCUSDT")}, notifier
-    )
+    callbacks, alerts = _alerting_callbacks(config)
     failing_write = MagicMock(side_effect=RuntimeError("db down"))
     failing_write.__name__ = "failing_write"
 
     callbacks._write(failing_write, critical=True)
 
-    notifier.send_alert.assert_called_once()
+    assert len(alerts) == 1
     assert callbacks._failures["failing_write"] == 1
 
 
@@ -1376,10 +1362,7 @@ def test_run_metadata_failure_stops_startup_and_reports_distinct_alert(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     config = make_test_cfg(mode="sim")
-    notifier = MagicMock(enabled=True)
-    callbacks = _TimescaleCallbacks(
-        config, {"BTCUSDT": resolve_symbol(config, "BTCUSDT")}, notifier
-    )
+    callbacks, alerts = _alerting_callbacks(config)
 
     with (
         patch(
@@ -1394,9 +1377,9 @@ def test_run_metadata_failure_stops_startup_and_reports_distinct_alert(
         callbacks.register_run("run-1")
 
     write_perf.assert_not_called()
-    notifier.send_alert.assert_called_once()
-    assert "DB Startup Failed" in notifier.send_alert.call_args.kwargs["title"]
-    assert "trading did not start" in notifier.send_alert.call_args.kwargs["message"]
+    [alert] = alerts
+    assert alert["kind"] == "startup_failed"
+    assert "trading did not start" in alert["message"]
     assert "trading will not start" in caplog.text
 
 
@@ -1411,14 +1394,15 @@ def test_notification_failure_cannot_mask_run_metadata_failure(
                 raise RuntimeError("enabled unavailable")
             return True
 
-        def send_alert(self, **_kwargs: object) -> None:
+        def send_message(self, text: str, **_kwargs: object) -> None:
             raise RuntimeError("send unavailable")
 
     config = make_test_cfg(mode="sim")
+    alerts = Alerts(FailingNotifier())
     callbacks = _TimescaleCallbacks(
         config,
         {"BTCUSDT": resolve_symbol(config, "BTCUSDT")},
-        FailingNotifier(),
+        alerts,
     )
     database_error = RuntimeError("schema is stale")
 
@@ -1432,6 +1416,7 @@ def test_notification_failure_cannot_mask_run_metadata_failure(
         pytest.raises(RuntimeError, match="required run metadata") as error,
     ):
         callbacks.register_run("run-1")
+    alerts.close()
 
     assert error.value.__cause__ is database_error
 
@@ -1460,6 +1445,44 @@ def test_reference_factory_does_not_return_when_run_metadata_parent_is_missing()
 
     write_perf.assert_not_called()
     adapter.fetch_ohlcv.assert_not_called()
+
+
+def test_a_start_failing_on_its_run_row_still_delivers_startup_failed() -> None:
+    """The process exits right after, so the factory waits for the alert to go out."""
+
+    class Recording:
+        enabled = True
+
+        def __init__(self) -> None:
+            self.sent: list[tuple[str, str]] = []
+
+        def send_message(self, text: str, *, audience: str, silent: bool) -> None:
+            time.sleep(0.2)  # a network send: it lands only if someone waits
+            self.sent.append((audience, text))
+
+    notifier = Recording()
+    with (
+        patch("librae.orchestration.live._build_adapter", return_value=MagicMock()),
+        patch("librae.orchestration.live._build_notifier", return_value=notifier),
+        patch(
+            "librae.db.timescale_writer.write_run_metadata",
+            autospec=True,
+            side_effect=RuntimeError("missing schema column"),
+        ),
+        patch("librae.db.timescale_writer.write_strategy_performance", autospec=True),
+        pytest.raises(RuntimeError, match="trading did not start"),
+    ):
+        build_live_trader(
+            MagicMock(),
+            lambda frame: frame,
+            config=make_test_cfg(mode="sim"),
+            state_store=MemoryLiveStateStore(),
+            telegram_config=None,
+        )
+
+    [(audience, text)] = notifier.sent
+    assert audience == "ops"
+    assert text.split("\n")[0].endswith("— Startup Failed")
 
 
 def test_timescale_callbacks_mark_financing_writes_critical() -> None:

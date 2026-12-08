@@ -1151,7 +1151,7 @@ def test_trade_script_reset_names_both_outcome_alerts(tmp_path: Path) -> None:
     result, _ = _signal_runner(tmp_path, "reset", all_containers="quant_smoke-main")
 
     assert result.returncode == 0, result.stderr
-    assert "Halt Reset alert" in result.stdout
+    assert "Halted Resolved alert" in result.stdout
     assert "Halt Reset Refused" in result.stdout
 
 
@@ -2268,3 +2268,21 @@ def test_check_image_runs_the_streamed_check_against_the_selected_config(
     assert refused.returncode != 0
     assert "strategy.description must be a non-empty string" in refused.stderr
     assert "1 problem(s)" in refused.stderr
+
+
+@pytest.mark.parametrize(
+    "name", ["TELEGRAM_CHAT_ID", "TELEGRAM_OPS_CHAT_ID", "NOTIFY_TZ", "CONSOLE_URL"]
+)
+def test_trade_passes_each_notification_setting_from_the_host_env(name: str) -> None:
+    """Unset on the host, each reaches the container empty, which means its default.
+
+    Only the started run notifies; the image check sends nothing.
+    """
+    script = (DEPLOY / "trade.sh").read_text(encoding="utf-8")
+    start = script[script.index("cmd_start() {") : script.index("cmd_inspect() {")]
+    check = script[script.index("run_image_check() {") : script.index("cmd_start() {")]
+
+    assert f'        -e {name}="${{{name}:-}}"\n' in start
+    if name != "TELEGRAM_CHAT_ID":
+        assert name not in check
+    assert DECLARED[name].where is Where.ENV

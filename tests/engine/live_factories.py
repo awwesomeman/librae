@@ -17,6 +17,7 @@ import pandas as pd
 from librae.core.cost_model import CostModel
 from librae.core.run_config import AccountConfig, ExecutionPolicy, RunConfig
 from librae.core.strategy import Context, OrderIntent, Strategy
+from librae.live.alerts import EVENTS, Alerts, with_symbol
 from librae.live.engine import LiveTrader
 from librae.live.execution_identity import ExecutionIdentity
 from librae.live.executor import LiveExecutor
@@ -232,3 +233,86 @@ def make_live_trader(
     )
     trader.STALE_DATA_TOLERANCE_BARS = 100
     return trader
+
+
+def capture_alerts(
+    target: LiveTrader | Alerts,
+    into: list | None = None,
+    *,
+    audience: str | None = "ops",
+    headlines: bool = False,
+) -> list:
+    """Record each notification ``target`` emits once deduplicated, pushed or not.
+
+    Each is a dict of ``kind``, ``name`` (the event name a person reads,
+    ``Resolved`` appended for a resolution), ``symbol``, ``cause`` (the
+    reason without its symbol), ``message`` (the reason line, led by its
+    symbol), ``text`` (name and message joined), ``repeat`` and
+    ``resolved``; with ``headlines``, only its ``headline``. Only
+    ``audience``'s, the ops channel's by default; None records both. Trades
+    have their own calls and are not recorded.
+    """
+    alerts = target if isinstance(target, Alerts) else target._alerts
+    emitted: list[dict] = [] if into is None else into
+    emit = alerts._emit
+
+    def record(kind, symbol, message, *, repeat=False, resolved=False):
+        if audience is None or EVENTS[kind].audience == audience:
+            name = EVENTS[kind].name + (" Resolved" if resolved else "")
+            reason = with_symbol(symbol, message)
+            alert = {
+                "kind": kind,
+                "name": name,
+                "symbol": symbol,
+                "cause": message,
+                "message": reason,
+                "text": f"{name}: {reason}",
+                "repeat": repeat,
+                "resolved": resolved,
+            }
+            emitted.append(headline(alert) if headlines else alert)
+        emit(kind, symbol, message, repeat=repeat, resolved=resolved)
+
+    alerts._emit = record
+    return emitted
+
+
+def titled(alerts: list[dict], title: str) -> list[dict]:
+    """Alerts named ``title``, or whose reason starts with it, as a halt's or skip's cause does.
+
+    ``title`` may lead with the symbol, as the reason line does.
+    """
+    return [
+        alert
+        for alert in alerts
+        if alert["name"] == title
+        or alert["message"].startswith(title)
+        or alert["cause"].startswith(title)
+    ]
+
+
+# Kinds whose reason leads with the specific cause, such as a halt's.
+_CAUSE_LED = {"halted", "halt_progress", "group_failed", "exit_skipped", "entry_unfunded"}
+
+
+def headline(alert: dict) -> str:
+    """What an alert is about in a word: its cause for a cause-led kind, else its name."""
+    if alert["kind"] in _CAUSE_LED and not alert["resolved"]:
+        return alert["cause"].split(":", 1)[0]
+    return alert["name"]
+
+
+def exactly(alerts: list[dict], title: str) -> list[dict]:
+    """Alerts whose headline is ``title``; ``Resolved`` matches every resolution.
+
+    ``title`` may end with ``: SYMBOL``, matching only that symbol's.
+    """
+    if title == "Resolved":
+        return [alert for alert in alerts if alert["resolved"]]
+    head, _, symbol = title.partition(": ")
+    return [
+        alert
+        for alert in alerts
+        if (headline(alert) == title and not alert["resolved"])
+        or (symbol and headline(alert) == head and alert["symbol"] == symbol)
+    ]
