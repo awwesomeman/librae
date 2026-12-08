@@ -1,13 +1,18 @@
 """The database-free image check that `trade.sh` and a deploy repo's CI share."""
 
+import ast
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 
+import check_script
 import pytest
-from librae.deploy_check import check, main
+
+_module = check_script.load()
+check = _module.check
+main = _module.main
 
 GOOD_DESCRIPTION = (
     "Trades one index future.\nEnters on a breakout, exits at the close.\nFixed size."
@@ -197,12 +202,8 @@ def test_main_exits_zero_for_a_consistent_deployment_and_checks_credentials_on_r
     assert main(["--check-live-credentials"]) == 1
 
 
-def test_the_script_runs_standalone_like_the_image_runs_it(tmp_path: Path) -> None:
-    """trade.sh mounts the file into an image and runs it, not as librae.deploy_check."""
-    script = Path(sys.modules["librae.deploy_check"].__file__ or "")
-    mounted = tmp_path / "mounted" / "deploy_check.py"
-    mounted.parent.mkdir()
-    mounted.write_text(script.read_text(encoding="utf-8"), encoding="utf-8")
+def test_the_script_runs_on_stdin_like_the_image_runs_it(tmp_path: Path) -> None:
+    """trade.sh streams the check to `python -`, with the strategy under the cwd."""
     work = tmp_path / "work"
     (work / "stratpkg").mkdir(parents=True)
     (work / "stratpkg" / "__init__.py").write_text("", encoding="utf-8")
@@ -210,7 +211,8 @@ def test_the_script_runs_standalone_like_the_image_runs_it(tmp_path: Path) -> No
     config = _config(tmp_path, description=None)
 
     result = subprocess.run(
-        [sys.executable, str(mounted)],
+        [sys.executable, "-"],
+        input=check_script.source(),
         env={**os.environ, **_env(config, module="stratpkg.run")},
         cwd=work,
         capture_output=True,
@@ -227,14 +229,11 @@ def test_the_script_runs_standalone_like_the_image_runs_it(tmp_path: Path) -> No
 
 
 def test_the_check_imports_only_the_standard_library_and_pyyaml() -> None:
-    import ast
-
-    source = Path(sys.modules["librae.deploy_check"].__file__ or "").read_text(encoding="utf-8")
     imported = {
         node.module.split(".")[0]
         if isinstance(node, ast.ImportFrom) and node.module
         else alias.name.split(".")[0]
-        for node in ast.walk(ast.parse(source))
+        for node in ast.walk(ast.parse(check_script.source()))
         if isinstance(node, ast.Import | ast.ImportFrom)
         for alias in (node.names if isinstance(node, ast.Import) else [None])
     }

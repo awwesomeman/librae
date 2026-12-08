@@ -29,16 +29,18 @@
 #   ./deploy/trade.sh reset momentum-live
 #   ./deploy/trade.sh stop momentum-live
 #
-# check-image runs only the database-free configuration check
-# (librae/deploy_check.py of this checkout) in the image start would use, and starts no
-# deployment. It takes start's account, currency, strategy, mode, --config and
+# check-image runs only the database-free configuration check in the image
+# start would use, and starts no deployment. The check is Python embedded in
+# this script and streamed to the image's interpreter, so this file is all a
+# deployment target or a CI job needs, whatever Librae version the image
+# carries. It takes start's account, currency, strategy, mode, --config and
 # --image, and has no --credentials: the check container has no network and
 # receives no credentials or DSN, and the check needs no TRADE_TIMESCALE_DSN,
-# so a pull-request CI job can run it after pulling the pinned image. It fails, listing every problem, when the strategy
-# module is missing, the config cannot be read, its strategy.account differs
-# from the account and currency given, or sim or live mode has no
-# strategy.description. start runs the same check before it touches the
-# database or replaces a container.
+# so a pull-request CI job can run it after pulling the pinned image. It
+# fails, listing every problem, when the strategy module is missing, the
+# config cannot be read, its strategy.account differs from the account and
+# currency given, or sim or live mode has no strategy.description. start runs
+# the same check before it touches the database or replaces a container.
 #
 # Strategy code comes from the immutable image selected by --image, else the
 # TRADE_IMAGE_REF in the process environment, else TRADE_IMAGE_REF in .env (see
@@ -415,39 +417,212 @@ select_trade_image() {
     SELECTED_RUNTIME_REVISION="${runtime_revision}"
 }
 
-# Run the database-free configuration check in the image. The checkout's
-# librae/deploy_check.py is mounted read-only and run by the image's python,
-# so the check does not depend on the Librae version the image carries; it
-# imports only the standard library and PyYAML.
-# strategy module present, config readable, account and currency matching the
-# deployment, description written for sim and live. The container has no
-# network. Extra arguments after the seventh go to `docker run` ahead of the
-# image (config mount, credentials); a seventh argument of "true" also checks
-# the live broker credentials those carry.
+# Run the database-free configuration check in the image: strategy module
+# present, config readable, account and currency matching the deployment,
+# description written for sim and live. The Python below is streamed to the
+# image's interpreter on stdin, so this script stays the only file a
+# deployment target needs and the check does not depend on the Librae version
+# the image carries; it imports only the standard library and PyYAML. The
+# container has no network. Extra arguments after the seventh go to
+# `docker run` ahead of the image (config mount, credentials); a seventh
+# argument of "true" also checks the live broker credentials those carry.
 run_image_check() {
     local image="$1" strategy="$2" container_config="$3" account_id="$4"
     local currency="$5" mode="$6" check_credentials="$7"
     shift 7
-    local check_script="${PROJECT_ROOT}/librae/deploy_check.py"
-    if [[ ! -f "${check_script}" ]]; then
-        echo "Image check script not found: ${check_script}" >&2
-        exit 1
-    fi
     local check_args=()
     if [[ "${check_credentials}" == "true" ]]; then
         check_args+=(--check-live-credentials)
     fi
-    docker run --rm \
+    docker run --rm -i \
         --network none \
         ${@+"$@"} \
-        -v "${check_script}:/librae-check/deploy_check.py:ro" \
         -e TRADE_RUN_MODULE="strategies.${strategy}.run" \
         -e TRADE_CONFIG_PATH="${container_config}" \
         -e TRADE_ACCOUNT_ID="${account_id}" \
         -e TRADE_CURRENCY="${currency}" \
         -e TRADE_MODE="${mode}" \
         "${image}" \
-        python /librae-check/deploy_check.py "${check_args[@]+"${check_args[@]}"}"
+        python - "${check_args[@]+"${check_args[@]}"}" <<'PY'
+"""Pre-start check of a strategy image's configuration, with no database.
+
+Runs inside the image that will trade and reads its inputs from the
+environment:
+
+- ``TRADE_RUN_MODULE``: the strategy's runner module, e.g. ``strategies.x.run``
+- ``TRADE_CONFIG_PATH``: the strategy config file the runner will read
+- ``TRADE_ACCOUNT_ID``, ``TRADE_CURRENCY``: the account the deployment binds to
+- ``TRADE_MODE``: ``backtest``, ``sim`` or ``live``
+
+It lists every problem it finds and exits non-zero, so one run reports all of
+them.
+
+This text is embedded in ``deploy/trade.sh`` and streamed to the image's
+interpreter on stdin, so ``trade.sh`` stays the one file a deployment target
+needs and the check does not depend on which Librae version the image carries;
+images built before it existed are checked the same way. It therefore imports
+only the standard library and PyYAML, never ``librae``; keep it that way.
+
+``--check-live-credentials`` also validates the broker credentials in the
+environment for a live run; it is meant for the start path, where Docker has
+loaded the account's credential files, and is a no-op for other modes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import os
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+import yaml
+
+DESCRIPTION_HINT = (
+    "strategy.description must be a non-empty string in sim and live mode: "
+    "write 1-3 plain lines saying what the strategy trades, its entry rule, "
+    "its exit rule and how it sizes positions"
+)
+
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+MODES = ("backtest", "sim", "live")
+
+
+def _module_problem(module: str) -> str | None:
+    try:
+        found = importlib.util.find_spec(module) is not None
+    except ValueError:
+        found = False
+    except ModuleNotFoundError as exc:
+        # A parent package of the module is absent, or the package imports
+        # something that is: only the first is a missing strategy module.
+        found = False
+        if exc.name is not None and not (module + ".").startswith(exc.name + "."):
+            return f"cannot import strategy module {module}: {exc}"
+    except ImportError as exc:
+        return f"cannot import strategy module {module}: {exc}"
+    return None if found else f"missing strategy module: {module}"
+
+
+def _load_config(config_path: Path) -> tuple[dict[str, object], str | None]:
+    try:
+        text = config_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return {}, f"cannot read strategy config {config_path}: {exc.strerror or exc}"
+    try:
+        loaded = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        return {}, f"strategy config {config_path} is not valid YAML: {exc}"
+    if loaded is None:
+        return {}, None
+    if not isinstance(loaded, dict):
+        return {}, f"strategy config {config_path} must be a mapping at the top level"
+    return loaded, None
+
+
+def config_problems(config_path: Path, *, account_id: str, currency: str, mode: str) -> list[str]:
+    """Problems in the strategy config for this account, currency and mode."""
+    config, problem = _load_config(config_path)
+    if problem is not None:
+        return [problem]
+
+    strategy = config.get("strategy")
+    strategy = strategy if isinstance(strategy, dict) else {}
+    account = strategy.get("account")
+    account = account if isinstance(account, dict) else {}
+
+    problems: list[str] = []
+    if account.get("account_id") != account_id:
+        problems.append(
+            f"strategy account_id mismatch: expected {account_id!r}, "
+            f"found {account.get('account_id')!r} in {config_path}"
+        )
+    if account.get("currency") != currency:
+        problems.append(
+            f"strategy currency mismatch: expected {currency!r}, "
+            f"found {account.get('currency')!r} in {config_path}"
+        )
+    if mode in ("sim", "live"):
+        description = strategy.get("description")
+        if not isinstance(description, str) or not description.strip():
+            problems.append(f"{DESCRIPTION_HINT} ({config_path})")
+    return problems
+
+
+def live_credential_problems(environ: Mapping[str, str]) -> list[str]:
+    """Problems in the broker credentials a live run reads from the environment."""
+    if not any(environ.get(name) for name in ("BINANCE_API_KEY", "SHIOAJI_API_KEY", "IBKR_HOST")):
+        return ["live credentials must define BINANCE_API_KEY, SHIOAJI_API_KEY, or IBKR_HOST"]
+    problems: list[str] = []
+    if environ.get("BINANCE_API_KEY") and not environ.get("BINANCE_API_SECRET"):
+        problems.append("BINANCE_API_SECRET is required alongside BINANCE_API_KEY")
+    if environ.get("SHIOAJI_API_KEY") and not environ.get("SHIOAJI_SECRET_KEY"):
+        problems.append("SHIOAJI_SECRET_KEY is required alongside SHIOAJI_API_KEY")
+    if environ.get("IBKR_HOST") in _LOOPBACK_HOSTS:
+        problems.append(
+            "IBKR_HOST cannot use container loopback; use host.docker.internal or a service name"
+        )
+    return problems
+
+
+def check(environ: Mapping[str, str], *, live_credentials: bool = False) -> list[str]:
+    """Every problem for the deployment the environment describes."""
+    names = (
+        "TRADE_RUN_MODULE",
+        "TRADE_CONFIG_PATH",
+        "TRADE_ACCOUNT_ID",
+        "TRADE_CURRENCY",
+        "TRADE_MODE",
+    )
+    absent = [name for name in names if not environ.get(name)]
+    if absent:
+        return [f"missing environment variable: {name}" for name in absent]
+
+    mode = environ["TRADE_MODE"]
+    problems: list[str] = []
+    if mode not in MODES:
+        problems.append(f"TRADE_MODE must be one of {', '.join(MODES)}, got: {mode!r}")
+    module_problem = _module_problem(environ["TRADE_RUN_MODULE"])
+    if module_problem is not None:
+        problems.append(module_problem)
+    problems += config_problems(
+        Path(environ["TRADE_CONFIG_PATH"]),
+        account_id=environ["TRADE_ACCOUNT_ID"],
+        currency=environ["TRADE_CURRENCY"],
+        mode=mode,
+    )
+    if live_credentials and mode == "live":
+        problems += live_credential_problems(environ)
+    return problems
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="trade.sh check-image",
+        description=__doc__.split("\n\n", 1)[0],
+    )
+    parser.add_argument(
+        "--check-live-credentials",
+        action="store_true",
+        help="also validate the live broker credentials in the environment",
+    )
+    args = parser.parse_args(argv)
+
+    problems = check(os.environ, live_credentials=args.check_live_credentials)
+    if not problems:
+        return 0
+    print(f"deploy check failed with {len(problems)} problem(s):", file=sys.stderr)
+    for problem in problems:
+        print(f"  - {problem}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PY
 }
 
 cmd_check_image() {

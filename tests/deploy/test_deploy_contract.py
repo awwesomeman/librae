@@ -4,10 +4,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 from pathlib import Path, PurePosixPath
 from typing import get_args, get_type_hints
 
+import check_script
 import pytest
 import yaml
 from librae.config.env import DECLARED, ENV_VARS, SECRET_NAMES, Where
@@ -283,7 +285,6 @@ def _run_trade_script(
     image_present: bool = False,
     start_options: list[str] | None = None,
     extra_env: dict[str, str] | None = None,
-    omit_check_script: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     bash = _find_bash()
 
@@ -301,10 +302,6 @@ def _run_trade_script(
     isolated_trade_script = isolated_deploy_dir / "trade.sh"
     if not isolated_trade_script.exists():
         shutil.copy2(DEPLOY / "trade.sh", isolated_trade_script)
-    isolated_check_script = tmp_path / "librae" / "deploy_check.py"
-    if not omit_check_script and not isolated_check_script.exists():
-        isolated_check_script.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT / "librae" / "deploy_check.py", isolated_check_script)
     docker_log = tmp_path / "docker.log"
     fake_docker = tmp_path / "docker"
     fake_docker.write_text(
@@ -372,16 +369,48 @@ elif [[ "$1" == "inspect" ]]; then
 elif [[ "$1" == "run" && "$2" == "--rm" ]]; then
     expected_account_id=""
     expected_currency=""
+    is_check=""
+    previous=""
+    mount=""
+    check_env=()
+    script_args=()
     for argument in "$@"; do
-        if [[ "${argument}" == TRADE_ACCOUNT_ID=* ]]; then
-            expected_account_id="${argument#TRADE_ACCOUNT_ID=}"
-        elif [[ "${argument}" == TRADE_CURRENCY=* ]]; then
-            expected_currency="${argument#TRADE_CURRENCY=}"
+        if [[ -n "${is_check}" ]]; then
+            script_args+=("${argument}")
+        elif [[ "${argument}" == "-" && "${previous}" == "python" ]]; then
+            is_check=1
+        elif [[ "${previous}" == "-v" ]]; then
+            mount="${argument}"
+        elif [[ "${previous}" == "-e" && "${argument}" == *=* ]]; then
+            check_env+=("${argument}")
+            if [[ "${argument}" == TRADE_ACCOUNT_ID=* ]]; then
+                expected_account_id="${argument#TRADE_ACCOUNT_ID=}"
+            elif [[ "${argument}" == TRADE_CURRENCY=* ]]; then
+                expected_currency="${argument#TRADE_CURRENCY=}"
+            fi
         fi
+        previous="${argument}"
     done
-    # Only the configuration check names an account; the schema check does not.
-    if [[ "$*" != *"/librae-check/deploy_check.py"* ]]; then
+    # Only the configuration check is streamed a script on stdin; the schema
+    # check is not.
+    if [[ -z "${is_check}" ]]; then
         exit 0
+    fi
+    cat > "${FAKE_DOCKER_STATE_FILE}.check-stdin"
+    if [[ -n "${FAKE_RUN_CHECK:-}" ]]; then
+        # Run the streamed script as the image would, with the mounted config
+        # taken from the host and the strategy package from FAKE_PYTHONPATH.
+        env_for_check=()
+        for entry in "${check_env[@]}"; do
+            if [[ "${entry}" == TRADE_CONFIG_PATH=* && "${mount}" == *":${entry#TRADE_CONFIG_PATH=}:"* ]]; then
+                entry="TRADE_CONFIG_PATH=${mount%%:*}"
+            fi
+            env_for_check+=("${entry}")
+        done
+        PYTHONPATH="${FAKE_PYTHONPATH}" env "${env_for_check[@]}" \
+            "${FAKE_PYTHON}" - "${script_args[@]+"${script_args[@]}"}" \
+            < "${FAKE_DOCKER_STATE_FILE}.check-stdin"
+        exit $?
     fi
     if [[ -n "${FAKE_CHECK_FAILURE:-}" ]]; then
         printf '%s\n' "${FAKE_CHECK_FAILURE}" >&2
@@ -1618,7 +1647,7 @@ def test_trade_container_uses_reachable_service_endpoints() -> None:
     assert 'credential_args+=(--env-file "${credentials_file}")' in script
     assert '--filter "label=io.librae.managed=true"' in script
     # An empty "$@" is an unbound variable under `set -u` on Bash 3.2.
-    assert '        ${@+"$@"} \\\n        -v "${check_script}' in script
+    assert '        ${@+"$@"} \\\n        -e TRADE_RUN_MODULE' in script
     assert "container_ready_file()" in script
     assert "container_ready_token()" in script
     assert "valid_ready_marker()" in script
@@ -2023,17 +2052,19 @@ def test_check_image_runs_only_the_database_free_check_without_network_or_creden
     runs = [call for call in docker_calls if call.startswith("run ")]
     assert len(runs) == 1
     run = runs[0]
-    assert run.startswith("run --rm --network none ")
+    assert run.startswith("run --rm -i --network none ")
     assert f"-v {config_file}:/app/deployment/config.yaml:ro" in run
     assert "-e TRADE_CONFIG_PATH=/app/deployment/config.yaml" in run
     assert "-e TRADE_RUN_MODULE=strategies.smoke.run" in run
     assert "-e TRADE_ACCOUNT_ID=account-main" in run
     assert "-e TRADE_CURRENCY=USD" in run
     assert "-e TRADE_MODE=sim" in run
-    assert f"{image_reference} python /librae-check/deploy_check.py" in run
-    # The checkout's script is mounted, so the image's own librae is not asked.
+    # The check is streamed on stdin, so it asks nothing of the image's librae.
+    assert run.endswith(f"{image_reference} python -")
     assert "-m librae" not in run
-    assert f"-v {tmp_path}/librae/deploy_check.py:/librae-check/deploy_check.py:ro" in run
+    assert (tmp_path / "docker-state.check-stdin").read_text(encoding="utf-8") == (
+        check_script.source()
+    )
     assert "--check-live-credentials" not in run
     assert "--env-file" not in run
     assert "TIMESCALE_DSN" not in run
@@ -2148,12 +2179,11 @@ def test_start_runs_the_shared_check_before_the_database_check(tmp_path: Path) -
     runs = [call for call in docker_calls if call.startswith("run --rm ")]
     assert len(runs) == 2
     configuration_check, schema_check = runs
-    assert "python /librae-check/deploy_check.py --check-live-credentials" in configuration_check
-    assert "/librae-check/deploy_check.py:ro" in configuration_check
+    assert configuration_check.endswith("python - --check-live-credentials")
     assert "--network none" in configuration_check
     assert f"--env-file {credentials_file}" in configuration_check
     assert "-e TRADE_MODE=live" in configuration_check
-    assert "deploy_check" not in schema_check
+    assert "python -c" in schema_check
     assert "-e TIMESCALE_DSN" in schema_check
     assert docker_calls.index(configuration_check) < docker_calls.index(schema_check)
 
@@ -2172,8 +2202,10 @@ def test_start_stops_before_the_database_when_the_shared_check_fails(tmp_path: P
     assert not any(call.startswith(("rm ", "run -d ")) for call in docker_calls)
 
 
-def test_the_check_does_not_depend_on_the_image_carrying_it(tmp_path: Path) -> None:
-    """An image built before the check existed has no librae.deploy_check."""
+def test_the_check_is_streamed_to_the_image_and_needs_nothing_else_on_the_host(
+    tmp_path: Path,
+) -> None:
+    """trade.sh is installed alone on a deployment target, and old images lack the check."""
     image_reference = f"registry.example/librae-trade@sha256:{'c' * 64}"
 
     check, check_calls = _run_trade_script(
@@ -2188,20 +2220,51 @@ def test_the_check_does_not_depend_on_the_image_carrying_it(tmp_path: Path) -> N
         (start, start_calls, tmp_path / "start"),
     ):
         assert result.returncode == 0, result.stderr
-        run = next(call for call in calls if call.startswith("run --rm "))
-        assert f"-v {root}/librae/deploy_check.py:/librae-check/deploy_check.py:ro" in run
-        assert "python /librae-check/deploy_check.py" in run
+        assert [path.name for path in root.iterdir() if path.is_dir()] == ["deploy"]
+        run = next(call for call in calls if call.startswith("run --rm -i "))
+        assert " -v " not in run
         assert "-m librae" not in run
+        stdin = (root / "docker-state.check-stdin").read_text(encoding="utf-8")
+        assert stdin == check_script.source()
 
 
-def test_check_image_names_a_checkout_without_the_check_script(tmp_path: Path) -> None:
-    result, docker_calls = _run_trade_script(
-        tmp_path,
-        image_reference=f"registry.example/librae-trade@sha256:{'d' * 64}",
-        arguments=_check_image_arguments(),
-        omit_check_script=True,
+def test_check_image_runs_the_streamed_check_against_the_selected_config(
+    tmp_path: Path,
+) -> None:
+    strategies = tmp_path / "image" / "strategies"
+    (strategies / "smoke").mkdir(parents=True)
+    (strategies / "__init__.py").write_text("", encoding="utf-8")
+    (strategies / "smoke" / "__init__.py").write_text("", encoding="utf-8")
+    (strategies / "smoke" / "run.py").write_text("", encoding="utf-8")
+    config_body = "strategy:\n  account:\n    account_id: account-main\n    currency: USD\n"
+    described = tmp_path / "described.yaml"
+    described.write_text(
+        "strategy:\n  description: Trades one future.\n" + config_body[len("strategy:\n") :],
+        encoding="utf-8",
+    )
+    bare = tmp_path / "bare.yaml"
+    bare.write_text(config_body, encoding="utf-8")
+    environment = {
+        "FAKE_RUN_CHECK": "1",
+        "FAKE_PYTHON": sys.executable,
+        "FAKE_PYTHONPATH": str(tmp_path / "image"),
+    }
+    image_reference = f"registry.example/librae-trade@sha256:{'e' * 64}"
+
+    passed, _ = _run_trade_script(
+        tmp_path / "passed",
+        image_reference=image_reference,
+        arguments=_check_image_arguments("--config", str(described)),
+        extra_env=environment,
+    )
+    refused, _ = _run_trade_script(
+        tmp_path / "refused",
+        image_reference=image_reference,
+        arguments=_check_image_arguments("--config", str(bare)),
+        extra_env=environment,
     )
 
-    assert result.returncode != 0
-    assert "Image check script not found" in result.stderr
-    assert not any(call.startswith("run ") for call in docker_calls)
+    assert passed.returncode == 0, passed.stderr
+    assert refused.returncode != 0
+    assert "strategy.description must be a non-empty string" in refused.stderr
+    assert "1 problem(s)" in refused.stderr

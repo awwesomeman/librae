@@ -452,12 +452,14 @@ files. The source directory does not have to use Git; it should have its own
 A sim or live deployment's `config.yaml` must set `strategy.description` to a
 non-empty string: one to three plain lines saying what the strategy trades, its
 entry, its exit and how it sizes positions; the run stores it and the console
-shows it. The check `librae/deploy_check.py`, which `trade.sh start` mounts into
-the image and runs before it touches the database or replaces a container,
-enforces this. It needs only the image's Python and PyYAML, so it runs on an
-image built with any Librae version. It also fails when the runner module is
-missing, the config cannot be read, or its `strategy.account` differs from the
-deployment's account and currency; it lists every problem at once.
+shows it. A configuration check embedded in `deploy/trade.sh`, which `trade.sh
+start` runs in the image before it touches the database or replaces a
+container, enforces this. `trade.sh` streams it to the image's Python, which
+needs only PyYAML, so `trade.sh` stays the one file a deployment target needs
+and the check runs on an image built with any Librae version. It also fails
+when the runner module is missing, the config cannot be read, or its
+`strategy.account` differs from the deployment's account and currency; it lists
+every problem at once.
 
 The same check needs no database, network or credentials, so a repository that
 owns strategies can fail a pull request on it. After pulling the pinned image,
