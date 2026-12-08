@@ -26,6 +26,21 @@ class BarDataFetcher(Protocol):
     ) -> pd.DataFrame: ...
 
 
+class BrokerSessionLostError(Exception):
+    """The fetcher's stateful connection is gone and only a new process can reconnect.
+
+    A ``BarDataFetcher`` raises it only for a long-lived session or stream
+    it cannot recover in this process, once the failure has lasted minutes,
+    and only where a new process logs in afresh. A stateless source does
+    not: a venue outage, a rate limit or a spent quota is a plain fetch
+    error, since a restart would not clear it and would start up against a
+    venue that is still down. The engine records it as a failed fetch and,
+    for a required symbol, ends the run between poll cycles once its state
+    is written (``LiveTrader._exit_on_session_lost``): its supervisor starts
+    a new process, which reconnects and recovers its state.
+    """
+
+
 class MarketDataRouteOwner(Protocol):
     """Optional capability declaring which native adapter contract is used.
 

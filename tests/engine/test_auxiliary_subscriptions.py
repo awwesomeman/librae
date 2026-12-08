@@ -346,7 +346,7 @@ class TestAuxiliaryCannotBreakTheCycle:
             }
         )
 
-    def _run(self, auxiliary_fetch, *, symbols=("BTCUSDT",), optional=()):
+    def _run(self, auxiliary_fetch, *, symbols=("BTCUSDT",), optional=(), runners=None):
         from librae.core.strategy import Strategy
 
         from tests.engine.live_factories import _test_cfg, make_live_runner
@@ -385,6 +385,8 @@ class TestAuxiliaryCannotBreakTheCycle:
                 auxiliary_subscriptions=(AuxiliarySubscription(symbol="BTCUSDT", timeframe="D1"),),
             ),
         )
+        if runners is not None:
+            runners.append(runner)
         runner._poll_cycle()
         return seen
 
@@ -394,14 +396,16 @@ class TestAuxiliaryCannotBreakTheCycle:
 
         assert self._run(explode), "the primary cadence must still evaluate"
 
-    def test_a_lost_broker_session_on_an_auxiliary_feed_ends_the_cycle(self) -> None:
+    def test_a_lost_broker_session_on_an_auxiliary_feed_ends_the_run_between_cycles(self) -> None:
         from librae.integrations import BrokerSessionLostError
 
         def lost():
             raise BrokerSessionLostError("session gone")
 
-        with pytest.raises(BrokerSessionLostError):
-            self._run(lost)
+        runners = []
+        assert not self._run(lost, runners=runners), "no decision on a lost session"
+        with pytest.raises(BrokerSessionLostError, match="session gone"):
+            runners[0]._exit_on_session_lost()
 
     def test_unusable_auxiliary_rows_do_not_stop_the_primary(self) -> None:
         """Normalization runs on auxiliary data too; a duplicate timestamp

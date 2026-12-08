@@ -373,8 +373,9 @@ consume the same multiplier.
   a poll for complete bars raises, so the engine reports a failing fetch
   rather than a quiet feed. A `ShioajiConnectionError` that lasts two query
   spacings raises `BrokerSessionLostError` (`librae.integrations`), which
-  ends `LiveTrader.run` without a clean stop so the process supervisor
-  starts it again with a new login. The rules and
+  ends `LiveTrader.run` without a clean stop, once its state is written, so the
+  process supervisor starts it again with a new login
+  ([rules](docs/guides/engine-usage.md#data-readiness-and-staleness-live-and-sim)). The rules and
   their evidence are in `librae/brokers/shioaji_stream.py`. That path is
   verified on TAIFEX futures only: a `fetch_ohlcv` without dates of any other
   contract (stock, index, option) raises `ValueError` rather than poll

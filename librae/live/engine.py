@@ -140,7 +140,6 @@ from .execution_identity import (
     runtime_state_key,
 )
 from .executor import (
-    BrokerSessionLostError,
     BrokerUnavailableError,
     ExecutionReport,
     LiveExecutor,
@@ -151,6 +150,7 @@ from .halt_file import read_halt_file, write_halt_file
 from .interfaces import (
     BarCallback,
     BarDataFetcher,
+    BrokerSessionLostError,
     FinancingCashFlowCallback,
     HeartbeatCallback,
     Notifier,
@@ -217,6 +217,8 @@ class _MarketDataFetchResult:
     audit_rows: tuple[_OhlcvAuditRow, ...] = ()
     corrections: tuple[_OhlcvAuditRow, ...] = ()
     error: Exception | None = None
+    # Whether ``frame``, fetched or cached, is past its next observation's due time.
+    stale: bool = False
 
 
 def _validate_feature_output(
@@ -1085,6 +1087,12 @@ class LiveTrader:
         self._last_financing_ts: dict[str, datetime] = {}
         self._last_funding_settled_at: dict[str, datetime] = {}
         self._stale_alerted: dict[MarketDataSubscription, bool] = {}
+        # The first lost broker session of a required symbol and when it was
+        # reported; never cleared, since the run ends on it
+        # (_exit_on_session_lost).
+        self._session_lost: tuple[BrokerSessionLostError, datetime] | None = None
+        self._session_lost_deferral_alerted = False
+        self._session_lost_exit_note = ""
         self._data_gap_alerted = False
         self._auxiliary_never_delivered: set[MarketDataSubscription] = set()
         self._unanchored_reported: set[MarketDataSubscription] = set()
@@ -1961,6 +1969,13 @@ class LiveTrader:
     # than submitting decisions from obsolete market snapshots.
     STALE_DATA_TOLERANCE_BARS = 2
 
+    # How long a run whose broker session is lost keeps running for its
+    # checkpoint to land before it exits anyway. A restart from an older
+    # checkpoint loses the unwritten rows, which the exit alert lists; a
+    # store down this long is its own incident, and the halt file keeps a
+    # halt across the restart regardless.
+    SESSION_LOST_EXIT_DEADLINE = timedelta(minutes=30)
+
     # How long past a bar's availability the symbols that have it wait for a
     # required symbol whose bar is available by then too (see _held_cohort).
     # A venue starts each symbol's next candle at its own time, and an
@@ -2037,8 +2052,126 @@ class LiveTrader:
             stale_alerted=self._stale_alerted,
             unanchored_reported=self._unanchored_reported,
             notify=self._notify,
+            record=lambda detail: self._record_runtime_event(
+                "decision_skipped", detail, symbol=symbol
+            ),
             strategy_name=self._executor.strategy_name,
         )
+
+    def _judge_freshness(self, symbol: str, result: _MarketDataFetchResult) -> bool:
+        """Whether ``result``'s frame is stale, failed fetches included.
+
+        A failed fetch is judged on the cached frame it carries, so a feed
+        that alternates errors with stale answers is seen as one stall. A
+        symbol still warming up is not judged: its cache can trail a healthy
+        feed, as a simulation's does while its source has not filled a hole.
+        """
+        frame = result.frame
+        if (
+            result.outcome == "terminal"
+            or frame is None
+            or frame.empty
+            or self._warmup_gap(symbol, self._ohlcv_cache.get(symbol)) is not None
+        ):
+            return False
+        latest = pd.Timestamp(frame["ts"].iloc[-1])
+        if latest.tzinfo is None:
+            raise ValueError(f"{symbol} latest completed bar timestamp must be timezone-aware")
+        latest_ts = latest.to_pydatetime().astimezone(UTC)
+        # Simulation runs against a live feed too, so an observation past
+        # its expected close means the same thing there as in live: this
+        # cycle has no usable market event for that subscription. Backtest
+        # replays history and never reaches here, where wall-clock
+        # staleness would be meaningless.
+        return not self._final_bars_pending(symbol, latest_ts) and self._check_staleness(
+            symbol, latest_ts
+        )
+
+    def _note_session_lost(self, symbol: str, error: BrokerSessionLostError) -> None:
+        """Lock the run onto its first required symbol's lost broker session.
+
+        An optional symbol's is only a failed fetch: the run can go on
+        without it, and a required symbol sharing the connection reports
+        its own. A later answer does not unlock it: the fetcher said only a
+        new process can reconnect, and an answer from a cache, a warmup or a
+        backoff says nothing about the session.
+        """
+        if symbol in self._optional_symbols:
+            logger.warning("Lost broker session for optional %s; not ending the run", symbol)
+            return
+        if self._session_lost is None:
+            logger.error("Broker session lost for %s: %s", symbol, error)
+            self._session_lost = (error, self._utc_now())
+
+    def _exit_on_session_lost(self) -> None:
+        """End the run with its locked lost broker session, once its state is written.
+
+        Called between poll cycles. An operator's pending flatten cannot go
+        out on a lost session, so it becomes a halt, and pending halts are
+        applied, both written to the halt file and the checkpoint rather
+        than held in memory. The checkpoint is then retried if it is
+        failing. While it still is, the run keeps going, alerting once,
+        until ``SESSION_LOST_EXIT_DEADLINE`` after the loss, and then exits
+        anyway, listing the orders the checkpoint lacks.
+        """
+        if self._session_lost is None:
+            return
+        error, since = self._session_lost
+        self._halt_for_pending_operator_requests()
+        if self._checkpoint_failing or self._unpersisted_orders:
+            try:
+                self._persist_state()
+            except Exception:
+                logger.exception("Checkpoint before exiting on a lost broker session failed")
+        if not self._checkpoint_failing:
+            # The checkpoint holds these fills, so a sink refusing one is
+            # logged rather than allowed to replace the exit.
+            while self._unpublished_results:
+                result = self._unpublished_results.pop(0)
+                try:
+                    self._publish_action_results(result)
+                except Exception:
+                    logger.exception("Publishing a checkpointed result before exiting failed")
+            self._offer_held_runtime_events()
+        if self._unwritten_state():
+            deadline = since + self.SESSION_LOST_EXIT_DEADLINE
+            if self._utc_now() < deadline:
+                if not self._session_lost_deferral_alerted:
+                    self._session_lost_deferral_alerted = True
+                    self._send_alert(
+                        "Broker Session Lost",
+                        f"{error}. The checkpoint is not written, so the run keeps going "
+                        f"until it is, or until {deadline.isoformat()}, then exits for a restart",
+                    )
+                return
+            unwritten = ", ".join(sorted(self._unpersisted_orders)) or "none"
+            self._session_lost_exit_note = (
+                f"The checkpoint is still not written; exiting anyway. Orders it lacks: "
+                f"{unwritten}. "
+            )
+        raise error
+
+    def _halt_for_pending_operator_requests(self) -> None:
+        """Turn a pending flatten into a halt and apply pending halts, as ``halt`` does."""
+        with self._flatten_request_lock:
+            request = self._flatten_request
+        if request is not None:
+            self._clear_flatten_request(request)
+            self._flatten_waits = 0
+            self._flatten_alert.retain(())
+            self._halt_requests.put(f"flatten not executed: broker session lost — {request[1]}")
+        if self._halt_requests.empty():
+            return
+        self._order_pass += 1
+        try:
+            self._run_requested_halt()
+        except Exception:
+            # Its alert named the failure; the halt file and checkpoint hold the halt.
+            logger.exception("Halt before exiting on a lost broker session not finished")
+
+    def _unwritten_state(self) -> bool:
+        """Whether this process holds checkpoint state an exit would drop."""
+        return bool(self._checkpoint_failing or self._unpersisted_orders)
 
     def _check_ended_contracts(self, frames: Mapping[str, pd.DataFrame | None]) -> None:
         """Simulation: halt on a dated contract still held once it has certainly stopped trading.
@@ -2238,6 +2371,7 @@ class LiveTrader:
             stale_alerted=self._stale_alerted,
             staleness_grace=self._staleness_grace,
             notify=self._notify,
+            session_lost=self._note_session_lost,
             strategy_name=self._executor.strategy_name,
         )
 
@@ -2337,8 +2471,6 @@ class LiveTrader:
                     correction_sink=corrections,
                 )
                 self._refresh_funding_settlements(symbol, frame)
-            except BrokerSessionLostError:
-                raise
             except Exception as exc:
                 frame = self._ohlcv_cache.get(symbol)
                 return _MarketDataFetchResult(
@@ -2383,12 +2515,21 @@ class LiveTrader:
         corrections_queued = False
         sink_took_burst = True
         reread: list[tuple[str, datetime, dict[str, object]]] = []
+        results = {
+            symbol: replace(result, stale=self._judge_freshness(symbol, result))
+            for symbol, result in results.items()
+        }
         for symbol, result in results.items():
             self._cycle_fetch_seconds[symbol] = result.elapsed_seconds
             if result.outcome == "error":
                 assert result.error is not None
                 self._record_market_data_fetch_failure(symbol, result.error)
-            elif result.outcome == "success":
+                if isinstance(result.error, BrokerSessionLostError):
+                    self._note_session_lost(symbol, result.error)
+            elif result.outcome == "success" and not result.stale:
+                # A stale answer is not a recovery: counted as one, a feed
+                # alternating errors with its last good frame never reaches
+                # the failure alert.
                 self._record_market_data_fetch_success(symbol)
             if self._on_ohlcv is None:
                 continue
@@ -2437,7 +2578,7 @@ class LiveTrader:
         failures = self._market_data_fetch_failures.get(symbol, 0) + 1
         self._market_data_fetch_failures[symbol] = failures
         logger.error(
-            "Failed to fetch %s (%d consecutive)",
+            "Failed to fetch %s (%d failures since an answer not judged stale)",
             symbol,
             failures,
             exc_info=(type(error), error, error.__traceback__),
@@ -2468,7 +2609,7 @@ class LiveTrader:
         self._notify(
             "send_alert",
             title=f"[{self._executor.strategy_name}] Market Data Fetch Failed: {symbol}",
-            message=f"{failures} consecutive failures: {error}",
+            message=f"{failures} failed fetches since an answer not judged stale: {error}",
         )
         self._record_market_data_fetch_health(symbol, failed=True, error=error)
 
@@ -2770,12 +2911,17 @@ class LiveTrader:
         )
 
     def _maybe_reconcile_runtime(self) -> None:
-        """Periodically compare broker facts without mutating the local ledger."""
+        """Periodically compare broker facts without mutating the local ledger.
+
+        Not on a lost broker session: a read failing there would halt an
+        account the next process reconciles at startup anyway.
+        """
         if (
             self._executor.simulation
             or self._halted
             or self._active_orders
             or self._live_rebalance is not None
+            or self._session_lost is not None
         ):
             return
         now = self._utc_now()
@@ -3251,7 +3397,14 @@ class LiveTrader:
         Returns whether it sent them.
         """
         pending = self._pending_flatten
-        if pending is None or self._halt_cancels_pending or self._active_orders:
+        if (
+            pending is None
+            or self._halt_cancels_pending
+            or self._active_orders
+            # Kept for the process that logs in next, which sends it after
+            # startup reconciliation.
+            or self._session_lost is not None
+        ):
             return False
         self._pending_flatten = None
         self._flatten_account_and_halt(
@@ -3610,8 +3763,6 @@ class LiveTrader:
                         self._poll_cycle()
                         self._consecutive_errors = 0
                         self._unclassified_cycle_errors = 0
-                    except BrokerSessionLostError:
-                        raise
                     except Exception as exc:
                         self._consecutive_errors += 1
                         logger.exception(
@@ -3621,6 +3772,7 @@ class LiveTrader:
                         self._answer_poll_error(exc)
                     finally:
                         self._finish_cycle_diagnostics(cycle_started_at, cycle_started)
+                    self._exit_on_session_lost()
 
                 iteration += 1
                 if max_iterations is not None and iteration >= max_iterations:
@@ -3632,9 +3784,17 @@ class LiveTrader:
                     cycle_seconds = diagnostics.cycle_seconds if diagnostics else 0.0
                     self._sleep(max(0.0, self._poll_seconds - cycle_seconds))
             stopped_cleanly = True
-        except BrokerSessionLostError:
+        except BrokerSessionLostError as exc:
             shutdown_reason = "broker session lost"
             logger.critical("LiveTrader stopped: the broker session is gone", exc_info=True)
+            self._notify(
+                "send_alert",
+                title=f"[{strategy_name}] Broker Session Lost",
+                message=(
+                    f"{exc}. {self._session_lost_exit_note}"
+                    "Exiting so the process supervisor restarts the run."
+                ),
+            )
             raise
         except Exception:
             shutdown_reason = "unhandled exception"
@@ -3727,6 +3887,20 @@ class LiveTrader:
                 "; ".join(
                     f"{event.event_type} at {event.ts.isoformat()}"
                     for event in self._held_runtime_events
+                ),
+            )
+        if self._pending_position_events:
+            try:
+                self._flush_pending_position_events()
+            except Exception:
+                logger.exception("Flushing position events at shutdown failed")
+        if self._pending_position_events:
+            logger.error(
+                "Dropped position events at shutdown, the sink still refusing them: %s",
+                "; ".join(
+                    f"sequence {sequence} ({event.symbol} {event.event_type} at "
+                    f"{event.ts.isoformat()})"
+                    for event, sequence in self._pending_position_events
                 ),
             )
         self._release_lease()
@@ -4213,26 +4387,17 @@ class LiveTrader:
 
         if self._auxiliary_subscriptions:
             self._refresh_auxiliary_cache()
+        if self._session_lost is not None:
+            # Decisions would go out on a session the fetcher has given up on.
+            return
 
         frames: dict[str, pd.DataFrame] = {}
         for symbol, result in fetch_results.items():
             df = result.frame
             if df is None or df.empty:
                 continue
-
-            latest = pd.Timestamp(df["ts"].iloc[-1])
-            if latest.tzinfo is None:
-                raise ValueError(f"{symbol} latest completed bar timestamp must be timezone-aware")
-            latest_ts = latest.to_pydatetime().astimezone(UTC)
-            # Simulation runs against a live feed too, so an observation past
-            # its expected close means the same thing there as in live: this
-            # cycle has no usable market event for that subscription. Backtest
-            # replays history and never reaches here, where wall-clock
-            # staleness would be meaningless.
-            if not self._final_bars_pending(symbol, latest_ts) and self._check_staleness(
-                symbol, latest_ts
-            ):
-                logger.warning("Skipping stale frame for %s at %s", symbol, latest_ts)
+            if result.stale:
+                logger.warning("Skipping stale frame for %s at %s", symbol, df["ts"].iloc[-1])
                 continue
             # warmup_ready does not wait on an optional symbol, so an optional
             # one can still be short of history here. Omitting it is what
@@ -4521,8 +4686,6 @@ class LiveTrader:
         """Fetch OHLCV and keep a complete, deduplicated rolling cache."""
         try:
             return self._fetch_with_cache_unchecked(symbol)
-        except BrokerSessionLostError:
-            raise
         except Exception:
             logger.exception("Failed to fetch %s", symbol)
             return self._ohlcv_cache.get(symbol)
@@ -6529,7 +6692,9 @@ class LiveTrader:
                 continue
             polled = tracked.placement_attempted
             if not polled:
-                if not submit_planned:
+                # On a lost broker session nothing is sent: the order stays
+                # planned in the checkpoint for the process that logs in next.
+                if not submit_planned or self._session_lost is not None:
                     return
                 if self._halt_on_entry_behind_unfilled_close(tracked):
                     return
@@ -9161,7 +9326,13 @@ class LiveTrader:
             requested = True
 
     def _run_requested_flatten(self) -> None:
-        """Act on a pending ``request_flatten`` from the polling thread."""
+        """Act on a pending ``request_flatten`` from the polling thread.
+
+        Not on a lost broker session: its exits could not go out, so
+        ``_exit_on_session_lost`` turns the request into a halt.
+        """
+        if self._session_lost is not None:
+            return
         with self._flatten_request_lock:
             request = self._flatten_request
         if request is None:
@@ -9255,6 +9426,7 @@ class LiveTrader:
             requested = self._flatten_request is not None
         return (
             requested
+            and self._session_lost is None
             and self._flatten_at is None
             and not self._halted
             and not self._resume_unverified
