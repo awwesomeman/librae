@@ -3,7 +3,7 @@
 #
 # Usage:
 #   ./deploy/trade.sh start <deployment_id> <account_id> <currency> <strategy> \
-#       [mode] [poll_seconds] [--config <path>] [--credentials <path>] \
+#       [mode] [poll_seconds] [--config <path>] [--credentials <path>]... \
 #       [--image <repository>@sha256:<digest>]
 #   ./deploy/trade.sh inspect <deployment_id>
 #   ./deploy/trade.sh restart <deployment_id>
@@ -18,6 +18,9 @@
 #   ./deploy/trade.sh start momentum-live ibkr_main USD momentum live 30 \
 #       --config configs/ibkr-main.yaml \
 #       --credentials .credentials/ibkr-main.env
+#   ./deploy/trade.sh start momentum-paper paper USD momentum sim 60 \
+#       --credentials .credentials/shioaji-data.env \
+#       --credentials .credentials/market-db.env
 #   ./deploy/trade.sh inspect momentum-live
 #   ./deploy/trade.sh restart momentum-live
 #   ./deploy/trade.sh halt momentum-live
@@ -32,15 +35,20 @@
 #
 # Containers join the Docker network named by TRADE_DOCKER_NETWORK (default
 # quant_network; the process environment wins over .env). Each carries the
-# label io.librae.credentials, the --credentials argument exactly as given
-# (empty when none), so a caller can compare it with the argument it intends
-# and restart on a difference.
+# label io.librae.credentials, the --credentials arguments exactly as given,
+# in order and joined by commas (empty when none; a path containing a comma is
+# refused), so a caller can compare it with the list it intends and restart on
+# a difference.
 #
-# Live mode requires one explicitly selected Docker env file; sim mode
-# accepts the same --credentials flag optionally, for brokers that require
-# authentication even for read-only market data (e.g. Shioaji). Copy
-# .env.secrets.example to a per-account file under the ignored .credentials/
-# directory on the machine that trades. Shioaji CA files remain under the
+# --credentials may be repeated, one Docker env file each, passed to Docker in
+# the order given. Each file must hold only blank lines, `#` comments at column
+# 0 and `NAME=value` lines with NAME at column 0, and no variable may be
+# defined twice, within a file or across files; otherwise the start is refused,
+# naming files, line numbers and variables, never a line or value. Live mode requires at
+# least one; sim mode accepts the flag optionally, for brokers that require
+# authentication even for read-only market data (e.g. Shioaji) and for logins
+# the strategy reads from the environment. Copy .env.credentials.example to a
+# file under the ignored .credentials/ directory on the machine that trades. Shioaji CA files remain under the
 # ignored .secrets/ directory; a live run mounts the selected account's CA
 # file and refuses to start without it, and a sim run never asks for one.
 #
@@ -136,6 +144,58 @@ read_env_file_value() {
             }
         }
     ' "${file}"
+}
+
+# The first non-empty value of a variable across the given env files, which
+# env_file_problems has already shown to define it at most once.
+read_env_files_value() {
+    local key="$1" file value
+    shift
+    for file in "$@"; do
+        value="$(read_env_file_value "${file}" "${key}")"
+        if [[ -n "${value}" ]]; then
+            printf '%s\n' "${value}"
+            return 0
+        fi
+    done
+}
+
+# Problems that make the given env files unsafe to hand to `docker run
+# --env-file`, one per line; nothing is printed for a clean set. Docker trims
+# leading whitespace, reads a bare `NAME` from the caller's environment (which
+# here holds .env.secrets), and lets the last of two definitions win, so the
+# files are held to one strict form: each line is blank, a `#` comment at
+# column 0, or `NAME=value` with NAME at column 0, and no variable is defined
+# twice, within a file or across files. Only file names, line numbers and
+# variable names are printed, never a line, so a secret pasted in the wrong
+# shape cannot reach the output.
+env_file_problems() {
+    awk '
+        {
+            sub(/\r$/, "")
+            if ($0 ~ /^[ \t]*$/ || $0 ~ /^#/) {
+                next
+            }
+            if ($0 ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+                key = substr($0, 1, index($0, "=") - 1)
+                if (key in seen) {
+                    if (!(key in reported)) {
+                        reported[key] = 1
+                        repeated = repeated (repeated == "" ? "" : ", ") key
+                    }
+                } else {
+                    seen[key] = 1
+                }
+                next
+            }
+            printf "%s: line %d is not blank, a # comment, or NAME=value\n", FILENAME, FNR
+        }
+        END {
+            if (repeated != "") {
+                print "variable defined more than once: " repeated
+            }
+        }
+    ' "$@"
 }
 
 container_exists() {
@@ -286,7 +346,7 @@ validate_existing_binding() {
 }
 
 cmd_start() {
-    local usage="Usage: trade.sh start <deployment_id> <account_id> <currency> <strategy> [mode] [poll_seconds] [--config <path>] [--credentials <path>] [--image <repository>@sha256:<digest>]"
+    local usage="Usage: trade.sh start <deployment_id> <account_id> <currency> <strategy> [mode] [poll_seconds] [--config <path>] [--credentials <path>]... [--image <repository>@sha256:<digest>]"
     local deployment_id="${1:?${usage}}"
     local account_id="${2:?${usage}}"
     local currency="${3:?${usage}}"
@@ -305,7 +365,7 @@ cmd_start() {
     fi
 
     local config_file=""
-    local credentials_file=""
+    local credentials_given=()
     local image_flag=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -316,7 +376,11 @@ cmd_start() {
                 ;;
             --credentials)
                 [[ $# -ge 2 ]] || { echo "${usage}" >&2; exit 1; }
-                credentials_file="$2"
+                if [[ -z "$2" || "$2" == *,* ]]; then
+                    echo "--credentials must be a non-empty path without a comma, got: $2" >&2
+                    exit 1
+                fi
+                credentials_given+=("$2")
                 shift 2
                 ;;
             --image)
@@ -350,14 +414,18 @@ cmd_start() {
     local trade_timescale_dsn="${TRADE_TIMESCALE_DSN:?Set TRADE_TIMESCALE_DSN in .env.secrets}"
 
     local credential_args=()
-    # The argument as given, never content: lets a caller compare it with the
-    # file it intends and recreate the container when the selection changes.
-    local credentials_label="${credentials_file}"
+    # The arguments as given, never content: lets a caller compare them with
+    # the files it intends and recreate the container when the selection
+    # changes.
+    local credentials_label=""
+    if [[ ${#credentials_given[@]} -gt 0 ]]; then
+        credentials_label="$(IFS=,; printf '%s' "${credentials_given[*]}")"
+    fi
     # Docker network the containers join; it must already exist.
     local network="${TRADE_DOCKER_NETWORK:-quant_network}"
     local secret_mount_args=()
     local host_args=()
-    if [[ "${mode}" == "live" && -z "${credentials_file}" ]]; then
+    if [[ "${mode}" == "live" && ${#credentials_given[@]} -eq 0 ]]; then
         echo "live mode requires --credentials <account-env-file>" >&2
         exit 1
     fi
@@ -367,28 +435,40 @@ cmd_start() {
     # mechanism live mode already uses -- values only ever reach the
     # container's process environment via Docker, never sourced as shell
     # code in this script.
-    if [[ -n "${credentials_file}" ]]; then
-        credentials_file="$(resolve_project_path "${credentials_file}")"
-        if [[ ! -f "${credentials_file}" ]]; then
-            echo "Credential file not found: ${credentials_file}" >&2
+    if [[ ${#credentials_given[@]} -gt 0 ]]; then
+        local credentials_files=() credentials_file
+        for credentials_file in "${credentials_given[@]}"; do
+            credentials_file="$(resolve_project_path "${credentials_file}")"
+            if [[ ! -f "${credentials_file}" ]]; then
+                echo "Credential file not found: ${credentials_file}" >&2
+                exit 1
+            fi
+            credentials_files+=("${credentials_file}")
+            credential_args+=(--env-file "${credentials_file}")
+        done
+
+        local credentials_problems
+        credentials_problems="$(env_file_problems "${credentials_files[@]}")"
+        if [[ -n "${credentials_problems}" ]]; then
+            echo "Credential files cannot be used:" >&2
+            echo "${credentials_problems}" >&2
             exit 1
         fi
-        credential_args+=(--env-file "${credentials_file}")
 
         local ibkr_host
-        ibkr_host="$(read_env_file_value "${credentials_file}" "IBKR_HOST")"
+        ibkr_host="$(read_env_files_value "IBKR_HOST" "${credentials_files[@]}")"
         if [[ "${ibkr_host}" == "host.docker.internal" ]]; then
             host_args+=(--add-host "host.docker.internal:host-gateway")
         fi
 
         local shioaji_api_key
-        shioaji_api_key="$(read_env_file_value "${credentials_file}" "SHIOAJI_API_KEY")"
+        shioaji_api_key="$(read_env_files_value "SHIOAJI_API_KEY" "${credentials_files[@]}")"
         # Only a live run activates the certificate: a sim run builds no order
         # adapter, so a mount there would be inert and a stale SHIOAJI_CA_PATH
         # in the credentials bundle would block a data-only run for nothing.
         if [[ "${mode}" == "live" && -n "${shioaji_api_key}" ]]; then
             local shioaji_ca_path
-            shioaji_ca_path="$(read_env_file_value "${credentials_file}" "SHIOAJI_CA_PATH")"
+            shioaji_ca_path="$(read_env_files_value "SHIOAJI_CA_PATH" "${credentials_files[@]}")"
             if [[ "${shioaji_ca_path}" != .secrets/* || "${shioaji_ca_path}" == *..* ]]; then
                 echo "SHIOAJI_CA_PATH must be a relative path under .secrets/" >&2
                 exit 1
@@ -904,7 +984,7 @@ SUBCOMMAND="${1:?Usage: trade.sh <start|stop|inspect|restart|halt|reset> ...}"
 shift
 
 # Load non-trading deployment settings from the project root. Live credentials
-# are never sourced by this shell; start passes the explicitly selected file to
+# are never sourced by this shell; start passes the explicitly selected files to
 # Docker with --env-file. .env.secrets carries TRADE_TIMESCALE_DSN (and other
 # infra secrets); it is not the trading-credential file the previous
 # paragraph refers to.

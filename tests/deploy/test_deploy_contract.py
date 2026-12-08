@@ -574,6 +574,202 @@ def test_trade_script_labels_the_container_with_its_credentials_argument(
     assert "--label io.librae.credentials= " in unlabeled
 
 
+def _credentials_files(tmp_path: Path, bodies: dict[str, str]) -> list[str]:
+    directory = tmp_path / ".credentials"
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, body in bodies.items():
+        (directory / name).write_text(body, encoding="utf-8")
+    return [str(directory / name) for name in bodies]
+
+
+def _credentials_options(paths: list[str]) -> list[str]:
+    return [argument for path in paths for argument in ("--credentials", path)]
+
+
+def test_trade_script_passes_every_credentials_file_in_order_and_labels_the_list(
+    tmp_path: Path,
+) -> None:
+    paths = _credentials_files(
+        tmp_path,
+        {
+            "shioaji-data.env": "SHIOAJI_API_KEY=k\nSHIOAJI_SECRET_KEY=s\n",
+            "market-db.env": "MARKET_DB_USER=reader\nMARKET_DB_PASSWORD=hunter2\n",
+        },
+    )
+
+    result, docker_calls = _run_trade_script(
+        tmp_path,
+        image_reference=f"registry.example/librae-trade@sha256:{'5' * 64}",
+        start_options=_credentials_options(paths),
+    )
+
+    assert result.returncode == 0, result.stderr
+    selection = f"--env-file {paths[0]} --env-file {paths[1]} "
+    for call in (c for c in docker_calls if c.startswith(("run --rm ", "run -d "))):
+        assert selection in call
+    final_run = next(call for call in docker_calls if call.startswith("run -d "))
+    assert f"--label io.librae.credentials={paths[0]},{paths[1]} " in final_run
+
+
+def test_trade_script_refuses_a_variable_defined_by_two_credentials_files(
+    tmp_path: Path,
+) -> None:
+    paths = _credentials_files(
+        tmp_path,
+        {
+            "first.env": "# comment\nLOGIN_USER=alpha\nLOGIN_PASSWORD=first-secret\nONLY_FIRST=1\n",
+            "second.env": "ONLY_SECOND=2\nLOGIN_USER=beta\r\nLOGIN_PASSWORD=second-secret\n",
+        },
+    )
+
+    result, docker_calls = _run_trade_script(
+        tmp_path,
+        image_reference=f"registry.example/librae-trade@sha256:{'6' * 64}",
+        start_options=_credentials_options(paths),
+    )
+
+    assert result.returncode != 0
+    assert "variable defined more than once: LOGIN_USER, LOGIN_PASSWORD" in result.stderr
+    assert "ONLY_FIRST" not in result.stderr
+    for value in ("alpha", "beta", "first-secret", "second-secret"):
+        assert value not in result.stdout + result.stderr
+    assert docker_calls == []
+
+
+def test_trade_script_refuses_the_same_credentials_file_twice(tmp_path: Path) -> None:
+    paths = _credentials_files(tmp_path, {"data.env": "LOGIN_USER=alpha\n"})
+
+    result, docker_calls = _run_trade_script(
+        tmp_path,
+        image_reference=f"registry.example/librae-trade@sha256:{'7' * 64}",
+        start_options=_credentials_options(paths * 2),
+    )
+
+    assert result.returncode != 0
+    assert "variable defined more than once: LOGIN_USER" in result.stderr
+    assert docker_calls == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param("A=1\n  B=hush-secret\n", id="leading-space"),
+        pytest.param("A=1\n\tB=hush-secret\n", id="leading-tab"),
+        pytest.param("A=1\nhush-secret\n", id="bare-name-reads-host-environment"),
+        pytest.param("A=1\nexport B=hush-secret\n", id="export-prefix"),
+        pytest.param("A=1\nB-C=hush-secret\n", id="hyphen-in-name"),
+        pytest.param("A=1\n1B=hush-secret\n", id="digit-first"),
+        pytest.param("\ufeffA=hush-secret\n", id="byte-order-mark"),
+        pytest.param("A=1\n=hush-secret\n", id="empty-name"),
+    ],
+)
+def test_trade_script_refuses_a_credentials_line_docker_would_read_differently(
+    tmp_path: Path, body: str
+) -> None:
+    """Docker trims leading whitespace and reads a bare NAME from the caller's
+    environment, so such a line can define or override a variable without any
+    NAME= check seeing it. The refusal names the file and line, never the line."""
+    (tmp_path / ".credentials").mkdir()
+    path = tmp_path / ".credentials" / "odd.env"
+    path.write_text(body, encoding="utf-8")
+
+    result, docker_calls = _run_trade_script(
+        tmp_path,
+        image_reference=f"registry.example/librae-trade@sha256:{'8' * 64}",
+        start_options=_credentials_options([str(path)]),
+    )
+
+    assert result.returncode != 0
+    assert f"{path}: line " in result.stderr
+    assert "hush-secret" not in result.stdout + result.stderr
+    assert docker_calls == []
+
+
+def test_trade_script_refuses_a_variable_defined_twice_in_one_credentials_file(
+    tmp_path: Path,
+) -> None:
+    paths = _credentials_files(
+        tmp_path, {"one.env": "SHIOAJI_API_KEY=\nOTHER=1\nSHIOAJI_API_KEY=real\n"}
+    )
+
+    result, docker_calls = _run_trade_script(
+        tmp_path,
+        image_reference=f"registry.example/librae-trade@sha256:{'c' * 64}",
+        start_options=_credentials_options(paths),
+    )
+
+    assert result.returncode != 0
+    assert "variable defined more than once: SHIOAJI_API_KEY" in result.stderr
+    assert "real" not in result.stdout + result.stderr
+    assert docker_calls == []
+
+
+def test_trade_script_accepts_comments_blank_lines_and_crlf_in_credentials_files(
+    tmp_path: Path,
+) -> None:
+    paths = _credentials_files(
+        tmp_path,
+        {"crlf.env": "# a comment\r\n\r\n   \r\nA_1=x\r\nB=\r\n", "plain.env": "#c\nC=1\n"},
+    )
+
+    result, _ = _run_trade_script(
+        tmp_path,
+        image_reference=f"registry.example/librae-trade@sha256:{'d' * 64}",
+        start_options=_credentials_options(paths),
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("value", ["", "a.env,b.env"])
+def test_trade_script_refuses_an_unusable_credentials_argument(tmp_path: Path, value: str) -> None:
+    result, docker_calls = _run_trade_script(
+        tmp_path,
+        image_reference=f"registry.example/librae-trade@sha256:{'9' * 64}",
+        start_options=["--credentials", value],
+    )
+
+    assert result.returncode != 0
+    assert "--credentials must be a non-empty path without a comma" in result.stderr
+    assert docker_calls == []
+
+
+def test_live_trade_script_requires_at_least_one_credentials_file(tmp_path: Path) -> None:
+    result, docker_calls = _run_trade_script(
+        tmp_path,
+        image_reference=f"registry.example/librae-trade@sha256:{'a' * 64}",
+        mode="live",
+    )
+
+    assert result.returncode != 0
+    assert "live mode requires --credentials" in result.stderr
+    assert docker_calls == []
+
+
+def test_live_shioaji_certificate_is_found_in_another_credentials_file(tmp_path: Path) -> None:
+    (tmp_path / ".secrets").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".secrets" / "ca.pfx").write_text("certificate", encoding="utf-8")
+    paths = _credentials_files(
+        tmp_path,
+        {
+            "keys.env": "SHIOAJI_API_KEY=k\nSHIOAJI_SECRET_KEY=s\n",
+            "ca.env": "SHIOAJI_CA_PATH=.secrets/ca.pfx\nIBKR_HOST=host.docker.internal\n",
+        },
+    )
+
+    result, docker_calls = _run_trade_script(
+        tmp_path,
+        image_reference=f"registry.example/librae-trade@sha256:{'b' * 64}",
+        mode="live",
+        start_options=_credentials_options(paths),
+    )
+
+    assert result.returncode == 0, result.stderr
+    final_run = next(call for call in docker_calls if call.startswith("run -d "))
+    assert f"-v {tmp_path / '.secrets' / 'ca.pfx'}:/app/.secrets/ca.pfx:ro" in final_run
+    assert "--add-host host.docker.internal:host-gateway" in final_run
+
+
 def test_trade_script_reads_the_network_from_dotenv_and_the_process_env_wins(
     tmp_path: Path,
 ) -> None:
