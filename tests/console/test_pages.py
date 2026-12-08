@@ -891,7 +891,7 @@ def test_launcher_applies_theme_without_overwriting_explicit_settings(monkeypatc
         launcher.main()
     assert result.value.code == 0
     assert launcher.os.environ["STREAMLIT_THEME_PRIMARY_COLOR"] == "#123456"
-    assert launcher.os.environ["STREAMLIT_THEME_BACKGROUND_COLOR"] == "#f7f9fb"
+    assert launcher.os.environ["STREAMLIT_THEME_BACKGROUND_COLOR"] == "#ffffff"
 
 
 def test_cards_list_the_strategies_of_one_mode_with_each_ones_newest_run() -> None:
@@ -1013,7 +1013,7 @@ def test_a_card_counts_the_strategys_runs_of_its_mode() -> None:
     assert backtest.loc["Momentum Trend", "runs"] == 1  # a sim run is not a backtest run
 
     def footer(frame: pd.DataFrame, name: str, **override: int) -> str:
-        """The footer's tag and note text, tags stripped."""
+        """The footer's tag and note text, tags stripped: state, mode, notes."""
         card = frame.loc[name].copy()
         card["strategy_name"] = name
         for key, value in override.items():
@@ -1021,10 +1021,10 @@ def test_a_card_counts_the_strategys_runs_of_its_mode() -> None:
         html = ui.strategy_card(card, selected=False).split('<div class="card-foot">')[1]
         return re.sub(r"<[^>]+>", "|", html).strip("|").replace("||", "|").strip("|")
 
-    assert footer(sim, "Momentum Trend") == "Sim|2 open positions · 3 runs"
-    assert footer(sim, "Opening Range") == "Sim|No position"
+    assert footer(sim, "Momentum Trend") == "Running|Sim|2 open positions · 3 runs"
+    assert footer(sim, "Opening Range") == "Market closed|Sim|No position"
     assert footer(sim, "Momentum Trend", accounts=2, runs=3) == (
-        "Sim|2 open positions · 2 accounts · 3 runs"
+        "Running|Sim|2 open positions · 2 accounts · 3 runs"
     )
     assert footer(backtest, "Pairs Rotation") == "Backtest"
     assert footer(backtest, "Mean Reversion") == "Backtest|3 runs"
@@ -1076,15 +1076,18 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     assert 'card-name">Funding Carry</div>' in halted
     assert "title=" not in halted
     assert not next(b for b in app.button if b.label == "Funding Carry").help
-    # Two labelled rows, only the return coloured; the footer holds the mode tag.
+    # Two labelled rows, only the return coloured; the footer holds the state and mode tags.
     figures = halted.split('<div class="card-figures">')[1].split('<div class="card-foot">')[0]
     assert figures.index("Total Return") < figures.index('class="card-return up">+')
     assert figures.index("Equity") < figures.index("105,400 USD")
     assert figures.count('class="card-row"') == 2
     top = halted.split('<div class="card-figures">')[0]
-    assert top.index("card-name") < top.index("card-state")
-    assert 'class="run-state state-halted">Halted<' in top and "mode-badge" not in top
-    assert halted.split('<div class="card-foot">')[1].startswith('<span class="mode-badge')
+    assert "card-name" in top and "run-state" not in top and "mode-badge" not in top
+    # The footer reads state tag, mode tag, then the notes.
+    foot = halted.split('<div class="card-foot">')[1]
+    assert foot.startswith(
+        '<span class="run-state state-halted">Halted</span><span class="mode-badge">'
+    )
     assert '"run-state state-stalled">Stalled<' in live["Volatility Breakout"]
     assert not re.search(r"run-state[^>]*></span>", halted)
     assert "is-selected" in live["Funding Carry"] and "Halted" in live["Funding Carry"]
@@ -1208,12 +1211,31 @@ def test_a_description_shows_as_written_and_is_left_out_when_missing(monkeypatch
     app = _strategy_app().run()
     bodies = [e.proto.body for e in app.get("html")]
     at = next(i for i, b in enumerate(bodies) if 'class="description"' in b)
-    assert "Entry: long when" in bodies[at] and "\nExit: close" in bodies[at]
+    assert "<strong>Entry:</strong> long when" in bodies[at]
+    assert "\n<strong>Exit:</strong> close" in bodies[at]
     assert "&lt;b&gt;**not markup**&lt;/b&gt;" in bodies[at]
     assert any('class="kpis"' in b for b in bodies[at + 1 :])
 
     app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY).set_value("backtest").run()
     assert not any('class="description"' in e.proto.body for e in app.get("html"))
+
+
+def test_a_description_bolds_only_a_short_label_before_a_colon() -> None:
+    from librae.console import ui
+
+    assert ui._description_line("Stop loss: 1% <b>") == "<strong>Stop loss:</strong> 1% &lt;b&gt;"
+    assert (
+        ui._description_line("<i>Exit</i>: now") == "<strong>&lt;i&gt;Exit&lt;/i&gt;:</strong> now"
+    )
+    assert ui._description_line("進場：突破") == "<strong>進場：</strong>突破"
+    assert ui._description_line("Checked at 12:30 today") == "Checked at 12:30 today"
+    assert ui._description_line("https://example.com/a") == "https://example.com/a"
+    assert ui._description_line("A sentence that is far too long to be a label: x").startswith(
+        "A sentence"
+    )
+    assert "<strong>" not in ui._description_line(
+        "A sentence that is far too long to be a label: x"
+    )
 
 
 def test_closed_trades_list_newest_first_with_a_running_total(monkeypatch) -> None:
@@ -1770,7 +1792,7 @@ def test_the_open_position_is_a_line_and_the_view_opens_from_its_entry(monkeypat
     data = eth["series"][0]["data"]
     assert data[-1 - 840][0] == eth["focus_from"]
     assert len(data) - 840 - 1 < len(data) - charts.RECENT_POINTS
-    assert any(m["text"] == "Sell 4" for m in eth["markers"])
+    assert any(m["text"] == "\u22124" for m in eth["markers"])
 
     # A chosen closed trade is charted on its own: no position line.
     symbol.set_value("BTCUSDT").run()
@@ -1850,8 +1872,39 @@ def test_text_has_three_levels_and_colour_is_limited() -> None:
     assert "var(--fs-section)" in heading("h2, h3")
     assert ".section-heading h2" in css
     # No second palette: states and the one accent are the only hues outside the greys.
-    hues = set(re.findall(r"#[0-9a-fA-F]{6}", css.split("}", 1)[0]))
-    assert {"#087f8c", "#2f8a5a", "#c58a1b", "#c0392b"} <= hues
+    root, rest = css.split("}", 1)
+    assert {"#087f8c", "#2f8a5a", "#c58a1b", "#c0392b"} <= set(re.findall(r"#[0-9a-fA-F]{6}", root))
+    # Every colour is a token defined once in :root; no rule below carries its own.
+    assert not re.findall(r"#[0-9a-fA-F]{6}", rest)
+
+
+def test_the_stylesheet_surfaces_match_the_theme_the_app_sets() -> None:
+    from librae.console import ui
+
+    css = Path(ui.__file__).with_name("style.css").read_text(encoding="utf-8")
+    token = dict(re.findall(r"(--[a-z-]+):\s*(#[0-9a-fA-F]{6})", css.split("}", 1)[0]))
+
+    assert token["--surface-page"] == ui.THEME_DEFAULTS["STREAMLIT_THEME_BACKGROUND_COLOR"]
+    assert (
+        token["--surface-card"] == ui.THEME_DEFAULTS["STREAMLIT_THEME_SECONDARY_BACKGROUND_COLOR"]
+    )
+    assert token["--border"] == ui.THEME_DEFAULTS["STREAMLIT_THEME_BORDER_COLOR"]
+    assert token["--accent"] == ui.THEME_DEFAULTS["STREAMLIT_THEME_PRIMARY_COLOR"]
+    # The chosen strategy's card shares the other cards' border; no accent line on its top edge.
+    assert "border-top: 3px" not in css
+    # Tags and metric tiles are one component each: every tag takes its colours from a hue's
+    # three tiers, and a figure tile shares the metric's padding.
+    tag = re.search(r"(?m)^\.mode-badge, \.run-state \{([^}]*)\}", css).group(1)
+    assert "var(--tag-bg)" in tag and "var(--tag-border)" in tag and "var(--tag-text)" in tag
+    phone = css.split("@media (max-width: 640px)", 1)[1]
+    assert "var(--tile-pad)" in phone and "padding: 14px" not in phone
+    assert "repeat(2, minmax(0, 1fr))" in phone
+    assert "var(--surface-page)" in css and "color: var(--text-on-accent)" in css
+    assert re.search(r"(?m)^\.kpi \{[^}]*var\(--tile-pad\)", css)
+    assert re.search(
+        r'(?m)^\[data-testid="stMetric"\] \{[^}]*var\(--tile-pad\)',
+        css,
+    )
 
 
 def test_no_page_raises_a_warning_banner() -> None:

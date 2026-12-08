@@ -33,13 +33,16 @@ _DRAWDOWN_COLOR = "#6b7f8c"
 _LINE_COLORS = (_ACCENT, "#33454f", "#8a9aa4", "#c2ccd2")
 _UP_COLOR = "#16a34a"
 _DOWN_COLOR = "#dc2626"
-# Fills sit clear of the green and red candles: the accent buys, slate sells, and
-# the softer tone of each marks the fill that closes.
+# A fill is coloured by its direction, as on broker and charting platforms: buys green, sells
+# red, in the console's gain and loss tones (darker than the candles, so an arrow beside a bar
+# stays distinct). An entry is the full tone and the fill that closes is a lighter shade of it.
+_BUY, _BUY_CLOSE = "#15803d", "#74b98f"
+_SELL, _SELL_CLOSE = "#b91c1c", "#dd8f89"
 _FILL_MARKERS = {
-    "Buy to open": ("arrowUp", _ACCENT),
-    "Buy to close": ("arrowUp", "#5cb0b8"),
-    "Sell to open": ("arrowDown", "#33454f"),
-    "Sell to close": ("arrowDown", "#8a9aa4"),
+    "Buy to open": ("arrowUp", _BUY),
+    "Buy to close": ("arrowUp", _BUY_CLOSE),
+    "Sell to open": ("arrowDown", _SELL),
+    "Sell to close": ("arrowDown", _SELL_CLOSE),
 }
 _OTHER_MARKERS = (("circle", _ACCENT), ("square", "#33454f"))
 _POSITION_COLORS = {1: _UP_COLOR, -1: _DOWN_COLOR, 0: "#6b7f8c"}
@@ -171,9 +174,12 @@ def _number(value: float) -> str:
 
 
 def _marker_text(label: str, quantity: float | None) -> str:
-    """A fill's on-chart text, ``Buy 1`` or ``Sell 0.25``."""
-    side = label.split(" ", 1)[0]
-    return side if quantity is None else f"{side} {_number(quantity)}"
+    """A fill's signed quantity, ``+1`` for a buy and ``\u22120.25`` for a sell.
+
+    The chart appends `` @ price`` at its own price precision.
+    """
+    sign = "+" if label.startswith("Buy") else "\u2212"
+    return sign if quantity is None else f"{sign}{_number(quantity)}"
 
 
 def open_position(
@@ -208,7 +214,7 @@ def candles_with_markers(
 
     A marker sits on the bar whose period holds its time; one before the first
     bar is left out. Fill labels get a fixed shape and color (see
-    ``_FILL_MARKERS``) and the text ``Buy 1`` or ``Sell 1``; any other label takes
+    ``_FILL_MARKERS``) and the text ``+1`` or ``\u22121``; any other label takes
     the next of ``_OTHER_MARKERS``. Markers from ``queries.fill_markers`` also
     carry the fill's own time, quantity and, for a close, what it realized, for
     the chart's tooltip.

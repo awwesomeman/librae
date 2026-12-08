@@ -143,13 +143,16 @@
     for (const marker of markers) {
       if (!seen.has(marker.label)) seen.set(marker.label, marker);
     }
-    legend.innerHTML = [...seen.values()]
-      .map(
-        (marker) =>
-          `<span><span class="mark" style="color:${marker.color}">${GLYPHS[marker.shape]}</span>` +
-          `${escape(marker.label)}</span>`,
-      )
-      .join("");
+    const items = [...seen.values()].map(
+      (marker) =>
+        `<span><span class="mark" style="color:${marker.color}">${GLYPHS[marker.shape]}</span>` +
+        `${escape(marker.label)}</span>`,
+    );
+    const position = current.position;
+    if (position) {
+      items.push(`<span><span class="mark" style="color:${position.color}">&#9548;</span>${escape(position.label)}</span>`);
+    }
+    legend.innerHTML = items.join("");
   }
 
   function signed(value, digits, suffix) {
@@ -205,6 +208,10 @@
     tip.style.top = `${Math.max(0, Math.min(plot.clientHeight - tip.offsetHeight, top))}px`;
   }
 
+  // The markers as the series takes them, with the text each would show, formatted once.
+  let placed = [];
+  let shown = null;
+
   function setMarkers(markers) {
     hideTip();
     markersByTime = new Map();
@@ -212,22 +219,51 @@
       if (!markersByTime.has(marker.time)) markersByTime.set(marker.time, []);
       markersByTime.get(marker.time).push(marker);
     }
-    if (!handles.length) return;
-    const target = handles[0];
+    drawLegend(markers);
     // A buy points up from below its price and a sell points down from above
     // it, so no marker covers the price it marks; anything else sits on it.
-    const points = markers.map((marker) => ({
-      time: marker.time,
-      position: PLACEMENT[marker.shape] || "atPriceMiddle",
-      price: marker.price,
-      shape: marker.shape,
-      color: marker.color,
-      size: marker.text ? 2 : 1,
-      text: marker.text || "",
+    placed = markers.map((marker) => ({
+      point: {
+        time: marker.time,
+        position: PLACEMENT[marker.shape] || "atPriceMiddle",
+        price: marker.price,
+        shape: marker.shape,
+        color: marker.color,
+        size: marker.text ? 2 : 1,
+      },
+      text: marker.text ? `${marker.text} @ ${format(current.series[0], marker.price)}` : "",
     }));
+    shown = null;
+    if (!placed.length && handles.length && handles[0].markers) handles[0].markers.setMarkers([]);
+  }
+
+  // A fill's text is signed quantity and price. It is drawn only where it fits: when the
+  // nearest other marker, on either side, is farther away than the text is wide and the text
+  // stays inside the plot, so it never covers a neighbouring marker or its text. A phone-width
+  // plot shows fewer of them, or none; the fill's details stay in the tooltip. Markers are in
+  // time order, so only the neighbours are compared, and the series is touched only when the
+  // set of texts drawn changes. Run whenever the view or the plot's size changes.
+  const CHAR_WIDTH = 7;
+  function placeMarkers() {
+    if (!handles.length || !placed.length) return;
+    const xs = placed.map(({ point }) => chart.timeScale().timeToCoordinate(point.time));
+    const edge = chart.timeScale().width();
+    const visible = placed.map(({ text }, index) => {
+      if (!text || xs[index] === null) return false;
+      // Centred on its marker, the text needs half its width to each edge of the plot.
+      let room = 2 * Math.min(xs[index], edge - xs[index]);
+      for (const at of [index - 1, index + 1]) {
+        if (at >= 0 && at < xs.length && xs[at] !== null) room = Math.min(room, Math.abs(xs[at] - xs[index]));
+      }
+      return text.length * CHAR_WIDTH <= room;
+    });
+    const key = visible.map(Number).join("");
+    if (key === shown) return;
+    shown = key;
+    const points = placed.map(({ point, text }, index) => ({ ...point, text: visible[index] ? text : "" }));
+    const target = handles[0];
     if (target.markers) target.markers.setMarkers(points);
     else target.markers = LWC.createSeriesMarkers(target.api, points);
-    drawLegend(markers);
   }
 
   // The view opens on the newest bars, or from the bar an open position was
@@ -249,8 +285,8 @@
     }
   }
 
-  // The open position: a dashed line at its entry price, titled with its size
-  // and result and drawn in the colour of that result's sign.
+  // The open position: a dashed line at its entry price in the colour of its result's sign.
+  // Its size and result are in the legend, as text on the line would cover markers.
   function setPosition(position) {
     if (!handles.length) return;
     const target = handles[0];
@@ -265,7 +301,6 @@
       lineWidth: 1,
       lineStyle: LWC.LineStyle.Dashed,
       axisLabelVisible: true,
-      title: position.label,
     });
   }
 
@@ -303,6 +338,7 @@
       const api = chart.addSeries(SERIES[series.type], options(series), series.pane);
       handles.push({ api, data: [] });
     }
+    chart.timeScale().subscribeVisibleLogicalRangeChange(placeMarkers);
     chart.subscribeCrosshairMove((param) => {
       showTip(param);
       if (param.time === undefined) {
@@ -346,10 +382,12 @@
     fill(spec);
     if (fresh && spec.fit_all) chart.timeScale().fitContent();
     else if (fresh) showRecent();
+    placeMarkers();
     lastReadout();
     post("streamlit:setFrameHeight", { height: frame.getBoundingClientRect().height });
   }
 
+  new ResizeObserver(() => placeMarkers()).observe(plot);
   document.getElementById("latest").addEventListener("click", () => {
     if (chart) showRecent();
   });

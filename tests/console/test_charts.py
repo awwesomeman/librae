@@ -68,7 +68,7 @@ def test_a_fill_is_written_on_the_chart_as_its_side_and_quantity() -> None:
 
     spec = charts.candles_with_markers(_bars(2), queries.fill_markers(events))
 
-    assert [m["text"] for m in spec["markers"]] == ["Buy 1", "Sell 0.25", "Buy 1,234.5"]
+    assert [m["text"] for m in spec["markers"]] == ["+1", "\u22120.25", "+1,234.5"]
     # Signals carry no quantity, so they have no text.
     signals = pd.DataFrame({"ts": [NOW], "price": [1.0], "label": ["Entry signal"]})
     assert "text" not in charts.candles_with_markers(_bars(2), signals)["markers"][0]
@@ -78,8 +78,23 @@ def test_the_chart_places_buys_below_and_sells_above_their_price_at_a_larger_siz
     script = (FRONTEND / "chart.js").read_text(encoding="utf-8")
 
     assert 'arrowUp: "atPriceBottom"' in script and 'arrowDown: "atPriceTop"' in script
-    assert "size: marker.text ? 2 : 1" in script and "text: marker.text" in script
+    assert "size: marker.text ? 2 : 1" in script and "text: visible[index] ? text" in script
     assert "createPriceLine" in script and "LWC.LineStyle.Dashed" in script
+
+
+def test_marker_text_is_drawn_only_where_it_fits_and_the_position_title_never() -> None:
+    script = (FRONTEND / "chart.js").read_text(encoding="utf-8")
+
+    assert "} @ ${format(" in script and "text.length * CHAR_WIDTH <= room" in script
+    # Only neighbours are compared, and the series is touched only when the drawn texts change.
+    assert "index - 1, index + 1" in script and "if (key === shown) return;" in script
+    # The text is placed again when the view moves or the plot is resized.
+    assert "subscribeVisibleLogicalRangeChange(placeMarkers)" in script
+    assert "new ResizeObserver(() => placeMarkers())" in script
+    # The open position's label, with its unrealized P&L, is in the legend and never a price-line
+    # title, so it cannot cover a marker near the latest bars.
+    assert "title:" not in script.split("function setPosition")[1].split("function build")[0]
+    assert "if (position) {" in script
 
 
 def test_an_open_position_is_a_labelled_line_at_its_entry_price() -> None:
@@ -264,3 +279,11 @@ def test_a_position_stored_without_an_entry_time_is_drawn_without_moving_the_vie
     json.dumps(spec, allow_nan=False)
     assert line["at"] is None and spec["focus_from"] is None
     assert spec["position"]["label"] == "Long 1 @ 100 · P&L +5.00"
+
+
+def test_fills_are_coloured_by_direction_with_a_lighter_shade_for_the_closing_fill() -> None:
+    colors = {label: color for label, (_, color) in charts._FILL_MARKERS.items()}
+
+    assert colors["Buy to open"] != colors["Buy to close"]
+    assert colors["Sell to open"] != colors["Sell to close"]
+    assert colors["Buy to open"] == "#15803d" and colors["Sell to open"] == "#b91c1c"

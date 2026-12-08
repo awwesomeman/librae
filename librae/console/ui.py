@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import functools
+import re
 from html import escape
 from pathlib import Path
 
@@ -17,7 +18,7 @@ _FONTS = Path(__file__).with_name("frontend") / "fonts"
 THEME_DEFAULTS = {
     "STREAMLIT_THEME_BASE": "light",
     "STREAMLIT_THEME_PRIMARY_COLOR": "#087f8c",
-    "STREAMLIT_THEME_BACKGROUND_COLOR": "#f7f9fb",
+    "STREAMLIT_THEME_BACKGROUND_COLOR": "#ffffff",
     "STREAMLIT_THEME_SECONDARY_BACKGROUND_COLOR": "#ffffff",
     "STREAMLIT_THEME_TEXT_COLOR": "#172b35",
     "STREAMLIT_THEME_BORDER_COLOR": "#e3e9ed",
@@ -161,7 +162,7 @@ def card_notes(card: pd.Series) -> list[str]:
 # A name this long can run past the card's two lines, and footer notes this long past its
 # one, so the card's button carries them in full.
 LONG_NAME = 28
-LONG_NOTES = 22
+LONG_NOTES = 16
 
 
 def card_help(card: pd.Series) -> str | None:
@@ -174,14 +175,14 @@ def card_help(card: pd.Series) -> str | None:
 
 
 def strategy_card(card: pd.Series, *, selected: bool) -> str:
-    """One strategy's card: name, run state, return and equity, then a footer.
+    """One strategy's card: name, return and equity, then a footer.
 
     ``card`` is one row of ``queries.strategy_cards``. The name takes the card's width
     and wraps to a second line, even inside one long word (``card_help`` carries what
-    still does not fit). The state is a dot with its word, shown only for a polling run
-    (a backtest's mode already says it has none). Total Return, the only coloured figure,
-    and Equity are labelled rows, a dash where there is no equity yet. The footer holds
-    the mode tag and, muted, ``card_notes``.
+    still does not fit). Total Return, the only coloured figure, and Equity are labelled
+    rows, a dash where there is no equity yet. The footer holds the run state tag, shown
+    only for a polling run (a backtest's mode already says it has none), then the mode
+    tag and, muted, ``card_notes``.
     """
     state = card["status"] if card["mode"] != "backtest" else None
     state = state if state in STATE_LABELS else None
@@ -202,16 +203,12 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
     notes = card_notes(card)
     footer = f"<span>{escape(' · '.join(notes))}</span>" if notes else ""
     name = escape(str(card["strategy_name"]))
+    chip = f'<span class="run-state state-{state}">{STATE_LABELS[state]}</span>' if state else ""
     return (
         f'<div class="strategy-card{" is-selected" if selected else ""}">'
         f'<div class="card-name">{name}</div>'
-        + (
-            f'<div class="card-state"><span class="run-state state-{state}">{STATE_LABELS[state]}</span></div>'
-            if state
-            else ""
-        )
-        + f'<div class="card-figures">{figures}</div>'
-        f'<div class="card-foot"><span class="mode-badge mode-{escape(str(card["mode"]))}">'
+        f'<div class="card-figures">{figures}</div>'
+        f'<div class="card-foot">{chip}<span class="mode-badge">'
         f"{escape(str(card['mode']).title())}</span>{footer}</div></div>"
     )
 
@@ -230,11 +227,26 @@ def run_summary(items: list[tuple[str, str, str, str]]) -> None:
     )
 
 
+# A line's leading label: up to 24 characters ending in a colon that is followed by a space,
+# the end of the line or a full-width colon's text, so a time such as 12:30 or a URL is not one.
+_LABEL = re.compile(r"^([^:\uff1a\s][^:\uff1a]{0,23})(:(?=\s|$)|\uff1a)")
+
+
+def _description_line(line: str) -> str:
+    label = _LABEL.match(line)
+    if label is None:
+        return escape(line)
+    return f"<strong>{escape(label.group(0))}</strong>{escape(line[label.end() :])}"
+
+
 def strategy_description(text: str) -> None:
-    """The strategy's description as written: line breaks kept, no markup read."""
+    """The strategy's description as written: line breaks kept, no markup read.
+
+    A line that starts with a short label and a colon (``Entry:``) shows the label bold.
+    """
+    body = "\n".join(_description_line(line) for line in text.strip().split("\n"))
     st.html(
-        '<section class="description" aria-label="Strategy Description">'
-        f"<p>{escape(text.strip())}</p></section>"
+        f'<section class="description" aria-label="Strategy Description"><p>{body}</p></section>'
     )
 
 
