@@ -337,7 +337,7 @@ class TestDataReadinessGate:
 
     @staticmethod
     def _runner(optional_symbols: tuple[str, ...]):
-        from tests.engine.live_factories import _test_cfg, make_live_runner
+        from tests.engine.live_factories import _test_cfg, capture_alerts, make_live_runner
 
         runner = make_live_runner(
             config=_test_cfg(
@@ -347,7 +347,7 @@ class TestDataReadinessGate:
                 optional_symbols=optional_symbols,
             ),
         )
-        runner._notify = lambda method, **kwargs: runner_alerts.append((method, kwargs))
+        capture_alerts(runner, runner_alerts)
         return runner
 
     def test_a_missing_required_input_holds_evaluation(self) -> None:
@@ -375,7 +375,7 @@ class TestDataReadinessGate:
         runner._report_data_readiness([])
         runner._report_data_readiness(["ETHUSDT"])
 
-        titles = [kw["title"] for method, kw in runner_alerts if method == "send_alert"]
+        titles = [alert["name"] for alert in runner_alerts if not alert["resolved"]]
         assert len(titles) == 2, "one alert per episode, not one per cycle"
 
 

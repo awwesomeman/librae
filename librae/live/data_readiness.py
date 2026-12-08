@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 
 from librae.core.market_data import MarketDataSubscription
 from librae.core.readiness import evaluate_observation
+from librae.live.alerts import Alerts
 
 logger = logging.getLogger(__name__)
 
@@ -44,9 +45,8 @@ def check_staleness(
     grace: timedelta,
     stale_alerted: MutableMapping[MarketDataSubscription, bool],
     unanchored_reported: MutableSet[MarketDataSubscription],
-    notify: Callable[..., None],
+    alerts: Alerts,
     record: Callable[[Mapping[str, object]], None],
-    strategy_name: str,
 ) -> bool:
     """Alert if the next observation is overdue against its own calendar.
 
@@ -87,13 +87,13 @@ def check_staleness(
             latest_ts,
             status.due_at,
         )
-        notify(
-            "send_alert",
-            title=f"[{strategy_name}] Stale Data: {symbol}",
-            message=(
-                f"Latest bar is {latest_ts}; the next observation was due "
-                f"{status.due_at} — feed may have stopped updating."
-            ),
+        due = alerts.format_time(status.due_at) if status.due_at else "unknown"
+        alerts.fire(
+            "stale_data",
+            f"latest {subscription.timeframe} bar {alerts.format_time(latest_ts)}, the next "
+            f"was due {due}; the feed may have stopped. Its frames are skipped.",
+            symbol=symbol,
+            subject=subscription,
         )
         record(
             {
@@ -105,6 +105,7 @@ def check_staleness(
     elif not is_stale and was_stale:
         stale_alerted[subscription] = False
         logger.info("Stale data recovered: %s", symbol)
+        alerts.resolve("stale_data", symbol=symbol, subject=subscription)
     return is_stale
 
 
@@ -113,8 +114,7 @@ def report_data_readiness(
     *,
     optional_symbols: Container[str],
     alerted: bool,
-    notify: Callable[..., None],
-    strategy_name: str,
+    alerts: Alerts,
 ) -> tuple[bool, bool]:
     """Report absent inputs and say whether evaluation must be held.
 
@@ -132,15 +132,13 @@ def report_data_readiness(
     if blocking and not alerted:
         alerted = True
         logger.warning("Data not ready; holding strategy evaluation for %s", ", ".join(blocking))
-        notify(
-            "send_alert",
-            title=f"[{strategy_name}] Market Data Not Ready",
-            message=(
-                f"No usable observation for required {', '.join(blocking)}; "
-                "strategy evaluation is held until the feed recovers."
-            ),
+        alerts.fire(
+            "market_data_not_ready",
+            f"no usable observation for required {', '.join(blocking)}; strategy "
+            "evaluation is held until the feed recovers.",
         )
     elif not blocking and alerted:
         alerted = False
         logger.info("Market data ready again; resuming strategy evaluation")
+        alerts.resolve("market_data_not_ready")
     return bool(blocking), alerted

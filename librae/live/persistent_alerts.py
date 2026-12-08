@@ -19,7 +19,7 @@ engine.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Container, Hashable
+from collections.abc import Callable, Container, Hashable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -31,12 +31,19 @@ logger = logging.getLogger(__name__)
 # hold before a resolution, so a problem that flaps alerts no faster.
 REPEAT_INTERVAL = timedelta(hours=1)
 
-_RESOLVED_TITLE = "Resolved"
+
+@dataclass(frozen=True)
+class Firing:
+    """One notification of an open problem: its first, a repeat, or its resolution."""
+
+    key: Hashable
+    message: str
+    repeat: bool = False
+    resolved: bool = False
 
 
 @dataclass
 class _Open:
-    title: str
     message: str
     content: str
     since: datetime
@@ -46,15 +53,30 @@ class _Open:
 
 
 class PersistentAlerts:
-    """Open problems by key, alerting through ``send(title, message)`` at ``clock()`` time."""
+    """Open problems by key, notifying through ``send(firing)`` at ``clock()`` time.
 
-    def __init__(self, send: Callable[[str, str], None], clock: Callable[[], datetime]) -> None:
+    ``repeat=False`` notifies a problem only when it opens or changes, never
+    again while it lasts, for problems that need no reminder.
+    """
+
+    def __init__(
+        self,
+        send: Callable[[Firing], None],
+        clock: Callable[[], datetime],
+        *,
+        repeat: bool = True,
+    ) -> None:
         self._send = send
         self._clock = clock
+        self._repeat = repeat
         self._open: dict[Hashable, _Open] = {}
 
-    def fire(self, key: Hashable, title: str, message: str, *, content: str | None = None) -> None:
-        """Record that problem ``key`` holds now, alerting if it is new, changed or due again.
+    def __iter__(self) -> Iterator[Hashable]:
+        """The keys of the problems open now."""
+        return iter(list(self._open))
+
+    def fire(self, key: Hashable, message: str, *, content: str | None = None) -> None:
+        """Record that problem ``key`` holds now, notifying if it is new, changed or due again.
 
         ``content`` is what makes a later firing the same problem, ``message``
         by default. A due repeat carries the latest message, how long the
@@ -64,23 +86,32 @@ class PersistentAlerts:
         content = message if content is None else content
         problem = self._open.get(key)
         if problem is None or problem.content != content:
-            self._open[key] = _Open(title, message, content, since=now, notified_at=now)
-            self._notify(title, message)
+            self._open[key] = _Open(message, content, since=now, notified_at=now)
+            self._deliver(Firing(key, message))
             return
         problem.seen += 1
         problem.message = message
         problem.clear_since = None
-        if now - problem.notified_at < REPEAT_INTERVAL:
+        if not self._repeat or now - problem.notified_at < REPEAT_INTERVAL:
             # Visible at the default level, so the log shows a problem lasting
             # between its alerts.
-            logger.info("%s, seen %d times: %s", title, problem.seen, message)
+            logger.info("%s, seen %d times: %s", key, problem.seen, message)
             return
         problem.notified_at = now
-        self._notify(
-            title,
-            f"{message} — still so after {_duration(now - problem.since)}, "
-            f"seen {_times(problem.seen)}",
+        self._deliver(
+            Firing(
+                key,
+                f"{message} — still so after {duration(now - problem.since)}, "
+                f"seen {_times(problem.seen)}",
+                repeat=True,
+            )
         )
+
+    def adopt(self, key: Hashable, message: str) -> None:
+        """Open problem ``key`` without notifying, as one already announced; no-op if open."""
+        if key not in self._open:
+            now = self._clock()
+            self._open[key] = _Open(message, "", since=now, notified_at=now)
 
     def hold(self, key: Hashable) -> None:
         """Record that open problem ``key`` holds now without alerting, restarting its hold-down."""
@@ -100,17 +131,19 @@ class PersistentAlerts:
             self.resolve(key)
 
     def resolve(self, key: Hashable) -> None:
-        """Record that problem ``key`` has ended, alerting once if it was open."""
+        """Record that problem ``key`` has ended, notifying once if it was open."""
         problem = self._open.pop(key, None)
         if problem is None:
             return
         ended = problem.clear_since or self._clock()
-        message = (
-            f"{problem.title} cleared after {_duration(ended - problem.since)}, "
-            f"seen {_times(problem.seen)}; last: {problem.message}"
+        self._deliver(
+            Firing(
+                key,
+                f"cleared after {duration(ended - problem.since)}, "
+                f"seen {_times(problem.seen)}; last: {problem.message}",
+                resolved=True,
+            )
         )
-        logger.info("%s: %s", _RESOLVED_TITLE, message)
-        self._deliver(_RESOLVED_TITLE, message)
 
     def retain(self, keys: Container[Hashable]) -> None:
         """End every open problem whose key is not in ``keys``.
@@ -124,20 +157,17 @@ class PersistentAlerts:
             else:
                 self.resolve(key)
 
-    def _notify(self, title: str, message: str) -> None:
-        logger.error("%s: %s", title, message)
-        self._deliver(title, message)
-
-    def _deliver(self, title: str, message: str) -> None:
+    def _deliver(self, firing: Firing) -> None:
         # Callers sit in order handling: a failed notification must not
         # skip the halt or bookkeeping that follows it.
         try:
-            self._send(title, message)
+            self._send(firing)
         except Exception:
-            logger.exception("Alert %r not sent", title)
+            logger.exception("Alert %r not sent", firing.key)
 
 
-def _duration(elapsed: timedelta) -> str:
+def duration(elapsed: timedelta) -> str:
+    """``elapsed`` as hours and minutes, or minutes and seconds under an hour."""
     # A clock stepped back would otherwise show a negative duration.
     minutes, seconds = divmod(max(int(elapsed.total_seconds()), 0), 60)
     hours, minutes = divmod(minutes, 60)

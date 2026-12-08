@@ -24,6 +24,8 @@ import pytest
 from librae.core.market_data import MarketDataSubscription
 from librae.live.state import LiveRuntimeState, PendingOhlcvDelivery
 
+from tests.engine.live_factories import capture_alerts
+
 
 def _subscription(timeframe: str = "H1") -> MarketDataSubscription:
     return MarketDataSubscription(
@@ -477,13 +479,12 @@ class TestOverflowDropsLoudly:
     def test_the_alert_fires_once_not_per_row(self) -> None:
         runner = self._overflowing()
         alerts: list = []
-        runner._notify = lambda method, **kwargs: alerts.append(kwargs)
+        capture_alerts(runner, alerts)
 
         runner._poll_cycle()
         runner._poll_cycle()
 
-        titles = [a.get("title", "") for a in alerts]
-        assert sum("Audit Backlog" in title for title in titles) == 1
+        assert sum("OHLCV audit" in alert["message"] for alert in alerts) == 1
 
     def test_recovery_clears_the_degraded_flag(self) -> None:
         runner = self._overflowing()

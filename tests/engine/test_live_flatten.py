@@ -28,8 +28,10 @@ from tests.engine.live_factories import (
     TEST_CLOCK_NOW,
     _HoldStrategy,
     _test_cfg,
+    capture_alerts,
     make_live_runner,
     make_live_trader,
+    titled,
     with_run_leases,
 )
 from tests.engine.test_live_runner import _broker_report, _mock_order_adapter
@@ -79,7 +81,7 @@ def _trader(adapter, strategy: Strategy | None = None, **kwargs):
             **kwargs,
         )
     )
-    trader._notify = lambda method, **kw: alerts.append(kw) if method == "send_alert" else None
+    capture_alerts(trader, alerts)
     trader._positions = {symbol: _position(symbol) for symbol in SYMBOLS}
     trader._last_prices = {symbol: 100.0 for symbol in SYMBOLS}
     return trader, events, alerts
@@ -126,8 +128,12 @@ def _dust_skips(events) -> list:
     ]
 
 
-def _titled(alerts, text: str) -> list[dict]:
-    return [alert for alert in alerts if text in alert["title"]]
+_titled = titled
+
+
+def _led_by(alerts, title: str) -> list[dict]:
+    """Alerts whose reason starts with ``title``, such as a halt's cause."""
+    return [alert for alert in alerts if alert["message"].startswith(f"{title}:")]
 
 
 def _close_all() -> list[OrderIntent]:
@@ -429,8 +435,10 @@ class TestOperatorFlatten:
         ]
         assert skip.symbol == "DUST"
         assert skip.detail["quantity"] == pytest.approx(1.0)
-        assert len(_titled(alerts, "Close Without Mark: DUST")) == 1
-        [flatten] = [alert for alert in alerts if alert["title"].endswith("Operator Flatten")]
+        assert len(_titled(alerts, "DUST: Close Without Mark")) == 1
+        [flatten] = [
+            alert for alert in alerts if alert["text"].startswith("Halted: Operator Flatten:")
+        ]
         assert "DUST" in flatten["message"]
 
     def test_each_skip_reason_alerts_on_its_own(self):
@@ -445,8 +453,8 @@ class TestOperatorFlatten:
         trader.request_flatten("desk asked to stop")
         trader._poll_cycle()
 
-        assert len(_titled(alerts, "Close Below Venue Minimum: DUST")) == 1
-        assert len(_titled(alerts, "Close Without Mark: DUST")) == 1
+        assert len(_titled(alerts, "DUST: Close Below Venue Minimum")) == 1
+        assert len(_titled(alerts, "DUST: Close Without Mark")) == 1
 
     def test_request_arriving_while_one_is_handled_is_kept(self):
         adapter = _adapter(below_minimum="")
@@ -475,9 +483,11 @@ class TestOperatorFlatten:
         trader._halted = False
         trader._poll_cycle()
 
-        [refused] = _titled(alerts, "Operator Flatten Refused")
+        [refused] = _titled(alerts, "Flatten Refused")
         assert "first request" in refused["message"]
-        [flatten] = [alert for alert in alerts if alert["title"].endswith("Operator Flatten")]
+        [flatten] = [
+            alert for alert in alerts if alert["text"].startswith("Halted: Operator Flatten:")
+        ]
         assert "second request" in flatten["message"]
         assert trader._positions == {}
 
@@ -508,7 +518,9 @@ class TestOperatorFlatten:
         assert _submitted(adapter) == SYMBOLS
         assert trader._active_orders == []
         assert trader._positions == {}
-        [flatten] = [alert for alert in alerts if alert["title"].endswith("Operator Flatten")]
+        [flatten] = [
+            alert for alert in alerts if alert["text"].startswith("Halted: Operator Flatten:")
+        ]
         assert "first request" in flatten["message"]
 
     def test_request_after_a_reset_waits_for_a_matching_reconciliation(self):
@@ -546,7 +558,7 @@ class TestOperatorFlatten:
 
         adapter.place_order.assert_not_called()
         assert set(trader._positions) == set(SYMBOLS)
-        assert len(_titled(alerts, "Operator Flatten Refused")) == 1
+        assert len(_titled(alerts, "Flatten Refused")) == 1
 
     def test_resting_order_is_cancelled_before_the_exits(self):
         adapter = _adapter(below_minimum="")
@@ -670,8 +682,9 @@ def _flattened_once(trader, events, alerts) -> None:
     """The flatten went ahead and is the only thing that halted the account."""
     assert trader._halted is True
     assert trader._positions == {}
-    assert _titled(alerts, "Refused") == []
-    assert [alert["title"] for alert in alerts] == ["[test] Operator Flatten"]
+    assert [alert for alert in alerts if "Refused" in alert["name"]] == []
+    assert [alert["kind"] for alert in alerts] == ["halted"]
+    assert _led_by(alerts, "Operator Flatten") == alerts
     assert [event.detail["reason"] for event in events if event.event_type == "halted"] == [
         "Operator Flatten"
     ]
@@ -749,7 +762,7 @@ class TestAPendingFlattenDoesTheCyclesOrderWork:
                 on_runtime_event=events.append,
             )
         )
-        trader._notify = lambda method, **kw: alerts.append(kw) if method == "send_alert" else None
+        capture_alerts(trader, alerts)
         trader._live_order_timeout_seconds = 30
         trader._last_prices = {symbol: 100.0 for symbol in SYMBOLS}
         trader._initialize_run()
@@ -914,9 +927,9 @@ class TestRefusedRecoveryExit:
         [skip] = _refusal_skips(events)
         assert skip.symbol == "BBB"
         assert "ReduceOnly Order is rejected." in skip.detail["message"]
-        [alert] = _titled(alerts, "Close Rejected: BBB")
+        [alert] = _titled(alerts, "BBB: Close Rejected")
         assert "ReduceOnly Order is rejected." in alert["message"]
-        assert _titled(alerts, "Order Rejected") == []
+        assert _led_by(alerts, "Order Rejected") == []
 
     def test_refused_drawdown_exit_does_not_strand_the_others(self):
         adapter = _refusing("AAA", OrderRejectedError(_REDUCE_ONLY_REFUSAL), working=False)
@@ -954,10 +967,10 @@ class TestRefusedRecoveryExit:
         assert trader._active_orders == []
         assert set(trader._positions) == {"BBB"}
         assert trader._halted is True
-        [alert] = _titled(alerts, "Close Rejected: BBB")
+        [alert] = _titled(alerts, "BBB: Close Rejected")
         assert "recvWindow" in alert["message"]
         assert "refused the account" in alert["message"]
-        assert _titled(alerts, "Order Rejected") == []
+        assert _led_by(alerts, "Order Rejected") == []
 
     def test_cancelled_flatten_exits_are_recorded_and_the_rest_submitted(self):
         adapter = _adapter(below_minimum="")
@@ -977,8 +990,10 @@ class TestRefusedRecoveryExit:
         assert trader._halted is True
         assert [event.symbol for event in _skips(events, "close_cancelled")] == SYMBOLS
         assert len(_titled(alerts, "Close Cancelled")) == 3
-        assert _titled(alerts, "Order Cancelled") == []
-        [flatten] = [alert for alert in alerts if alert["title"].endswith("Operator Flatten")]
+        assert _led_by(alerts, "Order Cancelled") == []
+        [flatten] = [
+            alert for alert in alerts if alert["text"].startswith("Halted: Operator Flatten:")
+        ]
         assert "no position fully closed; AAA, BBB, DUST remain open" in flatten["message"]
 
     def test_timed_out_flatten_exit_is_recorded_and_the_rest_submitted(self):
@@ -1045,7 +1060,9 @@ class TestRefusedRecoveryExit:
 
         assert _submitted(adapter) == SYMBOLS
         assert len(_refusal_skips(events)) == 3
-        [flatten] = [alert for alert in alerts if alert["title"].endswith("Operator Flatten")]
+        [flatten] = [
+            alert for alert in alerts if alert["text"].startswith("Halted: Operator Flatten:")
+        ]
         assert "no position fully closed; AAA, BBB, DUST remain open" in flatten["message"]
         assert "closed all but" not in flatten["message"]
 
@@ -1115,7 +1132,7 @@ class TestRefusedRecoveryExit:
             cause="venue refused",
         )
 
-        [alert] = _titled(alerts, "Close Rejected: AAA")
+        [alert] = _titled(alerts, "AAA: Close Rejected")
         assert "no longer in the ledger" in alert["message"]
         assert "stays open" not in alert["message"]
 
@@ -1272,10 +1289,11 @@ class TestAnExitAHaltEnds:
         aaa, bbb, dust = trader._active_orders
         assert aaa.cancel_requested and not bbb.cancel_requested and not dust.cancel_requested
         assert _submitted(adapter) == ["AAA"]
-        assert [alert["title"] for alert in alerts] == [
-            "[test] Ambiguous Order Placement",
-            "[test] Operator Flatten",
+        assert [alert["message"].split(":")[0] for alert in alerts] == [
+            "Ambiguous Order Placement",
+            "Operator Flatten",
         ]
+        assert {alert["kind"] for alert in alerts} == {"halted"}
         assert "flattening in progress" in alerts[-1]["message"]
         assert _skips(events, "close_cancelled") == []
 

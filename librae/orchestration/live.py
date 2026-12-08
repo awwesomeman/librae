@@ -20,6 +20,7 @@ from librae.core.market_data import BarTimestampError
 from librae.core.trading_calendar import bar_start_problem
 from librae.core.utils import make_event_id
 from librae.integrations import AdapterFactory
+from librae.live.alerts import Alerts
 from librae.live.engine import (
     LiveTrader,
     _read_market_data_source_capabilities,
@@ -29,7 +30,6 @@ from librae.live.engine import (
 )
 from librae.live.execution_identity import ExecutionIdentity, resolve_execution_identity
 from librae.live.interfaces import Notifier
-from librae.live.persistent_alerts import PersistentAlerts
 from librae.live.state import normalize_runtime_revision
 
 if TYPE_CHECKING:
@@ -53,6 +53,10 @@ _READY_FILE_ENV = "LIBRAE_READY_FILE"
 _READY_TOKEN_ENV = "LIBRAE_READY_TOKEN"
 # Where a live halt is written before it acts (LiveTrader's halt_file).
 _HALT_FILE_ENV = "LIBRAE_HALT_FILE"
+# The IANA time zone notifications show times in and schedule the daily
+# digest by, and the console link they end with.
+_NOTIFY_TZ_ENV = "NOTIFY_TZ"
+_CONSOLE_URL_ENV = "CONSOLE_URL"
 
 type _ExecutionRoute = tuple[str, str, str]
 
@@ -186,14 +190,19 @@ def _build_notifier(config: Mapping[str, object] | None) -> Notifier | None:
     )
 
 
-def _status_interval_periods(config: Mapping[str, object] | None) -> int | None:
-    if not config or not config.get("enabled", False):
-        return None
+def _build_alerts(notifier: Notifier | None) -> Alerts:
+    """One run's notifications, in the time zone and with the console link the environment names.
 
-    from librae.notifications.config import TelegramConfig
+    An unknown time zone name fails the start, rather than stamping every
+    message in a zone nobody chose.
+    """
+    from zoneinfo import ZoneInfo
 
-    status = TelegramConfig.from_dict(dict(config)).notifications.status
-    return status.interval_periods if status.enabled else None
+    return Alerts(
+        notifier,
+        timezone=ZoneInfo(os.environ.get(_NOTIFY_TZ_ENV) or "UTC"),
+        console_url=os.environ.get(_CONSOLE_URL_ENV) or None,
+    )
 
 
 def _build_state_store() -> object:
@@ -219,24 +228,17 @@ class _TimescaleCallbacks:
         self,
         config: RunConfig,
         instruments: dict[str, SymbolInfo],
-        notifier: Notifier | None,
+        alerts: Alerts | None = None,
         subscriptions: Mapping[str, MarketDataSubscription] | None = None,
         execution_identity: ExecutionIdentity | None = None,
     ) -> None:
         self._config = config
         self._instruments = instruments
-        self._notifier = notifier
+        self._alerts = alerts or Alerts()
         self._subscriptions = dict(subscriptions or {})
         self._execution_identity = execution_identity
         self._run_id = ""
         self._failures: dict[str, int] = {}
-        # A feed stamped wrong is wrong for every bar: one problem per subscription.
-        self._bar_rejections = PersistentAlerts(
-            lambda title, message: self._alert(
-                title=f"[{config.strategy_name}] {title}", message=message
-            ),
-            lambda: datetime.now(tz=UTC),
-        )
 
     def _write(
         self,
@@ -268,7 +270,6 @@ class _TimescaleCallbacks:
         try:
             with _bounded_statements() if bounded else nullcontext():
                 callback(*args, **kwargs)
-            self._failures[name] = 0
         except BarTimestampError:
             # Refused input, not a failing database: the caller handles it.
             raise
@@ -283,23 +284,18 @@ class _TimescaleCallbacks:
             )
             threshold = 1 if critical else _DB_FAILURE_ALERT_THRESHOLD
             if failures == threshold:
-                self._alert(
-                    title=f"[{self._config.strategy_name}] DB Write Failing",
-                    message=(f"{failures} consecutive {name} failures; trading continues."),
+                self._alerts.fire(
+                    "store_write_failing",
+                    f"{name}: {failures} failures in a row ({type(exc).__name__}: {exc}); "
+                    "trading continues.",
+                    subject=name,
                 )
             if propagate:
                 raise
-
-    def _alert(self, *, title: str, message: str) -> None:
-        notifier = self._notifier
-        if notifier is None:
-            return
-        try:
-            if not bool(getattr(notifier, "enabled", False)):
-                return
-            notifier.send_alert(title=title, message=message)
-        except Exception:
-            logger.exception("DB failure notification failed")
+        else:
+            if self._failures.get(name):
+                self._alerts.resolve("store_write_failing", subject=name)
+            self._failures[name] = 0
 
     def _write_required_run_metadata(
         self,
@@ -314,12 +310,10 @@ class _TimescaleCallbacks:
                 "DB run registration failed for run_id=%s; trading will not start",
                 self._run_id,
             )
-            self._alert(
-                title=f"[{self._config.strategy_name}] DB Startup Failed",
-                message=(
-                    f"Run metadata persistence failed for {self._run_id}; trading did not "
-                    "start. Verify database availability and schema revision."
-                ),
+            self._alerts.fire(
+                "startup_failed",
+                f"run metadata for {self._run_id} not stored ({type(exc).__name__}: {exc}); "
+                "trading did not start.",
             )
             raise RuntimeError(
                 f"required run metadata persistence failed for {self._run_id}; "
@@ -536,12 +530,12 @@ class _TimescaleCallbacks:
                 propagate=True,
             )
         except BarTimestampError as exc:
-            self._bar_rejections.fire(
-                subscription,
-                "OHLCV Bar Rejected",
+            # Each error names its own bar; the problem is the feed's.
+            self._alerts.fire(
+                "bar_rejected",
                 f"{exc}. Those bars were not stored; trading continues.",
-                # Each error names its own bar; the problem is the feed's.
-                content="",
+                symbol=subscription.symbol,
+                subject=subscription,
             )
             # The writer refuses a whole batch for one bad stamp; one stray bar
             # must not cost a decision window of good ones.
@@ -559,7 +553,7 @@ class _TimescaleCallbacks:
             if accepted and len(accepted) < len(bars):
                 self.on_ohlcv_batch(symbol, timeframe, accepted)
             return
-        self._bar_rejections.clear(subscription)
+        self._alerts.clear("bar_rejected", symbol=subscription.symbol, subject=subscription)
 
     def on_heartbeat(self, run_id: str) -> None:
         from librae.db.timescale_writer import update_heartbeat
@@ -613,7 +607,6 @@ def build_live_trader(
     adapter_factories: Mapping[str, AdapterFactory] | None = None,
     data_adapter_overrides: Mapping[str, object] | None = None,
     notifier: Notifier | None = None,
-    status_interval_periods: int | None = None,
     state_store: LiveStateStore | None = None,
     runtime_revision: str | None = None,
     on_ready: Callable[[str], None] | None = None,
@@ -639,11 +632,6 @@ def build_live_trader(
     if notifier is not None and telegram_config:
         raise ValueError("inject notifier or configure Telegram, not both")
     resolved_notifier = notifier or _build_notifier(telegram_config)
-    resolved_status_interval = (
-        status_interval_periods
-        if status_interval_periods is not None
-        else _status_interval_periods(telegram_config)
-    )
     cost_models = {
         symbol: CostModel.from_config(config, symbol=symbol) for symbol in config.symbols
     }
@@ -763,47 +751,54 @@ def build_live_trader(
     resolved_state_store = state_store
     if resolved_state_store is None and database_enabled:
         resolved_state_store = _build_state_store()
-    callbacks = (
-        _TimescaleCallbacks(
-            config,
-            instruments,
-            resolved_notifier,
-            market_data_snapshot.subscriptions,
-            execution_identity,
+    # Built here, so the close below covers every failure after its sender starts.
+    alerts = _build_alerts(resolved_notifier)
+    try:
+        callbacks = (
+            _TimescaleCallbacks(
+                config,
+                instruments,
+                alerts,
+                market_data_snapshot.subscriptions,
+                execution_identity,
+            )
+            if database_enabled
+            else None
         )
-        if database_enabled
-        else None
-    )
-    trader = LiveTrader(
-        strategy_name,
-        feature_fn,
-        config=config,
-        batch_feature_fn=batch_feature_fn,
-        adapter=data_adapters,
-        order_adapter=order_adapters,
-        cost_model=cost_models,
-        notifier=resolved_notifier,
-        status_interval_periods=resolved_status_interval,
-        state_store=resolved_state_store,
-        runtime_revision=resolved_runtime_revision,
-        execution_identity=execution_identity,
-        on_bar=callbacks.on_bar if callbacks else None,
-        on_position_event=callbacks.on_position_event if callbacks else None,
-        on_ohlcv=callbacks.on_ohlcv if callbacks else None,
-        on_ohlcv_batch=callbacks.on_ohlcv_batch if callbacks else None,
-        on_heartbeat=callbacks.on_heartbeat if callbacks else None,
-        on_stop=callbacks.on_stop if callbacks else None,
-        on_signal_outcome=callbacks.on_signal_outcome if callbacks else None,
-        on_financing_cash_flow=callbacks.on_financing_cash_flow if callbacks else None,
-        on_runtime_event=callbacks.on_runtime_event if callbacks else None,
-        on_performance=callbacks.on_performance if callbacks else None,
-        on_ready=_combine_ready_callbacks(on_ready),
-        # Must run before LiveTrader's own first checkpoint write, which a
-        # durable state_store may reject until the run is registered (e.g. a
-        # foreign key to a run-metadata table) — calling this only after
-        # construction returns is too late, since __init__ already persisted.
-        on_run_registered=callbacks.register_run if callbacks else None,
-        _market_data_snapshot=market_data_snapshot,
-        halt_file=(os.environ.get(_HALT_FILE_ENV) or None) if config.mode == "live" else None,
-    )
+        trader = LiveTrader(
+            strategy_name,
+            feature_fn,
+            config=config,
+            batch_feature_fn=batch_feature_fn,
+            adapter=data_adapters,
+            order_adapter=order_adapters,
+            cost_model=cost_models,
+            alerts=alerts,
+            state_store=resolved_state_store,
+            runtime_revision=resolved_runtime_revision,
+            execution_identity=execution_identity,
+            on_bar=callbacks.on_bar if callbacks else None,
+            on_position_event=callbacks.on_position_event if callbacks else None,
+            on_ohlcv=callbacks.on_ohlcv if callbacks else None,
+            on_ohlcv_batch=callbacks.on_ohlcv_batch if callbacks else None,
+            on_heartbeat=callbacks.on_heartbeat if callbacks else None,
+            on_stop=callbacks.on_stop if callbacks else None,
+            on_signal_outcome=callbacks.on_signal_outcome if callbacks else None,
+            on_financing_cash_flow=callbacks.on_financing_cash_flow if callbacks else None,
+            on_runtime_event=callbacks.on_runtime_event if callbacks else None,
+            on_performance=callbacks.on_performance if callbacks else None,
+            on_ready=_combine_ready_callbacks(on_ready),
+            # Must run before LiveTrader's own first checkpoint write, which a
+            # durable state_store may reject until the run is registered (e.g. a
+            # foreign key to a run-metadata table) — calling this only after
+            # construction returns is too late, since __init__ already persisted.
+            on_run_registered=callbacks.register_run if callbacks else None,
+            _market_data_snapshot=market_data_snapshot,
+            halt_file=(os.environ.get(_HALT_FILE_ENV) or None) if config.mode == "live" else None,
+        )
+    except BaseException:
+        # A start that fails here never reaches run(), which closes them:
+        # close now, so a Startup Failed alert goes out before the exit.
+        alerts.close()
+        raise
     return trader

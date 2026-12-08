@@ -120,6 +120,9 @@ class EnvVar:
 ENV_VARS: tuple[EnvVar, ...] = (
     # .env — deployment settings that are safe on every host
     EnvVar("TELEGRAM_CHAT_ID", Where.ENV),
+    EnvVar("TELEGRAM_OPS_CHAT_ID", Where.ENV),
+    EnvVar("NOTIFY_TZ", Where.ENV),
+    EnvVar("CONSOLE_URL", Where.ENV),
     EnvVar("BINANCE_EXCHANGE_ID", Where.ENV),
     EnvVar("TSDB_BIND", Where.ENV),
     EnvVar("TSDB_PORT", Where.ENV),

@@ -26,6 +26,7 @@ from librae.live.executor import (
     PositionRequest,
 )
 from librae.live.interfaces import (
+    Audience,
     BarDataFetcher,
     BrokerSessionLostError,
     MarketDataCalendarProvider,
@@ -43,6 +44,7 @@ class AdapterFactory(Protocol):
 
 __all__ = [
     "AdapterFactory",
+    "Audience",
     "BalanceReader",
     "BarDataFetcher",
     "BrokerBalance",

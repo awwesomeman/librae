@@ -11,6 +11,7 @@ from librae.core.run_config import AccountConfig, ExecutionPolicy, RunConfig
 from librae.live.state import MemoryLiveStateStore
 
 from tests.conftest import make_test_cfg
+from tests.engine.live_factories import capture_alerts
 
 
 def _test_cfg(**overrides) -> RunConfig:
@@ -468,7 +469,7 @@ class TestWarmupFetcher:
         # One symbol becoming ready must re-arm its own edge even while the
         # other symbol keeps the portfolio-level warmup gate closed.
         alerts: list[tuple[str, dict[str, object]]] = []
-        trader._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(trader, alerts)
         trader._ohlcv_cache["BTCUSDT"] = short.copy()
         trader._report_incomplete_warmup()
         trader._ohlcv_cache["BTCUSDT"] = full.copy()
@@ -482,7 +483,7 @@ class TestWarmupFetcher:
             if event.symbol == "BTCUSDT" and event.detail["reason"] != "market_data_stale"
         ]
         assert len(btc_events) == 2
-        assert len(alerts) == 2
+        assert len([alert for alert in alerts if not alert["resolved"]]) == 2
 
     def test_exhausted_reprobes_back_off_while_newer_bars_arrive(self):
         """One full history walk per growing interval, not one per poll."""
@@ -776,8 +777,7 @@ class TestWarmupFetcher:
         trader._ohlcv_cache["BTCUSDT"] = history.copy()
         trader._last_bar_ts["BTCUSDT"] = history.loc[1, "ts"].to_pydatetime()
         trader._last_cycle_ts = trader._last_bar_ts["BTCUSDT"]
-        notifications: list[tuple[str, dict[str, object]]] = []
-        trader._notify = lambda method, **kwargs: notifications.append((method, kwargs))
+        notifications = capture_alerts(trader)
 
         trader._poll_cycle()
 
@@ -786,9 +786,7 @@ class TestWarmupFetcher:
         assert runtime_events[0].detail["usable_periods"] == 6
         assert runtime_events[0].detail["missing_periods"] == 2
         assert runtime_events[0].detail["terminal"] is True
-        assert (
-            "missing=2 periods before its next replay candidate" in notifications[0][1]["message"]
-        )
+        assert "missing=2 periods before its next replay candidate" in notifications[0]["message"]
 
     def test_exhausted_replay_detects_newly_available_older_history(self):
         from librae.live.engine import LiveTrader
@@ -1315,7 +1313,7 @@ class TestWarmupFetcher:
             on_runtime_event=runtime_events.append,
             clock=lambda: datetime(2025, 1, 5, 1, tzinfo=UTC),
         )
-        trader._notify = lambda method, **kwargs: alerts.append((method, kwargs))
+        capture_alerts(trader, alerts)
 
         for count in (2, 3, 4):
             usable_periods[0] = count
@@ -1335,7 +1333,7 @@ class TestWarmupFetcher:
         trader._poll_cycle()
 
         assert [event.detail["usable_periods"] for event in runtime_events] == [2, 2]
-        assert len(alerts) == 2
+        assert len([alert for alert in alerts if not alert["resolved"]]) == 2
 
     def test_source_unavailable_rows_do_not_satisfy_warmup(self):
         from librae.live.engine import LiveTrader

@@ -1057,7 +1057,6 @@ def _funded_sim(
         on_signal_outcome=None,
         on_financing_cash_flow=recorded.append,
         warmup_fetcher=warmup_fetcher,
-        notifier=None,
         clock=clock,
     )
     runner._sleep = lambda _seconds: None
