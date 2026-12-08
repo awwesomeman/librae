@@ -535,13 +535,13 @@ been used as an intrusion entry point before.
 
 4. Run `deploy/cloud_deploy.sh <user>@<host>` to sync infrastructure files and
    start TimescaleDB. It does not start a strategy.
-5. Create account configuration files and copy `.env.secrets.example` to one
+5. Create account configuration files and copy `.env.credentials.example` to one
    `.credentials/<account>.env` file per live account directly on the VM.
    Deployment scripts never sync broker credentials.
 
    ```bash
    mkdir -p .credentials
-   cp .env.secrets.example .credentials/ibkr-main.env
+   cp .env.credentials.example .credentials/ibkr-main.env
    chmod 600 .credentials/ibkr-main.env
    ```
 
@@ -558,6 +558,14 @@ been used as an intrusion entry point before.
    ```
 
    Use `live` only after broker and checkpoint procedures are satisfied.
+
+   `--credentials` may be repeated, for example a broker key file and a
+   market-data login file; each is passed to Docker as an `--env-file`, in the
+   order given. Each file may hold only blank lines, `#` comments and
+   `NAME=value` lines with no leading whitespace, and no variable may be
+   defined twice, within a file or across files; otherwise the start is refused
+   and names the file and line or the variable, never a value. Live mode needs
+   at least one.
 
 Each selected configuration must explicitly bind the deployment account:
 
@@ -592,9 +600,10 @@ different strategies, configurations, and launch paths.
 Containers join the Docker network named by `TRADE_DOCKER_NETWORK`, default
 `quant_network`, from the process environment or else `.env`; the network must
 already exist and reach the database. Each container carries the label
-`io.librae.credentials`, the `--credentials` argument exactly as given (empty
-when none). It holds no secret content. A caller that manages the credentials
-file compares the label with the argument it passes and runs `trade.sh start`
+`io.librae.credentials`, the `--credentials` arguments exactly as given, in
+order and joined by commas (empty when none; a path containing a comma is
+refused). It holds no secret content. A caller that manages the credentials
+files compares the label with the list it passes and runs `trade.sh start`
 again on a difference. Read it with
 `docker inspect --format '{{ index .Config.Labels "io.librae.credentials" }}' quant_<deployment_id>`.
 
