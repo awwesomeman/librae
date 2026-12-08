@@ -29,11 +29,29 @@ way: stop emitting, recover once from a snapshot, resume
 (https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/developer_guide/adapters.md).
 A trade missed after a thin contract's last tick shows only at its next
 tick, so its minute can be released short and is then revised.
+
+A ``kbars()`` query that fails, or answers without moving the settled
+point on (empty, or running behind the stream), is asked again twice as
+long after, up to an hour: Shioaji answers empty once a query limit is
+exceeded (https://sinotrade.github.io/zh/tutor/limit/), and a fixed pace
+spends the budget on answers that settle nothing. Until an answer moves it
+on, a poll for complete bars raises, so the caller sees a failing feed
+rather than one that answers on time with nothing new.
+
+A ``ShioajiConnectionError`` still raised by ``kbars()`` or ``subscribe()``
+``_SESSION_LOST_AFTER_NS`` after the first ends the process with
+``BrokerSessionLostError``. On 2026-12-07 every ``kbars()`` from a night
+close on raised it ("SessionNotEstablished") until the process was
+restarted, eight hours later. A new process logs in afresh; logging in
+again within this one would race the contract lookups and dated queries
+that share the session, and whether a second ``login()`` on the same
+client restores its callbacks is unverified.
 """
 
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 from collections import deque
 from collections.abc import Callable
@@ -43,6 +61,7 @@ from typing import Any
 import pandas as pd
 
 from librae.core.trading_calendar import next_segment_open_after, period_start, segment_closes
+from librae.live.executor import BrokerSessionLostError
 
 from .base import SEGMENT_END_SETTLE
 
@@ -65,6 +84,20 @@ _SUBSCRIBE_MARGIN_NS = 2 * 1_000_000_000
 # kbars() refills, and retries of a failed seed, of one contract come at most
 # this often, so a stream that keeps breaking costs a few queries an hour.
 _QUERY_SPACING_NS = 5 * _MINUTE_NS
+
+# The longest a refill that left its gap open waits before the next: the
+# spacing doubles up to here, so a gap kbars() never settles costs about a
+# query an hour rather than the day's budget.
+_MAX_QUERY_SPACING_NS = 60 * _MINUTE_NS
+
+# How long connection errors have to last, with no SDK call going through in
+# between, before the session counts as gone: two query spacings, so a failed
+# kbars() is asked once more first, however far apart the backoff puts them.
+# A process whose login succeeds therefore lives at least this long, which
+# bounds a restart loop to a few logins an hour against Shioaji's 1,000 a day
+# (https://sinotrade.github.io/zh/tutor/limit/); a login that itself fails is
+# retried as fast as the supervisor restarts the process.
+_SESSION_LOST_AFTER_NS = 2 * _QUERY_SPACING_NS
 
 # kbars() queries the streams of one session may spend in a Taipei day.
 # Shioaji allows 270 during the session for everything the account runs, a
@@ -104,6 +137,12 @@ def _next_minute_after(at_ns: int) -> int:
     return at_ns - at_ns % _MINUTE_NS + _MINUTE_NS
 
 
+def _is_connection_error(error: Exception) -> bool:
+    # An SDK error implies the SDK is imported; without it nothing classifies.
+    sdk = sys.modules.get("shioaji")
+    return sdk is not None and isinstance(error, sdk.ShioajiConnectionError)
+
+
 class _MinuteBook:
     """One contract's minutes: settled ones from ``kbars()``, then streamed ones."""
 
@@ -117,6 +156,9 @@ class _MinuteBook:
         self.history: dict[int, tuple[float, ...]] = {}
         self.final_before: int | None = None
         self.last_refill_ns: int | None = None
+        # Doubled by each query that leaves the gap where it was, reset by
+        # one that moves it on; above _QUERY_SPACING_NS the gap is stuck.
+        self.refill_spacing_ns = _QUERY_SPACING_NS
         self.seed_retry_ns: int | None = None  # set while a seed is owed
         # Minutes built from ticks. The stream holds every trade from
         # covered_from on; None while it holds none for certain.
@@ -264,6 +306,33 @@ class _MinuteBook:
             pass
         if next_segment_open_after(start, self.calendar_id).value >= self.covered_from:
             self.final_before = self.covered_from
+            self.refill_spacing_ns = _QUERY_SPACING_NS
+
+    def refill_stuck(self) -> bool:
+        return self.holds_gap() and self.refill_spacing_ns > _QUERY_SPACING_NS
+
+    def refill_due_ns(self) -> int | None:
+        """When kbars() may next be asked to settle the gap; None while
+        there is no gap it could settle."""
+        if not self.holds_gap() or self.covered_from is None:
+            return None
+        due = self.covered_from + _SETTLE_NS
+        if self.last_refill_ns is not None:
+            due = max(due, self.last_refill_ns + self.refill_spacing_ns)
+        return due
+
+    def took_refill(self, settled_before: int | None) -> None:
+        """Space the next refill by whether this one moved the gap on."""
+        if not self.holds_gap() or (
+            self.final_before is not None
+            and (settled_before is None or self.final_before > settled_before)
+        ):
+            self.refill_spacing_ns = _QUERY_SPACING_NS
+        else:
+            self.back_off()
+
+    def back_off(self) -> None:
+        self.refill_spacing_ns = min(2 * self.refill_spacing_ns, _MAX_QUERY_SPACING_NS)
 
     def take_kbars(self, minutes: pd.DataFrame, first_day: date, queried_ns: int) -> None:
         """Replace the settled minutes with one ``kbars()`` answer from ``first_day``.
@@ -367,6 +436,8 @@ class ShioajiBarStream:
         self._callbacks_set = False
         self._budget_day: date | None = None
         self._queries_today = 0
+        # The first connection error since the last SDK call that went through.
+        self._connection_failing_since: int | None = None
 
     # -- SDK callbacks: they only append, as Shioaji asks of quote callbacks.
     # SDK 1.7.10 dropped an exception raised in one without a trace on
@@ -436,40 +507,92 @@ class ShioajiBarStream:
                 )
             if not seed:
                 book.skip_closed_market()
-            due = (
-                book.holds_gap()
-                and book.covered_from is not None
-                and now >= book.covered_from + _SETTLE_NS
-                and (book.last_refill_ns is None or now >= book.last_refill_ns + _QUERY_SPACING_NS)
-            )
+            due_ns = book.refill_due_ns()
+            due = due_ns is not None and now >= due_ns
             if seed or due:
                 # Not book.first_day: an earlier day's seed still reaches
                 # back further until frame() trims it below.
                 query_from = first_day
+                settled_before = book.final_before
+                was_stuck = book.refill_stuck()
                 self._spend_query(stream_code)
                 if seed:
-                    book.seed_retry_ns = now + _QUERY_SPACING_NS
-                else:
+                    book.seed_retry_ns = now + book.refill_spacing_ns
+                if due:
                     book.last_refill_ns = now
-                book.take_kbars(
-                    self._query_minutes(contract, query_from, last_day, calendar_id),
-                    query_from,
-                    now,
-                )
-                if seed and book.first_day == query_from:
+                try:
+                    answer = self._sdk_call(
+                        self._query_minutes, contract, query_from, last_day, calendar_id
+                    )
+                except Exception:
+                    # A failed query settles nothing either, and still
+                    # spends the budget.
+                    book.back_off()
+                    raise
+                book.take_kbars(answer, query_from, now)
+                seeded = seed and book.first_day == query_from
+                if seeded:
                     book.seed_retry_ns = None
                     book.seeded_on = today
                 book.skip_closed_market()
+                if seed and not seeded:
+                    book.back_off()
+                elif seed and not due and not was_stuck:
+                    # A wider seed moves nothing on that the stream holds.
+                    book.refill_spacing_ns = _QUERY_SPACING_NS
+                else:
+                    book.took_refill(settled_before)
                 logger.info(
                     "Shioaji kbars() %s %s; %s",
                     "seeded" if seed else "refilled",
                     stream_code,
-                    f"minutes from {pd.Timestamp(book.final_before, tz=UTC).isoformat()} "
-                    "wait for the next refill"
-                    if book.holds_gap()
-                    else "the stream carries it on",
+                    "the stream carries it on"
+                    if not book.holds_gap()
+                    else "its minutes wait for the next query"
+                    if book.final_before is None
+                    else f"minutes from {pd.Timestamp(book.final_before, tz=UTC).isoformat()} "
+                    "wait for the next refill",
+                )
+            if complete_only and book.refill_stuck():
+                # Raised rather than served: the bars stop at the gap either
+                # way, and only a failed fetch reaches the caller's alerts.
+                if book.final_before is None:
+                    owed = f"seeded {stream_code}'s minutes from {first_day}"
+                    retry_ns = book.seed_retry_ns
+                else:
+                    since = pd.Timestamp(book.final_before, tz=UTC).isoformat()
+                    owed = f"settled {stream_code}'s minutes from {since}"
+                    retry_ns = book.refill_due_ns()
+                retry = (
+                    ""
+                    if retry_ns is None
+                    else f"; it is asked again from {pd.Timestamp(retry_ns, tz=UTC).isoformat()}"
+                )
+                raise RuntimeError(
+                    f"Shioaji kbars() has not {owed}{retry}, and its bars stop there until it does"
                 )
             return book.frame(first_day, complete_only=complete_only)
+
+    def _sdk_call[R](self, call: Callable[..., R], *args: Any) -> R:
+        """``call(*args)``, ending the process once connection errors have
+        lasted ``_SESSION_LOST_AFTER_NS`` (see the module docstring)."""
+        try:
+            result = call(*args)
+        except Exception as error:
+            if not _is_connection_error(error):
+                raise
+            now = _now_ns()
+            since = self._connection_failing_since
+            if since is None:
+                self._connection_failing_since = now
+            elif now >= since + _SESSION_LOST_AFTER_NS:
+                raise BrokerSessionLostError(
+                    f"Shioaji has raised connection errors since "
+                    f"{pd.Timestamp(since, tz=UTC).isoformat()}: {error}"
+                ) from error
+            raise
+        self._connection_failing_since = None
+        return result
 
     def _book(self, contract: Any, stream_code: str, calendar_id: str) -> _MinuteBook:
         code = str(contract.code)
@@ -493,7 +616,8 @@ class ShioajiBarStream:
             book.stream_code == stream_code for book in self._books.values()
         ):
             return
-        self._api.unsubscribe(self._subscribed.pop(stream_code), quote_type="tick")
+        contract = self._subscribed.pop(stream_code)
+        self._sdk_call(lambda: self._api.unsubscribe(contract, quote_type="tick"))
 
     def _subscribe(self, contract: Any, stream_code: str) -> None:
         if not self._callbacks_set:
@@ -508,7 +632,7 @@ class ShioajiBarStream:
                 self._api.unsubscribe(contract, quote_type="tick")
             except Exception:
                 logger.info("Shioaji %s had no tick subscription left to replace", stream_code)
-        self._api.subscribe(contract, quote_type="tick")
+        self._sdk_call(lambda: self._api.subscribe(contract, quote_type="tick"))
         self._lost.discard(stream_code)
         self._subscribed[stream_code] = contract
         covered_from = _next_minute_after(_now_ns() + _SUBSCRIBE_MARGIN_NS)

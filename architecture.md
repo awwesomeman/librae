@@ -368,7 +368,13 @@ consume the same multiplier.
   `kbars()` returns. `kbars()` only seeds the minutes before the
   subscription and settles minutes the stream may have missed, since
   Shioaji caps it at 270 queries a session and rules out polling it; a
-  minute that may lack trades is not served as complete. The rules and
+  minute that may lack trades is not served as complete. While `kbars()`
+  fails or answers without settling such a minute, its retries back off and
+  a poll for complete bars raises, so the engine reports a failing fetch
+  rather than a quiet feed. A `ShioajiConnectionError` that lasts two query
+  spacings raises `BrokerSessionLostError` (`librae.integrations`), which
+  ends `LiveTrader.run` without a clean stop so the process supervisor
+  starts it again with a new login. The rules and
   their evidence are in `librae/brokers/shioaji_stream.py`. That path is
   verified on TAIFEX futures only: a `fetch_ohlcv` without dates of any other
   contract (stock, index, option) raises `ValueError` rather than poll

@@ -18,6 +18,7 @@ import pandas as pd
 from librae.core.market_data import MarketDataSubscription
 from librae.core.readiness import evaluate_observation, next_expected_close
 
+from .executor import BrokerSessionLostError
 from .interfaces import BarDataFetcher
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,8 @@ def refresh(
             if fetched is None or fetched.empty:
                 continue
             normalized = normalize(owner, fetched, subscription=subscription)
+        except BrokerSessionLostError:
+            raise
         except Exception:
             logger.exception(
                 "Failed to refresh auxiliary %s %s; keeping the previous frame",

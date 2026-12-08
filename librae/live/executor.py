@@ -410,6 +410,19 @@ class OrderRejectedError(Exception):
         self.account_fault = account_fault
 
 
+class BrokerSessionLostError(Exception):
+    """The adapter's broker session is gone and this process cannot resume it.
+
+    Adapters raise it from a market data fetch only, once the failure has
+    lasted minutes. It ends the run instead of failing one fetch, since a run
+    kept alive on a dead session answers each poll with nothing new: the
+    engine's fetch, auxiliary refresh and poll cycle boundaries re-raise it,
+    and ``LiveTrader.run`` releases its lease, records no clean stop and
+    re-raises, so the process exits non-zero and its supervisor starts it
+    again with a new login.
+    """
+
+
 class LiveExecutor:
     """Submit live order requests and normalize broker execution reports."""
 

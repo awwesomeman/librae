@@ -394,6 +394,15 @@ class TestAuxiliaryCannotBreakTheCycle:
 
         assert self._run(explode), "the primary cadence must still evaluate"
 
+    def test_a_lost_broker_session_on_an_auxiliary_feed_ends_the_cycle(self) -> None:
+        from librae.integrations import BrokerSessionLostError
+
+        def lost():
+            raise BrokerSessionLostError("session gone")
+
+        with pytest.raises(BrokerSessionLostError):
+            self._run(lost)
+
     def test_unusable_auxiliary_rows_do_not_stop_the_primary(self) -> None:
         """Normalization runs on auxiliary data too; a duplicate timestamp
         must not escape the poll cycle and skip the primary's execution."""
