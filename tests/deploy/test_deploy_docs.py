@@ -21,7 +21,7 @@ DEPLOY_PATH = re.compile(r"(?:(?<=\./)|(?<![\w/-]))deploy/([A-Za-z0-9_][A-Za-z0-
 BARE_SCRIPT = re.compile(r"(?<![\w./-])([a-z][a-z_]*\.sh)\b")
 # An invocation (`./deploy/trade.sh start`, `trade.sh stop` in code), not prose
 # such as "trade.sh injects".
-TRADE_COMMAND = re.compile(r"(?:\./deploy/trade\.sh|`(?:deploy/)?trade\.sh) ([a-z]+)\b")
+TRADE_COMMAND = re.compile(r"(?:\./deploy/trade\.sh|`(?:deploy/)?trade\.sh) ([a-z][a-z-]*)\b")
 
 
 def _deploy_files() -> list[Path]:
@@ -86,8 +86,8 @@ def test_cited_scripts_exist() -> None:
 
 def test_cited_trade_commands_exist() -> None:
     header = (DEPLOY / "trade.sh").read_text(encoding="utf-8")
-    commands = set(re.findall(r"^#   \./deploy/trade\.sh ([a-z]+)", header, re.MULTILINE))
-    assert {"start", "inspect", "restart", "halt", "reset", "stop"} <= commands
+    commands = set(re.findall(r"^#   \./deploy/trade\.sh ([a-z][a-z-]*)", header, re.MULTILINE))
+    assert {"start", "inspect", "restart", "halt", "reset", "stop", "check-image"} <= commands
 
     missing: list[str] = []
     for relative, text in _cited_texts():

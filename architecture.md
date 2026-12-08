@@ -470,7 +470,10 @@ document.
 | `config/` | Market, symbol and product registries, and the TAIFEX margin schedule |
 
 `integrations.py` holds the stable public protocols and broker value types;
-`testing.py` holds the offline feature-causality check. The dependency
+`testing.py` holds the offline feature-causality check; `deploy_check.py` is the
+database-free configuration check that `deploy/trade.sh` mounts into the image
+and runs before a start and on request (`trade.sh check-image`); it imports
+only the standard library and PyYAML. The dependency
 direction between layers follows
 [Product position and system boundaries](#product-position-and-system-boundaries).
 
