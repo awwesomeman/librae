@@ -38,6 +38,7 @@ from librae.core.strategy import (
 from librae.live.engine import LiveTrader, _market_data_calendar_id, _market_data_route_owner
 from librae.live.execution_identity import ExecutionIdentity
 from librae.live.executor import (
+    BrokerSessionLostError,
     BrokerUnavailableError,
     ExecutionReport,
     LiveExecutor,
@@ -671,6 +672,23 @@ class TestLiveTrader:
         assert all(result.outcome == "success" for result in results.values())
         assert all(result.frame is not None for result in results.values())
         assert set(runner._cycle_fetch_seconds) == {"AAA", "BBB"}
+
+    def test_a_lost_broker_session_crosses_the_concurrent_fetch(self):
+        def fetcher(symbol, *_args, **_kwargs):
+            if symbol == "BBB":
+                raise BrokerSessionLostError("session gone")
+            return _make_ohlcv_df()
+
+        runner = make_live_runner(
+            fetcher=fetcher,
+            config=_test_cfg(symbols=["AAA", "BBB"], market_data_workers=2),
+        )
+
+        with pytest.raises(BrokerSessionLostError):
+            runner._fetch_runtime_frames()
+        with pytest.raises(BrokerSessionLostError):
+            runner._fetch_with_cache("BBB")
+        assert runner._market_data_fetch_failures == {}
 
     def test_concrete_market_data_adapter_uses_resolved_route(self):
         calls: list[tuple[tuple, dict]] = []
@@ -1542,6 +1560,27 @@ class TestLiveTrader:
         crashed.run(max_iterations=2)
 
         crashed._on_stop.assert_not_called()
+
+    def test_a_lost_broker_session_ends_the_run_without_a_clean_stop(self):
+        lost = [False]
+
+        def fetch(*_args, **_kwargs):
+            if lost[0]:
+                raise BrokerSessionLostError("session gone")
+            return _make_ohlcv_df()
+
+        runner = make_live_runner(fetcher=fetch)
+        runner._on_stop = MagicMock()
+        runner._sleep = lambda _seconds: lost.__setitem__(0, True)
+        released = MagicMock(wraps=runner._release_lease)
+        runner._release_lease = released
+
+        with pytest.raises(BrokerSessionLostError):
+            runner.run(max_iterations=3)
+
+        runner._on_stop.assert_not_called()
+        released.assert_called_once()
+        assert runner._market_data_fetch_failures == {}, "not counted as a failed fetch"
 
     def test_a_failing_stop_sink_does_not_stop_the_shutdown(self):
         runner = make_live_runner(fetcher=lambda *_args, **_kwargs: _make_ohlcv_df())

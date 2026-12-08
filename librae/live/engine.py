@@ -140,6 +140,7 @@ from .execution_identity import (
     runtime_state_key,
 )
 from .executor import (
+    BrokerSessionLostError,
     BrokerUnavailableError,
     ExecutionReport,
     LiveExecutor,
@@ -2336,6 +2337,8 @@ class LiveTrader:
                     correction_sink=corrections,
                 )
                 self._refresh_funding_settlements(symbol, frame)
+            except BrokerSessionLostError:
+                raise
             except Exception as exc:
                 frame = self._ohlcv_cache.get(symbol)
                 return _MarketDataFetchResult(
@@ -3607,6 +3610,8 @@ class LiveTrader:
                         self._poll_cycle()
                         self._consecutive_errors = 0
                         self._unclassified_cycle_errors = 0
+                    except BrokerSessionLostError:
+                        raise
                     except Exception as exc:
                         self._consecutive_errors += 1
                         logger.exception(
@@ -3627,6 +3632,10 @@ class LiveTrader:
                     cycle_seconds = diagnostics.cycle_seconds if diagnostics else 0.0
                     self._sleep(max(0.0, self._poll_seconds - cycle_seconds))
             stopped_cleanly = True
+        except BrokerSessionLostError:
+            shutdown_reason = "broker session lost"
+            logger.critical("LiveTrader stopped: the broker session is gone", exc_info=True)
+            raise
         except Exception:
             shutdown_reason = "unhandled exception"
             logger.exception("LiveTrader crashed")
@@ -4512,6 +4521,8 @@ class LiveTrader:
         """Fetch OHLCV and keep a complete, deduplicated rolling cache."""
         try:
             return self._fetch_with_cache_unchecked(symbol)
+        except BrokerSessionLostError:
+            raise
         except Exception:
             logger.exception("Failed to fetch %s", symbol)
             return self._ohlcv_cache.get(symbol)

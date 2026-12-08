@@ -7,6 +7,7 @@ they make, so a test can drop a delivery and check what the poll serves.
 
 from __future__ import annotations
 
+import sys
 import threading
 from collections import defaultdict
 from datetime import datetime
@@ -17,12 +18,17 @@ import pandas as pd
 import pytest
 from librae.brokers.shioaji_adapter import ShioajiAdapter
 from librae.brokers.shioaji_stream import ShioajiBarStream
+from librae.integrations import BrokerSessionLostError
 
 _TAIPEI = "Asia/Taipei"
 
 
 def _taipei(value: str) -> pd.Timestamp:
     return pd.Timestamp(value, tz=_TAIPEI).tz_convert("UTC")
+
+
+class FakeConnectionError(Exception):
+    """Stands in for shioaji.ShioajiConnectionError."""
 
 
 class FakeSession:
@@ -39,9 +45,11 @@ class FakeSession:
         self.kbars_calls: list[tuple[str, str]] = []
         self.kbars_answer_empty = False
         self.kbars_lag = pd.Timedelta(0)  # how far behind the trades its answers run
+        self.kbars_as_of: str | None = None  # answers stop here however late they come
         # TAIFEX's TMF kbars() give the trades matched at a segment close a
         # minute of their own, stamped one past the close; TXF's fold them in.
         self.kbars_close_apart = False
+        self.session_ended = False  # every SDK call fails while it is
         self.on_tick = self.on_event = self.on_session_down = None
 
     def set_on_tick_fop_v1_callback(self, callback):
@@ -55,6 +63,8 @@ class FakeSession:
 
     def subscribe(self, contract, quote_type):
         assert quote_type == "tick"
+        if self.session_ended:
+            raise FakeConnectionError("subscribe: Session error ... SessionNotEstablished")
         self.calls.append(("subscribe", contract.target_code or contract.code))
         self.subscribed.add(contract.target_code or contract.code)
 
@@ -91,8 +101,12 @@ class FakeSession:
 
     def kbars(self, *, contract, start, end):
         self.kbars_calls.append((start, end))
+        if self.session_ended:
+            raise FakeConnectionError("kbars: Session error ... SessionNotEstablished")
         code = contract.target_code or contract.code
         now = self.clock.now.tz_convert(_TAIPEI).tz_localize(None) - self.kbars_lag
+        if self.kbars_as_of is not None:
+            now = min(now, pd.Timestamp(self.kbars_as_of))
         rows: dict[pd.Timestamp, list] = {}
         for trade_code, wall, price, volume in self.trades:
             if trade_code != code or wall >= now:
@@ -410,16 +424,28 @@ class TestGaps:
         expected = _exchange_minutes(adapter, clock, "2026-11-05 09:20").loc[:"09:07"]
         pd.testing.assert_frame_equal(refilled, expected, check_dtype=False)
 
-    def test_an_empty_refill_leaves_the_minutes_held(self, adapter, session, clock):
+    def test_an_empty_refill_fails_the_poll_until_kbars_settles_the_minutes(
+        self, adapter, session, clock
+    ):
         self._streaming(adapter, session, clock)
         session.trade("2026-11-05 09:05:10", 120, 4, delivered=False)
-        _trade_each_minute(session, "2026-11-05 09:05", "2026-11-05 09:07")
+        _trade_each_minute(session, "2026-11-05 09:05", "2026-11-05 09:17")
         session.kbars_answer_empty = True
 
-        held = _poll(adapter, clock, "2026-11-05 09:07:55")
+        with pytest.raises(
+            RuntimeError, match="has not settled TXFK6's minutes from 2026-11-05T01:04"
+        ):
+            _poll(adapter, clock, "2026-11-05 09:07:55")
+        session.kbars_answer_empty = False
+        with pytest.raises(RuntimeError, match="asked again from 2026-11-05T01:17:55"):
+            _poll(adapter, clock, "2026-11-05 09:12:55")
+        assert len(session.kbars_calls) == 2, "the next refill waits twice as long"
 
-        assert len(session.kbars_calls) == 2
-        assert held.index[-1] == "09:03", "09:04's last tick may not have been its last trade"
+        settled = _poll(adapter, clock, "2026-11-05 09:17:55")
+
+        assert len(session.kbars_calls) == 3
+        assert settled.loc["09:05", "volume"] == 7
+        assert settled.index[-1] == "09:16"
 
     @pytest.mark.parametrize(
         ("lag", "refill_at"),
@@ -436,14 +462,17 @@ class TestGaps:
         _trade_each_minute(session, "2026-11-05 09:06", "2026-11-05 09:13")
         session.kbars_lag = pd.Timedelta(lag)
 
-        late = _poll(adapter, clock, f"2026-11-05 {refill_at}")
+        with pytest.raises(
+            RuntimeError, match="has not settled TXFK6's minutes from 2026-11-05T01:05"
+        ):
+            _poll(adapter, clock, f"2026-11-05 {refill_at}")
         session.kbars_lag = pd.Timedelta(0)
-        caught_up = _poll(adapter, clock, "2026-11-05 09:13:55")
+        refill_due = pd.Timestamp(f"2026-11-05 {refill_at}") + pd.Timedelta(minutes=10)
+        caught_up = _poll(adapter, clock, str(refill_due))
 
-        assert late.index[-1] == "09:04", "09:05 waits for an answer that has it"
         assert len(session.kbars_calls) == 3
         assert caught_up.loc["09:05"].tolist() == [120, 122, 120, 122, 15]
-        assert caught_up.index[-1] == "09:12"
+        assert caught_up.index[-1] == "09:13", "the last minute traded"
 
     def test_a_failed_seed_is_retried_after_a_pause(self, adapter, session, clock, monkeypatch):
         answers = iter([RuntimeError("timeout")])
@@ -462,6 +491,79 @@ class TestGaps:
         _poll(adapter, clock, "2026-11-05 09:05:00")
 
         assert len(session.kbars_calls) == 1, "the failed query records no answer"
+
+    def test_a_refill_that_keeps_failing_waits_twice_as_long_up_to_an_hour(
+        self, adapter, session, clock
+    ):
+        self._streaming(adapter, session, clock)
+        session.trade("2026-11-05 09:05:10", 120, 4, delivered=False)
+        _trade_each_minute(session, "2026-11-05 09:05", "2026-11-05 09:06")
+        session.kbars_answer_empty = True
+
+        refills = []
+        for minute in pd.date_range("2026-11-05 09:07:55", "2026-11-05 12:20:55", freq="min"):
+            calls = len(session.kbars_calls)
+            with pytest.raises(RuntimeError, match="has not settled"):
+                _poll(adapter, clock, str(minute))
+            if len(session.kbars_calls) > calls:
+                refills.append(minute.strftime("%H:%M"))
+        assert refills == ["09:07", "09:17", "09:37", "10:17", "11:17", "12:17"]
+
+        session.kbars_answer_empty = False
+        settled = _poll(adapter, clock, "2026-11-05 13:17:55")
+        assert settled.index[-1] == "09:06"
+        session.on_event(0, 12, "", "Session reconnecting")
+        _poll(adapter, clock, "2026-11-05 13:20:00")  # renews the subscription
+        calls = len(session.kbars_calls)
+        _poll(adapter, clock, "2026-11-05 13:23:00")
+
+        assert len(session.kbars_calls) == calls + 1, "a refill that settles resets the wait"
+
+    def test_a_seed_answered_empty_after_a_failure_waits_longer(
+        self, adapter, session, clock, monkeypatch
+    ):
+        answers = iter([RuntimeError("timeout")])
+
+        def kbars(**query):
+            error = next(answers, None)
+            if error is not None:
+                raise error
+            return FakeSession.kbars(session, **query)
+
+        monkeypatch.setattr(session, "kbars", kbars)
+        with pytest.raises(RuntimeError, match="timeout"):
+            _poll(adapter, clock, "2026-11-05 09:00:00")
+        _trade_each_minute(session, "2026-11-05 09:01", "2026-11-05 09:04")
+        session.kbars_answer_empty = True
+
+        with pytest.raises(
+            RuntimeError, match=r"not seeded .* asked again from 2026-11-05T01:15:00"
+        ):
+            _poll(adapter, clock, "2026-11-05 09:05:00")
+        session.kbars_answer_empty = False
+        with pytest.raises(RuntimeError, match="not seeded"):
+            _poll(adapter, clock, "2026-11-05 09:14:00")
+        seeded = _poll(adapter, clock, "2026-11-05 09:15:00")
+
+        assert len(session.kbars_calls) == 2, "the failed query records no answer"
+        assert seeded.index[-1] == "09:04"
+
+    def test_a_wider_seed_that_answers_late_on_a_gap_waits_like_a_refill(
+        self, adapter, session, clock
+    ):
+        self._streaming(adapter, session, clock)
+        session.trade("2026-11-05 09:05:10", 120, 4)
+        session.trade("2026-11-05 09:05:30", 121, 5, delivered=False)
+        session.trade("2026-11-05 09:05:50", 122, 6)
+        _trade_each_minute(session, "2026-11-05 09:06", "2026-11-05 09:09")
+        session.kbars_lag = pd.Timedelta("2min")
+
+        with pytest.raises(RuntimeError, match="has not settled"):
+            _poll(adapter, clock, "2026-11-05 09:07:05", limit=3000)  # reaches back further
+        with pytest.raises(RuntimeError, match="has not settled"):
+            _poll(adapter, clock, "2026-11-05 09:08:05", limit=3000)
+
+        assert len(session.kbars_calls) == 2, "the seed counted as the gap's refill"
 
     def test_refills_stop_at_the_daily_budget(self, adapter, session, clock, monkeypatch):
         monkeypatch.setattr("librae.brokers.shioaji_stream._DAILY_KBARS_BUDGET", 1)
@@ -494,11 +596,13 @@ class TestSegments:
         session.trade("2026-11-05 13:45:00.024", 150, 500)
         session.kbars_lag = pd.Timedelta(minutes=3)
 
-        held = _poll(adapter, clock, "2026-11-05 13:46:30", "1d", limit=2)
+        with pytest.raises(RuntimeError, match="asked again from 2026-11-05T05:56:30"):
+            _poll(adapter, clock, "2026-11-05 13:46:30", "1d", limit=2)
         session.kbars_lag = pd.Timedelta(0)
-        settled = _poll(adapter, clock, "2026-11-05 13:51:31", "1d", limit=2)
+        with pytest.raises(RuntimeError, match="has not settled"):
+            _poll(adapter, clock, "2026-11-05 13:51:31", "1d", limit=2)
+        settled = _poll(adapter, clock, "2026-11-05 13:56:31", "1d", limit=2)
 
-        assert "15:00" not in held.index
         assert settled.loc["15:00", ["close", "volume"]].tolist() == [150, 3 * 300 + 500]
         assert len(session.kbars_calls) == 3
 
@@ -541,6 +645,165 @@ class TestSegments:
         session.trade("2026-11-05 04:59:30", 100, 3, total=3)
         _poll(adapter, clock, "2026-11-05 05:01:30")  # settles the night's end
         assert len(session.kbars_calls) == 2
+
+    @staticmethod
+    def _night_close_streamed(adapter, session, clock) -> None:
+        _poll(adapter, clock, "2026-11-05 04:40:00")
+        _trade_each_minute(session, "2026-11-05 04:41", "2026-11-05 04:41")
+        _poll(adapter, clock, "2026-11-05 04:42:05")  # settles what came before the stream
+        _trade_each_minute(session, "2026-11-05 04:42", "2026-11-05 04:59")
+
+    @staticmethod
+    def _polls_until(adapter, session, clock, first: str, last: str, *, fails) -> list[str]:
+        """Polls each minute from ``first`` to ``last``, each raising ``fails``;
+        returns the minutes that queried kbars()."""
+        queried = []
+        for at in pd.date_range(first, last, freq="min"):
+            calls = len(session.kbars_calls)
+            with pytest.raises(fails):
+                _poll(adapter, clock, str(at))
+            if len(session.kbars_calls) > calls:
+                queried.append(at.strftime("%H:%M"))
+        return queried
+
+    @pytest.mark.parametrize("answer", ["empty", "late"])
+    def test_a_night_close_kbars_answers_short_is_asked_less_often_until_it_settles(
+        self, adapter, session, clock, monkeypatch, answer
+    ):
+        # The seed, the refill after it, and five across the closure.
+        monkeypatch.setattr("librae.brokers.shioaji_stream._DAILY_KBARS_BUDGET", 7)
+        self._night_close_streamed(adapter, session, clock)
+        if answer == "empty":
+            session.kbars_answer_empty = True
+        else:
+            session.kbars_as_of = "2026-11-05 04:59:30"  # short of the night's last trade
+
+        queried = self._polls_until(
+            adapter,
+            session,
+            clock,
+            "2026-11-05 05:01:05",
+            "2026-11-05 07:00:05",
+            fails=RuntimeError,
+        )
+        session.kbars_answer_empty = False
+        session.kbars_as_of = None
+        with pytest.raises(RuntimeError, match="asked again from 2026-11-04T23:11:05"):
+            _poll(adapter, clock, "2026-11-05 07:10:05")
+        settled = _poll(adapter, clock, "2026-11-05 07:11:05")
+
+        assert queried == ["05:01", "05:11", "05:31", "06:11"]
+        assert settled.index[-1] == "04:59"
+        assert settled.loc["04:59", "volume"] == 3
+
+    def test_a_poll_keeping_incomplete_bars_is_served_while_the_gap_is_stuck(
+        self, adapter, session, clock
+    ):
+        self._night_close_streamed(adapter, session, clock)
+        session.kbars_answer_empty = True
+        with pytest.raises(RuntimeError, match="has not settled"):
+            _poll(adapter, clock, "2026-11-05 05:01:05")
+
+        clock.at("2026-11-05 05:02:05")
+        bars = adapter.fetch_ohlcv("TXFR1", "1m", continuous_alias=True)
+
+        assert bars["ts"].iloc[-1] == _taipei("2026-11-05 04:59")
+        assert len(session.kbars_calls) == 3
+
+    @pytest.fixture
+    def sdk(self, monkeypatch):
+        monkeypatch.setitem(
+            sys.modules, "shioaji", SimpleNamespace(ShioajiConnectionError=FakeConnectionError)
+        )
+
+    @pytest.mark.usefixtures("sdk")
+    def test_a_session_still_gone_after_two_query_spacings_ends_the_process(
+        self, adapter, session, clock
+    ):
+        self._night_close_streamed(adapter, session, clock)
+        session.session_ended = True
+
+        with pytest.raises(FakeConnectionError):
+            _poll(adapter, clock, "2026-11-05 05:01:05")
+        queried = self._polls_until(
+            adapter,
+            session,
+            clock,
+            "2026-11-05 05:02:05",
+            "2026-11-05 05:10:05",
+            fails=RuntimeError,
+        )
+        with pytest.raises(BrokerSessionLostError, match="since 2026-11-04T21:01:05"):
+            _poll(adapter, clock, "2026-11-05 05:11:05")
+
+        assert queried == [], "the polls between fail without a query"
+        assert len(session.kbars_calls) == 4
+
+    @pytest.mark.usefixtures("sdk")
+    def test_other_query_errors_only_back_off(self, adapter, session, clock, monkeypatch):
+        self._night_close_streamed(adapter, session, clock)
+
+        def kbars(**_query):
+            raise RuntimeError("timeout")
+
+        monkeypatch.setattr(session, "kbars", kbars)
+        queried = []
+        for at in pd.date_range("2026-11-05 05:01:05", "2026-11-05 07:30:05", freq="min"):
+            calls = adapter._bar_stream._queries_today
+            with pytest.raises(RuntimeError) as raised:
+                _poll(adapter, clock, str(at))
+            assert not isinstance(raised.value, BrokerSessionLostError)
+            if adapter._bar_stream._queries_today > calls:
+                queried.append(at.strftime("%H:%M"))
+
+        assert queried == ["05:01", "05:11", "05:31", "06:11", "07:11"]
+
+    @pytest.mark.usefixtures("sdk")
+    def test_connection_errors_an_hour_apart_at_the_longest_wait_end_the_process(
+        self, adapter, session, clock, monkeypatch
+    ):
+        self._night_close_streamed(adapter, session, clock)
+        errors = iter([RuntimeError("timeout")] * 4)
+
+        def kbars(**_query):
+            raise next(errors, FakeConnectionError("kbars: SessionNotEstablished"))
+
+        monkeypatch.setattr(session, "kbars", kbars)
+        for at in ("05:01:05", "05:11:05", "05:31:05", "06:11:05"):  # backs off to an hour
+            with pytest.raises(RuntimeError, match="timeout"):
+                _poll(adapter, clock, f"2026-11-05 {at}")
+        with pytest.raises(FakeConnectionError):
+            _poll(adapter, clock, "2026-11-05 07:11:05")
+
+        with pytest.raises(BrokerSessionLostError, match="since 2026-11-04T23:11:05"):
+            _poll(adapter, clock, "2026-11-05 08:12:05")
+
+    @pytest.mark.usefixtures("sdk")
+    def test_a_lost_subscription_on_a_gone_session_ends_the_process(self, adapter, session, clock):
+        self._night_close_streamed(adapter, session, clock)
+        session.session_ended = True
+        session.on_session_down()
+
+        for at in pd.date_range("2026-11-05 04:43:05", "2026-11-05 04:52:05", freq="min"):
+            with pytest.raises(FakeConnectionError, match="subscribe"):
+                _poll(adapter, clock, str(at))
+        with pytest.raises(BrokerSessionLostError):
+            _poll(adapter, clock, "2026-11-05 04:53:05")
+
+    @pytest.mark.usefixtures("sdk")
+    def test_a_connection_error_that_clears_does_not_end_the_process(self, adapter, session, clock):
+        self._night_close_streamed(adapter, session, clock)
+        session.session_ended = True
+        with pytest.raises(FakeConnectionError):
+            _poll(adapter, clock, "2026-11-05 05:01:05")
+        session.session_ended = False
+        settled = _poll(adapter, clock, "2026-11-05 05:11:05")
+        assert settled.loc["04:59", "volume"] == 3
+
+        session.session_ended = True
+        session.on_session_down()
+        with pytest.raises(FakeConnectionError):
+            _poll(adapter, clock, "2026-11-05 05:30:00")
 
     @pytest.mark.parametrize("day_total", [2, 5], ids=["restarted", "carried"])
     def test_the_day_segment_may_restart_or_carry_the_cumulative_volume(
