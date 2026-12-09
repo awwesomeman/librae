@@ -80,28 +80,41 @@ cites them.
 | Level | Push | Examples |
 |---|---|---|
 | 🔴 action | Rings in live; repeats every `REPEAT_INTERVAL` while it lasts; one silent ✅ when it clears, with how long it lasted | Halted, Broker Session Lost, Order Stuck, Reconciliation Drift, Flatten Refused, Waiting or Failed, Poll Failing |
-| 🟡 notice | Silent, once per problem; its end is only counted in the daily digest | Stale Data, Fetch Failed, Market Data Not Ready, Entries Paused, Warm-Up Incomplete, Store Write Failing |
-| record | Never pushed: logged and counted in the digest | Run Started and Stopped, Catch-Up Bars Skipped, Bar Rejected, Halt Progress |
+| 🟡 notice | Silent, once per problem; its end is not pushed | Stale Data, Fetch Failed, Market Data Not Ready, Entries Paused, Warm-Up Incomplete, Store Write Failing |
+| record | Never pushed: only logged | Run Started and Stopped, Catch-Up Bars Skipped, Bar Rejected, Halt Progress |
 
 A simulation never rings: every push is silent. Two audiences:
 
 - **Strategy chat** (the strategy's `telegram.chat_id`, else
-  `TELEGRAM_CHAT_ID`): Entry Long, Entry Short, Exit with P&L, N Fills,
-  🔴 Stopped Trading (one line: the cause, what became of the positions,
-  that an operator reset resumes it; it rings in live but never repeats),
-  ✅ Resumed Trading, and the Daily Digest. All but Stopped Trading silent.
+  `TELEGRAM_CHAT_ID`): each order as it fills (Open, Add, Close with its P&L,
+  Reduce), several at once as one message, 🔴 Stopped Trading (the cause, what became of the positions and that an
+  operator reset resumes it, one per line; it rings in live but never
+  repeats), ✅ Resumed Trading, and the Daily Summary. All but Stopped
+  Trading silent.
 - **Ops chat** (`TELEGRAM_OPS_CHAT_ID`, else the strategy chat): every
   operational alert.
 
-Each message is at most four lines: `{mark} [SIM|LIVE] {strategy}·{account}
-— {Event}`, one line of reason and impact (at most 200 characters, its middle
-cut; the full text stays in the log and runtime events), the action when
-there is one, and `CONSOLE_URL` when set. A halt, a skipped exit, a failed
+Each message is Telegram HTML: a bold title and one expandable quote of
+`Label: value` lines, nothing else. The title is `{mark} {Event} · {key
+result}`, the key result being a short label each fire site gives (`TXFR1
+order timeout`, `cash off 1.50%`), the symbol when it gives none. A fill reads
+as an order instead: `Open Long 1 MXFR1 @ 38,625`, with `Add`, `Close` or
+`Reduce` for the others. The quote starts with `Strategy` and `Mode`, then the
+event's facts: a trade's `Notional`, a close's `P&L`, `Open price` and `Held`;
+an alert's `Action` and `Reason` (cut at 300 characters, at the end), on a
+repeat `Ongoing` and `Seen`; and, on the ops chat, the broker `Account`
+for the events about the broker (several strategies can share one account).
+A resolution reads `✅ {Event} resolved · after 1h 12m` with `Seen`.
+Values are escaped, so error text cannot break the markup. Money shows at
+most two decimals, quantities and prices up to eight, none trailing. A group is titled `N alerts`, `N updates` or
+`N trades filled`, its quote one line per item (`🔴 Halted · TXFR1 order
+timeout`, a close with its P&L).
+A halt, a skipped exit, a failed
 order group and an unfunded entry lead their reason with the specific cause,
 the names the tables below use (`Halted` — `Order Status Unavailable: …`).
 
 Only three marks exist: 🔴 needs action, 🟡 notice, ✅ resolved. Trades,
-fills and digests carry none, so 🔴 never reads as a loss; P&L is a signed
+fills and summaries carry none, so 🔴 never reads as a loss; P&L is a signed
 number.
 
 - **Dedup**: an alert is one problem per strategy, account, event, symbol
@@ -118,26 +131,24 @@ number.
   is dropped and logged. A start that fails before running waits the same
   way, so **Startup Failed** goes out.
 - **Inhibition**: while the account is halted or its broker session is
-  lost, data and fetch notices are not pushed, only counted.
-- **Daily digest**: at 08:00 in `NOTIFY_TZ` (an IANA name, UTC when unset;
-  every time shown uses it, labelled by its UTC offset such as `UTC+8`, since
-  an abbreviation such as `CST` is ambiguous), on the first poll cycle at or
-  after it. The strategy chat gets trades, realized P&L, positions and equity
-  with its change since the last digest; the ops chat gets the run state, the
-  problems still open and a count per event that occurred, at most five a
-  line, then `and N more`. Counts and P&L are
-  the process's own, so the first digest after a restart covers only the
-  time since it; the equity change is checkpointed and survives a restart.
+  lost, data and fetch notices are not pushed.
+- **Daily summary**: at 08:00 in `NOTIFY_TZ` (an IANA name, UTC when unset;
+  every time shown is local to it, with no zone label), on the first poll
+  cycle at or after it. The strategy chat's title is the realized P&L; its
+  fields are the entries and exits, equity and positions. The ops chat's title
+  is the run state; its field lists up to five problems still open, then `+N more`. Trade counts and
+  P&L are the process's own, so the first summary after a restart covers only
+  the time since it.
 
-`deploy/trade.sh` passes `TELEGRAM_CHAT_ID`, `TELEGRAM_OPS_CHAT_ID`,
-`NOTIFY_TZ` and `CONSOLE_URL` from the host `.env` into the container;
-unset, each takes the default above.
+`deploy/trade.sh` passes `TELEGRAM_CHAT_ID`, `TELEGRAM_OPS_CHAT_ID` and
+`NOTIFY_TZ` from the host `.env` into the container; unset, each takes the
+default above.
 
 ### Rehearsal
 
 **Rehearsal script:** `scripts/rehearse_alerts.py`. With no arguments it
 prints one message per event kind, a grouped burst, a resolution and both
-digests, as Telegram shows them and marked ringing or silent; `--live`
+summaries, as Telegram shows them and marked ringing or silent; `--live`
 renders them as a live run, and `--send` also pushes them to the configured
 chats. `--scenario` instead drives a real `LiveTrader` (mode=sim, no broker
 or DB required) through the production staleness and poll-error paths, plus
@@ -189,7 +200,7 @@ Periodic reconciliation alerts (thresholds and rules in
 
 | Alert or cause | Meaning | Action |
 |---|---|---|
-| Reconciliation Skipped | Many recent rounds got no venue answer, in a row or intermittently; trading continues with thinner verification, except right after `reset_halt()`, when new decisions wait for an answered round. It resolves, counted in the digest, once skipped rounds fall back to a few of the recent ones | Check venue status and connectivity; nothing to do if it recovers. An IBKR client never reconnects on its own: restart the deployment once the gateway is back |
+| Reconciliation Skipped | Many recent rounds got no venue answer, in a row or intermittently; trading continues with thinner verification, except right after `reset_halt()`, when new decisions wait for an answered round. It resolves once skipped rounds fall back to a few of the recent ones | Check venue status and connectivity; nothing to do if it recovers. An IBKR client never reconnects on its own: restart the deployment once the gateway is back |
 | Periodic Reconciliation Unavailable | The venue missed too many rounds in a row; halted | Once it answers, check positions and orders at the broker, then `reset_halt()` |
 | Periodic Reconciliation Failed, Periodic Position Reconciliation Mismatch | An unclassified read error (auth, permission, bad response) or a broker/local disagreement; halted at once | Find the cause before `reset_halt()` |
 
@@ -225,7 +236,7 @@ session lost restarts the run (rules in
 cycle or bar. Each alerts when the problem appears or changes, a return to an
 earlier state included; then, as every 🔴 action does, once per
 `REPEAT_INTERVAL` (`librae/live/persistent_alerts.py`) while it lasts, adding
-how long and how many times it was seen; then once as ✅ `… Resolved` when it
+how long and how many times it was seen; then once as ✅ `… resolved` when it
 ends. A problem that clears and comes back within `REPEAT_INTERVAL` is the
 same one, so one that comes and goes alerts no faster than one that stays:
 
@@ -398,7 +409,7 @@ signal carries no answer back, so the outcome arrives as an alert:
 
 | Alert | Meaning | Action |
 |---|---|---|
-| ✅ Halted Resolved, and ✅ Resumed Trading in the strategy chat | Reset; the next cycle reconciles with the broker before any new decision, as in the `reset_halt()` step of [Kill-switch rehearsal](#kill-switch-rehearsal). A pause stays in place ([Pausing entries](#pausing-entries)) | Watch for reconciliation alerts. A **Store Write Failing** alert saying `halt reset checkpoint not written` means the reset holds only in this process and a restart resumes halted: restore the state store |
+| ✅ Halted resolved, and ✅ Resumed Trading in the strategy chat | Reset; the next cycle reconciles with the broker before any new decision, as in the `reset_halt()` step of [Kill-switch rehearsal](#kill-switch-rehearsal). A pause stays in place ([Pausing entries](#pausing-entries)) | Watch for reconciliation alerts. A **Store Write Failing** alert saying `halt reset checkpoint not written` means the reset holds only in this process and a restart resumes halted: restore the state store |
 | Halt Reset Refused | Nothing changed; the message names why ([causes](engine-usage.md#execution-policy-risk-controls-and-portfolio-diagnostics)). A readiness reason comes with its required action | Act on the cause, then run `reset` again |
 
 Until one of them arrives, the request lives only in the running process, as
@@ -416,7 +427,7 @@ halt, that file keeps a restart halted.
 **Halt Persisted**, **Halt Cancellation Owed** and **Halt Cancellation
 Completed**, and a **Manual Halt** of an account already halted, are steps of
 a halt already alerted: they are logged as `Halt Progress: <step>: …` and
-counted in the ops digest, not pushed. A **Halted** alert's reason leads with
+not pushed. A **Halted** alert's reason leads with
 its cause, such as **Halt Restored** or **Max Drawdown Breach**.
 
 | Alert or log line | Meaning | Action |

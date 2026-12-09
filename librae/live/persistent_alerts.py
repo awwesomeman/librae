@@ -34,12 +34,21 @@ REPEAT_INTERVAL = timedelta(hours=1)
 
 @dataclass(frozen=True)
 class Firing:
-    """One notification of an open problem: its first, a repeat, or its resolution."""
+    """One notification of an open problem: its first, a repeat, or its resolution.
+
+    ``message`` is the line for a log. The rest is what a renderer builds on:
+    the latest ``reason`` and ``short`` label, how long the problem lasted so
+    far and how many times it was seen.
+    """
 
     key: Hashable
     message: str
     repeat: bool = False
     resolved: bool = False
+    reason: str = ""
+    short: str = ""
+    lasted: timedelta | None = None
+    seen: int = 1
 
 
 @dataclass
@@ -48,6 +57,7 @@ class _Open:
     content: str
     since: datetime
     notified_at: datetime
+    short: str = ""
     seen: int = 1
     clear_since: datetime | None = None
 
@@ -75,22 +85,26 @@ class PersistentAlerts:
         """The keys of the problems open now."""
         return iter(list(self._open))
 
-    def fire(self, key: Hashable, message: str, *, content: str | None = None) -> None:
+    def fire(
+        self, key: Hashable, message: str, *, content: str | None = None, short: str = ""
+    ) -> None:
         """Record that problem ``key`` holds now, notifying if it is new, changed or due again.
 
         ``content`` is what makes a later firing the same problem, ``message``
-        by default. A due repeat carries the latest message, how long the
-        problem has lasted and how many times it was seen.
+        by default; ``short`` is its label for a headline. A due repeat carries
+        the latest message, how long the problem has lasted and how many times
+        it was seen.
         """
         now = self._clock()
         content = message if content is None else content
         problem = self._open.get(key)
         if problem is None or problem.content != content:
-            self._open[key] = _Open(message, content, since=now, notified_at=now)
-            self._deliver(Firing(key, message))
+            self._open[key] = _Open(message, content, since=now, notified_at=now, short=short)
+            self._deliver(Firing(key, message, reason=message, short=short))
             return
         problem.seen += 1
         problem.message = message
+        problem.short = short
         problem.clear_since = None
         if not self._repeat or now - problem.notified_at < REPEAT_INTERVAL:
             # Visible at the default level, so the log shows a problem lasting
@@ -102,8 +116,12 @@ class PersistentAlerts:
             Firing(
                 key,
                 f"{message} — still so after {duration(now - problem.since)}, "
-                f"seen {_times(problem.seen)}",
+                f"seen {times(problem.seen)}",
                 repeat=True,
+                reason=message,
+                short=short,
+                lasted=now - problem.since,
+                seen=problem.seen,
             )
         )
 
@@ -140,8 +158,12 @@ class PersistentAlerts:
             Firing(
                 key,
                 f"cleared after {duration(ended - problem.since)}, "
-                f"seen {_times(problem.seen)}; last: {problem.message}",
+                f"seen {times(problem.seen)}; last: {problem.message}",
                 resolved=True,
+                reason=problem.message,
+                short=problem.short,
+                lasted=ended - problem.since,
+                seen=problem.seen,
             )
         )
 
@@ -178,5 +200,6 @@ def duration(elapsed: timedelta) -> str:
     return f"{seconds}s"
 
 
-def _times(count: int) -> str:
+def times(count: int) -> str:
+    """``count`` as a person says it: ``once`` or ``N times``."""
     return "once" if count == 1 else f"{count} times"

@@ -13,7 +13,7 @@ back does not.
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from librae.core.run_config import ExecutionPolicy
@@ -355,10 +355,10 @@ class TestAReportThatKeepsFailingToApply:
         adapter.get_order.side_effect = answer
         emit = trader._alerts._emit
 
-        def refuse_resolved(kind, symbol, message, *, repeat=False, resolved=False):
+        def refuse_resolved(kind, symbol, message, *, resolved=False, **rest):
             if resolved:
                 raise RuntimeError("notifier down")
-            emit(kind, symbol, message, repeat=repeat, resolved=resolved)
+            emit(kind, symbol, message, resolved=resolved, **rest)
 
         trader._alerts._emit = refuse_resolved
         trader._poll_cycle()
@@ -526,3 +526,32 @@ class TestARepeatBetweenAlerts:
         [_, resolved] = sent
         assert resolved.resolved
         assert resolved.message.startswith("cleared after 0s, seen once")
+
+
+class TestFiringFields:
+    """A renderer builds on the fields of a firing, not on its message text."""
+
+    def test_a_repeat_and_a_resolution_carry_how_long_and_how_often(self):
+        now = [datetime(2026, 1, 1, tzinfo=UTC)]
+        sent: list[Firing] = []
+        alerts = PersistentAlerts(sent.append, lambda: now[0])
+        alerts.fire("k", "first", content="same", short="label")
+        now[0] += timedelta(hours=1)
+        alerts.fire("k", "second", content="same", short="newer")
+        now[0] += timedelta(minutes=30)
+        alerts.resolve("k")
+
+        first, repeat, resolved = sent
+        assert (first.reason, first.short, first.lasted, first.seen) == ("first", "label", None, 1)
+        assert (repeat.reason, repeat.short, repeat.lasted, repeat.seen) == (
+            "second",
+            "newer",
+            timedelta(hours=1),
+            2,
+        )
+        assert (resolved.reason, resolved.short, resolved.lasted, resolved.seen) == (
+            "second",
+            "newer",
+            timedelta(hours=1, minutes=30),
+            2,
+        )

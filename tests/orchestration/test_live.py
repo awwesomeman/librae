@@ -62,24 +62,18 @@ def test_disabled_notifier_does_not_load_optional_integration(monkeypatch) -> No
     assert _build_notifier({"enabled": False}) is None
 
 
-def test_alerts_take_their_time_zone_and_console_link_from_the_environment(
-    monkeypatch,
-) -> None:
+def test_alerts_take_their_time_zone_from_the_environment(monkeypatch) -> None:
     monkeypatch.setenv("NOTIFY_TZ", "Asia/Taipei")
-    monkeypatch.setenv("CONSOLE_URL", "https://console.example")
     alerts = _build_alerts(None)
 
-    assert alerts.format_time(datetime(2026, 1, 2, 0, 30, tzinfo=UTC)) == "2026-01-02 08:30 UTC+8"
-    assert alerts._console_url == "https://console.example"
+    assert alerts.format_time(datetime(2026, 1, 2, 0, 30, tzinfo=UTC)) == "2026-01-02 08:30"
 
 
-def test_alerts_default_to_utc_without_a_console_link(monkeypatch) -> None:
+def test_alerts_default_to_utc(monkeypatch) -> None:
     monkeypatch.delenv("NOTIFY_TZ", raising=False)
-    monkeypatch.delenv("CONSOLE_URL", raising=False)
     alerts = _build_alerts(None)
 
-    assert alerts.format_time(datetime(2026, 1, 2, 0, 30, tzinfo=UTC)) == "2026-01-02 00:30 UTC"
-    assert alerts._console_url is None
+    assert alerts.format_time(datetime(2026, 1, 2, 0, 30, tzinfo=UTC)) == "2026-01-02 00:30"
 
 
 def test_an_unknown_notification_time_zone_fails_the_start(monkeypatch) -> None:
@@ -1482,7 +1476,7 @@ def test_a_start_failing_on_its_run_row_still_delivers_startup_failed() -> None:
 
     [(audience, text)] = notifier.sent
     assert audience == "ops"
-    assert text.split("\n")[0].endswith("— Startup Failed")
+    assert "<b>Startup Failed" in text.split("\n")[0]
 
 
 def test_timescale_callbacks_mark_financing_writes_critical() -> None:

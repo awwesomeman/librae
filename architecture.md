@@ -793,7 +793,7 @@ Source: behavior is configured from the caller's `config.yaml` `telegram:`
 block (held by `RunOptions.telegram_config` and passed explicitly to the
 orchestration factory), and secrets come from environment variables.
 `librae.orchestration.live.build_live_trader()` builds this reference notifier
-and wraps it in the run's `Alerts`, with the time zone and console link the
+and wraps it in the run's `Alerts`, with the time zone the
 environment names; `LiveTrader` only receives the resulting object.
 
 ```python
@@ -836,7 +836,7 @@ describes; it is not configuration.
 | `state_store` | `load(state_key) -> LiveRuntimeState \| None`; `save(state, orders=())` atomically checkpoints state and upserts changed order facts; `restart_durable` declares whether those writes survive the process, and live requires `True`. The checkpoint leaves out an order's placement `error`, so an upsert that carries none keeps the one already recorded |
 | `runtime_revision` | caller-owned opaque code/image identity; required in live mode and checked against restored state before broker access |
 | `halt_file` | path of the file a live halt is written to before it acts, and a `request_halt()` before it returns, in a writable directory that outlives the process; required in live mode, refused in sim. A start finding a halt there that its checkpoint lacks starts halted, and only `reset_halt()` removes it ([engine usage](docs/guides/engine-usage.md#execution-policy-risk-controls-and-portfolio-diagnostics)) |
-| `alerts` | an `Alerts` (`librae/live/alerts.py`) wrapping a `Notifier`: an `.enabled: bool` attribute and `send_message(text, *, audience, silent)`, `audience` being `"strategy"` or `"ops"`, called on one background thread in push order (fire-and-forget). The engine binds the run's name, account, mode, clock and halt state to it; the same instance may be shared with sinks built before the trader, as the reference factory does. Without one, events are only logged |
+| `alerts` | an `Alerts` (`librae/live/alerts.py`) wrapping a `Notifier`: an `.enabled: bool` attribute and `send_message(text, *, audience, silent)`, `audience` being `"strategy"` or `"ops"`, called on one background thread in push order (fire-and-forget); `text` is Telegram HTML with values escaped. The engine binds the run's name, account (shown on the ops chat's broker alerts), mode, currency, clock and halt state to it; the same instance may be shared with sinks built before the trader, as the reference factory does. Without one, events are only logged |
 
 All integrations default to `None` in direct `LiveTrader` construction except
 the required market-data adapter. Live mode rejects construction without an

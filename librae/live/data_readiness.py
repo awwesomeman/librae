@@ -94,6 +94,7 @@ def check_staleness(
             f"was due {due}; the feed may have stopped. Its frames are skipped.",
             symbol=symbol,
             subject=subscription,
+            key=f"{symbol} {subscription.timeframe} no new bar",
         )
         record(
             {
@@ -136,6 +137,7 @@ def report_data_readiness(
             "market_data_not_ready",
             f"no usable observation for required {', '.join(blocking)}; strategy "
             "evaluation is held until the feed recovers.",
+            key=", ".join(blocking),
         )
     elif not blocking and alerted:
         alerted = False
