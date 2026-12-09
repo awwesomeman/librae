@@ -75,7 +75,7 @@ def test_trade_image_installs_every_supported_runtime_extra() -> None:
         "us-live",
     )
 
-    assert "uv sync --locked --no-dev --no-editable --no-cache" in dockerfile
+    assert dockerfile.count("--locked --no-dev --no-editable --no-cache") == 2
     assert "--no-python-downloads" in dockerfile
     assert "--mount=type=secret,id=uv_config" in dockerfile
     assert "UV_CONFIG_FILE=/run/secrets/uv_config" in dockerfile
@@ -87,8 +87,7 @@ def test_trade_image_installs_every_supported_runtime_extra() -> None:
 
     from_lines = [line for line in dockerfile.splitlines() if line.startswith("FROM ")]
     python_bases = [line.split()[1] for line in from_lines if "python:3.12-slim@" in line]
-    assert len(python_bases) == 2
-    assert len(set(python_bases)) == 1
+    assert len(python_bases) == 1
     assert python_bases[0].startswith("python:3.12-slim@sha256:")
     assert len(python_bases[0].partition("@sha256:")[2]) == 64
     assert any(
@@ -96,14 +95,50 @@ def test_trade_image_installs_every_supported_runtime_extra() -> None:
     )
 
     assert "COPY --from=strategy_source . strategies/" in dockerfile
-    assert "COPY --from=build /app/.venv .venv/" in dockerfile
-    assert "COPY --from=build /app/uv.lock uv.lock" in dockerfile
+    assert "COPY uv.lock uv.lock" in dockerfile
     assert "COPY orchestration_helpers.py" not in dockerfile
     assert "**/.git" in dockerignore
     assert "**/.env.*" in dockerignore
     assert "**/.secrets" in dockerignore
     assert "\ntests\n" in dockerignore
     assert "\ndocs\n" in dockerignore
+
+
+def test_trade_image_layers_dependencies_before_engine_and_strategy() -> None:
+    dockerfile = (DEPLOY / "Dockerfile").read_text(encoding="utf-8")
+
+    # Locked third-party dependencies depend only on pyproject.toml and uv.lock;
+    # the engine and the strategy follow, so a change to either does not
+    # re-upload the dependency layer. uv is mounted, not copied into the image.
+    dependencies = dockerfile.index("--no-install-project")
+    dependencies_run = dockerfile.rindex("\nRUN ", 0, dependencies)
+    engine = dockerfile.index("SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LIBRAE=")
+    strategy = dockerfile.index("COPY --from=strategy_source")
+    assert dependencies < engine < strategy
+
+    # Index settings must reach the dependency install; per-revision values
+    # must not, or every revision would rebuild it.
+    before = dockerfile[: dependencies_run + 1]
+    for index_arg in ("UV_DEFAULT_INDEX", "UV_INDEX", "UV_FIND_LINKS"):
+        assert f"\nARG {index_arg}\n" in before
+    assert "ARG LIBRAE_VERSION" not in before
+    assert "ARG LIBRAE_REVISION" not in before
+    assert dockerfile.index("ARG LIBRAE_VERSION") > dependencies
+
+    # Only the two project files reach the dependency layer.
+    dependency_step = dockerfile[dependencies_run:dependencies]
+    assert "COPY . " not in before
+    assert "type=bind,target=/src" not in dependency_step
+    assert "source=pyproject.toml" in dependency_step
+    assert "source=uv.lock" in dependency_step
+
+    assert dockerfile.count("--mount=from=uv,source=/uv,target=/bin/uv") == 2
+    assert dockerfile.count("--mount=type=secret,id=uv_config") == 2
+    assert dockerfile.count("--python /usr/local/bin/python --no-python-downloads") == 2
+    for extra in ("calendars", "cli", "db", "crypto-live", "telegram", "tw-live", "us-live"):
+        assert dockerfile.count(f"--extra {extra}") == 2
+    assert "COPY --from=uv" not in dockerfile
+    assert "ENV UV_" not in dockerfile
 
 
 def test_us_live_extra_installs_calendar_support() -> None:

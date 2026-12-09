@@ -535,6 +535,12 @@ The combined-source builder copies strategy source but does not discover or
 install strategy-specific requirements. A strategy with additional
 dependencies must provide a caller-owned final image or an explicit extension
 layer that installs its own frozen dependencies.
+`deploy/Dockerfile` layers the image by how often each part changes: locked
+third-party dependencies first, installed from `pyproject.toml` and the lock
+file alone, then Librae, then the strategy source. A Librae or strategy change
+therefore does not re-upload the large dependency layer. A caller-owned
+Dockerfile uses the same order and mounts `uv` from its image instead of
+copying it in.
 The final image digest identifies the selected image bytes, independently of
 the stable `deployment_id` that identifies one running process.
 
