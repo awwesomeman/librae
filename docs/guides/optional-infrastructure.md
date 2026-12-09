@@ -380,14 +380,20 @@ suppresses persistence and notifications; it is not an order kill switch.
 
 Install `librae[telegram]` to use the bundled notifier. It reads Telegram
 secrets from environment variables and behavior from
-`RunOptions.telegram_config`. Database persistence and notifications are
-independent options. You can instead inject your own notifier or persistence
-callbacks without installing that extra.
+`RunOptions.telegram_config`. Every sim or live run the reference factory
+builds notifies once `TELEGRAM_BOT_TOKEN` and a chat are set; a strategy's
+`telegram.enabled: false` turns off only its own chat, and the ops chat keeps
+its alerts; without `TELEGRAM_OPS_CHAT_ID`, such a strategy sends nothing.
+`--dry-run` sends nothing. Database persistence and notifications
+are independent options. You can instead inject your own notifier or
+persistence callbacks without installing that extra.
 
 The reference factory also reads, from the environment:
 
 | Variable | Effect | Unset |
 |---|---|---|
+| `TELEGRAM_BOT_TOKEN` | Turns notifications on | No notifications |
+| `TELEGRAM_CHAT_ID` | Strategy chat, unless the strategy's `telegram.chat_id` names another | Only the ops chat, if set |
 | `TELEGRAM_OPS_CHAT_ID` | Chat for every operational alert | The strategy chat |
 | `NOTIFY_TZ` | IANA time zone of every time shown and of the 08:00 daily summary; an unknown name fails the start | UTC |
 
@@ -422,7 +428,7 @@ else:
 | `build_push.sh` | Builds the image, pushes it, and prints the digest-qualified `TRADE_IMAGE_REF` |
 | `docker-compose.yml` | The reference TimescaleDB service |
 | `cloud_deploy.sh` | Copies the compose file and schema to a host and starts TimescaleDB there |
-| `trade.sh` | Starts, inspects, halts, and stops one container per deployment; `check-image` runs the database-free configuration check |
+| `trade.sh` | Starts, inspects, halts, and stops one container per deployment; `check-image` runs the database-free Librae and configuration checks |
 | `db_backup.sh`, `db_restore.sh` | Backup and restore of that TimescaleDB ([runbook](operational-runbook.md#db-backup-and-restore)) |
 
 CI builds the image and runs each script against the compose service. A test
@@ -478,6 +484,24 @@ run `./deploy/trade.sh check-image <account_id> <currency> <strategy> [sim|live]
 credentials, starts no
 deployment and exits non-zero with the problems.
 
+Before the configuration check, `check-image` and `start` check, in the image
+and with no network, that the Librae installed there is one this `trade.sh`
+can drive:
+
+- `librae.db.schema.CURRENT_SCHEMA_REVISION` equals `REQUIRED_SCHEMA_REVISION`
+  in `trade.sh`, the revision the runner demands of the database;
+- `librae.orchestration.live.DEPLOY_PROTOCOL`, 0 for a Librae without it, is
+  at least `REQUIRED_DEPLOY_PROTOCOL` in `trade.sh`, so the runner speaks the
+  ready, halt, signal and argument contract `trade.sh` uses. Both rise only
+  when that contract changes.
+
+Any Librae commit that meets both works; the image need not carry the commit
+`trade.sh` came from. A failure prints what the image has, what is required
+and the schema revision to rebuild with. The check reads what is installed,
+never image labels, and prints the installed version, with the commit when
+Librae was installed from Git. `start` then still checks the database's
+revision as the final gate.
+
 Run `deploy/build_push.sh` from `librae/`; it fails before invoking Docker when
 the selected source directory is absent. The shared image installs the
 `calendars`, `cli`, `db`, `crypto-live`, `telegram`, `tw-live`, and `us-live`
@@ -504,8 +528,9 @@ application repository; it syncs the compose file, the schema bootstrap under
 `librae/db/`, and `.env`.
 
 This combined-source builder is optional. A caller-owned image may instead
-install a pinned Librae distribution and copy its own strategy package, as
-long as it provides the `strategies.<name>.run` module invoked by `trade.sh`.
+install a pinned Librae distribution that meets the compatibility condition
+above and copy its own strategy package, as long as it provides the
+`strategies.<name>.run` module invoked by `trade.sh`.
 The combined-source builder copies strategy source but does not discover or
 install strategy-specific requirements. A strategy with additional
 dependencies must provide a caller-owned final image or an explicit extension

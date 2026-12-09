@@ -49,6 +49,13 @@ _DATA_ADAPTER_BY_BROKER = {
     "shioaji": "shioaji",
 }
 _DB_FAILURE_ALERT_THRESHOLD = 3
+# Version of what deploy/trade.sh relies on from a runner: the ready marker
+# (LIBRAE_READY_FILE, LIBRAE_READY_TOKEN), the live halt file
+# (LIBRAE_HALT_FILE), SIGUSR1/SIGUSR2 as halt and reset, and the runner's
+# --mode, --poll-seconds, --runtime-revision and --config. A Librae without
+# this constant speaks protocol 0. Bump it only when that contract changes,
+# and raise REQUIRED_DEPLOY_PROTOCOL in trade.sh with it.
+DEPLOY_PROTOCOL = 0
 _READY_FILE_ENV = "LIBRAE_READY_FILE"
 _READY_TOKEN_ENV = "LIBRAE_READY_TOKEN"
 # Where a live halt is written before it acts (LiveTrader's halt_file).
@@ -177,16 +184,21 @@ def _build_adapter(
 
 
 def _build_notifier(config: Mapping[str, object] | None) -> Notifier | None:
-    if not config or not config.get("enabled", False):
-        return None
+    """The reference Telegram notifier, on whenever the environment has a bot token and a chat.
 
+    A deployment that leaves out its ``telegram:`` block still sends: the ops
+    alerts the platform relies on, and the strategy chat unless the block
+    says ``enabled: false``. Without a token, or a chat for either audience,
+    there is none.
+    """
     from librae.notifications.config import TelegramConfig
     from librae.notifications.telegram import TelegramAdapter, TelegramCredentials
 
-    return TelegramAdapter(
+    adapter = TelegramAdapter(
         config=TelegramConfig.from_dict(dict(config or {})),
         credentials=TelegramCredentials.from_env("TELEGRAM"),
     )
+    return adapter if adapter.enabled else None
 
 
 def _build_alerts(notifier: Notifier | None) -> Alerts:
@@ -604,6 +616,7 @@ def build_live_trader(
     batch_feature_fn: BatchFeatureFn | None = None,
     database_enabled: bool = True,
     telegram_config: Mapping[str, object] | None = None,
+    notify: bool = True,
     adapter_factories: Mapping[str, AdapterFactory] | None = None,
     data_adapter_overrides: Mapping[str, object] | None = None,
     notifier: Notifier | None = None,
@@ -619,6 +632,11 @@ def build_live_trader(
     needs a bespoke data source ``instrument_overrides``' ``data_adapter``
     type can't express.
 
+    Without an injected ``notifier``, the reference Telegram notifier is on
+    whenever the environment has a bot token and a chat, ``telegram_config``
+    able to turn off only the strategy chat; ``notify=False`` sends nothing,
+    as a dry run wants.
+
     A live run takes its halt file from ``LIBRAE_HALT_FILE``, which it
     requires.
     """
@@ -631,7 +649,9 @@ def build_live_trader(
     factories = dict(adapter_factories or {})
     if notifier is not None and telegram_config:
         raise ValueError("inject notifier or configure Telegram, not both")
-    resolved_notifier = notifier or _build_notifier(telegram_config)
+    if notifier is not None and not notify:
+        raise ValueError("inject notifier or set notify=False, not both")
+    resolved_notifier = notifier or (_build_notifier(telegram_config) if notify else None)
     cost_models = {
         symbol: CostModel.from_config(config, symbol=symbol) for symbol in config.symbols
     }

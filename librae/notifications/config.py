@@ -19,9 +19,11 @@ class TelegramConfig:
     """Top-level Telegram behavior config (from YAML, not env vars).
 
     ``chat_id`` is the strategy's own chat, overriding ``TELEGRAM_CHAT_ID``.
+    ``enabled`` turns that chat on or off; the ops chat, ``TELEGRAM_OPS_CHAT_ID``,
+    is the platform's and is not switched here.
     """
 
-    enabled: bool = False
+    enabled: bool = True
     chat_id: str = ""
 
     @classmethod

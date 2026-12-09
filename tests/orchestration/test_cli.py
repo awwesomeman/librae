@@ -768,6 +768,14 @@ class TestRunDispatch:
 
         run_backtest.assert_called_once_with(config, options)
 
+    def test_a_dry_run_builds_no_notifier(self):
+        options = RunOptions(database_enabled=False, dry_run=True, telegram_config={"chat_id": "1"})
+
+        with patch("librae.orchestration.live.build_live_trader") as build:
+            run_realtime_generic(_make_cfg(mode="sim"), options, MagicMock(), MagicMock())
+
+        assert build.call_args.kwargs["notify"] is False
+
     def test_generic_realtime_runner_uses_deployment_factory(self):
         config = _make_cfg(mode="sim")
         options = RunOptions(database_enabled=False)
@@ -784,6 +792,7 @@ class TestRunDispatch:
             config=config,
             database_enabled=False,
             telegram_config=None,
+            notify=True,
             runtime_revision=None,
             adapter_factories=None,
             data_adapter_overrides=None,
@@ -815,6 +824,7 @@ class TestRunDispatch:
             config=config,
             database_enabled=False,
             telegram_config=None,
+            notify=True,
             runtime_revision=None,
             adapter_factories=factories,
             data_adapter_overrides=overrides,

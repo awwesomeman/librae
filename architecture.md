@@ -807,7 +807,10 @@ adapter = TelegramAdapter(config=config, credentials=creds)
 
 `TelegramAdapter` is only the transport: it sends plain text to the strategy
 chat (`telegram.chat_id`, else `TELEGRAM_CHAT_ID`) or the ops chat
-(`TELEGRAM_OPS_CHAT_ID`, else the strategy chat), silently when asked.
+(`TELEGRAM_OPS_CHAT_ID`, else the strategy chat), silently when asked. It is
+on whenever the token and a chat are set; `telegram.enabled: false` turns off
+the strategy chat only, so ops alerts still go to `TELEGRAM_OPS_CHAT_ID`.
+Without that variable, such a strategy sends nothing.
 Which events are pushed, to which audience, how loud and in what words is
 the engine's `librae/live/alerts.py`, behaviour the
 [operational runbook](docs/guides/operational-runbook.md#alert-delivery)

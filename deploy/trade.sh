@@ -29,18 +29,21 @@
 #   ./deploy/trade.sh reset momentum-live
 #   ./deploy/trade.sh stop momentum-live
 #
-# check-image runs only the database-free configuration check in the image
-# start would use, and starts no deployment. The check is Python embedded in
-# this script and streamed to the image's interpreter, so this file is all a
-# deployment target or a CI job needs, whatever Librae version the image
-# carries. It takes start's account, currency, strategy, mode, --config and
+# check-image runs the database-free checks in the image start would use, and
+# starts no deployment. First it checks that the Librae installed in the image
+# is one this script can drive (REQUIRED_SCHEMA_REVISION and
+# REQUIRED_DEPLOY_PROTOCOL below) and prints its version. Then it runs the
+# configuration check, Python embedded in this script and streamed to the
+# image's interpreter, so this file is all a deployment target or a CI job
+# needs. It takes start's account, currency, strategy, mode, --config and
 # --image, and has no --credentials: the check container has no network and
 # receives no credentials or DSN, and the check needs no TRADE_TIMESCALE_DSN,
 # so a pull-request CI job can run it after pulling the pinned image. It
 # fails, listing every problem, when the strategy module is missing, the
 # config cannot be read, its strategy.account differs from the account and
 # currency given, or sim or live mode has no strategy.description. start runs
-# the same check before it touches the database or replaces a container.
+# the same checks before it touches the database or replaces a container, and
+# then checks the database's schema revision as the final gate.
 #
 # Strategy code comes from the immutable image selected by --image, else the
 # TRADE_IMAGE_REF in the process environment, else TRADE_IMAGE_REF in .env (see
@@ -93,6 +96,16 @@ HALT_MOUNT="/var/lib/librae"
 START_TIMEOUT_SECONDS="${TRADE_START_TIMEOUT_SECONDS:-30}"
 STOP_TIMEOUT_SECONDS="${TRADE_STOP_TIMEOUT_SECONDS:-90}"
 HALT_TIMEOUT_SECONDS="${TRADE_HALT_TIMEOUT_SECONDS:-30}"
+# An image is compatible with this script when the Librae installed in it has
+# - librae.db.schema.CURRENT_SCHEMA_REVISION equal to REQUIRED_SCHEMA_REVISION:
+#   the runner refuses a database at any other revision, and start migrates
+#   nothing;
+# - librae.orchestration.live.DEPLOY_PROTOCOL, 0 when absent, at least
+#   REQUIRED_DEPLOY_PROTOCOL: the runner then speaks the ready, halt, signal
+#   and argument contract used below.
+# Tests fail when either value differs from the Librae beside this script.
+REQUIRED_SCHEMA_REVISION=14
+REQUIRED_DEPLOY_PROTOCOL=0
 
 container_name() {
     local deployment_id="$1"
@@ -393,12 +406,7 @@ select_trade_image() {
         exit 1
     fi
 
-    local selected_revision runtime_revision
-    selected_revision="$(
-        docker image inspect \
-            --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' \
-            "${image}"
-    )"
+    local runtime_revision
     runtime_revision="$(
         docker image inspect \
             --format '{{.Id}}' \
@@ -410,11 +418,62 @@ select_trade_image() {
     fi
     echo "Selected trade image: ${image}"
     echo "Runtime revision: ${runtime_revision}"
-    if [[ -n "${selected_revision}" && "${selected_revision}" != "<no value>" ]]; then
-        echo "Librae revision: ${selected_revision}"
-    fi
     SELECTED_IMAGE="${image}"
     SELECTED_RUNTIME_REVISION="${runtime_revision}"
+}
+
+# Run in the image, with no network, by check_image_librae. It reads what is
+# installed rather than image labels, which a caller-owned Dockerfile can leave
+# wrong; the version and the commit come from the package metadata (the commit
+# only for an install from Git). read exits non-zero at the end of the
+# here-document, which is where it stops reading.
+IFS= read -r -d '' LIBRAE_CHECK_PY <<'LIBRAE_PY' || true
+import importlib
+import json
+import sys
+from importlib import metadata
+
+required_schema, required_protocol = (int(value) for value in sys.argv[1:3])
+
+
+def constant(module, name, absent):
+    try:
+        return getattr(importlib.import_module(module), name, absent)
+    except ImportError as exc:
+        print(f"Cannot import {module}: {exc}", file=sys.stderr)
+        return None
+
+
+try:
+    distribution = metadata.distribution("librae")
+except metadata.PackageNotFoundError:
+    sys.exit("Librae is not installed in the image; rebuild it with Librae installed.")
+direct_url = json.loads(distribution.read_text("direct_url.json") or "{}")
+commit = (direct_url.get("vcs_info") or {}).get("commit_id")
+print(f"Installed librae {distribution.version}" + (f", commit {commit}" if commit else ""))
+
+schema = constant("librae.db.schema", "CURRENT_SCHEMA_REVISION", None)
+# A Librae from before the constant speaks protocol 0.
+protocol = constant("librae.orchestration.live", "DEPLOY_PROTOCOL", 0)
+if schema != required_schema or type(protocol) is not int or protocol < required_protocol:
+    schema = "none" if schema is None else schema
+    protocol = "none" if protocol is None else protocol
+    sys.exit(
+        f"Incompatible image: its librae has schema revision {schema} and deploy "
+        f"protocol {protocol}; this trade.sh requires schema revision "
+        f"{required_schema} and deploy protocol >= {required_protocol}. Rebuild the image "
+        f"with a librae commit that has schema revision {required_schema} and deploy "
+        f"protocol >= {required_protocol}."
+    )
+LIBRAE_PY
+
+# Check that the Librae installed in the image meets REQUIRED_SCHEMA_REVISION
+# and REQUIRED_DEPLOY_PROTOCOL, and print its version.
+check_image_librae() {
+    local image="$1"
+    echo "Checking Librae in ${image}..."
+    docker run --rm --network none "${image}" \
+        python -c "${LIBRAE_CHECK_PY}" "${REQUIRED_SCHEMA_REVISION}" "${REQUIRED_DEPLOY_PROTOCOL}"
 }
 
 # Run the database-free configuration check in the image: strategy module
@@ -680,6 +739,7 @@ cmd_check_image() {
     fi
 
     select_trade_image "${image_flag}"
+    check_image_librae "${SELECTED_IMAGE}"
     echo "Checking strategy configuration in ${SELECTED_IMAGE}..."
     run_image_check "${SELECTED_IMAGE}" "${strategy}" "${container_config}" \
         "${account_id}" "${currency}" "${mode}" false \
@@ -843,6 +903,7 @@ cmd_start() {
     image="${SELECTED_IMAGE}"
     runtime_revision="${SELECTED_RUNTIME_REVISION}"
 
+    check_image_librae "${image}"
     echo "Checking strategy configuration in ${image}..."
     run_image_check "${image}" "${strategy}" "${container_config}" \
         "${account_id}" "${currency}" "${mode}" true \

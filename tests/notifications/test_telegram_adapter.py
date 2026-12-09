@@ -50,9 +50,14 @@ class TestTelegramCredentials:
 
 
 class TestTelegramAdapter:
-    def test_disabled_by_default(self):
-        with patch.dict(os.environ, {}, clear=True):
+    def test_off_without_a_token(self):
+        with patch.dict(os.environ, {"TELEGRAM_CHAT_ID": "123"}, clear=True):
             assert TelegramAdapter().enabled is False
+
+    def test_on_by_default_with_a_token_and_a_chat(self):
+        env = {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"}
+        with patch.dict(os.environ, env, clear=True):
+            assert TelegramAdapter().enabled is True
 
     def test_enabled_requires_credentials(self):
         adapter = TelegramAdapter(
@@ -65,6 +70,20 @@ class TestTelegramAdapter:
         adapter = _adapter(enabled=False)
         assert adapter.send_message("hi", audience="ops", silent=True) is False
         adapter._client.post.assert_not_called()
+
+    def test_turning_the_strategy_chat_off_keeps_the_ops_chat(self):
+        adapter = _adapter(enabled=False, chat_id="strategy-chat", ops="ops-chat")
+        assert adapter.enabled is True
+        assert adapter.send_message("hi", audience="strategy", silent=True) is False
+        adapter._client.post.assert_not_called()
+        assert adapter.send_message("hi", audience="ops", silent=True)
+        assert _payload(adapter)["chat_id"] == "ops-chat"
+
+    def test_ops_alerts_need_no_strategy_chat(self):
+        adapter = _adapter(env_chat="", ops="ops-chat")
+        assert adapter.send_message("hi", audience="strategy", silent=True) is False
+        assert adapter.send_message("hi", audience="ops", silent=True)
+        assert _payload(adapter)["chat_id"] == "ops-chat"
 
     def test_config_chat_id_overrides_env_for_the_strategy_audience(self):
         adapter = _adapter(chat_id="strategy-chat")
