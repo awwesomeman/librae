@@ -256,7 +256,7 @@ def capture_alerts(
     emitted: list[dict] = [] if into is None else into
     emit = alerts._emit
 
-    def record(kind, symbol, message, *, repeat=False, resolved=False):
+    def record(kind, symbol, message, *, resolved=False, firing=None, **rest):
         if audience is None or EVENTS[kind].audience == audience:
             name = EVENTS[kind].name + (" Resolved" if resolved else "")
             reason = with_symbol(symbol, message)
@@ -267,11 +267,11 @@ def capture_alerts(
                 "cause": message,
                 "message": reason,
                 "text": f"{name}: {reason}",
-                "repeat": repeat,
+                "repeat": firing is not None and firing.repeat,
                 "resolved": resolved,
             }
             emitted.append(headline(alert) if headlines else alert)
-        emit(kind, symbol, message, repeat=repeat, resolved=resolved)
+        emit(kind, symbol, message, resolved=resolved, firing=firing, **rest)
 
     alerts._emit = record
     return emitted

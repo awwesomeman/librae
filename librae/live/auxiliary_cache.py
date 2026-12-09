@@ -181,6 +181,7 @@ def _check_freshness(
             f"was due {due}. Trading continues on the primary cadence.",
             symbol=owner,
             subject=subscription,
+            key=f"{owner} {subscription.timeframe} aux no new bar",
         )
     elif status.fresh and was_stale:
         stale_alerted[subscription] = False

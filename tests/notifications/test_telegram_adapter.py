@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from unittest.mock import MagicMock, patch
 
 import pytest
 from librae.notifications.config import TelegramConfig
-from librae.notifications.telegram import TelegramAdapter, TelegramCredentials
+from librae.notifications.telegram import TelegramAdapter, TelegramCredentials, fit
 
 
 def _adapter(
@@ -83,12 +84,59 @@ class TestTelegramAdapter:
         payload = _payload(adapter)
         assert payload["disable_notification"] is silent
         assert payload["text"] == "hi"
-        assert "parse_mode" not in payload
+        assert payload["parse_mode"] == "HTML"
+        assert payload["link_preview_options"] == {"is_disabled": True}
 
-    def test_an_overlong_message_is_cut_to_what_telegram_accepts(self):
+    def test_an_overlong_message_is_cut_to_whole_lines_within_what_telegram_accepts(self):
         adapter = _adapter()
-        adapter.send_message("x" * 5000, audience="ops", silent=True)
-        assert len(_payload(adapter)["text"]) == 4096
+        lines = [f"<b>{index}</b>: &amp; {'x' * 90}" for index in range(100)]
+        adapter.send_message("\n".join(lines), audience="ops", silent=True)
+        sent = _payload(adapter)["text"]
+        assert len(sent) <= 4096
+        assert sent.endswith("\n…")
+        assert sent.split("\n")[:-1] == lines[: len(sent.split("\n")) - 1]
+
+    def test_one_overlong_line_is_cut_as_plain_text_never_inside_markup(self):
+        adapter = _adapter()
+        adapter.send_message("<b>" + "&amp;<x>" * 2000 + "</b>", audience="ops", silent=True)
+        sent = _payload(adapter)["text"]
+        assert len(sent) <= 4096
+        assert "<b>" not in sent
+        assert re.fullmatch(r"(?:&amp;|&lt;|&gt;|…|[^&<>])*", sent)
+
+
+class TestFit:
+    def test_a_limit_too_small_for_any_text_still_returns_a_valid_message(self):
+        assert fit("<b>" + "x" * 50 + "</b>", limit=4) == "…"
+
+    def test_a_too_big_quote_keeps_its_first_two_lines_and_says_how_many_it_dropped(self):
+        items = [f"🔴 item {i} &amp; more" for i in range(100)]
+        quote = (
+            "<blockquote expandable>"
+            + "\n".join(["Strategy: s", "Mode: LIVE", *items])
+            + "</blockquote>"
+        )
+        head = "<b>100 alerts</b>"
+        sent = fit(f"{head}\n{quote}", limit=500)
+
+        lines = sent.split("\n")
+        assert len(sent) <= 500
+        assert lines[:3] == [head, "<blockquote expandable>Strategy: s", "Mode: LIVE"]
+        assert lines[-1].startswith("+") and lines[-1].endswith(" more</blockquote>")
+        kept = len(lines) - 4  # head, Strategy, Mode and the +N line
+        assert lines[-1] == f"+{100 - kept} more</blockquote>"
+        assert lines[3 : 3 + kept] == items[:kept]
+
+    def test_a_quote_that_cannot_keep_two_lines_is_dropped_whole(self):
+        quote = "<blockquote expandable>Strategy: s\nMode: LIVE\nitem</blockquote>"
+        for limit in range(len("<b>T</b>") + 2, len("<b>T</b>") + len(quote) + 5):
+            sent = fit(f"<b>T</b>\n{quote}", limit=limit)
+            assert len(sent) <= limit
+            assert sent.count("<blockquote") == sent.count("</blockquote>")
+            assert sent.startswith("<b>T</b>")
+
+    def test_text_within_the_limit_is_untouched(self):
+        assert fit("<b>a</b>\nb", limit=10) == "<b>a</b>\nb"
 
 
 class TestTokenNeverReachesLogs:

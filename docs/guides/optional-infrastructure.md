@@ -389,8 +389,7 @@ The reference factory also reads, from the environment:
 | Variable | Effect | Unset |
 |---|---|---|
 | `TELEGRAM_OPS_CHAT_ID` | Chat for every operational alert | The strategy chat |
-| `NOTIFY_TZ` | IANA time zone of every time shown and of the 08:00 daily digest; an unknown name fails the start | UTC |
-| `CONSOLE_URL` | Link ending every message | No link |
+| `NOTIFY_TZ` | IANA time zone of every time shown and of the 08:00 daily summary; an unknown name fails the start | UTC |
 
 What each audience gets, how loud and how it reads is in the
 [operational runbook](operational-runbook.md#alert-delivery).

@@ -2,8 +2,8 @@
 """Notification rehearsal: what every event kind looks like, and that delivery works.
 
 By default it renders one message per event kind in ``librae/live/alerts.py``,
-plus a grouped burst, a resolution and both daily digests, as Telegram would
-show them, each marked as ringing or silent. It needs no credentials;
+plus a grouped burst, a resolution and both daily summaries, as Telegram would
+show them (the HTML it is sent as), each marked as ringing or silent. It needs no credentials;
 ``--send`` also pushes them through the configured Telegram chats.
 
 ``--scenario`` instead drives a real ``LiveTrader`` (mode=sim, no broker or
@@ -22,8 +22,7 @@ Usage:
     uv run python scripts/rehearse_alerts.py --scenario stale-data
 
 Sending needs TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (and TELEGRAM_OPS_CHAT_ID
-for a separate ops chat) in the environment; NOTIFY_TZ and CONSOLE_URL apply
-as they do in a run. Keep the dated result (message received? event name and
+for a separate ops chat) in the environment; NOTIFY_TZ applies as it does in a run. Keep the dated result (message received? event name and
 reason correct?) with the strategy release's readiness evidence
 (docs/guides/strategy-readiness.md).
 """
@@ -43,7 +42,7 @@ import numpy as np
 import pandas as pd
 from librae.core.run_config import AccountConfig, ExecutionPolicy, RunConfig, RuntimePolicy
 from librae.core.strategy import Context, OrderIntent, Strategy
-from librae.live.alerts import EVENTS, Alerts, DigestSnapshot, Level, _Out
+from librae.live.alerts import EVENTS, Alerts, Level, SummarySnapshot, _Out
 from librae.live.engine import LiveTrader
 from librae.live.state import MemoryLiveStateStore
 
@@ -52,13 +51,9 @@ TIMEFRAME = "M1"
 SAMPLE_NOW = datetime(2026, 1, 6, 0, 0, tzinfo=UTC)
 
 # One sample per event kind ``fire`` reports, worded as the engine words it:
-# its reason and symbol. Trades and digests have calls of their own.
+# its reason and symbol. Trades and summaries have calls of their own.
 SAMPLES: dict[str, tuple[str, str | None]] = {
-    "trading_stopped": (
-        "Order Timeout Unresolved; positions kept: TXFR1 +1. "
-        "Trading resumes once an operator resets the halt.",
-        None,
-    ),
+    "trading_stopped": ("TXFR1 +1 kept", None),
     "trading_resumed": ("halt reset by an operator; the next decision trades as usual.", None),
     "halted": (
         "Order Timeout Unresolved: TXFR1 order_id=7f3a did not end after its cancel; "
@@ -109,7 +104,7 @@ SAMPLES: dict[str, tuple[str, str | None]] = {
     ),
     "contract_overdue": (
         "contract month 202601 holds 1 long with no bar for a whole period after "
-        "2026-01-21 13:45 UTC+8; it may have stopped trading, and a simulation neither "
+        "2026-01-21 13:45; it may have stopped trading, and a simulation neither "
         "settles nor rolls it. Not halted.",
         "TXFR1",
     ),
@@ -120,13 +115,13 @@ SAMPLES: dict[str, tuple[str, str | None]] = {
         None,
     ),
     "stale_data": (
-        "latest M1 bar 2026-01-06 07:58 UTC+8, the next was due 2026-01-06 08:01 UTC+8; "
+        "latest M1 bar 2026-01-06 07:58, the next was due 2026-01-06 08:01; "
         "the feed may have stopped. Its frames are skipped.",
         "TXFR1",
     ),
     "fetch_failed": (
         "3 failed fetches since an answer not judged stale; the strategy skips its "
-        "frames: ConnectionError: read timed out",
+        "frames: ConnectionError: <HTTP 503> from upstream & gateway",
         "TXFR1",
     ),
     "fetch_degraded": (
@@ -182,10 +177,35 @@ SAMPLES: dict[str, tuple[str, str | None]] = {
     ),
     "halt_progress": ("Halt Persisted: the halt is now recorded; a restart resumes halted.", None),
 }
+# The key result each sample's headline carries, as its fire site words it; a
+# kind without one shows its symbol.
+KEYS: dict[str, str] = {
+    "trading_stopped": "order timeout unresolved",
+    "halted": "order timeout unresolved",
+    "broker_session_lost": "restarting the run",
+    "order_stuck": "TXFR1 order unfilled",
+    "reconciliation_drift": "cash off 1.50%",
+    "flatten_waiting": "orders still open",
+    "flatten_failed": "max drawdown breach, not closed",
+    "flatten_refused": "account halted",
+    "poll_failing": "3 cycles in a row",
+    "exit_skipped": "TXFR1 close without mark",
+    "contract_overdue": "TXFR1 no new bars",
+    "run_crashed": "KeyError 'close'",
+    "startup_failed": "run metadata not stored",
+    "stale_data": "TXFR1 M1 no new bar",
+    "fetch_failed": "TXFR1 3 in a row",
+    "fetch_degraded": "TXFR1 12/48 recent polls",
+    "market_data_not_ready": "TXFR1",
+    "reconciliation_skipped": "4/48 checks unanswered",
+    "entries_paused": "operator paused entries",
+    "store_write_failing": "equity curve point",
+    "group_failed": "TXFR1 order rejected",
+    "entry_unfunded": "TXFR1 insufficient free balance",
+    "halt_reset_refused": "unresolved broker orders",
+}
 # Kinds with calls of their own rather than ``fire``.
-OWN_CALLS = frozenset(
-    {"entry_long", "entry_short", "exit", "fills", "strategy_digest", "ops_digest"}
-)
+OWN_CALLS = frozenset({"strategy_summary", "ops_summary"})
 
 
 class _PrintNotifier:
@@ -235,7 +255,6 @@ def _sample_alerts(strategy, account, live, notifier, now) -> Alerts:
     alerts = Alerts(
         notifier,
         timezone=ZoneInfo(os.environ.get("NOTIFY_TZ") or "Asia/Taipei"),
-        console_url=os.environ.get("CONSOLE_URL") or "https://console.example/runs",
     )
     alerts.bind(
         strategy=strategy,
@@ -249,7 +268,7 @@ def _sample_alerts(strategy, account, live, notifier, now) -> Alerts:
 
 
 def print_samples(*, strategy: str, account: str, live: bool, forward=None) -> None:
-    """Render one message per event kind, a resolution, both digests and a grouped burst."""
+    """Render one message per event kind, a resolution, both summaries and a grouped burst."""
     missing = set(EVENTS) - set(SAMPLES) - OWN_CALLS
     if missing:
         raise SystemExit(f"no sample for {sorted(missing)}")
@@ -259,19 +278,21 @@ def print_samples(*, strategy: str, account: str, live: bool, forward=None) -> N
     alerts = _sample_alerts(strategy, account, live, _PrintNotifier(forward), now)
 
     _heading(alerts, "Strategy channel")
-    alerts.digest_due()  # opens the digest window
-    alerts.entry(symbol="TXFR1", side="LONG", price=23_450.0, quantity=1.0, notional=4_690_000.0)
+    alerts.summary_due()  # opens the summary window
+    alerts.entry(symbol="MXFR1", side="LONG", price=38_625.0, quantity=1.0, notional=1_931_250.0)
     _taken(alerts)
-    alerts.entry(symbol="TXFR1", side="SHORT", price=23_450.0, quantity=1.0, notional=None)
+    alerts.entry(symbol="MXFR1", side="SHORT", price=38_625.5, quantity=1.0, notional=None)
     _taken(alerts)
     alerts.exit(
-        symbol="TXFR1",
+        symbol="MXFR1",
         side="long",
-        entry_price=23_450.0,
-        exit_price=23_520.0,
-        net_pnl=13_600.0,
-        net_return=0.0029,
-        periods_held=42,
+        entry_price=38_625.0,
+        exit_price=38_700.0,
+        net_pnl=3_750.0,
+        net_return=0.19,
+        entry_at=SAMPLE_NOW - timedelta(hours=3, minutes=12),
+        exit_at=SAMPLE_NOW,
+        quantity=1.0,
     )
     _taken(alerts)
     alerts.fills(
@@ -283,11 +304,25 @@ def print_samples(*, strategy: str, account: str, live: bool, forward=None) -> N
                 "entry_price": 23_450.0,
                 "exit_price": 23_400.0,
                 "net_pnl": -10_400.0,
-                "net_return": -0.0022,
-                "periods_held": 3,
+                "net_return": -0.22,
+                "entry_at": SAMPLE_NOW - timedelta(minutes=42),
+                "exit_at": SAMPLE_NOW,
+                "quantity": 1.0,
             },
-            {"type": "entry", "symbol": "TXFR1", "side": "SHORT", "price": 23_400.0},
-            {"type": "entry", "symbol": "MXFR1", "side": "SHORT", "price": 23_400.0},
+            {
+                "type": "entry",
+                "symbol": "TXFR1",
+                "side": "SHORT",
+                "price": 23_400.0,
+                "quantity": 1.0,
+            },
+            {
+                "type": "entry",
+                "symbol": "MXFR1",
+                "side": "SHORT",
+                "price": 23_400.0,
+                "quantity": 1.0,
+            },
         ]
     )
     _taken(alerts)
@@ -301,22 +336,26 @@ def print_samples(*, strategy: str, account: str, live: bool, forward=None) -> N
             if spec.level is Level.RECORD:
                 _heading(alerts, f"not pushed (record): {spec.name} — {reason}")
                 continue
-            alerts.fire(kind, reason, symbol=symbol)
+            alerts.fire(kind, reason, symbol=symbol, key=KEYS.get(kind))
             _taken(alerts)
 
-    _heading(alerts, "A resolution: the stuck order ended 1h 12m later")
-    now[0] += timedelta(hours=1, minutes=12)
-    alerts.resolve("order_stuck", symbol=SAMPLES["order_stuck"][1])
+    stuck_reason, stuck_symbol = SAMPLES["order_stuck"]
+    _heading(alerts, "A repeat: the order is still stuck an hour later")
+    now[0] += timedelta(hours=1)
+    alerts.fire("order_stuck", stuck_reason, symbol=stuck_symbol, key=KEYS["order_stuck"])
+    _taken(alerts)
 
-    _heading(alerts, "Both daily digests")
+    _heading(alerts, "A resolution: the stuck order ended 12m after that")
+    now[0] += timedelta(minutes=12)
+    alerts.resolve("order_stuck", symbol=stuck_symbol)
+
+    _heading(alerts, "Both daily summaries")
     now[0] = SAMPLE_NOW + timedelta(days=1)
-    alerts.digest_due()
-    alerts.send_digest(
-        DigestSnapshot(
+    alerts.summary_due()
+    alerts.send_summary(
+        SummarySnapshot(
             positions={"TXFR1": -1.0},
             equity=1_003_200.0,
-            equity_change=3_200.0,
-            bars=1_140,
             state="halted",
         )
     )
@@ -329,11 +368,21 @@ def print_samples(*, strategy: str, account: str, live: bool, forward=None) -> N
     slow = _PrintNotifier(forward, gate)
     burst = _sample_alerts(strategy, account, live, slow, now)
     print("=== A burst: the first goes out, the rest queued behind it as one message ===\n")
-    burst.fire("order_stuck", "order_id=9c1 (submitted): still working", symbol="MXFR1")
+    burst.fire(
+        "order_stuck",
+        "order_id=9c1 (submitted): still working",
+        symbol="MXFR1",
+        key="MXFR1 order unfilled",
+    )
     slow.sending.wait(5)
-    burst.fire("halted", SAMPLES["halted"][0])
-    burst.fire("fetch_failed", SAMPLES["fetch_failed"][0], symbol="MXFR1")
-    burst.fire("exit_skipped", SAMPLES["exit_skipped"][0], symbol="MXFR1")
+    burst.fire("halted", SAMPLES["halted"][0], key=KEYS["halted"])
+    burst.fire("fetch_failed", SAMPLES["fetch_failed"][0], symbol="MXFR1", key="MXFR1 3 in a row")
+    burst.fire(
+        "exit_skipped",
+        SAMPLES["exit_skipped"][0],
+        symbol="MXFR1",
+        key="MXFR1 close without mark",
+    )
     gate.set()
     burst.close()
 

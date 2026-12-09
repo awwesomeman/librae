@@ -191,6 +191,7 @@ def _drop_audit_row(
             f"OHLCV audit: {MAX_PENDING_OHLCV} unacknowledged rows; further rows are dropped "
             "and recorded one by one. Trading continues; the bars are re-fetchable.",
             subject="ohlcv_audit",
+            key="price history",
         )
     return degraded
 

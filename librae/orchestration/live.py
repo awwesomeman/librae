@@ -54,9 +54,8 @@ _READY_TOKEN_ENV = "LIBRAE_READY_TOKEN"
 # Where a live halt is written before it acts (LiveTrader's halt_file).
 _HALT_FILE_ENV = "LIBRAE_HALT_FILE"
 # The IANA time zone notifications show times in and schedule the daily
-# digest by, and the console link they end with.
+# summary by.
 _NOTIFY_TZ_ENV = "NOTIFY_TZ"
-_CONSOLE_URL_ENV = "CONSOLE_URL"
 
 type _ExecutionRoute = tuple[str, str, str]
 
@@ -191,7 +190,7 @@ def _build_notifier(config: Mapping[str, object] | None) -> Notifier | None:
 
 
 def _build_alerts(notifier: Notifier | None) -> Alerts:
-    """One run's notifications, in the time zone and with the console link the environment names.
+    """One run's notifications, in the time zone the environment names.
 
     An unknown time zone name fails the start, rather than stamping every
     message in a zone nobody chose.
@@ -201,7 +200,6 @@ def _build_alerts(notifier: Notifier | None) -> Alerts:
     return Alerts(
         notifier,
         timezone=ZoneInfo(os.environ.get(_NOTIFY_TZ_ENV) or "UTC"),
-        console_url=os.environ.get(_CONSOLE_URL_ENV) or None,
     )
 
 
@@ -289,6 +287,7 @@ class _TimescaleCallbacks:
                     f"{name}: {failures} failures in a row ({type(exc).__name__}: {exc}); "
                     "trading continues.",
                     subject=name,
+                    key=name.removeprefix("write_").replace("_", " "),
                 )
             if propagate:
                 raise
@@ -314,6 +313,7 @@ class _TimescaleCallbacks:
                 "startup_failed",
                 f"run metadata for {self._run_id} not stored ({type(exc).__name__}: {exc}); "
                 "trading did not start.",
+                key="run metadata not stored",
             )
             raise RuntimeError(
                 f"required run metadata persistence failed for {self._run_id}; "

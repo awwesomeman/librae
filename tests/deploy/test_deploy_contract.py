@@ -1151,7 +1151,7 @@ def test_trade_script_reset_names_both_outcome_alerts(tmp_path: Path) -> None:
     result, _ = _signal_runner(tmp_path, "reset", all_containers="quant_smoke-main")
 
     assert result.returncode == 0, result.stderr
-    assert "Halted Resolved alert" in result.stdout
+    assert "Halted resolved alert" in result.stdout
     assert "Halt Reset Refused" in result.stdout
 
 
@@ -2270,9 +2270,7 @@ def test_check_image_runs_the_streamed_check_against_the_selected_config(
     assert "1 problem(s)" in refused.stderr
 
 
-@pytest.mark.parametrize(
-    "name", ["TELEGRAM_CHAT_ID", "TELEGRAM_OPS_CHAT_ID", "NOTIFY_TZ", "CONSOLE_URL"]
-)
+@pytest.mark.parametrize("name", ["TELEGRAM_CHAT_ID", "TELEGRAM_OPS_CHAT_ID", "NOTIFY_TZ"])
 def test_trade_passes_each_notification_setting_from_the_host_env(name: str) -> None:
     """Unset on the host, each reaches the container empty, which means its default.
 

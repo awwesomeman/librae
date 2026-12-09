@@ -16,7 +16,9 @@ Usage:
 
 from __future__ import annotations
 
+import html
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -32,6 +34,8 @@ MAX_RETRIES = 3
 # (https://core.telegram.org/bots/api#sendmessage, read 2026-12-08). The
 # engine keeps messages far shorter; this cut only guards one that is not.
 MAX_MESSAGE_CHARS = 4096
+_TAG = re.compile(r"<[^>]*>")
+_QUOTE = re.compile(r"(<blockquote[^>]*>.*?</blockquote>)", re.DOTALL)
 BACKOFF_BASE = 1.0  # seconds
 
 
@@ -42,6 +46,56 @@ class TelegramCredentials(CredentialConfig):
     bot_token: Secret = field(default_factory=Secret)
     chat_id: str = ""
     ops_chat_id: str = ""
+
+
+def fit(text: str, limit: int = MAX_MESSAGE_CHARS) -> str:
+    """``text`` of Telegram HTML cut to ``limit`` characters between lines, never inside a tag or entity.
+
+    Each line of a message closes its own tags. A quote, which spans lines,
+    keeps its first two lines and as many more as fit, then says how many it
+    dropped. A first line or quote that cannot fit loses its markup and is cut
+    as plain text.
+    """
+    if len(text) <= limit:
+        return text
+    units = [
+        unit
+        for part in _QUOTE.split(text)
+        for unit in ([part] if part.startswith("<blockquote") else part.split("\n"))
+        if unit
+    ]
+    kept: list[str] = []
+    used = 0  # characters of the kept units and their newlines
+    for unit in units:
+        if used + len(unit) + 2 > limit:  # the ellipsis line needs a newline and one character
+            shrunk = _shrink_quote(unit, limit - used) if unit.startswith("<blockquote") else None
+            if shrunk is not None:
+                return "\n".join([*kept, shrunk])
+            break
+        kept.append(unit)
+        used += len(unit) + 1
+    if not kept:
+        plain = html.unescape(_TAG.sub("", text))
+        # Escaping lengthens a character to at most five.
+        return html.escape(plain[: max(limit // 5 - 1, 0)], quote=False) + "…"
+    return "\n".join([*kept, "…"])
+
+
+def _shrink_quote(quote: str, room: int) -> str | None:
+    """``quote`` with lines dropped from its end and ``+N more`` in their place, to fit ``room``.
+
+    The first two lines stay. None when even those do not fit.
+    """
+    found = re.fullmatch(r"(<blockquote[^>]*>)(.*)(</blockquote>)", quote, re.DOTALL)
+    if found is None:
+        return None
+    opening, inner, closing = found.groups()
+    lines = inner.split("\n")
+    for keep in range(len(lines) - 1, 1, -1):
+        shrunk = opening + "\n".join([*lines[:keep], f"+{len(lines) - keep} more"]) + closing
+        if len(shrunk) <= room:
+            return shrunk
+    return None
 
 
 class TelegramAdapter:
@@ -90,19 +144,21 @@ class TelegramAdapter:
         return self._enabled
 
     def send_message(self, text: str, *, audience: Audience, silent: bool) -> bool:
-        """Send ``text`` as plain text to ``audience``'s chat. Returns True if sent."""
+        """Send ``text``, Telegram HTML, to ``audience``'s chat. Returns True if sent."""
         if not self._enabled:
             logger.debug("Telegram disabled, skipping message")
             return False
 
         url = f"https://api.telegram.org/bot{self._token.reveal()}/sendMessage"
-        # Plain text, so nothing in an error message needs escaping; a link
-        # preview of the console would bury the alert under a page card.
-        # disable_notification "Sends the message silently" and
-        # link_preview_options.is_disabled turns the preview off (same page).
+        # parse_mode HTML takes <b> and <blockquote expandable> and needs &, < and > escaped in
+        # values, which the sender does; a link preview would bury the alert
+        # under a page card. disable_notification "Sends the
+        # message silently" and link_preview_options.is_disabled turns the
+        # preview off (same page).
         payload = {
             "chat_id": self._ops_chat_id if audience == "ops" else self._chat_id,
-            "text": text[:MAX_MESSAGE_CHARS],
+            "text": fit(text),
+            "parse_mode": "HTML",
             "disable_notification": silent,
             "link_preview_options": {"is_disabled": True},
         }

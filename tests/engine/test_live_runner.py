@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import Event, get_ident
@@ -23,7 +24,9 @@ from librae.config.market_config import get_market
 from librae.core.cost_model import CostModel
 from librae.core.executor import (
     REASON_DRAWDOWN_BREACH,
+    ExecutionResult,
     PositionEvent,
+    TradeResult,
     execute_order_intents,
     validate_strategy_decision,
 )
@@ -3420,32 +3423,119 @@ class TestLiveTrader:
         assert runner._positions == {}
         assert runner._trade_count == 1
 
-    def test_the_daily_digest_reports_the_equity_window_once_its_hour_passes(self):
-        """The window's equity change is over every bar since the last digest,
-        not just the latest; a digest starts the next window."""
+    def test_the_daily_summary_reports_the_equity_window_once_its_hour_passes(self):
+        """The summary reports the equity as of its hour, none before it; a summary
+        starts the next window."""
         now = [datetime(2025, 1, 1, 7, tzinfo=UTC)]
         notifier = _RecordingNotifier()
         runner = make_live_runner(alerts=Alerts(notifier), clock=lambda: now[0])
         equity_sequence = iter([100_010.0, 100_005.0, 100_030.0])
         runner._calc_account_snapshot = lambda: (next(equity_sequence), {})
 
-        runner._send_digest_if_due()
+        runner._send_summary_if_due()
         for _ in range(3):
             runner._record_equity(datetime(2025, 1, 1, tzinfo=UTC))
-        runner._send_digest_if_due()
+        runner._send_summary_if_due()
         assert notifier.sent == []
 
         now[0] = datetime(2025, 1, 1, 8, tzinfo=UTC)
-        runner._send_digest_if_due()
+        runner._send_summary_if_due()
         runner._alerts.close()
 
         [(strategy_audience, strategy, _), (ops_audience, ops, _)] = notifier.sent
         assert (strategy_audience, ops_audience) == ("strategy", "ops")
-        assert "Daily Digest" in strategy.split("\n")[0]
-        assert "(+30.00 over 3 bars)" in strategy
-        assert "State: running" in ops
+        assert "Daily Summary" in strategy.split("\n")[0]
+        assert "Equity: 100,030 " in strategy
+        assert "Daily Summary · running" in ops.split("\n")[0]
         assert runner._status_window_equity == pytest.approx(100_030.0)
         assert runner._status_period_count == 0
+
+    def test_a_close_and_a_reduction_notify_with_their_times_quantity_and_partial_flag(self):
+        notifier = _RecordingNotifier()
+        runner = make_live_runner(alerts=Alerts(notifier))
+        entry_at = datetime(2025, 1, 1, tzinfo=UTC)
+        exit_at = entry_at + timedelta(hours=3, minutes=12)
+        trade = TradeResult(
+            symbol="BTCUSDT",
+            entry_at=entry_at,
+            exit_at=exit_at,
+            side="long",
+            entry_price=100.0,
+            exit_price=110.0,
+            quantity=0.004,
+            gross_pnl=0.04,
+            commission=0.0,
+            slippage=0.0,
+            tax=0.0,
+            net_pnl=0.04,
+            gross_return=10.0,
+            net_return=10.0,
+            periods_held=3,
+        )
+
+        def closing(event_type: str) -> PositionEvent:
+            return PositionEvent(
+                ts=exit_at,
+                symbol="BTCUSDT",
+                side="long",
+                event_type=event_type,
+                fill_quantity=0.004,
+                price=110.0,
+                entry_price=100.0,
+                remaining_quantity=0.0,
+                notional=0.44,
+                commission=0.0,
+                slippage=0.0,
+                tax=0.0,
+            )
+
+        for sent, event_type in enumerate(("close", "reduce"), start=1):
+            runner._publish_action_results(
+                ExecutionResult(trades=[trade], events=[closing(event_type)], cash_delta=0.0)
+            )
+            deadline = time.monotonic() + 5
+            while len(notifier.sent) < sent and time.monotonic() < deadline:
+                time.sleep(0.005)  # apart, so the two are not merged into one message
+        runner._alerts.close()
+
+        closed, reduced = (text for _audience, text, _silent in notifier.sent)
+        assert closed.split("\n")[0] == "<b>Close Long 0.004 BTCUSDT @ 110</b>"
+        assert reduced.split("\n")[0] == "<b>Reduce Long 0.004 BTCUSDT @ 110</b>"
+        assert "P&amp;L: +0.04 USDT (+10.00%)" in closed
+        assert "Held: 3h 12m" in closed
+        assert "Open price: 100" in closed
+
+    def test_a_trade_without_its_close_event_still_notifies_as_a_close(self, caplog):
+        notifier = _RecordingNotifier()
+        runner = make_live_runner(alerts=Alerts(notifier))
+        moment = datetime(2025, 1, 1, tzinfo=UTC)
+        trade = TradeResult(
+            symbol="BTCUSDT",
+            entry_at=moment,
+            exit_at=moment + timedelta(hours=1),
+            side="long",
+            entry_price=100.0,
+            exit_price=110.0,
+            quantity=1.0,
+            gross_pnl=10.0,
+            commission=0.0,
+            slippage=0.0,
+            tax=0.0,
+            net_pnl=10.0,
+            gross_return=10.0,
+            net_return=10.0,
+            periods_held=1,
+        )
+
+        with caplog.at_level(logging.WARNING):
+            runner._publish_action_results(
+                ExecutionResult(trades=[trade], events=[], cash_delta=0.0)
+            )
+        runner._alerts.close()
+
+        [(_audience, text, _silent)] = notifier.sent
+        assert text.split("\n")[0] == "<b>Close Long 1 BTCUSDT @ 110</b>"
+        assert "1 trades but 0 close or reduce events" in caplog.text
 
     def test_a_halt_tells_the_strategy_channel_once_and_a_reset_resumes_it(self):
         runner = make_live_runner()
@@ -3460,10 +3550,7 @@ class TestLiveTrader:
             "Stopped Trading Resolved",
             "Resumed Trading",
         ]
-        assert announced[0]["message"] == (
-            "Persistent Poll Error; positions kept: none. "
-            "Trading resumes once an operator resets the halt."
-        )
+        assert announced[0]["message"] == "flat"
 
     def test_cash_deducted_on_entry(self):
         """Cash should decrease after a buy."""
