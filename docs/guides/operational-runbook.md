@@ -86,13 +86,16 @@ cites them.
 A simulation never rings: every push is silent. Two audiences:
 
 - **Strategy chat** (the strategy's `telegram.chat_id`, else
-  `TELEGRAM_CHAT_ID`): each order as it fills (Open, Add, Close with its P&L,
+  `TELEGRAM_CHAT_ID`; off when the strategy sets `telegram.enabled: false`): each order as it fills (Open, Add, Close with its P&L,
   Reduce), several at once as one message, 🔴 Stopped Trading (the cause, what became of the positions and that an
   operator reset resumes it, one per line; it rings in live but never
   repeats), ✅ Resumed Trading, and the Daily Summary. All but Stopped
   Trading silent.
-- **Ops chat** (`TELEGRAM_OPS_CHAT_ID`, else the strategy chat): every
-  operational alert.
+- **Ops chat** (`TELEGRAM_OPS_CHAT_ID`, else the strategy chat while it is
+  on): every operational alert.
+
+A run notifies whenever `TELEGRAM_BOT_TOKEN` and one of those chats are set;
+the strategy's `telegram:` block can turn off only its own chat.
 
 Each message is Telegram HTML: a bold title and one expandable quote of
 `Label: value` lines, nothing else. The title is `{mark} {Event} · {key

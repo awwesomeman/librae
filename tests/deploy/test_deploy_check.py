@@ -239,3 +239,171 @@ def test_the_check_imports_only_the_standard_library_and_pyyaml() -> None:
     }
 
     assert imported <= set(sys.stdlib_module_names) | {"yaml"}
+
+
+# --- The Librae check: whether the image's installed Librae is one trade.sh can drive ---
+
+
+def test_trade_sh_requires_the_schema_revision_and_protocol_of_the_librae_beside_it() -> None:
+    from librae.db.schema import CURRENT_SCHEMA_REVISION
+    from librae.orchestration.live import DEPLOY_PROTOCOL
+
+    assert check_script.required("REQUIRED_SCHEMA_REVISION") == CURRENT_SCHEMA_REVISION
+    assert check_script.required("REQUIRED_DEPLOY_PROTOCOL") == DEPLOY_PROTOCOL
+
+
+def _run_librae_check(
+    tmp_path: Path,
+    path: Path | None = None,
+    *,
+    schema: int | None = None,
+    protocol: int | None = None,
+    no_site: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Run the Librae check under this interpreter on this checkout, ``path`` shadowing it.
+
+    It runs from ``tmp_path``: ``python -c`` puts the working directory first
+    on ``sys.path``, ahead of ``PYTHONPATH``. ``no_site`` leaves out
+    site-packages and this checkout, so only ``path`` can provide Librae.
+    """
+    paths = [] if path is None else [str(path)]
+    if not no_site:
+        paths.append(str(check_script.TRADE_SH.parents[1]))
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(paths)}
+    return subprocess.run(
+        [
+            sys.executable,
+            *(["-S"] if no_site else []),
+            "-c",
+            check_script.librae_check_source(),
+            str(check_script.required("REQUIRED_SCHEMA_REVISION") if schema is None else schema),
+            str(
+                check_script.required("REQUIRED_DEPLOY_PROTOCOL") if protocol is None else protocol
+            ),
+        ],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _fake_librae(
+    tmp_path: Path, *, schema: int | None, protocol: int | None, commit: str | None = None
+) -> Path:
+    """A Librae installed from Git at ``commit``, with those constants (None: absent)."""
+    package = tmp_path / "librae"
+    for module, line in (
+        ("db/schema.py", None if schema is None else f"CURRENT_SCHEMA_REVISION = {schema}"),
+        ("orchestration/live.py", None if protocol is None else f"DEPLOY_PROTOCOL = {protocol}"),
+    ):
+        (package / module).parent.mkdir(parents=True, exist_ok=True)
+        (package / module).write_text(f"{line or ''}\n", encoding="utf-8")
+    for init in (package, package / "db", package / "orchestration"):
+        (init / "__init__.py").write_text("", encoding="utf-8")
+    dist_info = tmp_path / "librae-1.2.3.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: librae\nVersion: 1.2.3\n", encoding="utf-8"
+    )
+    if commit is not None:
+        direct_url = {
+            "url": "https://example.invalid/librae.git",
+            "vcs_info": {"vcs": "git", "commit_id": commit},
+        }
+        (dist_info / "direct_url.json").write_text(json.dumps(direct_url), encoding="utf-8")
+    return tmp_path
+
+
+@pytest.mark.parametrize("required_protocol", [0, 1])
+def test_a_librae_without_deploy_protocol_speaks_protocol_0(
+    tmp_path: Path, required_protocol: int
+) -> None:
+    path = _fake_librae(
+        tmp_path / "site", schema=check_script.required("REQUIRED_SCHEMA_REVISION"), protocol=None
+    )
+
+    result = _run_librae_check(tmp_path, path, protocol=required_protocol)
+
+    assert result.returncode == (0 if required_protocol == 0 else 1)
+    assert ("deploy protocol 0;" in result.stderr) is (required_protocol == 1)
+
+
+def test_an_image_without_librae_fails(tmp_path: Path) -> None:
+    result = _run_librae_check(tmp_path, tmp_path, no_site=True)
+
+    assert result.returncode == 1
+    assert result.stderr == (
+        "Librae is not installed in the image; rebuild it with Librae installed.\n"
+    )
+
+
+def test_a_librae_whose_runner_module_cannot_import_fails_rather_than_counting_as_protocol_0(
+    tmp_path: Path,
+) -> None:
+    path = _fake_librae(
+        tmp_path / "site", schema=check_script.required("REQUIRED_SCHEMA_REVISION"), protocol=0
+    )
+    (path / "librae/orchestration/live.py").write_text(
+        "import librae_absent_dependency\n", encoding="utf-8"
+    )
+
+    result = _run_librae_check(tmp_path, path, protocol=0)
+
+    assert result.returncode == 1
+    assert "Cannot import librae.orchestration.live: No module named" in result.stderr
+    assert "and deploy protocol none;" in result.stderr
+
+
+def test_the_librae_beside_trade_sh_passes_and_is_named(tmp_path: Path) -> None:
+    result = _run_librae_check(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("Installed librae ")
+
+
+def test_a_compatible_librae_installed_from_git_is_named_with_its_commit(tmp_path: Path) -> None:
+    required_protocol = check_script.required("REQUIRED_DEPLOY_PROTOCOL")
+    path = _fake_librae(
+        tmp_path / "site",
+        schema=check_script.required("REQUIRED_SCHEMA_REVISION"),
+        protocol=required_protocol + 1,
+        commit="a" * 40,
+    )
+
+    result = _run_librae_check(tmp_path, path)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"Installed librae 1.2.3, commit {'a' * 40}\n"
+
+
+@pytest.mark.parametrize(
+    ("schema_offset", "protocol_offset", "found"),
+    [
+        (-1, 0, "schema revision {schema} and deploy protocol {protocol}"),
+        (1, 0, "schema revision {schema} and deploy protocol {protocol}"),
+        (0, -1, "schema revision {schema} and deploy protocol {protocol}"),
+        (None, 0, "schema revision none and deploy protocol {protocol}"),
+    ],
+)
+def test_an_incompatible_librae_fails_with_one_line_saying_what_to_rebuild_with(
+    tmp_path: Path, schema_offset: int | None, protocol_offset: int | None, found: str
+) -> None:
+    required_schema = check_script.required("REQUIRED_SCHEMA_REVISION")
+    required_protocol = check_script.required("REQUIRED_DEPLOY_PROTOCOL")
+    schema = None if schema_offset is None else required_schema + schema_offset
+    protocol = None if protocol_offset is None else required_protocol + protocol_offset
+
+    path = _fake_librae(tmp_path / "site", schema=schema, protocol=protocol)
+
+    result = _run_librae_check(tmp_path, path)
+
+    assert result.returncode == 1
+    assert result.stdout == "Installed librae 1.2.3\n"
+    assert result.stderr == (
+        f"Incompatible image: its librae has {found.format(schema=schema, protocol=protocol)}; "
+        f"this trade.sh requires schema revision {required_schema} and deploy protocol >= "
+        f"{required_protocol}. Rebuild the image with a librae commit that has schema revision "
+        f"{required_schema} and deploy protocol >= {required_protocol}.\n"
+    )

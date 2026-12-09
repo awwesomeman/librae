@@ -41,6 +41,13 @@ from librae.core.run_config import (  # noqa: E402
 )
 
 
+@pytest.fixture(autouse=True)
+def _no_telegram_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run's notifier is on whenever these are set, so a test would message real chats."""
+    for name in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_OPS_CHAT_ID"):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def live_halt_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     """A live deployment's halt file, which ``build_live_trader`` reads from ``LIBRAE_HALT_FILE``."""

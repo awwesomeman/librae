@@ -3,12 +3,12 @@
 Secrets and the ops chat: ``TelegramCredentials.from_env("TELEGRAM")`` reads
 ``TELEGRAM_BOT_TOKEN``, ``TELEGRAM_CHAT_ID`` and ``TELEGRAM_OPS_CHAT_ID``.
 The strategy audience goes to ``TelegramConfig.chat_id``, else
-``TELEGRAM_CHAT_ID``; the ops audience goes to ``TELEGRAM_OPS_CHAT_ID``, else
-the strategy chat.
+``TELEGRAM_CHAT_ID``, unless ``TelegramConfig.enabled`` is false; the ops
+audience goes to ``TELEGRAM_OPS_CHAT_ID``, else the strategy chat.
 
 Usage:
     from librae.notifications.config import TelegramConfig
-    config = TelegramConfig.from_dict({"enabled": True})
+    config = TelegramConfig.from_dict({"chat_id": "-100123"})
     creds = TelegramCredentials.from_env("TELEGRAM")
     adapter = TelegramAdapter(config=config, credentials=creds)
     adapter.send_message("text", audience="ops", silent=False)
@@ -110,17 +110,20 @@ class TelegramAdapter:
         creds = credentials or TelegramCredentials.from_env("TELEGRAM")
 
         # config.chat_id (from YAML) overrides the env-var chat_id, so each
-        # strategy can have its own chat; the ops chat is the platform's.
+        # strategy can have its own chat. The ops chat is the platform's: a
+        # strategy that turns its own chat off still has its ops alerts sent.
         self._token = creds.bot_token
-        self._chat_id = config.chat_id or creds.chat_id
-        self._ops_chat_id = creds.ops_chat_id or self._chat_id
-        self._enabled = config.enabled
+        strategy_chat = (config.chat_id or creds.chat_id) if config.enabled else ""
+        self._chats: dict[str, str] = {
+            "strategy": strategy_chat,
+            "ops": creds.ops_chat_id or strategy_chat,
+        }
+        self._enabled = bool(self._token) and any(self._chats.values())
 
-        if self._enabled and (not self._token or not self._chat_id):
-            logger.warning(
-                "Telegram enabled but bot_token or chat_id missing. Disabling notifications."
-            )
-            self._enabled = False
+        if not self._token and any(self._chats.values()):
+            logger.warning("Telegram chat_id set but bot_token missing. Disabling notifications.")
+        elif self._token and config.enabled and not strategy_chat:
+            logger.warning("Telegram chat_id missing; strategy notifications are not sent.")
 
         self._client: Any = None
         if self._enabled:
@@ -145,8 +148,9 @@ class TelegramAdapter:
 
     def send_message(self, text: str, *, audience: Audience, silent: bool) -> bool:
         """Send ``text``, Telegram HTML, to ``audience``'s chat. Returns True if sent."""
-        if not self._enabled:
-            logger.debug("Telegram disabled, skipping message")
+        chat_id = self._chats[audience]
+        if not self._enabled or not chat_id:
+            logger.debug("Telegram %s chat disabled, skipping message", audience)
             return False
 
         url = f"https://api.telegram.org/bot{self._token.reveal()}/sendMessage"
@@ -156,7 +160,7 @@ class TelegramAdapter:
         # message silently" and link_preview_options.is_disabled turns the
         # preview off (same page).
         payload = {
-            "chat_id": self._ops_chat_id if audience == "ops" else self._chat_id,
+            "chat_id": chat_id,
             "text": fit(text),
             "parse_mode": "HTML",
             "disable_notification": silent,

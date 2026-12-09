@@ -236,7 +236,8 @@ def test_registry_trade_deploy_uses_one_immutable_image_reference() -> None:
     assert "${image}:latest" not in trade_script
     assert "TRADE_IMAGE is a publish repository, not a deployable reference." in trade_script
     assert "quant-trade:local" not in trade_script
-    assert 'org.opencontainers.image.revision" }}' in trade_script
+    # The image is judged by the Librae installed in it, never by a label.
+    assert "org.opencontainers.image.revision" not in trade_script
 
     database_preflight = trade_script.index('echo "Checking TimescaleDB schema revision')
     container_replacement = trade_script.index('docker rm "${container}"')
@@ -306,6 +307,24 @@ def _run_trade_script(
     fake_docker = tmp_path / "docker"
     fake_docker.write_text(
         """#!/usr/bin/env bash
+if [[ "$1" == "run" && "$*" == *DEPLOY_PROTOCOL* ]]; then
+    # The Librae check: logged on one line, its script kept aside, so the
+    # lines other tests read stay one per call.
+    logged=()
+    for argument in "$@"; do
+        if [[ "${argument}" == *DEPLOY_PROTOCOL* ]]; then
+            printf '%s' "${argument}" > "${FAKE_DOCKER_STATE_FILE}.librae-check"
+            argument="<librae-check>"
+        fi
+        logged+=("${argument}")
+    done
+    printf 'librae-check %s\n' "${logged[*]}" >> "${DOCKER_LOG}"
+    if [[ -n "${FAKE_LIBRAE_CHECK_FAILURE:-}" ]]; then
+        printf '%s\n' "${FAKE_LIBRAE_CHECK_FAILURE}" >&2
+        exit 1
+    fi
+    exit 0
+fi
 if [[ "$1" == "run" ]]; then
     # A secret handed over as `-e NAME` arrives in the environment and appears
     # nowhere in "$*", so a test reading only the arguments cannot tell "not
@@ -2069,6 +2088,55 @@ def test_check_image_runs_only_the_database_free_check_without_network_or_creden
     assert "--env-file" not in run
     assert "TIMESCALE_DSN" not in run
     assert not any(call.startswith(("rm ", "stop ", "ps ")) for call in docker_calls)
+
+
+def _librae_check_call(image_reference: str) -> str:
+    return (
+        f"librae-check run --rm --network none {image_reference} python -c <librae-check> "
+        f"{check_script.required('REQUIRED_SCHEMA_REVISION')} "
+        f"{check_script.required('REQUIRED_DEPLOY_PROTOCOL')}"
+    )
+
+
+@pytest.mark.parametrize("command", ["check-image", "start"])
+def test_the_installed_librae_is_checked_offline_before_the_configuration(
+    tmp_path: Path, command: str
+) -> None:
+    image_reference = f"registry.example/librae-trade@sha256:{'c' * 64}"
+    arguments = _check_image_arguments() if command == "check-image" else None
+
+    result, docker_calls = _run_trade_script(
+        tmp_path, image_reference=image_reference, arguments=arguments
+    )
+
+    assert result.returncode == 0, result.stderr
+    librae_check = docker_calls.index(_librae_check_call(image_reference))
+    configuration_check = next(
+        index for index, call in enumerate(docker_calls) if call.startswith("run --rm -i ")
+    )
+    assert librae_check < configuration_check
+    assert (tmp_path / "docker-state.librae-check").read_text(encoding="utf-8") == (
+        check_script.librae_check_source()
+    )
+    assert "Librae revision" not in result.stdout
+
+
+@pytest.mark.parametrize("command", ["check-image", "start"])
+def test_an_incompatible_librae_stops_before_any_other_check(tmp_path: Path, command: str) -> None:
+    failure = "Incompatible image: its librae has schema revision 13 and deploy protocol none"
+    arguments = _check_image_arguments() if command == "check-image" else None
+
+    result, docker_calls = _run_trade_script(
+        tmp_path,
+        image_reference=f"registry.example/librae-trade@sha256:{'c' * 64}",
+        arguments=arguments,
+        all_containers="quant_smoke-main",
+        extra_env={"FAKE_LIBRAE_CHECK_FAILURE": failure},
+    )
+
+    assert result.returncode != 0
+    assert failure in result.stderr
+    assert not any(call.startswith(("run ", "rm ", "stop ")) for call in docker_calls)
 
 
 def test_check_image_uses_the_packaged_config_without_a_config_flag(tmp_path: Path) -> None:

@@ -54,12 +54,78 @@ def _alerting_callbacks(config, clock=None) -> tuple[_TimescaleCallbacks, list[d
     return callbacks, capture_alerts(alerts)
 
 
-def test_disabled_notifier_does_not_load_optional_integration(monkeypatch) -> None:
-    monkeypatch.setitem(sys.modules, "librae.notifications.telegram", None)
+def _telegram_env(monkeypatch, **values: str) -> None:
+    for name, value in values.items():
+        monkeypatch.setenv(f"TELEGRAM_{name.upper()}", value)
+
+
+@pytest.mark.parametrize("config", [None, {}, {"chat_id": "-100"}])
+def test_notifier_is_on_by_default_when_the_environment_has_a_token(monkeypatch, config) -> None:
     from librae.orchestration.live import _build_notifier
 
-    assert _build_notifier(None) is None
+    _telegram_env(monkeypatch, bot_token="tok", chat_id="123")
+
+    notifier = _build_notifier(config)
+
+    assert notifier is not None and notifier.enabled
+    assert notifier._chats["strategy"] == ((config or {}).get("chat_id") or "123")
+
+
+def test_turning_telegram_off_keeps_the_ops_alerts(monkeypatch) -> None:
+    from librae.orchestration.live import _build_notifier
+
+    _telegram_env(monkeypatch, bot_token="tok", chat_id="123", ops_chat_id="456")
+
+    notifier = _build_notifier({"enabled": False})
+
+    assert notifier is not None
+    assert notifier._chats == {"strategy": "", "ops": "456"}
+
+
+def test_turning_telegram_off_without_an_ops_chat_builds_no_notifier(monkeypatch) -> None:
+    from librae.orchestration.live import _build_notifier
+
+    _telegram_env(monkeypatch, bot_token="tok", chat_id="123")
+
     assert _build_notifier({"enabled": False}) is None
+
+
+@pytest.mark.parametrize("config", [None, {"enabled": True, "chat_id": "-100"}])
+def test_no_token_builds_no_notifier(monkeypatch, config) -> None:
+    from librae.orchestration.live import _build_notifier
+
+    _telegram_env(monkeypatch, chat_id="123", ops_chat_id="456")
+
+    assert _build_notifier(config) is None
+
+
+def test_an_injected_notifier_with_notify_false_is_refused() -> None:
+    with pytest.raises(ValueError, match="notify=False, not both"):
+        build_live_trader(
+            MagicMock(),
+            lambda frame: frame,
+            config=make_test_cfg(mode="sim"),
+            notifier=MagicMock(),
+            notify=False,
+        )
+
+
+@pytest.mark.parametrize("notify", [True, False])
+def test_notify_false_builds_no_notifier(notify) -> None:
+    with (
+        patch("librae.orchestration.live._build_adapter", return_value=MagicMock()),
+        patch(
+            "librae.orchestration.live._build_state_store",
+            return_value=MemoryLiveStateStore(),
+        ),
+        patch("librae.orchestration.live._build_notifier", return_value=None) as build_notifier,
+        patch("librae.orchestration.live._TimescaleCallbacks", return_value=MagicMock()),
+    ):
+        build_live_trader(
+            MagicMock(), lambda frame: frame, config=make_test_cfg(mode="sim"), notify=notify
+        )
+
+    assert build_notifier.called is notify
 
 
 def test_alerts_take_their_time_zone_from_the_environment(monkeypatch) -> None:
