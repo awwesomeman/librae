@@ -28,13 +28,12 @@ def _events(run_id: str) -> None:
             "ts": st.column_config.DatetimeColumn("Time", format=tz.TABLE_FORMAT, timezone=tz.NAME),
             "event_type": st.column_config.TextColumn(
                 "Event",
-                help="state_recovered: the run restored its saved state on start. "
-                "decision_skipped: a decision hit a constraint and was not executed; "
-                "Reason says which. halted: trading stopped. halt_reset: an "
-                "operator started a new risk epoch. group_failed: one order group "
-                "failed while the account kept trading. margin_call: a simulated "
-                "account fell below maintenance margin and queued reductions, or "
-                "went bankrupt and closed out.",
+                help=ui.help_tip(
+                    "What each event type means",
+                    "state_recovered: state restored; decision_skipped: not executed",
+                    "halted: trading stopped; halt_reset: new risk epoch",
+                    "group_failed: an order group failed; margin_call: margin short",
+                ),
             ),
             "symbol": st.column_config.TextColumn("Symbol"),
             "reason": st.column_config.TextColumn("Reason"),

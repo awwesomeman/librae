@@ -684,15 +684,17 @@ def test_title_line_carries_the_tag_and_one_status_chip_and_the_freshness_line_t
     assert (
         ">H1<" in main and main.count("run-state") == 1 and 'class="run-state state-halted"' in main
     )
-    assert "Halted" in main and "no new entries until an operator resets it" in main
+    assert "Halted" in main and "Halted: no new entries until reset" in main
     # The halt's recorded reason, such as an expired contract, is in the chip's hover text.
-    assert "Reason: Contract Bars Ended." in main and "its last trading day has passed" in main
+    assert (
+        "\u2022 Reason: Contract Bars Ended\n\u2022 Detail: TXFL6 (contract month 202612)" in main
+    )
     assert "Run ID: run-carry" in main and 'class="mode-badge mode-' not in main
     assert "strategy-head-meta" not in main
     meta = _html(app, 'class="strategy-head-meta"')
-    assert "90 seconds" in meta and "Checked " in meta
+    assert "Updated within 90 s" in meta and "Checked: " in meta
     assert "Updated " in meta and "Latest bar " in meta and "Signals checked on the " in meta
-    assert "This is not an order time; orders are in Positions and Runtime Events." in meta
+    assert "Orders: see Positions and Runtime Events" in meta
     assert not app.metric
 
 
@@ -760,7 +762,7 @@ def test_a_closed_market_is_not_reported_as_stalled_until_it_reopens(monkeypatch
 
     monkeypatch.setattr(db, "query", reporting)
     head = _html(AppTest.from_string(script).run(), 'class="strategy-head"')
-    assert "state-stalled" in head and "No new bar of BTCUSDT since" in head
+    assert "state-stalled" in head and "No new bar while the market is open" in head
 
 
 @pytest.mark.parametrize(
@@ -982,7 +984,7 @@ def test_a_card_with_no_equity_or_a_long_name_keeps_its_rows() -> None:
     # The name takes the card's width and may run to two lines; a long one is also the
     # hover text of the button over the card.
     assert f'<div class="card-name">{ui.escape(name)}</div>' in html
-    assert ui.card_help(card) == f"{name} \u00b7 Backtest"
+    assert ui.card_help(card) == f"{name}  \n\u2022 Mode: Backtest"
     short = card.copy()
     short["strategy_name"] = "Short Name"
     assert ui.card_help(short) is None
@@ -1109,7 +1111,7 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     # Footer notes that may be cut are the hover text too; a footer that fits adds none.
     assert (
         next(b for b in app.button if b.label == "Momentum Trend").help
-        == "Momentum Trend \u00b7 Sim \u00b7 2 open positions \u00b7 2 runs"
+        == "Momentum Trend  \n\u2022 Mode: Sim  \n\u2022 Notes: 2 open positions \u00b7 2 runs"
     )
     assert not next(b for b in app.button if b.label == "Opening Range").help
 
@@ -1177,8 +1179,8 @@ def test_run_level_things_sit_in_the_header_once_and_no_section_repeats_them(mon
             # run's, so each shows once whichever section is open.
             refresh = [b for b in app.button if b.key == "librae_strategy_refresh"]
             assert len(refresh) == 1 and refresh[0].label == "Refresh"
-            assert f"every {common.REFRESH_SECONDS} seconds" in refresh[0].help
-            assert "every 5 minutes" in refresh[0].help and "whole page now" in refresh[0].help
+            assert f"every {common.REFRESH_SECONDS} s" in refresh[0].help
+            assert "every 5 min" in refresh[0].help and "whole page now" in refresh[0].help
             bodies = " ".join(e.proto.body for e in app.get("html"))
             assert bodies.count('<span class="field-label">Account</span>') == 1
             assert len([c for c in app.segmented_control if c.key == common.ACCOUNT_KEY]) == (
@@ -1192,7 +1194,7 @@ def test_run_level_things_sit_in_the_header_once_and_no_section_repeats_them(mon
     # The one place a run's freshness lives is its header.
     meta = _html(app, 'class="strategy-head-meta"')
     assert "Updated " in meta and "Latest bar " in meta and "Signals checked on the " in meta
-    assert "Start time of the newest bar stored for this run; bars are written when" in meta
+    assert "Newest bar stored for this run\n\u2022 Written: when the bar closes" in meta
 
 
 def test_a_description_shows_as_written_and_is_left_out_when_missing(monkeypatch) -> None:
@@ -1629,7 +1631,7 @@ def test_bar_sessions_name_the_data_not_the_trading_hours(monkeypatch) -> None:
     app.radio(key=common.SECTION_KEY).set_value("Settings").run()
     assert _settings(app)["Run"]["Bar Sessions"] == "All sessions"
     settings = _html(app, 'class="settings"')
-    assert "strategy description" in settings
+    assert "when the strategy trades" in settings
 
 
 def _record_chart_keys(monkeypatch) -> list[str]:
@@ -2025,7 +2027,7 @@ def test_a_stopped_run_is_not_called_stalled_anywhere_and_keeps_a_halt_reason(mo
     assert not app.exception
     head = _html(app, 'class="strategy-head"')
     assert 'class="run-state state-stopped"' in head
-    assert "Halted before: Contract Bars Ended." in head
+    assert "Halted before: Contract Bars Ended" in head
     meta = _html(app, 'class="strategy-head-meta"')
     assert "Stalled" not in meta and "Stopped on purpose" in meta
 
@@ -2051,7 +2053,10 @@ def test_a_versioned_run_shows_its_version_code_and_an_unversioned_one_says_so(
     head = _html(app, 'class="strategy-head"')
     assert f">{code}</button>" in head
     # The full version and the code behind it are the tag's hover text.
-    assert f"Version: {VERSIONS['run-trend']}\nImage: {CODE_REVISIONS['run-trend']}" in head
+    assert (
+        f"Strategy version\n\u2022 Version: {VERSIONS['run-trend']}"
+        f"\n\u2022 Image: {CODE_REVISIONS['run-trend']}"
+    ) in head
     labels = app.selectbox(key=common.RUN_KEY).options
     assert [label.split(" \u00b7 ")[-1] for label in labels] == [
         f"version {code}",
@@ -2061,7 +2066,7 @@ def test_a_versioned_run_shows_its_version_code_and_an_unversioned_one_says_so(
     app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("live").run()
     assert not app.exception
     head = _html(app, 'class="strategy-head"')
-    assert ">Unversioned</button>" in head and "No image recorded" in head
+    assert ">Unversioned</button>" in head and "No version recorded" in head
 
 
 def test_the_run_directory_has_a_version_column_with_unversioned_runs_marked(
@@ -2127,37 +2132,41 @@ def test_a_strategy_with_one_run_has_nothing_to_compare_in_settings(monkeypatch)
     assert any("no other run to compare" in info.value for info in app.info)
 
 
-def test_the_version_hover_is_short_lines_and_the_image_is_cut_to_twelve_digits() -> None:
+def test_the_version_hover_is_a_summary_and_bullets_and_the_image_is_cut_to_twelve_digits() -> None:
     from librae.console import ui
 
     tag = ui.version_tag("1a2b3c4d5e6f708192a3b4c5d6e7f801", "sha256:" + "ab12" * 16)
     assert (
-        "Same version = same code and settings\n"
-        "Version: 1a2b3c4d5e6f708192a3b4c5d6e7f801\n"
-        "Image: sha256:ab12ab12ab12" in tag
+        "Strategy version\n"
+        "\u2022 Version: 1a2b3c4d5e6f708192a3b4c5d6e7f801\n"
+        "\u2022 Image: sha256:ab12ab12ab12" in tag
     )
     assert "ab12ab12ab12ab12" not in tag
-    assert "No image recorded (older run, or run outside a container)" in ui.version_tag(None, None)
+    assert (
+        "No version recorded\n\u2022 Reason: older run, or run outside a container"
+        in ui.version_tag(None, None)
+    )
     assert "white-space: pre-line" in ui._stylesheet()
 
 
 @pytest.mark.parametrize(
-    ("status", "poll", "text"),
+    ("status", "poll", "expected"),
     [
-        ("running", 30, "Updated within 90 seconds; checks every 30s"),
-        ("stale", 30, "No update for over 90 seconds; checks every 30s"),
-        ("not polling", None, "No check interval recorded"),
-        ("stopped", 30, "Stopped on purpose"),
+        ("running", 30, ("Updated within 90 s", ["Checks: every 30 s"])),
+        ("stale", 30, ("No update for over 90 s", ["Checks: every 30 s"])),
+        ("not polling", 30, ("No update recorded", ["Checks: every 30 s"])),
+        ("not polling", None, ("No check interval recorded", [])),
+        ("stopped", 30, ("Stopped on purpose", [])),
     ],
 )
-def test_a_status_explanation_is_one_short_line(status, poll, text) -> None:
+def test_a_status_tip_is_a_summary_and_its_check_interval(status, poll, expected) -> None:
     from librae.console import common
 
     row = pd.Series({"poll_seconds": poll, "halted": False})
-    assert common._explain_status(row, status) == text
+    assert common._status_tip(row, status) == expected
 
 
-def test_the_state_explanations_are_one_or_two_short_lines() -> None:
+def test_the_state_explanations_are_a_summary_and_at_most_three_bullets() -> None:
     from librae.console import common
 
     now = pd.Timestamp("2026-12-07 10:00", tz="UTC")
@@ -2167,14 +2176,66 @@ def test_the_state_explanations_are_one_or_two_short_lines() -> None:
 
     def detail(state: str, cause: str = "", **fields) -> list[str]:
         health = queries.RunHealth(state, cause, **fields)
-        return common._health_detail(health, row, pd.DataFrame(), now).split("\n")[:-1]
+        return common._health_detail(health, row, pd.DataFrame(), now).split("\n")
 
-    assert detail("bankrupt") == ["Equity at or below zero", "Trading stopped"]
+    assert detail("bankrupt") == [
+        "Equity is at or below zero",
+        "\u2022 Trading: stopped",
+        "\u2022 Checked: 10:00:00 UTC",
+    ]
     assert detail("closed", next_open=now) == [
         "Market closed until 2026-12-07 10:00:00 UTC",
-        "Updated within 90 seconds; checks every 30s",
+        "\u2022 Updated within 90 s",
+        "\u2022 Checked: 10:00:00 UTC",
     ]
     assert detail("stalled", "unplaced") == [
-        "Newest bar is too old, and no calendar places it",
-        "A market closure cannot be ruled out",
+        "Newest bar is too old to place",
+        "\u2022 Why: a market closure cannot be ruled out",
+        "\u2022 Checked: 10:00:00 UTC",
     ]
+    # A halt reason and its first sentence, cut, fill the bullets; the check time drops out.
+    health = queries.RunHealth("halted")
+    halt = pd.DataFrame({"reason": ["Contract Bars Ended"], "message": ["x" * 90 + ". More."]})
+    lines = common._health_detail(health, row, pd.DataFrame(), now, halt).split("\n")
+    assert lines[:2] == ["Halted: no new entries until reset", "\u2022 Reason: Contract Bars Ended"]
+    assert lines[2] == "\u2022 Detail: " + "x" * 69 + "\u2026" and len(lines) == 4
+
+
+def _hover_rule_violations(text: str) -> list[str]:
+    """Breaches of the hover format: a summary line, then at most three bullets."""
+    lines = re.split(r" {0,2}\n", text)
+    summary, bullets = lines[0], lines[1:]
+    problems = []
+    if summary.endswith(".") or len(summary) > 70 or summary.startswith("\u2022"):
+        problems.append(f"summary: {summary!r}")
+    if len(bullets) > 3:
+        problems.append(f"{len(bullets)} bullets")
+    problems += [
+        f"bullet: {b!r}" for b in bullets if not b.startswith("\u2022 ") or b.endswith(".")
+    ]
+    return problems
+
+
+def test_every_column_and_metric_hover_follows_the_hover_format() -> None:
+    from librae.console.views import events, performance, positions, runs
+
+    helps = [
+        config["help"]
+        for module in (events, performance, positions, runs)
+        for name, table in vars(module).items()
+        if name.endswith("COLUMNS") and isinstance(table, dict)
+        for config in table.values()
+        if config.get("help")
+    ]
+    helps += [
+        performance._TOTAL_RETURN,
+        performance._NET_PNL,
+        performance._MAX_DRAWDOWN,
+        performance._BANKRUPT,
+        performance._CLOSED,
+        *queries.RUN_INFO_HINTS.values(),
+    ]
+    assert len(helps) > 25
+    assert {
+        text: _hover_rule_violations(text) for text in helps if _hover_rule_violations(text)
+    } == {}

@@ -38,7 +38,7 @@ def _body(selected: common.Selection) -> None:
             default="long",
             key="librae_signal_direction",
             format_func=str.title,
-            help="The price move the signal predicts; independent of entry or exit.",
+            help=ui.help_tip("Price move the signal predicts", "Independent of: entry or exit"),
         )
         or "long"
     )
@@ -47,7 +47,9 @@ def _body(selected: common.Selection) -> None:
         ["close", "open", "high", "low"],
         key="librae_signal_price",
         format_func=str.title,
-        help="Field of the first bar after the signal that returns are measured from.",
+        help=ui.help_tip(
+            "Field of the first bar after the signal", "Used: as the base for returns"
+        ),
     )
     symbols = db.query(queries.SIGNAL_SYMBOLS, (run_id, signal_type))["symbol"].tolist()
     if not symbols:
@@ -83,7 +85,10 @@ def _snapshot(run_id: str, signal_type: str, symbol: str, direction: str, price_
     cols[0].metric(
         "Signals",
         f"{int(last['signal_count']):,}",
-        help=f"Count for this symbol and signal type, up to the latest {queries.HISTORY_ROWS:,} signals.",
+        help=ui.help_tip(
+            "Count for this symbol and signal type",
+            f"Limit: the latest {queries.HISTORY_ROWS:,} signals",
+        ),
     )
     cols[1].metric("Last Signal", f"{queries.format_age(common.now() - last['last_ts'])} ago")
     cols[2].metric(
@@ -92,8 +97,12 @@ def _snapshot(run_id: str, signal_type: str, symbol: str, direction: str, price_
     cols[3].metric(
         "Since Last Signal",
         _pct(value),
-        help="Direction-adjusted return from the first bar after the signal to the latest "
-        "stored close, using Reference Price. Unavailable until that next bar is stored.",
+        help=ui.help_tip(
+            "Direction-adjusted return since the signal",
+            "From: the first bar after it, to the latest stored close",
+            "Base: Reference Price",
+            "Unavailable: until that next bar is stored",
+        ),
     )
 
 
@@ -135,7 +144,7 @@ def _analysis(
     cols[1].metric(
         f"Edge Ratio T+{n}",
         f"{queries.edge_ratio(outcomes):.2f}" if not outcomes.empty else "–",
-        help="Mean favourable excursion over mean adverse excursion within the horizon.",
+        help=ui.help_tip("Mean favourable over mean adverse excursion", "Within: the horizon"),
     )
     cols[2].metric("Signals Measured", len(outcomes))
 

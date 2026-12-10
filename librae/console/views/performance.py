@@ -7,27 +7,19 @@ import streamlit as st
 
 from librae.console import charts, common, db, queries, ui
 
-_TOTAL_RETURN = (
-    "The latest equity point against the account's first one, open positions as marked; "
-    "the amount is their difference, net P&L."
+_MARKED = "Open positions: as marked"
+_ROWS = f"Rows: the latest {queries.HISTORY_ROWS:,} at most"
+_TOTAL_RETURN = ui.tip("Latest equity against the account's first", _MARKED)
+_NET_PNL = ui.tip("Latest equity minus the account's first", _MARKED)
+_MAX_DRAWDOWN = ui.tip("Largest fall from an equity peak", _ROWS, _MARKED)
+_BANKRUPT = ui.tip(
+    "Equity reached zero or below",
+    "Return, drawdown: from the raw curve, can pass -100%",
+    "Period statistics: stop at the last positive equity",
 )
-_LOADED = f"over the equity rows loaded (the latest {queries.HISTORY_ROWS:,} at most)"
-_MAX_DRAWDOWN = (
-    f"Largest fall from a previous equity peak {_LOADED}, with open positions as marked."
-)
-_PERIOD_RISK = (
-    "Computed {_LOADED} as the stored summary computes it, so it moves with every bar. "
-    "Period figures are not annualized."
-).replace("{_LOADED}", _LOADED)
-_BANKRUPT = (
-    "The account's equity curve reached zero or below. Total return and max drawdown come "
-    "from the raw curve and can pass -100%; the period statistics stop at the last positive "
-    "equity point."
-)
-_CLOSED_TRADES = (
-    "From closed trades only, so the stored summary is current; legs sharing a "
-    "group_id and entry time count as one trade."
-)
+_NOT_ANNUALIZED = "Period figures: not annualized"
+_CLOSED_TRADES = "Counting: legs sharing a group and entry time are one trade"
+_CLOSED = ui.tip("From closed trades only", _CLOSED_TRADES)
 
 
 def _fmt(value: object, spec: str) -> str:
@@ -85,29 +77,30 @@ def _summary(run_id: str, account_id: str, currency: str | None) -> None:
                 f"Net P&L ({currency})" if currency else "Net P&L",
                 _fmt(result["net_pnl"], "+,.0f"),
                 _tone(result["net_pnl"]),
-                _TOTAL_RETURN,
+                _NET_PNL,
             ),
             ("Max Drawdown", _fmt(result["max_drawdown"], ".2%"), "", _MAX_DRAWDOWN),
             (
                 "Period Sharpe",
                 _fmt(risk["period_sharpe"], ".2f"),
                 "",
-                "Sharpe of the equity curve's period returns. " + _PERIOD_RISK,
+                ui.tip("Sharpe of the equity curve's period returns", _ROWS, _NOT_ANNUALIZED),
             ),
             (
                 "Period Sortino",
                 _fmt(risk["period_sortino"], ".2f"),
                 "",
-                "Sortino of the equity curve's period returns; measures downside variability. "
-                + _PERIOD_RISK,
+                ui.tip("Sortino of the equity curve's period returns", _ROWS, _NOT_ANNUALIZED),
             ),
-            ("Trades", _fmt(kpi.get("trades"), "d"), "", _CLOSED_TRADES),
-            ("Win Rate", _fmt(kpi.get("win_rate"), ".1%"), "", _CLOSED_TRADES),
+            ("Trades", _fmt(kpi.get("trades"), "d"), "", _CLOSED),
+            ("Win Rate", _fmt(kpi.get("win_rate"), ".1%"), "", _CLOSED),
             (
                 "Profit Factor",
                 _fmt(kpi.get("profit_factor"), ".2f"),
                 "",
-                "Gross profits over gross losses of closed trades. " + _CLOSED_TRADES,
+                ui.tip(
+                    "Gross profits over gross losses", "From: closed trades only", _CLOSED_TRADES
+                ),
             ),
         ]
     )
@@ -134,8 +127,10 @@ def _account_now(run_id: str, account_id: str, currency: str | None) -> None:
         delta=f"{_fmt(unrealized / denominator, '.1%')} of equity",
         delta_color="off",
         delta_arrow="off",
-        help=f"Open-position profit or loss{unit}, marked to stored bars. "
-        "Unavailable if any position lacks a mark.",
+        help=ui.help_tip(
+            f"Open-position profit or loss{unit}, at stored marks",
+            "Unavailable: if any position lacks a mark",
+        ),
     )
     cols[3].metric(
         "Initial Margin",
@@ -143,8 +138,11 @@ def _account_now(run_id: str, account_id: str, currency: str | None) -> None:
         delta=f"{_fmt(margin, ',.2f')}{unit}",
         delta_color="off",
         delta_arrow="off",
-        help="Initial margin of the open positions at their last fills' prices, as a "
-        "share of equity: what equity must cover, not cash set aside. Zero when flat.",
+        help=ui.help_tip(
+            "Initial margin of the open positions over equity",
+            "Priced: at each position's last fill",
+            "Covered by: equity, not set-aside cash",
+        ),
     )
     if snapshot["mtm_pnl"].isna().any() or snapshot["initial_margin"].isna().any():
         st.caption("Some positions lack a price or margin value; incomplete totals show —.")

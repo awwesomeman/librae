@@ -364,7 +364,9 @@ def account_control(selected: Selection) -> Selection:
             format_func=labels.get,
             required=True,
             label_visibility="collapsed",
-            help="Performance and Positions for this account only; balances are never combined.",
+            help=ui.help_tip(
+                "Performance and Positions for this account only", "Balances: never combined"
+            ),
         )
     currency = accounts.loc[accounts["account_id"] == account_id, "currency"].iloc[0]
     return Selection(selected.run, account_id, str(currency))
@@ -385,24 +387,25 @@ def as_of(ts: object) -> None:
         '<div class="data-timestamp">'
         + ui.hint(
             f"Latest Data {queries.format_age(current - stamp)} ago",
-            f"Newest data timestamp: {tz.label(stamp)}.",
+            ui.tip("Newest data timestamp", f"At: {tz.label(stamp)}"),
         )
         + f"<span>Checked {tz.label(current, '%H:%M:%S')}</span></div>"
     )
 
 
-def _explain_status(row: pd.Series, status: str) -> str:
-    """One line on what a run's status means, with its check interval and Stalled limit."""
+def _status_tip(row: pd.Series, status: str) -> tuple[str, list[str]]:
+    """A run's status as a summary line and bullets: its check interval and Stalled limit."""
     poll = row["poll_seconds"]
     if status == "stopped":
-        return "Stopped on purpose"
+        return "Stopped on purpose", []
     if pd.isna(poll) or poll <= 0:
-        return "No check interval recorded"
-    checks = f"checks every {float(poll):g}s"
-    limit = f"{float(poll) * HEARTBEAT_STALE_AFTER_POLLS:g} seconds"
-    if status == "stale":
-        return f"No update for over {limit}; {checks}"
-    return f"Updated within {limit}; {checks}"
+        return "No check interval recorded", []
+    limit = f"{float(poll) * HEARTBEAT_STALE_AFTER_POLLS:g} s"
+    summary = {
+        "stale": f"No update for over {limit}",
+        "not polling": "No update recorded",
+    }.get(status, f"Updated within {limit}")
+    return summary, [f"Checks: every {float(poll):g} s"]
 
 
 def _health_label(health: queries.RunHealth) -> str:
@@ -411,29 +414,23 @@ def _health_label(health: queries.RunHealth) -> str:
     return ui.STATE_LABELS[health.state]
 
 
-# A halt's own message can run long (a contract halt names each contract); the hover keeps its head.
-_HALT_MESSAGE_CHARS = 160
+# A halt's own message can run long (a contract halt names each contract); the hover keeps
+# the head of its first sentence.
+_HALT_MESSAGE_CHARS = 70
 
 
-def _halt_reason(halt: pd.DataFrame) -> str:
-    """The newest recorded halt as ``title. message``; empty when none was recorded."""
-    if halt.empty or pd.isna(halt["reason"].iloc[0]):
-        return ""
-    text = f"{halt['reason'].iloc[0]}."
+def _halt_bullets(halt: pd.DataFrame | None, reason_label: str) -> list[str]:
+    """The newest recorded halt as a reason bullet and a detail bullet; none if not recorded."""
+    if halt is None or halt.empty or pd.isna(halt["reason"].iloc[0]):
+        return []
+    bullets = [f"{reason_label}: {halt['reason'].iloc[0]}"]
     message = halt["message"].iloc[0]
     if isinstance(message, str) and message:
-        cut = (
-            message
-            if len(message) <= _HALT_MESSAGE_CHARS
-            else message[:_HALT_MESSAGE_CHARS] + "\u2026"
-        )
-        text += f" {cut}"
-    return text
-
-
-def _reason_sentence(lead: str, halt: pd.DataFrame | None) -> str:
-    reason = "" if halt is None else _halt_reason(halt)
-    return lead + reason if reason else ""
+        first = message.split(". ")[0].rstrip(".")
+        if len(first) > _HALT_MESSAGE_CHARS:
+            first = first[: _HALT_MESSAGE_CHARS - 1] + "\u2026"
+        bullets.append(f"Detail: {first}")
+    return bullets
 
 
 def _health_detail(
@@ -443,52 +440,59 @@ def _health_detail(
     current: pd.Timestamp,
     halt: pd.DataFrame | None = None,
 ) -> str:
-    """What a run's state means, with the run's own check interval and the market's schedule.
+    """What a run's state means: a summary line and up to three bullets.
 
     ``halt`` is the run's newest recorded halt (``queries.LATEST_HALT``), whose reason a
-    Halted run adds to the explanation.
+    Halted run adds to the explanation. An unrecorded halt flag and the check time follow
+    the state's own bullets while there is room.
     """
-    detail = {
-        "bankrupt": "Equity at or below zero\nTrading stopped",
-        "stopped": "Stopped on purpose"
-        + (
-            f"\nStopped at: {tz.label(row['stopped_at'])}"
-            if pd.notna(row.get("stopped_at"))
-            else ""
-        )
-        + (
-            _reason_sentence("\nHalted before: ", halt)
-            if pd.notna(row["halted"]) and row["halted"]
-            else ""
+    found: tuple[str, list[str]] | None = {
+        "bankrupt": ("Equity is at or below zero", ["Trading: stopped"]),
+        "stopped": (
+            "Stopped on purpose",
+            [
+                *(
+                    [f"At: {tz.label(row['stopped_at'])}"]
+                    if pd.notna(row.get("stopped_at"))
+                    else []
+                ),
+                *(
+                    _halt_bullets(halt, "Halted before")[:1]
+                    if pd.notna(row["halted"]) and row["halted"]
+                    else []
+                ),
+            ],
         ),
-        "halted": "Halted: no new entries until an operator resets it"
-        + _reason_sentence("\nReason: ", halt),
+        "halted": ("Halted: no new entries until reset", _halt_bullets(halt, "Reason")),
     }.get(health.state)
-    if detail is None:
+    if found is None:
         match (health.state, health.cause):
             case ("closed", _):
-                detail = (
-                    f"Market closed until {tz.label(health.next_open)}\n"
-                    f"{_explain_status(row, 'running')}"
+                found = (
+                    f"Market closed until {tz.label(health.next_open)}",
+                    [_status_tip(row, "running")[0]],
                 )
             case ("stalled", "data"):
                 late = marks[marks["symbol"] == health.symbol]
-                detail = (
-                    f"No new bar of {health.symbol} since {tz.label(late['ts'].iloc[0])}\n"
-                    "Market is open, so the bar is overdue"
+                found = (
+                    "No new bar while the market is open",
+                    [f"Last bar: {health.symbol} at {tz.label(late['ts'].iloc[0])}"],
                 )
             case ("stalled", "unplaced"):
-                detail = (
-                    "Newest bar is too old, and no calendar places it\n"
-                    "A market closure cannot be ruled out"
+                found = (
+                    "Newest bar is too old to place",
+                    ["Why: a market closure cannot be ruled out"],
                 )
             case ("stalled", cause):
-                detail = _explain_status(row, "stale" if cause == "heartbeat" else "not polling")
+                found = _status_tip(row, "stale" if cause == "heartbeat" else "not polling")
             case _:
-                detail = _explain_status(row, "running")
+                found = _status_tip(row, "running")
+    summary, bullets = found
     if health.state not in ("halted", "bankrupt", "stopped") and pd.isna(row["halted"]):
-        detail += "\nHalt flag: not recorded"
-    return f"{detail}\nChecked {tz.label(current, '%H:%M:%S')}"
+        bullets.append("Halt flag: not recorded")
+    if len(bullets) < 3:
+        bullets.append(f"Checked: {tz.label(current, '%H:%M:%S')}")
+    return ui.tip(summary, *bullets[:3])
 
 
 @st.fragment(run_every=REFRESH_SECONDS)
@@ -559,38 +563,48 @@ def freshness_line(run_id: str, mode: str) -> None:
         if pd.isna(decision)
         else f"Signals checked on the {tz.local(decision):%m-%d %H:%M} bar"
     )
+    summary, bullets = _status_tip(
+        row,
+        "stopped"
+        if queries.is_stopped(row.get("stopped_at"), heartbeat)
+        else queries.run_status(heartbeat, row["poll_seconds"], current),
+    )
+    if pd.notna(heartbeat):
+        bullets.append(f"Last updated: {tz.label(heartbeat)}")
     meta = (
-        ui.hint(
-            updated,
-            _explain_status(
-                row,
-                "stopped"
-                if queries.is_stopped(row.get("stopped_at"), heartbeat)
-                else queries.run_status(heartbeat, row["poll_seconds"], current),
-            )
-            + (f"\nLast updated: {tz.label(heartbeat)}" if pd.notna(heartbeat) else "")
-            + f"\nChecked {tz.label(current, '%H:%M:%S')}",
-        )
+        ui.hint(updated, ui.tip(summary, *bullets))
         + '<span class="sep" aria-hidden="true">\u00b7</span>'
         + ui.hint(
             latest_bar,
-            missing_bars(mode)
+            _no_bars_tip(mode)
             if newest is None
-            else "Start time of the newest bar stored for this run; bars are written when "
-            f"they close. Equity, positions and prices are as of this bar. Checked "
-            f"{tz.label(current, '%H:%M:%S')}.",
+            else ui.tip(
+                "Newest bar stored for this run",
+                "Written: when the bar closes",
+                f"Checked: {tz.label(current, '%H:%M:%S')}",
+            ),
         )
         + '<span class="sep" aria-hidden="true">\u00b7</span>'
         + ui.hint(
             last_check,
-            "No signal check is recorded in the checkpoint."
+            "No signal check recorded"
             if pd.isna(decision)
-            else "The strategy last checked for entry and exit signals on the bar that starts "
-            f"at {tz.label(decision)}. This is not an order time; orders are in Positions "
-            "and Runtime Events.",
+            else ui.tip(
+                "Signals last checked on this bar",
+                f"Bar start: {tz.label(decision)}",
+                "Orders: see Positions and Runtime Events",
+            ),
         )
     )
     st.html(f'<div class="strategy-head-meta">{meta}</div>', width="content")
+
+
+def _no_bars_tip(mode: str) -> str:
+    """The hover text of a run with no stored bar."""
+    return ui.tip(
+        "No bars stored",
+        "Fix: save with store_bars=True" if mode == "backtest" else "Reason: none recorded here",
+    )
 
 
 def missing_bars(mode: str) -> str:
@@ -607,9 +621,11 @@ def refresh_button(page: Literal["strategy", "signal"]) -> None:
         icon=":material/refresh:",
         type="tertiary",
         key=f"librae_{page}_refresh",
-        help=f"Latest snapshot: every {REFRESH_SECONDS} seconds. "
-        f"Historical results and charts: every {HISTORY_REFRESH_SECONDS // 60} minutes. "
-        "Refresh updates the whole page now.",
+        help=ui.help_tip(
+            "Refresh the whole page now",
+            f"Snapshot: every {REFRESH_SECONDS} s",
+            f"Results and charts: every {HISTORY_REFRESH_SECONDS // 60} min",
+        ),
     ):
         db.clear_query_cache()
         st.rerun()
@@ -641,7 +657,10 @@ def recent(bars: pd.DataFrame) -> pd.DataFrame:
         max_value=len(bars),
         value=min(1000, len(bars)),
         step=50,
-        help=f"The chart opens on the latest {charts.RECENT_POINTS}; drag it to reach the rest.",
+        help=ui.help_tip(
+            f"The chart opens on the latest {charts.RECENT_POINTS} bars",
+            "Older bars: drag the chart",
+        ),
         width=200,
     )
     return bars.tail(int(count))

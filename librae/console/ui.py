@@ -82,8 +82,24 @@ def section_header(title: str, note: str = "", *, inline: bool = False) -> None:
     )
 
 
+def tip(summary: str, *bullets: str) -> str:
+    """Hover text for ``hint``: the summary line, then each bullet on its own line."""
+    return "\n".join([summary, *(f"\u2022 {bullet}" for bullet in bullets)])
+
+
+def help_tip(summary: str, *bullets: str) -> str:
+    """``tip`` for a Streamlit ``help=`` tooltip, which reads markdown."""
+    return "  \n".join([summary, *(f"\u2022 {bullet}" for bullet in bullets)])
+
+
 def hint(label: str, explanation: str) -> str:
-    """Expose a short definition on hover, keyboard focus and touch."""
+    """Expose a short definition on hover, keyboard focus and touch.
+
+    One style for every hover in the console, ``hint`` and ``help=`` alike: one summary
+    line (a plain sentence of about 60 characters or fewer, no trailing period), then at
+    most three bullets (``Label: value`` or a short phrase), the most important first; no
+    paragraphs. Build them with ``tip`` or ``help_tip``.
+    """
     return (
         '<span class="detail-hint"><button type="button" '
         f'aria-label="{escape(label + ". " + explanation)}">{escape(label)}</button>'
@@ -106,17 +122,14 @@ STATE_LABELS = {
 def version_tag(version: object, code_revision: object) -> str:
     """A run's short version code as a tag, with the full version and its image on hover.
 
-    A run without a version reads ``Unversioned``, and its hover text says why. Hover text
-    is one ``Label: value`` per line.
+    A run without a version reads ``Unversioned``, and its hover text says why.
     """
     label = queries.version_label(version)
     if queries.version_code(version) is None:
-        detail = "No image recorded (older run, or run outside a container)"
+        detail = tip("No version recorded", "Reason: older run, or run outside a container")
     else:
-        image = str(code_revision)
-        if len(image) > len("sha256:") + 12:
-            image = image[: len("sha256:") + 12]
-        detail = f"Same version = same code and settings\nVersion: {version}\nImage: {image}"
+        image = str(code_revision)[: len("sha256:") + 12]
+        detail = tip("Strategy version", f"Version: {version}", f"Image: {image}")
     return f'<span class="mode-badge">{hint(label, detail)}</span>'
 
 
@@ -188,7 +201,8 @@ def card_help(card: pd.Series) -> str | None:
     notes = card_notes(card)
     if len(name) <= LONG_NAME and len(" \u00b7 ".join(notes)) <= LONG_NOTES:
         return None
-    return " \u00b7 ".join([name, str(card["mode"]).title(), *notes])
+    bullets = [f"Mode: {str(card['mode']).title()}"]
+    return help_tip(name, *bullets, *([f"Notes: {' \u00b7 '.join(notes)}"] if notes else []))
 
 
 def strategy_card(card: pd.Series, *, selected: bool) -> str:

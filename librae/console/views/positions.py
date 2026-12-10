@@ -12,27 +12,28 @@ _SNAPSHOT_COLUMNS = {
     "symbol": st.column_config.TextColumn("Symbol"),
     "side": st.column_config.TextColumn("Side"),
     "weight": st.column_config.NumberColumn(
-        "Weight", format="percent", help="Signed notional as a share of equity."
+        "Weight", format="percent", help="Signed notional over equity"
     ),
     "remaining_quantity": st.column_config.NumberColumn("Quantity", format="%.4f"),
     "entry_price": st.column_config.NumberColumn("Entry price", format="%.4f"),
     "market_price": st.column_config.NumberColumn(
-        "Mark", format="%.4f", help="Close of the run's latest stored bar."
+        "Mark", format="%.4f", help="Close of the run's latest stored bar"
     ),
     "mtm_pnl": st.column_config.NumberColumn("Unrealized P&L", format="%.2f"),
     "mtm_return": st.column_config.NumberColumn("Unrealized return", format="percent"),
     "initial_margin": st.column_config.NumberColumn(
         "Initial margin",
         format="%.2f",
-        help="Initial margin of the quantity still open, at its last fill's price under "
-        "the margin terms then in force: what equity must cover, not cash set aside. "
-        "The account is called when equity falls below maintenance margin.",
+        help=ui.help_tip(
+            "Initial margin of the quantity still open",
+            "Priced: at its last fill, under the terms then in force",
+            "Called: when equity falls below maintenance margin",
+        ),
     ),
     "leverage": st.column_config.NumberColumn(
         "Leverage",
         format="%.2f",
-        help="Notional of the quantity still open at its last fill's price, over its "
-        "initial margin.",
+        help="Open notional at its last fill's price, over initial margin",
     ),
     "entry_at": st.column_config.DatetimeColumn(
         "Entered", format=tz.TABLE_FORMAT, timezone=tz.NAME
@@ -48,17 +49,17 @@ _TRADE_COLUMNS = {
     "symbol": st.column_config.TextColumn("Symbol"),
     "side": st.column_config.TextColumn("Side"),
     "net_pnl": st.column_config.NumberColumn(
-        "Net P&L", format="%+.2f", help="Financing and costs included."
+        "Net P&L", format="%+.2f", help="Net P&L, financing and costs included"
     ),
     "net_return": st.column_config.NumberColumn(
-        "Return", format="percent", help="Net P&L over entry notional."
+        "Return", format="percent", help="Net P&L over entry notional"
     ),
     "cumulative_pnl": st.column_config.NumberColumn(
-        "Cumulative P&L", format="%+.2f", help="Net P&L of this and every earlier trade shown."
+        "Cumulative P&L", format="%+.2f", help="Net P&L of this and every earlier trade shown"
     ),
     "periods_held": st.column_config.NumberColumn("Bars held"),
     "costs": st.column_config.NumberColumn(
-        "Costs", format="%.2f", help="Commission, slippage and tax, entry and exit."
+        "Costs", format="%.2f", help="Commission, slippage and tax, entry and exit"
     ),
 }
 
@@ -74,7 +75,7 @@ _EVENT_COLUMNS = {
     "net_return": st.column_config.NumberColumn(
         "Return",
         format="percent",
-        help="Net P&L over the entry notional of the quantity closed.",
+        help="Net P&L over the entry notional of the quantity closed",
     ),
     "reason": st.column_config.TextColumn("Reason"),
     "remaining_quantity": st.column_config.NumberColumn("Position after", format="%.4f"),
@@ -82,16 +83,18 @@ _EVENT_COLUMNS = {
     "cash_flow": st.column_config.NumberColumn(
         "Cash flow",
         format="%.2f",
-        help="What this fill moved in the account's wallet balance, net of its costs. "
-        "Spot: buying pays the notional; selling, or selling short, receives it. "
-        "Contracts: only the costs, plus the gross P&L a reduce or close realizes.",
+        help=ui.help_tip(
+            "Change in the account's wallet balance, net of costs",
+            "Spot: buying pays the notional; selling receives it",
+            "Contracts: only the costs, plus gross P&L on reduce or close",
+        ),
     ),
     "cost": st.column_config.NumberColumn("Cost", format="%.2f"),
     "group_id": st.column_config.TextColumn(
-        "Group", help="Fills sharing a group were placed together as one multi-leg order."
+        "Group", help="Fills placed together as one multi-leg order"
     ),
     "periods_held": st.column_config.NumberColumn(
-        "Bars held", help="Bars the position was held when it was reduced or closed."
+        "Bars held", help="Bars held when the position was reduced or closed"
     ),
 }
 

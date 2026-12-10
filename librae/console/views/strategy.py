@@ -38,7 +38,7 @@ def _comparison(run: pd.Series) -> None:
     that ran the same version as a backtest, else the strategy's latest run."""
     ui.section_header(
         "Compare With Another Run",
-        "Only the settings that differ, from this strategy's other runs",
+        "Same version = same code and settings; only differences are shown",
     )
     runs = db.query(queries.STRATEGY_RUNS, (run["strategy_name"], queries.COMPARE_RUNS))
     others = runs[runs["run_id"] != run["run_id"]].set_index("run_id")
