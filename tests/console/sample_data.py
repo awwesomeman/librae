@@ -472,6 +472,13 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
             ],
         ] = np.nan
         return overview
+    if sql == queries.RECENT_DRAWDOWNS:
+        rows = [
+            (run_id, "USD-main", queries.with_drawdown(curve(run_id, "USD-main"))["drawdown"].min())
+            for run_id in runs["run_id"]
+            if run_id in FINAL_EQUITY
+        ]
+        return pd.DataFrame(rows, columns=["run_id", "account_id", "max_drawdown"])
     if sql == queries.FIRST_EQUITY:
         return curve(params[0], params[1]).iloc[[0]][["equity"]].reset_index(drop=True)
     if sql == queries.LATEST_EQUITY:

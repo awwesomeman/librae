@@ -163,6 +163,11 @@ def _html(app: AppTest, marker: str) -> str:
     return next(e.proto.body for e in app.get("html") if marker in e.proto.body)
 
 
+def _directory(app: AppTest) -> pd.DataFrame:
+    """The run directory as drawn, with each row's run ID, which the table does not show."""
+    return app.dataframe[0].value.assign(run_id=app.session_state["librae_runs_shown"])
+
+
 def _settings(app: AppTest) -> dict[str, dict[str, str]]:
     """Each settings card's title and its key-value rows, folded rows included."""
     from xml.etree.ElementTree import fromstring
@@ -453,7 +458,7 @@ def test_run_directory_keeps_signal_only_runs(monkeypatch) -> None:
     monkeypatch.setattr(db, "query", query)
     app = AppTest.from_string("from librae.console.views import runs\nruns.render()").run()
     assert not app.exception
-    assert "run-signals" in app.dataframe[0].value["run_id"].tolist()
+    assert "run-signals" in _directory(app)["run_id"].tolist()
     assert app.metric[0].value == str(len(query(queries.RUNS)))
 
 
@@ -477,7 +482,7 @@ def test_the_run_directory_runs_by_mode_then_start_and_clicks_follow_that_order(
     app = AppTest.from_string("from librae.console.views import runs\nruns.render()").run()
     assert not app.exception
     assert not app.multiselect
-    shown = app.dataframe[0].value
+    shown = _directory(app)
     modes = shown["mode"].str.lower().tolist()
     assert modes == sorted(modes, key=["live", "sim", "backtest"].index)
     ids = shown["run_id"].tolist()
@@ -530,7 +535,7 @@ def test_overview_distinguishes_missing_historical_and_delayed_equity(monkeypatc
     assert not app.exception
     assert app.title[0].value == "Overview"
     assert not app.warning
-    table = app.dataframe[0].value.set_index("run_id")
+    table = _directory(app).set_index("run_id")
     expected = {
         "run-trend": "Current",
         "run-signals": "No Data",
@@ -1372,18 +1377,59 @@ def test_the_event_group_column_shows_only_when_a_fill_has_a_group(monkeypatch) 
     assert "together" in _labels(table)["group_id"]["help"]
 
 
-def test_the_run_directory_explains_its_figures_and_ends_on_the_run_id(monkeypatch) -> None:
-    from tests.console.sample_data import query
+def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> None:
+    from librae.console.views import runs
+
+    from tests.console.sample_data import FINAL_EQUITY, query
 
     monkeypatch.setattr(db, "query", query)
     app = AppTest.from_string("from librae.console.views import runs\nruns.render()").run()
     assert not app.exception
-    table = app.dataframe[0]
-    labels = _labels(table)
-
-    assert table.value.columns[-1] == "run_id"
-    for column in ("gross_exposure", "net_exposure", "concentration", "last_equity_at"):
-        assert "equity" in labels[column]["help"]
+    table = _directory(app)
+    assert table.columns.tolist() == [
+        "strategy_name",
+        "mode",
+        "return_pct",
+        "max_drawdown_pct",
+        "since",
+        "equity_text",
+        "positions",
+        "status",
+        "freshness",
+        "last_heartbeat_at",
+        "version",
+        "run_id",
+    ]
+    labels = _labels(app.dataframe[0])
+    assert [labels[c]["label"] for c in runs._COLUMNS] == [
+        "Strategy",
+        "Mode",
+        "Return",
+        "Max Drawdown",
+        "Since",
+        "Equity",
+        "Positions",
+        "Status",
+        "Data",
+        "Updated",
+        "Version",
+    ]
+    rows = table.set_index("run_id")
+    # Return and drawdown read as the Strategy page's KPIs do, from the account's curve.
+    overview = query(queries.ACCOUNT_OVERVIEW).set_index("run_id")
+    trend = overview.loc["run-trend"]
+    assert rows.loc["run-trend", "return_pct"] == pytest.approx(
+        (trend["equity"] / trend["first_equity"] - 1) * 100
+    )
+    drawdown = query(queries.RECENT_DRAWDOWNS).set_index("run_id").loc["run-trend", "max_drawdown"]
+    assert rows.loc["run-trend", "max_drawdown_pct"] == pytest.approx(drawdown * 100)
+    assert rows.loc["run-trend", "equity_text"] == f"{FINAL_EQUITY['run-trend']:,.0f} USD"
+    assert rows.loc["run-trend", "positions"] == "2"
+    assert rows.loc["run-backtest", "positions"] == "flat"
+    assert pd.isna(rows.loc["run-signals", "equity_text"])
+    assert labels["return_pct"]["type_config"]["format"] == "%+.2f%%"
+    assert "50,000 equity points" in labels["max_drawdown_pct"]["help"]
+    assert "Run ID" in labels["strategy_name"]["help"]
 
 
 def test_runtime_events_list_the_event_types_the_engine_writes(monkeypatch) -> None:
@@ -2081,7 +2127,7 @@ def test_the_run_directory_has_a_version_column_with_unversioned_runs_marked(
     monkeypatch.setattr(db, "query", query)
     app = AppTest.from_string("from librae.console.views import runs\nruns.render()").run()
     assert not app.exception
-    table = app.dataframe[0].value.set_index("run_id")["version"]
+    table = _directory(app).set_index("run_id")["version"]
     assert table["run-trend"] == table["run-trend-backtest"] == "1a2b3c4d"
     assert table["run-trend-2"] == "9f8e7d6c"
     assert table["run-carry"] == "Unversioned"

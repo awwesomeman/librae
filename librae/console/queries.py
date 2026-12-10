@@ -201,6 +201,51 @@ ACCOUNT_OVERVIEW = """
     ORDER BY le.ts DESC NULLS LAST, r.strategy_name, r.run_id
 """
 
+# The worst drawdown of each recent run's accounts, over each account's latest
+# ``HISTORY_ROWS`` equity points: the window the Strategy page's Max Drawdown reads, with
+# its first point as the starting peak (``with_drawdown``). The accounts are found as in
+# ACCOUNT_OVERVIEW, and each window comes from the (run_id, account_id, ts) index. A
+# window with a missing equity or a first point that is not positive has none.
+RECENT_DRAWDOWNS = """
+    WITH RECURSIVE recent_runs AS (
+      SELECT run_id
+      FROM backtest_runs
+      ORDER BY run_at DESC, run_id
+      LIMIT %s
+    ),
+    run_accounts AS (
+      SELECT r.run_id,
+        (SELECT MIN(account_id) FROM equity_curve WHERE run_id = r.run_id) AS account_id
+      FROM recent_runs r
+      UNION ALL
+      SELECT a.run_id,
+        (SELECT MIN(account_id) FROM equity_curve
+         WHERE run_id = a.run_id AND account_id > a.account_id)
+      FROM run_accounts a
+      WHERE a.account_id IS NOT NULL
+    ),
+    drawdowns AS (
+      SELECT a.run_id, a.account_id,
+        CASE WHEN bool_and(w.equity IS NOT NULL AND w.peak > 0)
+          THEN MIN((w.equity - w.peak) / w.peak) END AS max_drawdown
+      FROM run_accounts a
+      JOIN LATERAL (
+        SELECT latest.equity,
+          MAX(latest.equity) OVER (ORDER BY latest.ts ROWS UNBOUNDED PRECEDING) AS peak
+        FROM (
+          SELECT ts, equity FROM equity_curve
+          WHERE run_id = a.run_id AND account_id = a.account_id
+          ORDER BY ts DESC
+          LIMIT %s
+        ) latest
+      ) w ON true
+      WHERE a.account_id IS NOT NULL
+      GROUP BY a.run_id, a.account_id
+    )
+    SELECT run_id, account_id, max_drawdown
+    FROM drawdowns
+"""
+
 # The newest stored bar of each symbol of the recent sim and live runs, with the calendar
 # that says when the next one is due. Like LATEST_MARKS, whose symbols they share, it
 # steps through each run's symbols on the (run_id, symbol, ts) index and takes the newest
