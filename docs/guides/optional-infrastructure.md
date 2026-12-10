@@ -762,7 +762,8 @@ identity. It accepts only the current checkpoint schema (or a previous one
 execution-identity matches; it does not convert,
 discard, adopt, or overwrite incompatible state. The compatibility check runs
 before broker reconciliation, order lookup, or submission. A
-shadow-simulation checkpoint may be discarded and recreated.
+shadow-simulation checkpoint may be discarded and recreated; a sim started on
+a different runtime revision does so itself, as a new run.
 
 For live deployments, treat a runtime revision change as an operational
 migration:

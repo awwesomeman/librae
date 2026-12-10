@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import pytest
 from librae.config.symbols import resolve_symbol
-from librae.core.run_config import ExecutionPolicy
+from librae.core.run_config import ExecutionPolicy, version_settings
 from librae.core.strategy import PortfolioWeights
 from librae.live.alerts import Alerts
 from librae.live.execution_identity import ExecutionIdentity
@@ -1072,6 +1072,50 @@ def test_register_run_persists_the_description() -> None:
         callbacks.register_run("run-1")
 
     assert write_run.call_args.kwargs["description"] == "Sells strength.\nCovers at the mean."
+
+
+@pytest.mark.parametrize("runtime_revision", ["image-a", None])
+def test_a_sim_registers_its_strategy_version_from_its_runtime_revision(
+    runtime_revision,
+) -> None:
+    config = make_test_cfg(mode="sim")
+
+    with (
+        patch("librae.orchestration.live._build_adapter", return_value=MagicMock()),
+        patch("librae.orchestration.live._build_notifier", return_value=None),
+        patch("librae.db.timescale_writer.write_run_metadata", autospec=True) as write_run,
+        patch("librae.db.timescale_writer.write_strategy_performance", autospec=True),
+    ):
+        build_live_trader(
+            MagicMock(),
+            lambda frame: frame,
+            config=config,
+            state_store=MemoryLiveStateStore(),
+            runtime_revision=runtime_revision,
+        )
+
+    assert write_run.call_args.kwargs["version_settings"] == version_settings(config)
+    assert write_run.call_args.kwargs["code_revision"] == runtime_revision
+
+
+def test_a_live_run_registers_its_runtime_revision_as_its_code_revision() -> None:
+    config = make_test_cfg(mode="live")
+    callbacks = _TimescaleCallbacks(
+        config,
+        {"BTCUSDT": resolve_symbol(config, "BTCUSDT")},
+        None,
+        execution_identity=ExecutionIdentity("fixture", "paper", "fixture", "a" * 24),
+        runtime_revision="image-a",
+    )
+
+    with (
+        patch("librae.db.timescale_writer.write_run_metadata", autospec=True) as write_run,
+        patch("librae.db.timescale_writer.write_strategy_performance", autospec=True),
+    ):
+        callbacks.register_run("run-1")
+
+    assert write_run.call_args.kwargs["version_settings"] == version_settings(config)
+    assert write_run.call_args.kwargs["code_revision"] == "image-a"
 
 
 def test_register_run_persists_resolved_per_symbol_data_sources() -> None:

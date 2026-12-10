@@ -32,6 +32,7 @@ import pandas as pd
 
 from librae.backtest.cache import build_backtest_cache_key, normalize_backtest_revision
 from librae.backtest.schema import BacktestOutput
+from librae.core import run_config
 from librae.core.market_data import (
     AVAILABLE_AT_COLUMN,
     OBSERVED_AT_COLUMN,
@@ -42,7 +43,7 @@ from librae.core.market_data import (
     validate_bar_starts,
     validate_ohlcv_values,
 )
-from librae.core.run_config import MARKET_DATA_SESSION_MODES
+from librae.core.run_config import MARKET_DATA_SESSION_MODES, version_from_settings
 from librae.core.strategy import SIGNAL_INPUTS_COLUMN, validate_signal_inputs
 from librae.core.utils import to_canonical
 from librae.db import _bounded_statements, _storable_text, get_conn
@@ -227,6 +228,8 @@ def write_run_metadata(
     backtest_revision: str | None = None,
     backtest_cache_key: str | None = None,
     execution_identity: dict[str, str] | None = None,
+    version_settings: Mapping[str, object] | None = None,
+    code_revision: str | None = None,
     cur: PgCursor | None = None,
     dsn: str | None = None,
 ) -> None:
@@ -235,7 +238,12 @@ def write_run_metadata(
     The fields in the upsert's WHERE clause, mode included, are a run's
     fixed identity: an upsert that would change them is refused, so a
     backtest save cannot take over a sim or live run and clear the rows its
-    engine recorded.
+    engine recorded. ``strategy_version`` and ``code_revision`` are among
+    them: one run is one version.
+
+    ``strategy_version`` is derived here from ``version_settings`` (see
+    ``librae.core.run_config.version_settings``) and ``code_revision``; a run
+    without a code revision is unversioned and stores both as NULL.
 
     If ``cur`` is provided, executes on that cursor (caller owns the
     transaction).  Otherwise opens its own connection and commits.
@@ -246,6 +254,13 @@ def write_run_metadata(
         raise ValueError("execution_identity is only valid for live run metadata")
     if execution_identity is not None:
         execution_identity = ExecutionIdentity.from_dict(execution_identity).to_dict()
+    if version_settings is None:
+        if code_revision is not None:
+            raise ValueError("code_revision needs version_settings to derive the strategy version")
+        strategy_version = None
+    else:
+        strategy_version = version_from_settings(version_settings, code_revision)
+        code_revision = code_revision.strip() if code_revision is not None else None
     timeframe = to_canonical(timeframe)
     if session_mode not in MARKET_DATA_SESSION_MODES:
         raise ValueError(f"invalid market-data session mode: {session_mode!r}")
@@ -269,8 +284,10 @@ def write_run_metadata(
                 data_source_by_symbol, primary_subscriptions, session_mode,
                 started_at, ended_at, run_at, mode, poll_seconds,
                 params, execution_policy, risk_policy, config_hash,
-                backtest_revision, backtest_cache_key, execution_identity, description)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                backtest_revision, backtest_cache_key, execution_identity, description,
+                strategy_version, version_settings, code_revision)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                       %s,%s,%s)
                ON CONFLICT (run_id) DO UPDATE SET
                  strategy_name=EXCLUDED.strategy_name,
                  run_at=EXCLUDED.run_at,
@@ -282,7 +299,8 @@ def write_run_metadata(
                  config_hash=EXCLUDED.config_hash,
                  backtest_revision=EXCLUDED.backtest_revision,
                  backtest_cache_key=EXCLUDED.backtest_cache_key,
-                 execution_identity=EXCLUDED.execution_identity
+                 execution_identity=EXCLUDED.execution_identity,
+                 version_settings=EXCLUDED.version_settings
                WHERE backtest_runs.mode IS NOT DISTINCT FROM EXCLUDED.mode
                  AND backtest_runs.symbols = EXCLUDED.symbols
                  AND backtest_runs.timeframe = EXCLUDED.timeframe
@@ -290,7 +308,9 @@ def write_run_metadata(
                  AND backtest_runs.data_source_by_symbol = EXCLUDED.data_source_by_symbol
                  AND backtest_runs.primary_subscriptions = EXCLUDED.primary_subscriptions
                  AND backtest_runs.session_mode = EXCLUDED.session_mode
-                 AND backtest_runs.execution_identity IS NOT DISTINCT FROM EXCLUDED.execution_identity"""
+                 AND backtest_runs.execution_identity IS NOT DISTINCT FROM EXCLUDED.execution_identity
+                 AND backtest_runs.strategy_version IS NOT DISTINCT FROM EXCLUDED.strategy_version
+                 AND backtest_runs.code_revision IS NOT DISTINCT FROM EXCLUDED.code_revision"""
     params_val = json.dumps(params) if params is not None else None
     execution_policy_val = json.dumps(execution_policy) if execution_policy is not None else None
     risk_policy_val = json.dumps(risk_policy) if risk_policy is not None else None
@@ -316,6 +336,9 @@ def write_run_metadata(
         backtest_cache_key,
         json.dumps(execution_identity) if execution_identity is not None else None,
         description,
+        strategy_version,
+        json.dumps(version_settings) if version_settings is not None else None,
+        code_revision,
     )
     if cur is not None:
         require_current_schema(cur)
@@ -426,6 +449,7 @@ def save_backtest_output(
     backtest_revision: str | None = None,
     replace_existing: bool = False,
     bars_by_symbol: Mapping[str, pd.DataFrame] | None = None,
+    version_settings: Mapping[str, object] | None = None,
     dsn: str | None = None,
 ) -> dict:
     """Write a complete BacktestOutput to TimescaleDB.
@@ -449,6 +473,9 @@ def save_backtest_output(
         bars_by_symbol: Input bars to keep in ``run_bars`` for this run's
             charts, one frame per run symbol. Omitted, the run keeps no bars:
             its metadata already names the exact subscriptions and range it used.
+        version_settings: The config's ``version_settings``. With it, a
+            ``backtest_revision`` is the run's code revision and the run gets
+            a strategy version; without either, the run is unversioned.
         dsn: TimescaleDB DSN.
 
     Returns:
@@ -533,6 +560,8 @@ def save_backtest_output(
             config_hash=config_hash,
             backtest_revision=revision,
             backtest_cache_key=backtest_cache_key,
+            version_settings=version_settings,
+            code_revision=revision if version_settings is not None else None,
             cur=cur,
         )
         counts["backtest_runs"] = 1
@@ -1478,6 +1507,8 @@ def save_signal_results(
                     description=config.description if config else None,
                     execution_policy=asdict(config.execution) if config else None,
                     risk_policy=asdict(config.risk) if config else None,
+                    version_settings=run_config.version_settings(config) if config else None,
+                    code_revision=revision if config else None,
                     cur=cur,
                 )
 
@@ -1609,4 +1640,5 @@ def save_strategy_results(
             if store_bars
             else None
         ),
+        version_settings=run_config.version_settings(config),
     )

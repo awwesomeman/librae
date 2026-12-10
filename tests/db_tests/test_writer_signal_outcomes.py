@@ -11,7 +11,7 @@ import pytest
 from librae.backtest.cache import build_backtest_cache_key
 from librae.backtest.schema import StrategyMetrics
 from librae.core.market_data import MarketDataSubscription
-from librae.core.run_config import RunConfig
+from librae.core.run_config import RunConfig, version_from_settings, version_settings
 from librae.db.timescale_writer import (
     _claim_backtest_cache_key,
     save_backtest_output,
@@ -109,7 +109,7 @@ def test_run_metadata_persists_execution_policy_separately_from_params(_mock_sch
         "max_bar_volume_participation_rate": 0.1,
     }
     assert json.loads(values[15]) == {"max_drawdown_rate": 0.2}
-    assert values[16:] == ("config-a", "revision-a", "cache-a", None, None)
+    assert values[16:] == ("config-a", "revision-a", "cache-a", None, None, None, None, None)
     assert "backtest_runs.primary_subscriptions = EXCLUDED.primary_subscriptions" in sql
 
 
@@ -150,6 +150,78 @@ def test_run_metadata_rejects_existing_different_immutable_identity(_mock_schema
             data_source="test",
             primary_subscriptions=(_subscription(),),
             cur=cursor,
+        )
+
+
+def _stored_run(cursor: MagicMock) -> dict[str, object]:
+    sql, values = cursor.execute.call_args.args
+    columns = sql.split("(", 1)[1].split(")", 1)[0].split(",")
+    return dict(zip((column.strip() for column in columns), values, strict=True))
+
+
+@patch("librae.db.timescale_writer.require_current_schema")
+def test_run_metadata_stores_the_strategy_version_and_never_changes_it(_mock_schema) -> None:
+    cursor = MagicMock(rowcount=1)
+    settings = version_settings(_test_cfg())
+
+    write_run_metadata(
+        "run-1",
+        "strategy",
+        ["BTCUSDT"],
+        "H1",
+        "sim",
+        data_source="test",
+        primary_subscriptions=(_subscription(),),
+        version_settings=settings,
+        code_revision=" sha256:image-a ",
+        cur=cursor,
+    )
+
+    stored = _stored_run(cursor)
+    assert stored["strategy_version"] == version_from_settings(settings, "sha256:image-a")
+    assert stored["code_revision"] == "sha256:image-a"
+    assert json.loads(stored["version_settings"]) == settings
+    update, condition = cursor.execute.call_args.args[0].split("WHERE", 1)
+    for column in ("strategy_version", "code_revision"):
+        assert f"backtest_runs.{column} IS NOT DISTINCT FROM EXCLUDED.{column}" in condition
+        assert f"{column}=EXCLUDED.{column}" not in update
+
+
+@patch("librae.db.timescale_writer.require_current_schema")
+def test_a_run_without_a_code_revision_is_stored_unversioned(_mock_schema) -> None:
+    cursor = MagicMock(rowcount=1)
+    settings = version_settings(_test_cfg())
+
+    write_run_metadata(
+        "run-1",
+        "strategy",
+        ["BTCUSDT"],
+        "H1",
+        "backtest",
+        data_source="test",
+        primary_subscriptions=(_subscription(),),
+        version_settings=settings,
+        cur=cursor,
+    )
+
+    stored = _stored_run(cursor)
+    assert stored["strategy_version"] is None
+    assert stored["code_revision"] is None
+    assert json.loads(stored["version_settings"]) == settings
+
+
+def test_a_code_revision_without_settings_is_refused() -> None:
+    with pytest.raises(ValueError, match="version_settings"):
+        write_run_metadata(
+            "run-1",
+            "strategy",
+            ["BTCUSDT"],
+            "H1",
+            "backtest",
+            data_source="test",
+            primary_subscriptions=(_subscription(),),
+            code_revision="image-a",
+            cur=MagicMock(),
         )
 
 
@@ -724,6 +796,51 @@ def test_a_backtest_stores_the_configs_description(
     assert write_run.call_args.kwargs["description"] == "Holds nothing."
 
 
+@pytest.mark.parametrize("backtest_revision", ["image-a", None])
+@patch("librae.db.timescale_writer.write_strategy_performance")
+@patch("librae.db.timescale_writer.write_run_metadata")
+@patch("librae.db.timescale_writer.psycopg2.extras.execute_values")
+@patch("librae.db.timescale_writer.get_conn")
+def test_a_backtest_is_versioned_by_its_backtest_revision(
+    mock_conn_ctx, _exec_values, write_run, _performance, backtest_revision
+) -> None:
+    from librae import Backtest, Context, OrderIntent, Strategy
+
+    class Hold(Strategy):
+        def on_bar(self, ctx: Context) -> list[OrderIntent]:
+            return []
+
+    config = _test_cfg()
+    timestamps = pd.date_range("2024-01-01", periods=4, freq="1h", tz="UTC")
+    frame = pd.DataFrame(
+        {
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.5,
+            "volume": 1_000.0,
+            "entry_signal": [1.0, 0.0, 0.0, 0.0],
+        },
+        index=pd.MultiIndex.from_arrays(
+            [["BTCUSDT"] * 4, timestamps], names=["symbol", "datetime"]
+        ),
+    )
+    backtest = Backtest(frame, Hold(), config=config)
+    backtest.run()
+    connection = MagicMock()
+    connection.__enter__ = MagicMock(return_value=connection)
+    connection.__exit__ = MagicMock(return_value=False)
+    connection.cursor.return_value.fetchone.return_value = None
+    mock_conn_ctx.return_value = connection
+
+    save_strategy_results(
+        backtest.build_output(), frame, config, backtest_revision=backtest_revision
+    )
+
+    assert write_run.call_args.kwargs["version_settings"] == version_settings(config)
+    assert write_run.call_args.kwargs["code_revision"] == backtest_revision
+
+
 class TestPersistBacktest:
     """save_strategy_results extracts signals and writes to DB."""
 
@@ -1070,6 +1187,51 @@ class TestSaveSignalResults:
         )
 
         assert write_run.call_args.kwargs["description"] == description
+
+    @pytest.mark.parametrize("with_config", [True, False])
+    @patch("librae.db.timescale_writer.write_run_metadata")
+    @patch("librae.db.timescale_writer.psycopg2.extras.execute_values")
+    @patch("librae.db.timescale_writer.get_conn")
+    def test_a_signal_run_is_versioned_only_with_its_config(
+        self, mock_conn_ctx, _exec_values, write_run, with_config
+    ) -> None:
+        mock_conn = MagicMock()
+        mock_conn.__enter__ = MagicMock(return_value=mock_conn)
+        mock_conn.__exit__ = MagicMock(return_value=False)
+        mock_conn.cursor.return_value.fetchone.return_value = None
+        mock_conn_ctx.return_value = mock_conn
+        idx = pd.date_range("2024-01-01", periods=3, freq="1h", tz="UTC")
+        df = pd.DataFrame(
+            {
+                "open": 1.0,
+                "high": 1.0,
+                "low": 1.0,
+                "close": 1.0,
+                "volume": 100.0,
+                "entry_signal": [1.0, 0.0, 1.0],
+            },
+            index=idx,
+        )
+        config = _test_cfg(data_source="binance_spot")
+
+        save_signal_results(
+            df,
+            "BTCUSDT",
+            "H1",
+            "test_strategy",
+            "binance_spot",
+            run_id="run-A",
+            config=config if with_config else None,
+            primary_subscription=(
+                None if with_config else _subscription(data_source="binance_spot")
+            ),
+            # Without a config there is no cache key for a revision to join.
+            backtest_revision="image-a" if with_config else None,
+        )
+
+        kwargs = write_run.call_args.kwargs
+        assert kwargs["version_settings"] == (version_settings(config) if with_config else None)
+        assert kwargs["code_revision"] == ("image-a" if with_config else None)
 
     @patch("librae.db.timescale_writer.require_current_schema")
     @patch("librae.db.timescale_writer.psycopg2.extras.execute_values")

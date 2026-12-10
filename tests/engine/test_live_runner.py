@@ -4559,6 +4559,61 @@ class TestLiveExecutionLifecycle:
         assert rollback._snapshot_state().runtime_revision == "revision-a"
         assert store.load(first._state_key) == checkpoint_before
 
+    def test_a_sim_on_another_runtime_revision_starts_a_new_run(self):
+        """One run is one strategy version: the old run's record stays as it
+        was, and the new run starts from the config's cash."""
+        store = MemoryLiveStateStore()
+        config = _test_cfg(mode="sim")
+        first = make_live_trader(
+            _HoldStrategy(),
+            _mock_order_adapter(),
+            state_store=store,
+            config=config,
+            runtime_revision="image-a",
+        )
+        first._cash -= 1_000.0
+        first._persist_state()
+
+        resumed = make_live_trader(
+            _HoldStrategy(),
+            _mock_order_adapter(),
+            state_store=store,
+            config=config,
+            runtime_revision="image-a",
+        )
+        assert resumed.run_id == first.run_id
+        assert resumed._cash == first._cash
+
+        registered: list[str] = []
+        upgraded = LiveTrader(
+            _HoldStrategy(),
+            _simple_feature_fn,
+            config=config,
+            adapter=lambda *args, **kwargs: _make_ohlcv_df(),
+            cost_model=_zero_cost_model(),
+            state_store=store,
+            runtime_revision="image-b",
+            on_run_registered=registered.append,
+        )
+
+        assert upgraded._state_key == first._state_key
+        assert upgraded.run_id != first.run_id
+        assert registered == [upgraded.run_id]
+        assert upgraded._cash == config.account.initial_cash
+        checkpoint = store.load(first._state_key)
+        assert checkpoint is not None
+        assert checkpoint.run_id == upgraded.run_id
+        assert checkpoint.runtime_revision == "image-b"
+
+        restarted = make_live_trader(
+            _HoldStrategy(),
+            _mock_order_adapter(),
+            state_store=store,
+            config=config,
+            runtime_revision="image-b",
+        )
+        assert restarted.run_id == upgraded.run_id
+
     def test_partial_fill_commits_only_confirmed_quantity_and_stays_open(self):
         adapter = _mock_order_adapter()
         adapter.place_order.return_value = _broker_report(

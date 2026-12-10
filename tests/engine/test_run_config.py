@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -9,10 +10,13 @@ import numpy as np
 import pytest
 from librae.core.run_config import (
     AccountConfig,
+    AuxiliarySubscription,
     ExecutionPolicy,
     RiskPolicy,
     RunConfig,
     RuntimePolicy,
+    strategy_version,
+    version_settings,
 )
 
 
@@ -346,3 +350,128 @@ def test_initial_cash_must_be_positive_and_finite(initial_cash: float) -> None:
 def test_a_run_setting_under_params_is_refused(name: str) -> None:
     with pytest.raises(ValueError, match=f"params \\['{name}'\\] name run settings"):
         _config(params={name: 1})
+
+
+def _versioned(**overrides: object) -> RunConfig:
+    values: dict[str, object] = {
+        "instrument_overrides": {"AAA": {"instrument_type": "contract_perpetual"}},
+        "execution": ExecutionPolicy(warmup_periods=50),
+        "risk": RiskPolicy(max_drawdown_rate=0.3),
+    }
+    values.update(overrides)
+    return _config(**values)
+
+
+@pytest.mark.parametrize(
+    "environment",
+    [
+        {"mode": "sim"},
+        {"mode": "live", "broker": "binance"},
+        {"start": "2025-01-01", "end": "2025-06-30"},
+        {"data_source": "other"},
+        {"account": AccountConfig(currency="USDT", initial_cash=1_000.0, account_id="sub")},
+        {"execution": ExecutionPolicy(warmup_periods=50, live_order_timeout_seconds=30)},
+        {
+            "instrument_overrides": {
+                "AAA": {
+                    "instrument_type": "contract_perpetual",
+                    "broker": "binance",
+                    "data_source": "test",
+                    "data_adapter": "crypto",
+                },
+                "BBB": {"broker": "binance"},
+            }
+        },
+    ],
+)
+def test_a_strategy_version_ignores_the_runs_environment(environment) -> None:
+    base = _versioned()
+    other = _versioned(**environment)
+
+    assert other.config_hash != base.config_hash
+    assert version_settings(other) == version_settings(base)
+    assert strategy_version(other, "image-a") == strategy_version(base, "image-a")
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        {"params": {"window": 21, "nested": {"enabled": True}}},
+        {"symbols": ["AAA"], "instrument_overrides": {"AAA": {"instrument_type": "spot"}}},
+        {"timeframe": "H4"},
+        {"execution": ExecutionPolicy(warmup_periods=60)},
+        {"risk": RiskPolicy(max_drawdown_rate=0.2)},
+        {"instrument_overrides": {"AAA": {"instrument_type": "spot"}}},
+        {"session_mode": "regular", "calendar_id": "XNYS"},
+    ],
+)
+def test_a_strategy_version_follows_the_strategys_settings(setting) -> None:
+    assert strategy_version(_versioned(**setting), "image-a") != strategy_version(
+        _versioned(), "image-a"
+    )
+
+
+def test_a_strategy_version_follows_the_code_revision() -> None:
+    config = _versioned()
+
+    assert strategy_version(config, "image-a") != strategy_version(config, "image-b")
+    assert strategy_version(config, " image-a ") == strategy_version(config, "image-a")
+    assert len(strategy_version(config, "image-a") or "") == 32
+
+
+def test_a_run_without_a_code_revision_is_unversioned() -> None:
+    assert strategy_version(_versioned(), None) is None
+    with pytest.raises(ValueError, match="code_revision"):
+        strategy_version(_versioned(), "  ")
+
+
+def test_version_settings_are_the_strategys_settings_as_json() -> None:
+    settings = version_settings(
+        _versioned(
+            mode="live",
+            broker="binance",
+            instrument_overrides={
+                "AAA": {"instrument_type": "contract_perpetual", "broker": "binance"},
+                "BBB": {"data_source": "test"},
+            },
+        )
+    )
+
+    assert json.loads(json.dumps(settings)) == settings
+    assert not {"mode", "start", "end", "data_source", "broker", "account"} & set(settings)
+    assert settings["instrument_overrides"] == {"AAA": {"instrument_type": "contract_perpetual"}}
+    assert "live_order_timeout_seconds" not in settings["execution"]
+    assert settings["execution"]["warmup_periods"] == 50
+    assert settings["params"] == {"window": 20, "nested": {"enabled": True}}
+    assert settings["symbols"] == ["AAA", "BBB"]
+    assert settings["market"] == "crypto"
+
+
+def test_config_hash_is_unchanged_by_the_strategy_version() -> None:
+    """config_hash keys backtest caches and sim and live checkpoints."""
+    config = RunConfig(
+        strategy_name="probe",
+        symbols=["BTC/USDT:USDT", "ETH/USDT:USDT"],
+        timeframe="H1",
+        market="crypto",
+        data_source="binance",
+        account=AccountConfig(currency="USDT", initial_cash=5000.0),
+        mode="live",
+        broker="binance",
+        start="2026-01-01",
+        params={"window": 20, "rate": 0.25, "names": ["a", "b"]},
+        cost_overrides={"commission_rate": 0.0004},
+        instrument_overrides={
+            "BTC/USDT:USDT": {
+                "instrument_type": "contract_perpetual",
+                "venue_symbol": "BTCUSDT",
+                "broker": "binance",
+            }
+        },
+        optional_symbols=("ETH/USDT:USDT",),
+        auxiliary_subscriptions=(AuxiliarySubscription(symbol="BTC/USDT:USDT", timeframe="D1"),),
+        execution=ExecutionPolicy(live_order_timeout_seconds=30),
+        risk=RiskPolicy(max_drawdown_rate=0.3),
+    )
+
+    assert config.config_hash == "2f38f1578ebd08fe8364962763fe9cbb"
