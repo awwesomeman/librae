@@ -170,7 +170,9 @@ def _settings(app: AppTest) -> dict[str, dict[str, str]]:
     section = fromstring(_html(app, 'class="settings"'))
     return {
         card.find("h4").text: {
-            (row[0].findtext(".//button") or row[0].text): row[1].text
+            (row[0].findtext(".//span[@class='detail-hint label-hint']/span") or row[0].text): row[
+                1
+            ].text
             for row in card.iter("div")
             if row.get("class") == "kv"
         }
@@ -1139,7 +1141,7 @@ def test_results_strip_tops_performance_with_each_figure_once(monkeypatch) -> No
     assert app.radio(key=common.SECTION_KEY).value == "Performance"
     assert "kpi-group" not in strip and "kpi-group-title" not in strip
     labels = [
-        kpi.find(".//button").text
+        kpi.find(".//span[@class='detail-hint label-hint']/span").text
         for kpi in fromstring(strip).iter("div")
         if (kpi.get("class") or "").split()[:1] == ["kpi"]
     ]
@@ -1182,7 +1184,9 @@ def test_run_level_things_sit_in_the_header_once_and_no_section_repeats_them(mon
             assert f"every {common.REFRESH_SECONDS} s" in refresh[0].help
             assert "every 5 min" in refresh[0].help and "whole page now" in refresh[0].help
             bodies = " ".join(e.proto.body for e in app.get("html"))
-            assert bodies.count('<span class="field-label">Account</span>') == 1
+            # One account is plain text; a choice of several carries the "?" marker.
+            label = r'field-label">(<span class="detail-hint label-hint"><span>)?Account</span>'
+            assert len(re.findall(label, bodies)) == 1
             assert len([c for c in app.segmented_control if c.key == common.ACCOUNT_KEY]) == (
                 0 if read is one_account else 1
             )
@@ -2246,3 +2250,85 @@ def test_every_column_and_metric_hover_follows_the_hover_format() -> None:
     assert {
         text: _hover_rule_violations(text) for text in helps if _hover_rule_violations(text)
     } == {}
+
+
+def test_every_hover_the_pages_draw_follows_the_hover_format(monkeypatch) -> None:
+    """Every tip a page builds as it renders, plus each help= on its metrics and widgets."""
+    from html import unescape
+
+    from librae.console import common, ui
+
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    built: list[str] = []
+
+    def recorder(build):
+        def record(*parts: str) -> str:
+            text = build(*parts)
+            built.append(text)
+            return text
+
+        return record
+
+    for name in ("tip", "help_tip"):
+        monkeypatch.setattr(ui, name, recorder(getattr(ui, name)))
+
+    apps = [AppTest.from_string("from librae.console.views import runs\nruns.render()")]
+    apps += [_strategy_app(section) for section in (*SECTIONS, "Settings")]
+    shown: list[str] = []
+    for app in apps:
+        app.run(timeout=30)
+        assert not app.exception
+        shown += _drawn_hovers(app)
+    signal = AppTest.from_string(
+        "from librae.console import common\n"
+        "from librae.console.views import signal\n"
+        "common.sidebar()\nsignal.render()",
+        default_timeout=30,
+    ).run()
+    signal.segmented_control(key=common.SIGNAL_FILTER_KEY).set_value("backtest").run()
+    next(b for b in signal.button if b.label == "Signal Lab").click().run()
+    assert not signal.exception
+    shown += _drawn_hovers(signal)
+
+    hovers = set(built) | {unescape(text) for text in shown}
+    # The signal, event, header and control hovers are among them, not only the tables'.
+    for part in (
+        "Return since the latest signal",
+        "state_recovered",
+        "Check interval",
+        "Reload the whole page",
+        "Shows Performance and Positions",
+    ):
+        assert any(part in text for text in hovers), part
+    assert {
+        text: _hover_rule_violations(text) for text in hovers if _hover_rule_violations(text)
+    } == {}
+
+
+def _drawn_hovers(app: AppTest) -> list[str]:
+    """The help= of every metric and widget, and every tooltip in the page's HTML."""
+    widgets = [*app.metric, *app.button, *app.selectbox, *app.segmented_control, *app.number_input]
+    helps = [w.help for w in widgets if getattr(w, "help", None)]
+    html = " ".join(e.proto.body for e in app.get("html"))
+    return helps + re.findall(r'<span class="detail-tooltip" role="tooltip">([^<]*)</span>', html)
+
+
+def test_a_label_carries_the_help_marker_and_a_chip_is_its_own_target() -> None:
+    from librae.console import ui
+
+    css = (Path(ui.__file__).with_name("style.css")).read_text(encoding="utf-8")
+    chips = [
+        ui.status_chip("running", "Running", ui.tip("Reported within the last 90 s")),
+        ui.version_tag("1a2b3c4d5e6f708192a3b4c5d6e7f801", "sha256:" + "ab12" * 16),
+        ui.version_tag(None, None),
+    ]
+    assert all("hint-icon" not in chip and "label-hint" not in chip for chip in chips)
+    label = ui.label_hint("Total Return", ui.tip("Return since the run started"))
+    assert '<span>Total Return</span><button type="button" class="hint-icon"' in label
+    assert 'aria-label="Help for Total Return. Return since the run started"' in label
+    assert "M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" in label
+    # Drawn as Streamlit's own help icon, and every inline target is underlined alike.
+    assert ".label-hint > .hint-icon svg { width: 1rem; height: 1rem; stroke-width: 2.25; }" in css
+    assert ".detail-hint:not(.label-hint) > button { text-decoration: underline dotted" in css

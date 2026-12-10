@@ -4,6 +4,8 @@
      red only for the sign of a profit or loss and for a run's state. */
   --text-on-accent: #ffffff; --text-primary: #172b35; --text-secondary: #47606d; --text-muted: #66798a;
   --accent: #087f8c; --accent-wash: #eff8f9;
+  /* Streamlit's help icon: its text colour (--text-primary) at 60%. */
+  --help-icon: rgb(23 43 53 / 60%);
   --gain: #15803d; --loss: #b91c1c;
   /* Surfaces, defined once for every page: the page, the white card that holds a strategy, a
      table or a chart, and a faint grey fill that groups figures inside a card without a
@@ -184,9 +186,15 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .state-stopped::before { background: transparent; box-shadow: inset 0 0 0 2px var(--state-wait); }
 .detail-hint { position: relative; display: inline-flex; max-width: 100%; }
 .detail-hint > button { border: 0; padding: 2px 0; background: transparent; font: inherit; color: inherit; text-align: left; cursor: help; overflow-wrap: anywhere; }
+/* An inline chip, tag or fact is its own hover target: a help cursor and the same faint dotted underline everywhere. */
+.detail-hint:not(.label-hint) > button { text-decoration: underline dotted 1px; text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: 3px; }
 .detail-hint > button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 3px; }
+/* A label's "?" marker, drawn as Streamlit draws its help icon: 1rem, 0.375rem after the label, stroke 2.25. */
+.label-hint { align-items: center; }
+.label-hint > .hint-icon { display: flex; align-items: center; justify-content: center; flex: none; margin-left: 0.375rem; padding: 0; line-height: 0; color: var(--help-icon); }
+.label-hint > .hint-icon svg { width: 1rem; height: 1rem; stroke-width: 2.25; }
 .detail-tooltip { display: none; position: absolute; top: 100%; left: 0; z-index: 70; box-sizing: border-box; width: max-content; max-width: min(320px, calc(100vw - 64px)); padding: 10px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-card); box-shadow: var(--shadow-pop); color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-body); line-height: var(--lh-body); letter-spacing: 0; overflow-wrap: anywhere; white-space: pre-line; }
-.detail-hint:hover .detail-tooltip, .detail-hint:focus-within .detail-tooltip { display: block; }
+.detail-hint:not(.label-hint):hover .detail-tooltip, .hint-icon:hover + .detail-tooltip, .detail-hint:focus-within .detail-tooltip { display: block; }
 .data-timestamp { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 /* A choice is a label and a value. One option is a read-only pill of the same height, radius and padding as an interactive control, in neutral grey with no caret or hover; several are the control itself. */
 .field { display: inline-flex; align-items: center; gap: var(--space-2); white-space: nowrap; }

@@ -61,7 +61,9 @@ def test_risk_figures_come_from_the_loaded_equity_and_trade_figures_from_the_sum
     assert not app.exception
     strip = next(item.proto.body for item in app.get("html") if 'class="kpis"' in item.proto.body)
     rows = {
-        kpi.find(".//button").text: kpi.find("./div[@class='kpi-value']").text
+        kpi.find(".//span[@class='detail-hint label-hint']/span").text: kpi.find(
+            "./div[@class='kpi-value']"
+        ).text
         for kpi in fromstring(strip).iter("div")
         if (kpi.get("class") or "").split()[:1] == ["kpi"]
     }

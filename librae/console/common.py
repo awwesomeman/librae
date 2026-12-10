@@ -356,7 +356,13 @@ def account_control(selected: Selection) -> Selection:
             account_id = accounts["account_id"].iloc[0]
             ui.field("Account", labels[account_id])
             return Selection(selected.run, account_id, str(accounts["currency"].iloc[0]))
-        ui.control_label("Account")
+        ui.control_label(
+            "Account",
+            ui.tip(
+                "Shows Performance and Positions for one account",
+                "Accounts are never added together",
+            ),
+        )
         account_id = st.segmented_control(
             "Account",
             accounts["account_id"].tolist(),
@@ -364,10 +370,6 @@ def account_control(selected: Selection) -> Selection:
             format_func=labels.get,
             required=True,
             label_visibility="collapsed",
-            help=ui.help_tip(
-                "Shows Performance and Positions for one account",
-                "Accounts are never added together",
-            ),
         )
     currency = accounts.loc[accounts["account_id"] == account_id, "currency"].iloc[0]
     return Selection(selected.run, account_id, str(currency))

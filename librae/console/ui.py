@@ -99,10 +99,38 @@ def hint(label: str, explanation: str) -> str:
     line (a plain sentence of about 60 characters or fewer, no trailing period), then at
     most three bullets (``Label: value`` or a short phrase), the most important first; no
     paragraphs. Build them with ``tip`` or ``help_tip``.
+
+    Where the hover sits depends on what carries it. A label of something else (a KPI
+    title, a setting's name, a control's label) shows the "?" marker after it: Streamlit's
+    own ``help=`` on a metric or widget, ``label_hint`` in custom HTML, drawn like it.
+    An inline chip, tag or fact (run state, version tag, the header's freshness facts,
+    the strategy name) is itself the target: ``hint``, with no marker, a help cursor
+    and a dotted underline.
     """
     return (
         '<span class="detail-hint"><button type="button" '
         f'aria-label="{escape(label + ". " + explanation)}">{escape(label)}</button>'
+        f'<span class="detail-tooltip" role="tooltip">{escape(explanation)}</span></span>'
+    )
+
+
+# Streamlit's help icon (Feather's help-circle), which the stylesheet sizes and colours as
+# Streamlit draws it beside a metric's or a widget's label.
+_HELP_ICON = (
+    '<svg class="icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+    'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" '
+    'aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10"></circle>'
+    '<path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path>'
+    '<line x1="12" y1="17" x2="12.01" y2="17"></line></svg>'
+)
+
+
+def label_hint(label: str, explanation: str) -> str:
+    """A label followed by the "?" marker that opens ``explanation``; see ``hint``."""
+    return (
+        f'<span class="detail-hint label-hint"><span>{escape(label)}</span>'
+        '<button type="button" class="hint-icon" '
+        f'aria-label="{escape("Help for " + label + ". " + explanation)}">{_HELP_ICON}</button>'
         f'<span class="detail-tooltip" role="tooltip">{escape(explanation)}</span></span>'
     )
 
@@ -162,9 +190,14 @@ def field(label: str, value: str, *, stacked: bool = False) -> None:
     )
 
 
-def control_label(text: str) -> None:
-    """The label of a control drawn beside it, at the size every field label has."""
-    st.html(f'<span class="field-label">{escape(text)}</span>', width="content")
+def control_label(text: str, explanation: str | None = None) -> None:
+    """The label of a control drawn beside it, at the size every field label has.
+
+    ``explanation`` adds the "?" marker: Streamlit hides a widget's own ``help=`` with its
+    collapsed label.
+    """
+    label = escape(text) if explanation is None else label_hint(text, explanation)
+    st.html(f'<span class="field-label">{label}</span>', width="content")
 
 
 def control_note(text: str) -> None:
@@ -257,7 +290,7 @@ def run_summary(items: list[tuple[str, str, str, str]]) -> None:
         '<div class="kpis" aria-label="Run Summary"><div class="kpi-row">'
         + "".join(
             f'<div class="kpi{" " + tone if tone else ""}"><div class="kpi-label">'
-            + hint(label, explanation)
+            + label_hint(label, explanation)
             + f'</div><div class="kpi-value">{escape(value)}</div></div>'
             for label, value, tone, explanation in items
         )
@@ -295,7 +328,7 @@ SETTINGS_SHOWN = 8
 def _settings_rows(rows: list[tuple[str, str]], hints: dict[str, str]) -> str:
     return "".join(
         '<div class="kv"><span class="kv-key">'
-        + (hint(key, hints[key]) if key in hints else escape(key))
+        + (label_hint(key, hints[key]) if key in hints else escape(key))
         + f'</span><span class="kv-value">{escape(value)}</span></div>'
         for key, value in rows
     )
