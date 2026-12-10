@@ -436,9 +436,10 @@ _BAR_SESSIONS = {
 }
 # Definitions shown beside run settings whose name alone misleads.
 RUN_INFO_HINTS = {
-    "Bar Sessions": "Sessions the run's bar data covers\n\u2022 Not: when the strategy trades",
-    "Check Interval": "How often the engine fetches market data\n"
-    f"\u2022 Stalled: after {HEARTBEAT_STALE_AFTER_POLLS} missed updates\n"
+    "Bar Sessions": "Trading sessions the price bars include\n"
+    "\u2022 Which data is used, not when the strategy trades",
+    "Check Interval": "How often the run checks for a new bar\n"
+    f"\u2022 Stalled: no report for {HEARTBEAT_STALE_AFTER_POLLS} intervals\n"
     "\u2022 Set by: runtime.poll_seconds (--poll-seconds)",
 }
 

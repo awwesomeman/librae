@@ -32,7 +32,7 @@ def test_account_snapshot_distinguishes_flat_from_incomplete(case, monkeypatch) 
     ).run()
     assert not app.exception
     metrics = {m.label: m for m in app.metric}
-    assert "at stored marks" in metrics["Unrealized P&L"].help
+    assert "Latest close vs. average entry price" in metrics["Unrealized P&L"].help
     assert "USD" in metrics["Unrealized P&L"].help
     if case == "flat":
         assert metrics["Unrealized P&L"].value == "0.00"

@@ -126,10 +126,17 @@ def version_tag(version: object, code_revision: object) -> str:
     """
     label = queries.version_label(version)
     if queries.version_code(version) is None:
-        detail = tip("No version recorded", "Reason: older run, or run outside a container")
+        detail = tip(
+            "No version recorded",
+            "Run predates versions, or ran outside a container image",
+        )
     else:
         image = str(code_revision)[: len("sha256:") + 12]
-        detail = tip("Strategy version", f"Version: {version}", f"Image: {image}")
+        detail = tip(
+            "Version of the strategy's code and settings",
+            f"Version: {version}",
+            f"Code image: {image}",
+        )
     return f'<span class="mode-badge">{hint(label, detail)}</span>'
 
 

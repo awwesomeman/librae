@@ -684,7 +684,7 @@ def test_title_line_carries_the_tag_and_one_status_chip_and_the_freshness_line_t
     assert (
         ">H1<" in main and main.count("run-state") == 1 and 'class="run-state state-halted"' in main
     )
-    assert "Halted" in main and "Halted: no new entries until reset" in main
+    assert "Halted" in main and "Trading halted until an operator resets it" in main
     # The halt's recorded reason, such as an expired contract, is in the chip's hover text.
     assert (
         "\u2022 Reason: Contract Bars Ended\n\u2022 Detail: TXFL6 (contract month 202612)" in main
@@ -692,9 +692,9 @@ def test_title_line_carries_the_tag_and_one_status_chip_and_the_freshness_line_t
     assert "Run ID: run-carry" in main and 'class="mode-badge mode-' not in main
     assert "strategy-head-meta" not in main
     meta = _html(app, 'class="strategy-head-meta"')
-    assert "Updated within 90 s" in meta and "Checked: " in meta
+    assert "Reported within the last 90 s" in meta and "Checked: " in meta
     assert "Updated " in meta and "Latest bar " in meta and "Signals checked on the " in meta
-    assert "Orders: see Positions and Runtime Events" in meta
+    assert "Resulting orders: see Positions and Runtime Events" in meta
     assert not app.metric
 
 
@@ -762,7 +762,7 @@ def test_a_closed_market_is_not_reported_as_stalled_until_it_reopens(monkeypatch
 
     monkeypatch.setattr(db, "query", reporting)
     head = _html(AppTest.from_string(script).run(), 'class="strategy-head"')
-    assert "state-stalled" in head and "No new bar while the market is open" in head
+    assert "state-stalled" in head and "Price data late: no new bar, market open" in head
 
 
 @pytest.mark.parametrize(
@@ -785,7 +785,7 @@ def test_an_unknown_halt_flag_is_part_of_the_chips_hint_not_a_second_label(
     ).run()
     head = _html(app, 'class="strategy-head"')
     assert f"state-{state}" in head and "Halt Unknown" not in head
-    assert "Halt flag: not recorded" in head.split("strategy-head-meta")[0]
+    assert "Halt status: not recorded" in head.split("strategy-head-meta")[0]
 
 
 def test_a_backtest_shows_no_status_and_never_reads_run_state(monkeypatch) -> None:
@@ -1194,7 +1194,7 @@ def test_run_level_things_sit_in_the_header_once_and_no_section_repeats_them(mon
     # The one place a run's freshness lives is its header.
     meta = _html(app, 'class="strategy-head-meta"')
     assert "Updated " in meta and "Latest bar " in meta and "Signals checked on the " in meta
-    assert "Newest bar stored for this run\n\u2022 Written: when the bar closes" in meta
+    assert "Newest price bar the run has stored\n\u2022 Time shown: the bar&#x27;s start" in meta
 
 
 def test_a_description_shows_as_written_and_is_left_out_when_missing(monkeypatch) -> None:
@@ -1833,7 +1833,7 @@ def test_a_bankrupt_account_says_so_on_the_performance_page(monkeypatch) -> None
     assert not app.exception
     note = _html(app, 'class="state-note"')
     assert "state-bankrupt" in note and "Equity reached zero or below." in note
-    assert "can pass -100%" in note
+    assert "can go below \u2212100%" in note
 
 
 def test_margin_calls_are_listed_as_sentences(monkeypatch) -> None:
@@ -1998,7 +1998,7 @@ def test_a_stopped_strategy_shows_stopped_in_its_chip_card_and_overview(monkeypa
     assert not app.exception and app.session_state["librae_run_id"] == STOPPED_RUN
     head = _html(app, 'class="strategy-head"')
     assert 'class="run-state state-stopped"' in head and "Stalled" not in head
-    assert "Stopped on purpose" in head
+    assert "Shut down cleanly, not restarted since" in head
     card = next(
         e.proto.body
         for e in app.get("html")
@@ -2027,9 +2027,9 @@ def test_a_stopped_run_is_not_called_stalled_anywhere_and_keeps_a_halt_reason(mo
     assert not app.exception
     head = _html(app, 'class="strategy-head"')
     assert 'class="run-state state-stopped"' in head
-    assert "Halted before: Contract Bars Ended" in head
+    assert "Halted before stopping: Contract Bars Ended" in head
     meta = _html(app, 'class="strategy-head-meta"')
-    assert "Stalled" not in meta and "Stopped on purpose" in meta
+    assert "Stalled" not in meta and "Shut down cleanly, not restarted since" in meta
 
     # A stopped run's data is history even when bankruptcy outranks its chip.
     row = query(queries.ACCOUNT_OVERVIEW).set_index("run_id").loc[STOPPED_RUN].copy()
@@ -2054,8 +2054,8 @@ def test_a_versioned_run_shows_its_version_code_and_an_unversioned_one_says_so(
     assert f">{code}</button>" in head
     # The full version and the code behind it are the tag's hover text.
     assert (
-        f"Strategy version\n\u2022 Version: {VERSIONS['run-trend']}"
-        f"\n\u2022 Image: {CODE_REVISIONS['run-trend']}"
+        f"code and settings\n\u2022 Version: {VERSIONS['run-trend']}"
+        f"\n\u2022 Code image: {CODE_REVISIONS['run-trend']}"
     ) in head
     labels = app.selectbox(key=common.RUN_KEY).options
     assert [label.split(" \u00b7 ")[-1] for label in labels] == [
@@ -2137,13 +2137,13 @@ def test_the_version_hover_is_a_summary_and_bullets_and_the_image_is_cut_to_twel
 
     tag = ui.version_tag("1a2b3c4d5e6f708192a3b4c5d6e7f801", "sha256:" + "ab12" * 16)
     assert (
-        "Strategy version\n"
+        "Version of the strategy&#x27;s code and settings\n"
         "\u2022 Version: 1a2b3c4d5e6f708192a3b4c5d6e7f801\n"
-        "\u2022 Image: sha256:ab12ab12ab12" in tag
+        "\u2022 Code image: sha256:ab12ab12ab12" in tag
     )
     assert "ab12ab12ab12ab12" not in tag
     assert (
-        "No version recorded\n\u2022 Reason: older run, or run outside a container"
+        "No version recorded\n\u2022 Run predates versions, or ran outside a container image"
         in ui.version_tag(None, None)
     )
     assert "white-space: pre-line" in ui._stylesheet()
@@ -2152,11 +2152,11 @@ def test_the_version_hover_is_a_summary_and_bullets_and_the_image_is_cut_to_twel
 @pytest.mark.parametrize(
     ("status", "poll", "expected"),
     [
-        ("running", 30, ("Updated within 90 s", ["Checks: every 30 s"])),
-        ("stale", 30, ("No update for over 90 s", ["Checks: every 30 s"])),
-        ("not polling", 30, ("No update recorded", ["Checks: every 30 s"])),
+        ("running", 30, ("Reported within the last 90 s", ["Check interval: 30 s"])),
+        ("stale", 30, ("No report for over 90 s", ["Check interval: 30 s"])),
+        ("not polling", 30, ("No report recorded yet", ["Check interval: 30 s"])),
         ("not polling", None, ("No check interval recorded", [])),
-        ("stopped", 30, ("Stopped on purpose", [])),
+        ("stopped", 30, ("Shut down cleanly, not restarted since", [])),
     ],
 )
 def test_a_status_tip_is_a_summary_and_its_check_interval(status, poll, expected) -> None:
@@ -2179,25 +2179,28 @@ def test_the_state_explanations_are_a_summary_and_at_most_three_bullets() -> Non
         return common._health_detail(health, row, pd.DataFrame(), now).split("\n")
 
     assert detail("bankrupt") == [
-        "Equity is at or below zero",
-        "\u2022 Trading: stopped",
+        "Equity fell to zero or below",
+        "\u2022 Sim: positions closed and trading halted",
         "\u2022 Checked: 10:00:00 UTC",
     ]
     assert detail("closed", next_open=now) == [
         "Market closed until 2026-12-07 10:00:00 UTC",
-        "\u2022 Updated within 90 s",
+        "\u2022 Reported within the last 90 s",
         "\u2022 Checked: 10:00:00 UTC",
     ]
     assert detail("stalled", "unplaced") == [
-        "Newest bar is too old to place",
-        "\u2022 Why: a market closure cannot be ruled out",
+        "Latest bar is older than expected",
+        "\u2022 Market hours unknown: may be a closure or a data gap",
         "\u2022 Checked: 10:00:00 UTC",
     ]
     # A halt reason and its first sentence, cut, fill the bullets; the check time drops out.
     health = queries.RunHealth("halted")
     halt = pd.DataFrame({"reason": ["Contract Bars Ended"], "message": ["x" * 90 + ". More."]})
     lines = common._health_detail(health, row, pd.DataFrame(), now, halt).split("\n")
-    assert lines[:2] == ["Halted: no new entries until reset", "\u2022 Reason: Contract Bars Ended"]
+    assert lines[:2] == [
+        "Trading halted until an operator resets it",
+        "\u2022 Reason: Contract Bars Ended",
+    ]
     assert lines[2] == "\u2022 Detail: " + "x" * 69 + "\u2026" and len(lines) == 4
 
 
@@ -2232,7 +2235,11 @@ def test_every_column_and_metric_hover_follows_the_hover_format() -> None:
         performance._NET_PNL,
         performance._MAX_DRAWDOWN,
         performance._BANKRUPT,
-        performance._CLOSED,
+        performance._TRADES,
+        performance._WIN_RATE,
+        performance._PROFIT_FACTOR,
+        performance._SHARPE,
+        performance._SORTINO,
         *queries.RUN_INFO_HINTS.values(),
     ]
     assert len(helps) > 25

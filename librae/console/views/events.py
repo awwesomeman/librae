@@ -29,10 +29,10 @@ def _events(run_id: str) -> None:
             "event_type": st.column_config.TextColumn(
                 "Event",
                 help=ui.help_tip(
-                    "What each event type means",
-                    "state_recovered: state restored; decision_skipped: not executed",
-                    "halted: trading stopped; halt_reset: new risk epoch",
-                    "group_failed: an order group failed; margin_call: margin short",
+                    "What happened, by event type",
+                    "state_recovered: restarted from saved state; decision_skipped: order not sent",
+                    "halted: trading stopped; halt_reset: resumed, drawdown peak reset",
+                    "group_failed: a multi-leg order failed; margin_call: equity below maintenance",
                 ),
             ),
             "symbol": st.column_config.TextColumn("Symbol"),

@@ -7,19 +7,52 @@ import streamlit as st
 
 from librae.console import charts, common, db, queries, ui
 
-_MARKED = "Open positions: as marked"
-_ROWS = f"Rows: the latest {queries.HISTORY_ROWS:,} at most"
-_TOTAL_RETURN = ui.tip("Latest equity against the account's first", _MARKED)
-_NET_PNL = ui.tip("Latest equity minus the account's first", _MARKED)
-_MAX_DRAWDOWN = ui.tip("Largest fall from an equity peak", _ROWS, _MARKED)
-_BANKRUPT = ui.tip(
-    "Equity reached zero or below",
-    "Return, drawdown: from the raw curve, can pass -100%",
-    "Period statistics: stop at the last positive equity",
+_UNREALIZED = "Includes unrealized P&L of open positions"
+_AFTER_COSTS = "After commission, slippage, tax and financing"
+_WINDOW = f"Window: the latest {queries.HISTORY_ROWS:,} equity points at most"
+_TOTAL_RETURN = ui.tip(
+    "Return since the run started", "Latest equity ÷ initial cash − 1", _UNREALIZED, _AFTER_COSTS
 )
-_NOT_ANNUALIZED = "Period figures: not annualized"
-_CLOSED_TRADES = "Counting: legs sharing a group and entry time are one trade"
-_CLOSED = ui.tip("From closed trades only", _CLOSED_TRADES)
+_NET_PNL = ui.tip(
+    "Profit or loss since the run started",
+    "Latest equity − initial cash",
+    _UNREALIZED,
+    _AFTER_COSTS,
+)
+_MAX_DRAWDOWN = ui.tip(
+    "Largest fall in equity from a previous high",
+    "(Equity − highest equity so far) ÷ highest so far",
+    "Equity taken once per bar, positions at the close",
+    _WINDOW,
+)
+_BANKRUPT = ui.tip(
+    "Equity fell to zero or below",
+    "Return and drawdown: can go below −100%",
+    "Sharpe and Sortino: stop at the last positive equity",
+)
+_PER_TRADE = "Each partial or full exit counts as one trade"
+_LEGS = "Legs of one multi-leg order count as one trade"
+_TRADES = ui.tip("Number of closed trades", _PER_TRADE, _LEGS)
+_WIN_RATE = ui.tip(
+    "Share of closed trades with a net profit",
+    "Net: after commission, slippage, tax and financing",
+    _PER_TRADE,
+)
+_PROFIT_FACTOR = ui.tip(
+    "Total profit of winners ÷ total loss of losers",
+    "From closed trades, net of costs and financing",
+    "Blank when no trade has lost",
+)
+_SHARPE = ui.tip(
+    "Sharpe ratio of per-bar returns, not annualized",
+    "Mean bar return ÷ its standard deviation, risk-free 0",
+    _WINDOW,
+)
+_SORTINO = ui.tip(
+    "Sortino ratio of per-bar returns, not annualized",
+    "Mean bar return ÷ downside deviation of losing bars",
+    _WINDOW,
+)
 
 
 def _fmt(value: object, spec: str) -> str:
@@ -84,23 +117,21 @@ def _summary(run_id: str, account_id: str, currency: str | None) -> None:
                 "Period Sharpe",
                 _fmt(risk["period_sharpe"], ".2f"),
                 "",
-                ui.tip("Sharpe of the equity curve's period returns", _ROWS, _NOT_ANNUALIZED),
+                _SHARPE,
             ),
             (
                 "Period Sortino",
                 _fmt(risk["period_sortino"], ".2f"),
                 "",
-                ui.tip("Sortino of the equity curve's period returns", _ROWS, _NOT_ANNUALIZED),
+                _SORTINO,
             ),
-            ("Trades", _fmt(kpi.get("trades"), "d"), "", _CLOSED),
-            ("Win Rate", _fmt(kpi.get("win_rate"), ".1%"), "", _CLOSED),
+            ("Trades", _fmt(kpi.get("trades"), "d"), "", _TRADES),
+            ("Win Rate", _fmt(kpi.get("win_rate"), ".1%"), "", _WIN_RATE),
             (
                 "Profit Factor",
                 _fmt(kpi.get("profit_factor"), ".2f"),
                 "",
-                ui.tip(
-                    "Gross profits over gross losses", "From: closed trades only", _CLOSED_TRADES
-                ),
+                _PROFIT_FACTOR,
             ),
         ]
     )
@@ -128,8 +159,9 @@ def _account_now(run_id: str, account_id: str, currency: str | None) -> None:
         delta_color="off",
         delta_arrow="off",
         help=ui.help_tip(
-            f"Open-position profit or loss{unit}, at stored marks",
-            "Unavailable: if any position lacks a mark",
+            "Profit or loss on open positions" + (f", in {currency}" if currency else ""),
+            "Latest close vs. average entry price, before costs",
+            "Blank if any position has no price",
         ),
     )
     cols[3].metric(
@@ -139,9 +171,9 @@ def _account_now(run_id: str, account_id: str, currency: str | None) -> None:
         delta_color="off",
         delta_arrow="off",
         help=ui.help_tip(
-            "Initial margin of the open positions over equity",
-            "Priced: at each position's last fill",
-            "Covered by: equity, not set-aside cash",
+            "Initial margin of open positions ÷ equity",
+            "Each valued at its last fill price",
+            "Margin call: equity below maintenance margin",
         ),
     )
     if snapshot["mtm_pnl"].isna().any() or snapshot["initial_margin"].isna().any():

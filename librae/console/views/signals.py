@@ -38,7 +38,11 @@ def _body(selected: common.Selection) -> None:
             default="long",
             key="librae_signal_direction",
             format_func=str.title,
-            help=ui.help_tip("Price move the signal predicts", "Independent of: entry or exit"),
+            help=ui.help_tip(
+                "Price direction the signal bets on",
+                "Long: returns are positive when price rises",
+                "Same for entry and exit signals",
+            ),
         )
         or "long"
     )
@@ -48,7 +52,8 @@ def _body(selected: common.Selection) -> None:
         key="librae_signal_price",
         format_func=str.title,
         help=ui.help_tip(
-            "Field of the first bar after the signal", "Used: as the base for returns"
+            "Price that returns are measured from",
+            "Taken from the first bar after the signal",
         ),
     )
     symbols = db.query(queries.SIGNAL_SYMBOLS, (run_id, signal_type))["symbol"].tolist()
@@ -86,8 +91,8 @@ def _snapshot(run_id: str, signal_type: str, symbol: str, direction: str, price_
         "Signals",
         f"{int(last['signal_count']):,}",
         help=ui.help_tip(
-            "Count for this symbol and signal type",
-            f"Limit: the latest {queries.HISTORY_ROWS:,} signals",
+            "Signals recorded for this symbol and type",
+            f"Counts the latest {queries.HISTORY_ROWS:,} at most",
         ),
     )
     cols[1].metric("Last Signal", f"{queries.format_age(common.now() - last['last_ts'])} ago")
@@ -98,10 +103,9 @@ def _snapshot(run_id: str, signal_type: str, symbol: str, direction: str, price_
         "Since Last Signal",
         _pct(value),
         help=ui.help_tip(
-            "Direction-adjusted return since the signal",
-            "From: the first bar after it, to the latest stored close",
-            "Base: Reference Price",
-            "Unavailable: until that next bar is stored",
+            "Return since the latest signal, in its direction",
+            "From the Reference Price of the next bar to the latest close",
+            "Blank until that next bar is stored",
         ),
     )
 
@@ -144,7 +148,11 @@ def _analysis(
     cols[1].metric(
         f"Edge Ratio T+{n}",
         f"{queries.edge_ratio(outcomes):.2f}" if not outcomes.empty else "–",
-        help=ui.help_tip("Mean favourable over mean adverse excursion", "Within: the horizon"),
+        help=ui.help_tip(
+            "Average best move ÷ average worst move",
+            "Best and worst: furthest move each way within the horizon",
+            "Above 1: moves in the signal's favour are larger",
+        ),
     )
     cols[2].metric("Signals Measured", len(outcomes))
 

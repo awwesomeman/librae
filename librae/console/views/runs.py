@@ -11,33 +11,37 @@ _SHOWN_KEY = "librae_runs_shown"
 _ACCOUNTS_KEY = "librae_runs_accounts_shown"
 _CLICK_KEY = "librae_strategy_click"
 
+_VALUE = "Value: latest close × quantity × multiplier"
+_AT_LAST_EQUITY = "As of the latest equity point"
+
 _COLUMNS = {
     "strategy_name": st.column_config.TextColumn("Strategy"),
     "status": st.column_config.TextColumn(
         "Status",
         help=ui.help_tip(
-            "The run state, as in the strategy header",
-            "Stalled: no report, or data overdue",
-            "Market closed: alive, waiting to open",
-            "Not Polling: a backtest",
+            "Run state, the same as in the strategy header",
+            "Stalled: no report for 3 check intervals, or data late",
+            "Market closed: running, waiting for the open",
+            "Not Polling: a backtest, which does not run live",
         ),
     ),
     "mode": st.column_config.TextColumn("Mode"),
     "version": st.column_config.TextColumn(
         "Version",
         help=ui.help_tip(
-            "First characters of the strategy version",
-            "Same version: same code and settings",
+            "Short ID of the strategy's code and settings",
+            "Same ID: same code image and strategy settings",
+            "Ignores mode, dates, data source, broker and account",
             "Unversioned: no version recorded",
         ),
     ),
     "freshness": st.column_config.TextColumn(
         "Data Freshness",
         help=ui.help_tip(
-            "Latest stored bar against its market's calendar",
-            "Current: next bar not due, or on time",
-            "Delayed: overdue while the market is open",
-            "Historical: backtest or stopped; No Data: no equity",
+            "Whether the latest price bar arrived on time",
+            "Current: on time, or the market is closed",
+            "Delayed: next bar overdue while the market is open",
+            "Historical: backtest or stopped run; No Data: no equity yet",
         ),
     ),
     "account_id": st.column_config.TextColumn("Account"),
@@ -46,33 +50,35 @@ _COLUMNS = {
     "gross_exposure": st.column_config.NumberColumn(
         "Gross Exposure",
         format="percent",
-        help="Long plus short position values, over equity",
+        help=ui.help_tip("Long plus short position value ÷ equity", _VALUE, _AT_LAST_EQUITY),
     ),
     "net_exposure": st.column_config.NumberColumn(
         "Net Exposure",
         format="percent",
-        help="Long minus short position values, over equity",
+        help=ui.help_tip("Long minus short position value ÷ equity", _VALUE, _AT_LAST_EQUITY),
     ),
     "concentration": st.column_config.NumberColumn(
         "Concentration",
         format="percent",
-        help="Largest single position's value, over equity",
+        help=ui.help_tip(
+            "Largest single position value ÷ equity", "Long or short, by size", _AT_LAST_EQUITY
+        ),
     ),
     "open_positions": st.column_config.NumberColumn("Open Positions"),
     "last_equity_at": st.column_config.DatetimeColumn(
         "Last Equity",
         format=tz.TABLE_FORMAT,
         timezone=tz.NAME,
-        help="Time of the account's latest equity point",
+        help=ui.help_tip("When the account's equity was last recorded", "Recorded once per bar"),
     ),
     "last_heartbeat_at": st.column_config.DatetimeColumn(
         "Updated",
         format=tz.TABLE_FORMAT,
         timezone=tz.NAME,
         help=ui.help_tip(
-            "When the run last reported",
-            "Stalled: no update for three check intervals",
-            "Stopped: a recorded clean stop",
+            "When the run last reported in",
+            "Stalled: no report for 3 check intervals",
+            "Stopped: the run shut down cleanly",
         ),
     ),
     "run_id": st.column_config.TextColumn("Run ID"),
@@ -101,30 +107,31 @@ def _overview() -> None:
         "Runs",
         table["run_id"].nunique(),
         help=ui.help_tip(
-            f"The latest {queries.RECENT_RUNS} recorded runs", "Includes: runs without account data"
+            f"The latest {queries.RECENT_RUNS} runs recorded",
+            "Includes runs with no account data yet",
         ),
     )
     cols[1].metric(
         "Running",
         table.loc[table["status"].isin(["running", "closed"]), "run_id"].nunique(),
-        help=ui.help_tip(
-            "Runs that are reporting", "Includes: runs waiting for their market to open"
-        ),
+        help=ui.help_tip("Runs reporting on time", "Includes runs waiting for the market to open"),
     )
     attention = table["status"].isin(["stalled", "halted", "bankrupt"]) | table["behind"]
     cols[2].metric(
         "Needs Attention",
         table.loc[attention, "run_id"].nunique(),
         help=ui.help_tip(
-            "Runs that need a look",
+            "Runs to check now",
             "Stalled, Halted or Bankrupt",
-            "Overdue data while the market is open",
+            "Or price data late while the market is open",
         ),
     )
     cols[3].metric(
         "Accounts",
         table["account_id"].nunique(),
-        help=ui.help_tip("Distinct account IDs among these runs", "Balances: not combined"),
+        help=ui.help_tip(
+            "Distinct accounts across these runs", "Balances are never added together"
+        ),
     )
     ui.section_header("Run Directory", f"Latest {queries.RECENT_RUNS} runs · Open a strategy name")
     table = queries.directory_order(table)
@@ -147,7 +154,7 @@ def _overview() -> None:
                 alignment="left",
                 width="medium",
                 pinned=True,
-                help="Open this run and account in Strategy",
+                help="Open this run and account on the Strategy page",
                 on_click=_apply_click,
                 key=_CLICK_KEY,
             ),
