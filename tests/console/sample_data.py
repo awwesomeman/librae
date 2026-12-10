@@ -153,7 +153,25 @@ def _closed_market(minute: pd.Timestamp) -> tuple[str, str, pd.Timestamp]:
     raise AssertionError("no sample calendar is closed")
 
 
+_LATEST_QUERIES = {
+    queries.ACCOUNT_OVERVIEW_LATEST: queries.ACCOUNT_OVERVIEW,
+    queries.RECENT_DRAWDOWNS_LATEST: queries.RECENT_DRAWDOWNS,
+    queries.RECENT_MARKS_LATEST: queries.RECENT_MARKS,
+}
+
+
 def query(sql: str, params: tuple = ()) -> pd.DataFrame:
+    """The sample's rows for ``sql``; a run directory Latest query keeps each strategy and
+    mode's newest run, as its SQL does."""
+    if sql in _LATEST_QUERIES:
+        rows = _query(_LATEST_QUERIES[sql], params)
+        runs = _query(queries.RUNS).sort_values(["run_at", "run_id"], ascending=[False, True])
+        newest = runs.drop_duplicates(["strategy_name", "mode"])["run_id"]
+        return rows[rows["run_id"].isin(newest)].reset_index(drop=True)
+    return _query(sql, params)
+
+
+def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
     current = pd.Timestamp.now(tz="UTC").floor("min")
     times = pd.date_range(end=current.floor("h") - pd.Timedelta(hours=1), periods=240, freq="h")
     x = np.arange(len(times))

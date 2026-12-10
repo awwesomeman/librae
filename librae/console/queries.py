@@ -280,6 +280,34 @@ RECENT_MARKS = """
     WHERE s.symbol IS NOT NULL
 """
 
+_RECENT_WINDOW = """
+      FROM backtest_runs
+      ORDER BY run_at DESC, run_id
+      LIMIT %s"""
+# The newest run of each strategy in each mode, however old: the run directory's Latest
+# view. The limit stays as a cap on how many such runs a page draws.
+_LATEST_WINDOW = """
+      FROM (
+        SELECT DISTINCT ON (strategy_name, mode) *
+        FROM backtest_runs
+        ORDER BY strategy_name, mode, run_at DESC, run_id
+      ) latest_runs
+      ORDER BY run_at DESC, run_id
+      LIMIT %s"""
+
+
+def _latest_per_strategy(sql: str) -> str:
+    """``sql`` over the newest run of each strategy and mode instead of the recent runs."""
+    if sql.count(_RECENT_WINDOW) != 1:
+        raise ValueError("query has no single recent-run window to replace")
+    return sql.replace(_RECENT_WINDOW, _LATEST_WINDOW)
+
+
+ACCOUNT_OVERVIEW_LATEST = _latest_per_strategy(ACCOUNT_OVERVIEW)
+RECENT_DRAWDOWNS_LATEST = _latest_per_strategy(RECENT_DRAWDOWNS)
+RECENT_MARKS_LATEST = _latest_per_strategy(RECENT_MARKS)
+
+
 RUN_ACCOUNTS = """
     SELECT DISTINCT account_id, currency
     FROM equity_curve

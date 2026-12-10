@@ -10,6 +10,10 @@ from librae.console import common, db, queries, tz, ui
 _SHOWN_KEY = "librae_runs_shown"
 _ACCOUNTS_KEY = "librae_runs_accounts_shown"
 _CLICK_KEY = "librae_strategy_click"
+_SCOPE_KEY = "librae_runs_scope"
+LATEST, ALL = "Latest", "All"
+_LATEST_SET = "the newest run of each strategy and mode"
+_ALL_SET = f"the latest {queries.RECENT_RUNS} runs recorded"
 
 _COLUMNS = {
     "strategy_name": st.column_config.TextColumn("Strategy"),
@@ -98,26 +102,43 @@ def render() -> None:
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
 def _overview() -> None:
-    overview = db.query(queries.ACCOUNT_OVERVIEW, (queries.RECENT_RUNS,))
-    drawdowns = db.query(queries.RECENT_DRAWDOWNS, (queries.RECENT_RUNS, queries.HISTORY_ROWS))
-    marks = db.query(queries.RECENT_MARKS, (queries.RECENT_RUNS,))
+    # The choice is drawn above the table but read first: the counts above follow it.
+    latest = st.session_state.get(_SCOPE_KEY, LATEST) == LATEST
+    overview, drawdowns, marks = (
+        db.query(
+            queries.ACCOUNT_OVERVIEW_LATEST if latest else queries.ACCOUNT_OVERVIEW,
+            (queries.RECENT_RUNS,),
+        ),
+        db.query(
+            queries.RECENT_DRAWDOWNS_LATEST if latest else queries.RECENT_DRAWDOWNS,
+            (queries.RECENT_RUNS, queries.HISTORY_ROWS),
+        ),
+        db.query(
+            queries.RECENT_MARKS_LATEST if latest else queries.RECENT_MARKS, (queries.RECENT_RUNS,)
+        ),
+    )
     if overview.empty:
         st.info("No runs recorded yet. Saved strategy runs and signal analyses appear here.")
         return
+    counted = _LATEST_SET if latest else _ALL_SET
     table = queries.with_health(overview, marks, common.now())
     cols = st.columns(4)
     cols[0].metric(
         "Runs",
         table["run_id"].nunique(),
         help=ui.help_tip(
-            f"The latest {queries.RECENT_RUNS} runs recorded",
+            f"Runs shown: {counted}",
             "Includes runs with no account data yet",
         ),
     )
     cols[1].metric(
         "Running",
         table.loc[table["status"].isin(["running", "closed"]), "run_id"].nunique(),
-        help=ui.help_tip("Runs reporting on time", "Includes runs waiting for the market to open"),
+        help=ui.help_tip(
+            "Runs reporting on time",
+            "Includes runs waiting for the market to open",
+            f"Of: {counted}",
+        ),
     )
     attention = table["status"].isin(["stalled", "halted", "bankrupt"]) | table["behind"]
     cols[2].metric(
@@ -125,18 +146,41 @@ def _overview() -> None:
         table.loc[attention, "run_id"].nunique(),
         help=ui.help_tip(
             "Runs to check now",
-            "Stalled, Halted or Bankrupt",
-            "Or price data late while the market is open",
+            "Stalled, Halted or Bankrupt, or price data late",
+            f"Of: {counted}",
         ),
     )
     cols[3].metric(
         "Accounts",
         table["account_id"].nunique(),
         help=ui.help_tip(
-            "Distinct accounts across these runs", "Balances are never added together"
+            "Distinct accounts across the runs shown",
+            "Balances are never added together",
+            f"Of: {counted}",
         ),
     )
-    ui.section_header("Run Directory", f"Latest {queries.RECENT_RUNS} runs · Open a strategy name")
+    ui.section_header(
+        "Run Directory",
+        ("Newest run of each strategy and mode" if latest else f"Latest {queries.RECENT_RUNS} runs")
+        + " · Open a strategy name",
+    )
+    with st.container(horizontal=True, vertical_alignment="center", gap="small", width="content"):
+        ui.control_label(
+            "Show",
+            ui.tip(
+                "Which runs the table and the counts include",
+                f"{LATEST}: {_LATEST_SET}",
+                f"{ALL}: {_ALL_SET}",
+            ),
+        )
+        st.segmented_control(
+            "Show",
+            [LATEST, ALL],
+            default=LATEST,
+            key=_SCOPE_KEY,
+            required=True,
+            label_visibility="collapsed",
+        )
     table = directory_rows(queries.directory_order(table), drawdowns)
     st.session_state[_SHOWN_KEY] = table["run_id"].tolist()
     st.session_state[_ACCOUNTS_KEY] = (

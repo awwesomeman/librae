@@ -163,6 +163,14 @@ def _html(app: AppTest, marker: str) -> str:
     return next(e.proto.body for e in app.get("html") if marker in e.proto.body)
 
 
+def _overview_app(scope: str = "Latest") -> AppTest:
+    """The Overview page, its run directory showing ``scope``."""
+    app = AppTest.from_string("from librae.console.views import runs\nruns.render()").run()
+    if scope != "Latest":
+        app.segmented_control(key="librae_runs_scope").set_value(scope).run()
+    return app
+
+
 def _directory(app: AppTest) -> pd.DataFrame:
     """The run directory as drawn, with each row's run ID, which the table does not show."""
     return app.dataframe[0].value.assign(run_id=app.session_state["librae_runs_shown"])
@@ -456,7 +464,7 @@ def test_run_directory_keeps_signal_only_runs(monkeypatch) -> None:
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
-    app = AppTest.from_string("from librae.console.views import runs\nruns.render()").run()
+    app = _overview_app("All")
     assert not app.exception
     assert "run-signals" in _directory(app)["run_id"].tolist()
     assert app.metric[0].value == str(len(query(queries.RUNS)))
@@ -479,7 +487,7 @@ def test_the_run_directory_runs_by_mode_then_start_and_clicks_follow_that_order(
         return frame
 
     monkeypatch.setattr(db, "query", two_accounts)
-    app = AppTest.from_string("from librae.console.views import runs\nruns.render()").run()
+    app = _overview_app("All")
     assert not app.exception
     assert not app.multiselect
     shown = _directory(app)
@@ -531,7 +539,7 @@ def test_overview_distinguishes_missing_historical_and_delayed_equity(monkeypatc
         return frame
 
     monkeypatch.setattr(db, "query", mixed_freshness)
-    app = AppTest.from_string("from librae.console.views import runs\nruns.render()").run()
+    app = _overview_app("All")
     assert not app.exception
     assert app.title[0].value == "Overview"
     assert not app.warning
@@ -2125,7 +2133,7 @@ def test_the_run_directory_has_a_version_column_with_unversioned_runs_marked(
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
-    app = AppTest.from_string("from librae.console.views import runs\nruns.render()").run()
+    app = _overview_app("All")
     assert not app.exception
     table = _directory(app).set_index("run_id")["version"]
     assert table["run-trend"] == table["run-trend-backtest"] == "1a2b3c4d"
@@ -2378,3 +2386,41 @@ def test_a_label_carries_the_help_marker_and_a_chip_is_its_own_target() -> None:
     # Drawn as Streamlit's own help icon, and every inline target is underlined alike.
     assert ".label-hint > .hint-icon svg { width: 1rem; height: 1rem; stroke-width: 2.25; }" in css
     assert ".detail-hint:not(.label-hint) > button { text-decoration: underline dotted" in css
+
+
+def test_the_run_directory_shows_each_strategys_newest_run_per_mode_by_default(
+    monkeypatch,
+) -> None:
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _overview_app()
+    assert not app.exception
+    assert app.segmented_control(key="librae_runs_scope").value == "Latest"
+    shown = _directory(app)
+    runs = query(queries.RUNS)
+    newest = runs.sort_values(["run_at", "run_id"], ascending=[False, True]).drop_duplicates(
+        ["strategy_name", "mode"]
+    )
+    assert sorted(shown["run_id"]) == sorted(newest["run_id"])
+    assert "run-trend-2" not in shown["run_id"].tolist()  # an older sim run of Momentum Trend
+    assert app.metric[0].value == str(len(newest))
+    assert "newest run of each strategy and mode" in app.metric[0].help
+    caption = " ".join(e.proto.body for e in app.get("html") if "Run Directory" in e.proto.body)
+    assert "Newest run of each strategy and mode" in caption
+
+    every = _overview_app("All")
+    assert every.metric[0].value == str(len(runs))
+    assert f"latest {queries.RECENT_RUNS} runs recorded" in every.metric[2].help
+    caption = " ".join(e.proto.body for e in every.get("html") if "Run Directory" in e.proto.body)
+    assert f"Latest {queries.RECENT_RUNS} runs" in caption
+
+
+def test_the_latest_view_picks_runs_in_sql_before_the_recent_run_limit() -> None:
+    for latest, recent in (
+        (queries.ACCOUNT_OVERVIEW_LATEST, queries.ACCOUNT_OVERVIEW),
+        (queries.RECENT_DRAWDOWNS_LATEST, queries.RECENT_DRAWDOWNS),
+        (queries.RECENT_MARKS_LATEST, queries.RECENT_MARKS),
+    ):
+        picked = latest.index("SELECT DISTINCT ON (strategy_name, mode) *")
+        assert picked < latest.index("LIMIT %s") and latest.count("%s") == recent.count("%s")
