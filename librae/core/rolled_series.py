@@ -15,7 +15,7 @@ in points.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import date
 from math import isfinite
 
@@ -38,7 +38,9 @@ def splice_contract_bars(
     Each bar comes from the contract the schedule holds on the bar's session,
     so the series switches at the first bar of a roll session in every
     ``session_mode`` and timeframe up to a session. Frames of contracts the
-    schedule never holds over the bars' range are ignored.
+    schedule never holds over the bars' range are ignored. Each bar's session
+    is labelled in Python, about 12 µs a bar: fine for D1 and H1, to be
+    vectorised before years of M1 bars.
 
     Args:
         bars_by_contract: One frame per dated contract, keyed by its name,
@@ -54,8 +56,9 @@ def splice_contract_bars(
     Raises:
         ValueError: A malformed contract name or frame; no bar in a session
             holding its contract; a contract the schedule holds between the
-            first and last bar with no bar; or an expiring contract without a
-            positive open at a switch bar's start, the roll's close price.
+            first and last bar with no bar; a switch away from the first bar
+            of its roll session, where the new contract's bars have a gap; or
+            a switch bar without a positive open on either contract.
     """
     spec = get_product(product)
     if spec.roll_schedule is None or spec.calendar_id is None:
@@ -65,12 +68,14 @@ def splice_contract_bars(
         for contract, frame in bars_by_contract.items()
     }
     held_by_session: dict[date, str] = {}
+    labels_by_contract: dict[str, pd.Series] = {}
     pieces = []
     for contract, frame in frames.items():
-        labels = session_labels(frame.index, spec.calendar_id)
+        labels = pd.Series(session_labels(frame.index, spec.calendar_id), index=frame.index)
+        labels_by_contract[contract] = labels
         for label in set(labels) - held_by_session.keys():
             held_by_session[label] = spec.rolled_contract(label)
-        held = np.array([held_by_session[label] for label in labels], dtype=object)
+        held = labels.map(held_by_session).to_numpy()
         piece = frame[held == contract]
         if not piece.empty:
             pieces.append(piece.assign(**{CONTRACT_COLUMN: contract}))
@@ -99,15 +104,29 @@ def splice_contract_bars(
     previous_open = pd.Series(np.nan, index=spliced.index, dtype=float)
     for position in np.flatnonzero((contracts != previous).to_numpy()[1:]) + 1:
         start = spliced.index[position]
-        expiring = previous.iloc[position]
+        expiring, following = previous.iloc[position], contracts.iloc[position]
+        _require_switch_on_schedule(
+            spec.rolled_contract,
+            spec.calendar_id,
+            start,
+            labels_by_contract[following][start],
+            labels_by_contract[expiring],
+            expiring,
+            following,
+        )
+        if not _is_price(spliced["open"].iloc[position]):
+            raise ValueError(
+                f"{following} has no positive open at {start.isoformat()}, its first bar in "
+                "the rolled series; that open is the roll's open price"
+            )
         expiring_bars = frames[expiring]
-        price = float(expiring_bars.at[start, "open"]) if start in expiring_bars.index else None
-        if price is None or not isfinite(price) or price <= 0:
+        price = expiring_bars.at[start, "open"] if start in expiring_bars.index else None
+        if not _is_price(price):
             raise ValueError(
                 f"{expiring} has no positive open at {start.isoformat()}, where the series "
-                f"switches to {contracts.iloc[position]}; that open is the roll's close price"
+                f"switches to {following}; that open is the roll's close price"
             )
-        previous_open.iloc[position] = price
+        previous_open.iloc[position] = float(price)
     return spliced.assign(**{PREVIOUS_CONTRACT_OPEN_COLUMN: previous_open})
 
 
@@ -115,13 +134,13 @@ def roll_offset(bars: pd.DataFrame) -> pd.Series:
     """Sum of the roll spreads up to each bar of a rolled series.
 
     A switch bar's spread is its ``open`` minus ``previous_contract_open``.
-    ``bars[price] - roll_offset(bars)`` is the forward-adjusted series (the
-    first contract's prices true): point-in-time, but its level depends on
-    where ``bars`` starts, so only its differences are comparable between
-    windows.
+    ``bars[price] - roll_offset(bars)`` is the forward-adjusted series, true to
+    the contract held before the first switch in ``bars``: point-in-time, but
+    its level depends on where ``bars`` starts, so only its differences are
+    comparable between windows.
     """
     previous_open = _previous_contract_open(bars)
-    spread = (bars["open"] - previous_open).fillna(0.0)
+    spread = (bars["open"] - previous_open).where(previous_open.notna(), 0.0)
     return spread.cumsum().rename("roll_offset")
 
 
@@ -175,6 +194,8 @@ def _previous_contract_open(bars: pd.DataFrame) -> pd.Series:
     if not bars.index.is_monotonic_increasing or not bars.index.is_unique:
         raise ValueError("a rolled series' bars must be in time order, one per timestamp")
     contracts = bars[CONTRACT_COLUMN]
+    if contracts.isna().any():
+        raise ValueError(f"a rolled series names a {CONTRACT_COLUMN!r} on every bar")
     previous_open = bars[PREVIOUS_CONTRACT_OPEN_COLUMN].astype(float)
     switches = (contracts != contracts.shift()).to_numpy()
     marked = previous_open.notna().to_numpy()
@@ -185,7 +206,50 @@ def _previous_contract_open(bars: pd.DataFrame) -> pd.Series:
             f"{PREVIOUS_CONTRACT_OPEN_COLUMN!r} must be set on exactly the bars where "
             f"{CONTRACT_COLUMN!r} changes; bar {bars.index[misplaced[0]]} breaks this"
         )
-    values = previous_open[marked].to_numpy()
-    if not np.all(np.isfinite(values) & (values > 0)):
-        raise ValueError(f"{PREVIOUS_CONTRACT_OPEN_COLUMN!r} must be positive and finite")
+    for column, values in (
+        (PREVIOUS_CONTRACT_OPEN_COLUMN, previous_open[marked]),
+        ("open", bars["open"][marked].astype(float)),
+    ):
+        if not np.all(np.isfinite(values) & (values > 0)):
+            raise ValueError(f"{column!r} must be positive and finite on every switch bar")
     return previous_open
+
+
+def _is_price(value: object) -> bool:
+    try:
+        price = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return isfinite(price) and price > 0
+
+
+def _require_switch_on_schedule(
+    rolled_contract: Callable[[date], str],
+    calendar_id: str,
+    start: pd.Timestamp,
+    session: date,
+    expiring_labels: pd.Series,
+    expiring: str,
+    following: str,
+) -> None:
+    """Refuse a switch the schedule did not put there: a gap in the new
+    contract's bars would move the roll to a later bar."""
+    earlier = expiring_labels[expiring_labels.index < start]
+    since = earlier.iloc[-1] if len(earlier) else session
+    scheduled = next(
+        day
+        for day in sessions_in_range(since, session, calendar_id)
+        if rolled_contract(day) == following
+    )
+    if scheduled != session:
+        raise ValueError(
+            f"{following} has no bar in the {scheduled.isoformat()} session, where the "
+            f"schedule switches to it; the series would roll at {start.isoformat()} instead"
+        )
+    dropped = earlier[earlier == session]
+    if len(dropped):
+        raise ValueError(
+            f"{expiring} has bars in the {session.isoformat()} session from "
+            f"{dropped.index[0].isoformat()} on, before {following}'s first bar at "
+            f"{start.isoformat()}; the series switches at that session's first bar"
+        )

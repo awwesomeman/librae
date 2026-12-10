@@ -24,25 +24,29 @@ CALENDAR = "XTAIFEX"
 
 
 @pytest.mark.parametrize(
-    ("contract_month", "roll_session"),
+    ("contract_month", "roll_session", "following_month"),
     [
-        ("202410", date(2024, 10, 15)),  # the Tuesday before settlement on the third Wednesday
-        ("202409", date(2024, 9, 16)),  # Tuesday 09-17 closed (Mid-Autumn Festival)
-        ("202102", date(2021, 2, 5)),  # the new-year closure precedes settlement on 02-17
-        ("202301", date(2023, 1, 17)),  # settlement deferred past the closure to 01-30
-        ("202602", date(2026, 2, 11)),  # settlement deferred to 02-23
-        ("202611", date(2026, 11, 17)),
+        # the Tuesday before settlement on the third Wednesday
+        ("202410", date(2024, 10, 15), "202411"),
+        ("202409", date(2024, 9, 16), "202410"),  # Tuesday 09-17 closed (Mid-Autumn Festival)
+        ("202102", date(2021, 2, 5), "202103"),  # the new-year closure precedes 02-17
+        ("202301", date(2023, 1, 17), "202302"),  # settlement deferred past the closure to 01-30
+        ("202602", date(2026, 2, 11), "202603"),  # settlement deferred to 02-23
+        ("202612", date(2026, 12, 15), "202701"),  # across a year end
     ],
 )
 def test_a_month_rolls_on_the_session_before_its_final_settlement(
-    contract_month: str, roll_session: date
+    contract_month: str, roll_session: date, following_month: str
 ) -> None:
     assert taifex_roll_session(contract_month) == roll_session
     product = get_product("TX")
     before = sessions_in_range(roll_session - timedelta(days=20), roll_session, CALENDAR)[-2]
-    following_month = f"{contract_month[:4]}{int(contract_month[4:]) + 1:02d}"
     assert product.rolled_contract(before) == f"TX{contract_month}"
     assert product.rolled_contract(roll_session) == f"TX{following_month}"
+
+
+def test_the_schedule_reaches_the_calendar_start() -> None:
+    assert get_product("TX").rolled_contract(date(2000, 1, 4)) == "TX200001"
 
 
 def test_the_deferred_months_hold_the_next_contract_through_the_closure() -> None:
@@ -209,7 +213,9 @@ def test_the_adjustment_to_the_held_contract_uses_no_later_bar() -> None:
 def test_the_adjustment_does_not_depend_on_where_the_window_starts() -> None:
     end = len(ROLLED) - 5
     full = adjust_to_held_contract(ROLLED.iloc[: end + 1])
-    for start in (1, 17, 30, 51):
+    switches = np.flatnonzero(ROLLED["previous_contract_open"].notna())
+    assert len(switches) == 3
+    for start in (1, 17, 30, 51, *switches, *(switches + 1)):
         window = adjust_to_held_contract(ROLLED.iloc[start : end + 1])
         pd.testing.assert_frame_equal(window, full.iloc[start:])
 
@@ -237,5 +243,48 @@ def test_forward_adjustment_is_causal_and_whole_sample_back_adjustment_is_not() 
     ids=["missing", "on every bar", "negative", "no contract"],
 )
 def test_the_adjustment_refuses_inconsistent_roll_columns(broken: pd.DataFrame) -> None:
+    with pytest.raises(ValueError):
+        roll_offset(broken)
+
+
+def test_the_splice_refuses_a_new_contract_missing_its_roll_session() -> None:
+    stamps = _d1("extended")
+    switch = stamps[SESSIONS.index(ROLL_SESSION)]
+    following = _contract(stamps, 20_100.0).drop(index=switch)
+    with pytest.raises(ValueError, match="2026-11-17"):
+        splice_contract_bars({"TX202611": _contract(stamps, 20_000.0), "TX202612": following}, "TX")
+
+
+def test_the_splice_refuses_a_new_contract_missing_the_first_bars_of_its_roll_session() -> None:
+    stamps = _h1()
+    night = [
+        ts
+        for ts in stamps
+        if session_label(ts, CALENDAR) == ROLL_SESSION
+        and ts < session_bounds(ROLL_SESSION, CALENDAR, session_mode="regular")[0]
+    ]
+    following = _contract(stamps, 20_100.0).drop(index=night)
+    with pytest.raises(ValueError, match="TX202611 has bars"):
+        splice_contract_bars({"TX202611": _contract(stamps, 20_000.0), "TX202612": following}, "TX")
+
+
+def test_the_splice_refuses_a_new_contract_without_an_open_at_the_switch() -> None:
+    stamps = _d1("extended")
+    switch = stamps[SESSIONS.index(ROLL_SESSION)]
+    following = _contract(stamps, 20_100.0)
+    following.loc[switch, "open"] = np.nan
+    with pytest.raises(ValueError, match="TX202612 has no positive open"):
+        splice_contract_bars({"TX202611": _contract(stamps, 20_000.0), "TX202612": following}, "TX")
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        ROLLED.assign(open=ROLLED["open"].where(ROLLED["previous_contract_open"].isna())),
+        ROLLED.assign(contract=ROLLED["contract"].where(ROLLED.index != ROLLED.index[5])),
+    ],
+    ids=["switch open missing", "contract missing"],
+)
+def test_the_offset_refuses_a_switch_it_cannot_price(broken: pd.DataFrame) -> None:
     with pytest.raises(ValueError):
         roll_offset(broken)

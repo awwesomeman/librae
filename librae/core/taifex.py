@@ -116,9 +116,10 @@ def taifex_rolled_month(session: date) -> str:
         raise TypeError("session must be a date")
     if not sessions_in_range(session, session, TAIFEX_INDEX_CALENDAR):
         raise ValueError(f"{session.isoformat()} is not a {TAIFEX_INDEX_CALENDAR} session")
-    # A closure can defer the previous month's settlement, and so its roll
-    # session, into this month.
-    month_index = session.year * 12 + session.month - 2
+    # A closure only defers settlement past the third Wednesday; the roll
+    # session, the last one before settlement, still precedes it, so no
+    # earlier month is held in this one.
+    month_index = session.year * 12 + session.month - 1
     while True:
         month = f"{month_index // 12}{month_index % 12 + 1:02d}"
         if taifex_roll_session(month) > session:

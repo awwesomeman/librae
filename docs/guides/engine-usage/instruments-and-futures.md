@@ -229,8 +229,10 @@ rolled = splice_contract_bars({"TX202611": nov, "TX202612": dec}, "TX")
 Every bar gets `contract`; the first bar of each new contract also gets
 `previous_contract_open`, the expiring contract's open at that bar's start
 (the price a roll's close trades at). The splice refuses a contract the
-schedule holds with no bar in its sessions, and an expiring contract without
-a bar at the switch. Until the engine rolls positions, the `contract` column
+schedule holds with no bar in its sessions, a new contract whose bars miss
+the start of its roll session, and a switch bar without a positive open on
+either contract. It labels each bar's session in Python, which suits D1 and
+H1 bars but is slow for years of M1 bars. Until the engine rolls positions, the `contract` column
 puts the series under the rule above: exit before the switch.
 
 Executions use raw prices. Features may use an additive adjustment, built from
