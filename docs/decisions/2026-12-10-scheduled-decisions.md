@@ -46,9 +46,10 @@ open. A strategy that acts at a few fixed points in the session cannot say so.
 - NautilusTrader `clock.set_time_alert` and `set_timer` in strategy code; live
   fires an overdue alert at once [3].
 
-Common to these: when to decide and the data frequency are two settings, and
-the decision time is a session open or close plus an offset, with date rules
-as a separate filter.
+Common to these: when to decide and the data frequency are two settings. LEAN
+and backtrader anchor the decision time to the session open or close plus an
+offset, with date rules as a separate filter; NautilusTrader instead sets clock
+timers and alerts at given times or intervals.
 
 ## Decision
 
