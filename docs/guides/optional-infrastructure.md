@@ -184,6 +184,11 @@ run's latest account state, one run's performance, its positions and fills,
 its signals against the bars it stored, and its runtime events. Nothing in
 `deploy/` starts it: run it on any machine that can reach the database.
 
+Each run shows its strategy version as a short code, or *Unversioned* when no
+code revision was recorded. The Settings section lists only what differs
+between a run and another run of the strategy; see
+[the decision record](../decisions/2026-12-10-strategy-version.md).
+
 ```bash
 uv sync --extra console            # or: pip install "librae[console] @ git+..."
 export LIBRAE_CONSOLE_DSN=postgresql://console_reader:<password>@localhost:5432/quant

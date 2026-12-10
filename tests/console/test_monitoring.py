@@ -32,7 +32,7 @@ def test_account_snapshot_distinguishes_flat_from_incomplete(case, monkeypatch) 
     ).run()
     assert not app.exception
     metrics = {m.label: m for m in app.metric}
-    assert "marked to stored bars" in metrics["Unrealized P&L"].help
+    assert "Latest close vs. average entry price" in metrics["Unrealized P&L"].help
     assert "USD" in metrics["Unrealized P&L"].help
     if case == "flat":
         assert metrics["Unrealized P&L"].value == "0.00"
@@ -61,7 +61,9 @@ def test_risk_figures_come_from_the_loaded_equity_and_trade_figures_from_the_sum
     assert not app.exception
     strip = next(item.proto.body for item in app.get("html") if 'class="kpis"' in item.proto.body)
     rows = {
-        kpi.find(".//button").text: kpi.find("./div[@class='kpi-value']").text
+        kpi.find(".//span[@class='detail-hint label-hint']/span").text: kpi.find(
+            "./div[@class='kpi-value']"
+        ).text
         for kpi in fromstring(strip).iter("div")
         if (kpi.get("class") or "").split()[:1] == ["kpi"]
     }

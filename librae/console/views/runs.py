@@ -10,58 +10,84 @@ from librae.console import common, db, queries, tz, ui
 _SHOWN_KEY = "librae_runs_shown"
 _ACCOUNTS_KEY = "librae_runs_accounts_shown"
 _CLICK_KEY = "librae_strategy_click"
+_SCOPE_KEY = "librae_runs_scope"
+LATEST, ALL = "Latest", "All"
+_LATEST_SET = "the newest run of each strategy and mode"
+_ALL_SET = f"the latest {queries.RECENT_RUNS} runs recorded"
 
 _COLUMNS = {
     "strategy_name": st.column_config.TextColumn("Strategy"),
+    "mode": st.column_config.TextColumn("Mode"),
+    # Percent figures are stored in percent points so the KPIs' signed format applies.
+    "return_pct": st.column_config.NumberColumn(
+        "Return",
+        format="%+.2f%%",
+        help=ui.help_tip(
+            "Return since the run started",
+            "Latest equity ÷ initial cash − 1",
+            "Same as Total Return on the Strategy page",
+        ),
+    ),
+    "max_drawdown_pct": st.column_config.NumberColumn(
+        "Max Drawdown",
+        format="%.2f%%",
+        help=ui.help_tip(
+            "Largest fall in equity from a previous high",
+            "Same as Max Drawdown on the Strategy page",
+            f"Window: the latest {queries.HISTORY_ROWS:,} equity points at most",
+        ),
+    ),
+    "since": st.column_config.DatetimeColumn(
+        "Since", format="YYYY-MM-DD", timezone=tz.NAME, help=ui.help_tip("When the run started")
+    ),
+    "equity_text": st.column_config.TextColumn(
+        "Equity",
+        help=ui.help_tip(
+            "Latest equity, in the account's currency",
+            "Cash plus open positions at the latest close",
+        ),
+    ),
+    "positions": st.column_config.TextColumn(
+        "Positions",
+        help=ui.help_tip("Open positions at the latest equity point", "flat: none open"),
+    ),
     "status": st.column_config.TextColumn(
         "Status",
-        help="The same state as the strategy header: Running; Market closed, alive and "
-        "waiting for its market to open; Stalled, the engine stopped reporting without "
-        "recording a shutdown, or its data is overdue; Stopped, the engine recorded a "
-        "shutdown; Halted, the checkpoint says so; Bankrupt, equity is gone. "
-        "Not Polling is a backtest.",
+        help=ui.help_tip(
+            "Run state, the same as in the strategy header",
+            "Stalled: no report for 3 check intervals, or data late",
+            "Market closed: running, waiting for the open",
+            "Not Polling: a backtest, which does not run live",
+        ),
     ),
-    "mode": st.column_config.TextColumn("Mode"),
     "freshness": st.column_config.TextColumn(
-        "Data Freshness",
-        help="Latest stored bar against its market's calendar: Current = the next bar is "
-        "not yet due, or arrived within three check intervals of its close; Delayed = "
-        "overdue while the market is open; Historical = backtest or stopped run, no live freshness check; "
-        "No Data = no equity recorded.",
-    ),
-    "account_id": st.column_config.TextColumn("Account"),
-    "currency": st.column_config.TextColumn("Currency"),
-    "equity": st.column_config.NumberColumn("Equity", format="%.2f"),
-    "gross_exposure": st.column_config.NumberColumn(
-        "Gross Exposure",
-        format="percent",
-        help="Long and short position values added together, as a share of equity.",
-    ),
-    "net_exposure": st.column_config.NumberColumn(
-        "Net Exposure",
-        format="percent",
-        help="Long position values minus short ones, as a share of equity.",
-    ),
-    "concentration": st.column_config.NumberColumn(
-        "Concentration",
-        format="percent",
-        help="The largest single position's value, as a share of equity.",
-    ),
-    "open_positions": st.column_config.NumberColumn("Open Positions"),
-    "last_equity_at": st.column_config.DatetimeColumn(
-        "Last Equity",
-        format=tz.TABLE_FORMAT,
-        timezone=tz.NAME,
-        help="Time of the account's latest equity point.",
+        "Data",
+        help=ui.help_tip(
+            "Whether the latest price bar arrived on time",
+            "Current: on time, or the market is closed",
+            "Delayed: next bar overdue while the market is open",
+            "Historical: backtest or stopped run; No Data: no equity yet",
+        ),
     ),
     "last_heartbeat_at": st.column_config.DatetimeColumn(
         "Updated",
         format=tz.TABLE_FORMAT,
         timezone=tz.NAME,
-        help="When the run last reported; a run with no update for three check intervals is "
-        "Stalled, unless it recorded a clean stop, which makes it Stopped.",
+        help=ui.help_tip(
+            "When the run last reported in",
+            "Stalled: no report for 3 check intervals",
+            "Blank for a backtest, which does not report",
+        ),
     ),
-    "run_id": st.column_config.TextColumn("Run ID"),
+    "version": st.column_config.TextColumn(
+        "Version",
+        help=ui.help_tip(
+            "Short ID of the strategy's code and settings",
+            "Same ID: same code image and strategy settings",
+            "Ignores mode, dates, data source, broker and account",
+            "Unversioned: no version recorded",
+        ),
+    ),
 }
 
 
@@ -76,46 +102,92 @@ def render() -> None:
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
 def _overview() -> None:
-    overview = db.query(queries.ACCOUNT_OVERVIEW, (queries.RECENT_RUNS,))
-    marks = db.query(queries.RECENT_MARKS, (queries.RECENT_RUNS,))
+    # The choice is drawn above the table but read first: the counts above follow it.
+    latest = st.session_state.get(_SCOPE_KEY, LATEST) == LATEST
+    overview, drawdowns, marks = (
+        db.query(
+            queries.ACCOUNT_OVERVIEW_LATEST if latest else queries.ACCOUNT_OVERVIEW,
+            (queries.RECENT_RUNS,),
+        ),
+        db.query(
+            queries.RECENT_DRAWDOWNS_LATEST if latest else queries.RECENT_DRAWDOWNS,
+            (queries.RECENT_RUNS, queries.HISTORY_ROWS),
+        ),
+        db.query(
+            queries.RECENT_MARKS_LATEST if latest else queries.RECENT_MARKS, (queries.RECENT_RUNS,)
+        ),
+    )
     if overview.empty:
         st.info("No runs recorded yet. Saved strategy runs and signal analyses appear here.")
         return
+    counted = _LATEST_SET if latest else _ALL_SET
     table = queries.with_health(overview, marks, common.now())
     cols = st.columns(4)
     cols[0].metric(
         "Runs",
         table["run_id"].nunique(),
-        help=f"The latest {queries.RECENT_RUNS} recorded runs, including runs without account data.",
+        help=ui.help_tip(
+            f"Runs shown: {counted}",
+            "Includes runs with no account data yet",
+        ),
     )
     cols[1].metric(
         "Running",
         table.loc[table["status"].isin(["running", "closed"]), "run_id"].nunique(),
-        help="Runs that are reporting; a run waiting for its market to open counts.",
+        help=ui.help_tip(
+            "Runs reporting on time",
+            "Includes runs waiting for the market to open",
+            f"Of: {counted}",
+        ),
     )
     attention = table["status"].isin(["stalled", "halted", "bankrupt"]) | table["behind"]
     cols[2].metric(
         "Needs Attention",
         table.loc[attention, "run_id"].nunique(),
-        help="Runs that are Stalled, Halted or Bankrupt, or have overdue data while their market is open.",
+        help=ui.help_tip(
+            "Runs to check now",
+            "Stalled, Halted or Bankrupt, or price data late",
+            f"Of: {counted}",
+        ),
     )
     cols[3].metric(
         "Accounts",
         table["account_id"].nunique(),
-        help="Distinct account IDs among these runs; balances are not combined.",
+        help=ui.help_tip(
+            "Distinct accounts across the runs shown",
+            "Balances are never added together",
+            f"Of: {counted}",
+        ),
     )
-    ui.section_header("Run Directory", f"Latest {queries.RECENT_RUNS} runs · Open a strategy name")
-    table = queries.directory_order(table)
-    table["freshness"] = [freshness_label(row) for _, row in table.iterrows()]
+    ui.section_header(
+        "Run Directory",
+        ("Newest run of each strategy and mode" if latest else f"Latest {queries.RECENT_RUNS} runs")
+        + " · Open a strategy name",
+    )
+    with st.container(horizontal=True, vertical_alignment="center", gap="small", width="content"):
+        ui.control_label(
+            "Show",
+            ui.tip(
+                "Which runs the table and the counts include",
+                f"{LATEST}: {_LATEST_SET}",
+                f"{ALL}: {_ALL_SET}",
+            ),
+        )
+        st.segmented_control(
+            "Show",
+            [LATEST, ALL],
+            default=LATEST,
+            key=_SCOPE_KEY,
+            required=True,
+            label_visibility="collapsed",
+        )
+    table = directory_rows(queries.directory_order(table), drawdowns)
     st.session_state[_SHOWN_KEY] = table["run_id"].tolist()
     st.session_state[_ACCOUNTS_KEY] = (
         table["account_id"].where(table["account_id"].notna(), None).tolist()
     )
     st.dataframe(
-        table[list(_COLUMNS)].assign(
-            status=table["status"].map(lambda status: ui.STATE_LABELS.get(status, "Not Polling")),
-            mode=table["mode"].str.title(),
-        ),
+        table[list(_COLUMNS)],
         column_config={
             **_COLUMNS,
             "strategy_name": st.column_config.ButtonColumn(
@@ -124,7 +196,11 @@ def _overview() -> None:
                 alignment="left",
                 width="medium",
                 pinned=True,
-                help="Open this run and account in Strategy.",
+                help=ui.help_tip(
+                    "Opens the run and account on the Strategy page",
+                    "Run ID: in the strategy title's hover there",
+                    "Several accounts: one row each, account after the name",
+                ),
                 on_click=_apply_click,
                 key=_CLICK_KEY,
             ),
@@ -135,6 +211,44 @@ def _overview() -> None:
     if common.run_requested():
         st.rerun()  # inside a fragment this reruns the whole app, so the sidebar redraws
     common.as_of(overview["last_equity_at"].max())
+
+
+def directory_rows(table: pd.DataFrame, drawdowns: pd.DataFrame) -> pd.DataFrame:
+    """The run directory's cells, from ``with_health`` rows in directory order.
+
+    Return is the latest equity over the account's first equity point, as the Strategy
+    page's Total Return reads it; Max Drawdown is ``RECENT_DRAWDOWNS``. A run with several
+    accounts has one row each, the account after its name.
+    """
+    out = table.merge(
+        drawdowns[["run_id", "account_id", "max_drawdown"]],
+        on=["run_id", "account_id"],
+        how="left",
+    )
+    accounts = out.groupby("run_id")["account_id"].transform("nunique")
+    named = out["strategy_name"].astype(str)
+    out["strategy_name"] = named.where(
+        accounts <= 1, named + " \u00b7 " + out["account_id"].astype(str)
+    )
+    first = out["first_equity"].astype(float)
+    out["return_pct"] = (out["equity"].astype(float) / first.where(first > 0) - 1.0) * 100
+    out["max_drawdown_pct"] = out["max_drawdown"].astype(float) * 100
+    out["since"] = queries.started(out)
+    out["equity_text"] = [
+        None
+        if pd.isna(equity)
+        else f"{equity:,.0f}" + (f" {currency}" if isinstance(currency, str) else "")
+        for equity, currency in zip(out["equity"], out["currency"], strict=True)
+    ]
+    out["positions"] = [
+        None if pd.isna(count) else ("flat" if int(count) == 0 else str(int(count)))
+        for count in out["open_positions"]
+    ]
+    out["status"] = out["status"].map(lambda status: ui.STATE_LABELS.get(status, "Not Polling"))
+    out["freshness"] = [freshness_label(row) for _, row in out.iterrows()]
+    out["mode"] = out["mode"].str.title()
+    out["version"] = out["strategy_version"].map(queries.version_label)
+    return out
 
 
 def clicked_run(row: int | None, shown: list[str]) -> str | None:

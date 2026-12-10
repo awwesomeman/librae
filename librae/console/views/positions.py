@@ -12,27 +12,39 @@ _SNAPSHOT_COLUMNS = {
     "symbol": st.column_config.TextColumn("Symbol"),
     "side": st.column_config.TextColumn("Side"),
     "weight": st.column_config.NumberColumn(
-        "Weight", format="percent", help="Signed notional as a share of equity."
+        "Weight",
+        format="percent",
+        help=ui.help_tip(
+            "Position value ÷ equity, negative when short",
+            "Value: latest close × quantity × multiplier",
+        ),
     ),
     "remaining_quantity": st.column_config.NumberColumn("Quantity", format="%.4f"),
     "entry_price": st.column_config.NumberColumn("Entry price", format="%.4f"),
     "market_price": st.column_config.NumberColumn(
-        "Mark", format="%.4f", help="Close of the run's latest stored bar."
+        "Mark",
+        format="%.4f",
+        help=ui.help_tip(
+            "Price the position is valued at", "The close of this symbol's latest bar"
+        ),
     ),
     "mtm_pnl": st.column_config.NumberColumn("Unrealized P&L", format="%.2f"),
     "mtm_return": st.column_config.NumberColumn("Unrealized return", format="percent"),
     "initial_margin": st.column_config.NumberColumn(
         "Initial margin",
         format="%.2f",
-        help="Initial margin of the quantity still open, at its last fill's price under "
-        "the margin terms then in force: what equity must cover, not cash set aside. "
-        "The account is called when equity falls below maintenance margin.",
+        help=ui.help_tip(
+            "Initial margin required for the open quantity",
+            "Valued at the last fill price and the margin rates then",
+            "Margin call: account equity below total maintenance margin",
+        ),
     ),
     "leverage": st.column_config.NumberColumn(
         "Leverage",
         format="%.2f",
-        help="Notional of the quantity still open at its last fill's price, over its "
-        "initial margin.",
+        help=ui.help_tip(
+            "Position notional ÷ its initial margin", "Notional: at the last fill price"
+        ),
     ),
     "entry_at": st.column_config.DatetimeColumn(
         "Entered", format=tz.TABLE_FORMAT, timezone=tz.NAME
@@ -48,17 +60,37 @@ _TRADE_COLUMNS = {
     "symbol": st.column_config.TextColumn("Symbol"),
     "side": st.column_config.TextColumn("Side"),
     "net_pnl": st.column_config.NumberColumn(
-        "Net P&L", format="%+.2f", help="Financing and costs included."
+        "Net P&L",
+        format="%+.2f",
+        help=ui.help_tip(
+            "Profit or loss of the trade after costs",
+            "Price P&L − commission, slippage and tax",
+            "Plus financing paid or received while held",
+        ),
     ),
     "net_return": st.column_config.NumberColumn(
-        "Return", format="percent", help="Net P&L over entry notional."
+        "Return",
+        format="percent",
+        help=ui.help_tip(
+            "Net P&L ÷ entry notional",
+            "Entry notional: entry price × quantity × multiplier",
+            "On notional, not on margin posted",
+        ),
     ),
     "cumulative_pnl": st.column_config.NumberColumn(
-        "Cumulative P&L", format="%+.2f", help="Net P&L of this and every earlier trade shown."
+        "Cumulative P&L",
+        format="%+.2f",
+        help=ui.help_tip(
+            "Running total of net P&L, oldest trade first", "Over the trades in this table"
+        ),
     ),
     "periods_held": st.column_config.NumberColumn("Bars held"),
     "costs": st.column_config.NumberColumn(
-        "Costs", format="%.2f", help="Commission, slippage and tax, entry and exit."
+        "Costs",
+        format="%.2f",
+        help=ui.help_tip(
+            "Commission, slippage and tax", "Entry and exit of this trade", "Financing not included"
+        ),
     ),
 }
 
@@ -74,7 +106,11 @@ _EVENT_COLUMNS = {
     "net_return": st.column_config.NumberColumn(
         "Return",
         format="percent",
-        help="Net P&L over the entry notional of the quantity closed.",
+        help=ui.help_tip(
+            "This exit's P&L ÷ entry notional of the quantity closed",
+            "P&L: after commission, slippage and tax",
+            "Financing not included",
+        ),
     ),
     "reason": st.column_config.TextColumn("Reason"),
     "remaining_quantity": st.column_config.NumberColumn("Position after", format="%.4f"),
@@ -82,16 +118,25 @@ _EVENT_COLUMNS = {
     "cash_flow": st.column_config.NumberColumn(
         "Cash flow",
         format="%.2f",
-        help="What this fill moved in the account's wallet balance, net of its costs. "
-        "Spot: buying pays the notional; selling, or selling short, receives it. "
-        "Contracts: only the costs, plus the gross P&L a reduce or close realizes.",
+        help=ui.help_tip(
+            "Cash paid (−) or received (+) for this fill",
+            "Spot: trade value paid or received, minus costs",
+            "Futures and other contracts: costs, plus price P&L on exit",
+        ),
     ),
     "cost": st.column_config.NumberColumn("Cost", format="%.2f"),
     "group_id": st.column_config.TextColumn(
-        "Group", help="Fills sharing a group were placed together as one multi-leg order."
+        "Group",
+        help=ui.help_tip(
+            "Legs placed together as one multi-leg order",
+            "Same group and entry time: one trade in the counts",
+        ),
     ),
     "periods_held": st.column_config.NumberColumn(
-        "Bars held", help="Bars the position was held when it was reduced or closed."
+        "Bars held",
+        help=ui.help_tip(
+            "Bars the position was held, at this exit", "Blank on fills that open or add"
+        ),
     ),
 }
 

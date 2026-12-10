@@ -959,3 +959,148 @@ def test_the_directory_and_the_header_fall_back_on_the_same_decision_bar() -> No
 
     assert (header.state, header.cause) == ("stalled", "unplaced")
     assert directory["status"].tolist() == ["stalled"] and directory["behind"].tolist() == [True]
+
+
+def test_a_version_shows_its_first_characters_and_an_unversioned_run_says_so() -> None:
+    version = "1a2b3c4d5e6f708192a3b4c5d6e7f801"
+
+    assert queries.version_code(version) == "1a2b3c4d"
+    assert queries.version_label(version) == "1a2b3c4d"
+    for missing in (None, np.nan, pd.NA):
+        assert queries.version_code(missing) is None
+        assert queries.version_label(missing) == "Unversioned"
+
+
+def _strategy_runs(*rows: tuple[str, str, str | None]) -> pd.DataFrame:
+    """Runs of one strategy, newest first, as ``run_id, mode, version``."""
+    return pd.DataFrame(rows, columns=["run_id", "mode", "strategy_version"])
+
+
+def test_the_default_comparison_is_the_latest_backtest_of_the_same_version() -> None:
+    runs = _strategy_runs(
+        ("sim-new", "sim", "v2"),
+        ("bt-other", "backtest", "v1"),
+        ("bt-same-new", "backtest", "v2"),
+        ("sim-same", "sim", "v2"),
+        ("bt-same-old", "backtest", "v2"),
+    )
+
+    assert queries.default_comparison("sim-new", "v2", runs) == "bt-same-new"
+    # A backtest compares with another backtest of its version, never with itself.
+    assert queries.default_comparison("bt-same-new", "v2", runs) == "bt-same-old"
+
+
+def test_without_a_same_version_backtest_the_default_is_the_strategys_latest_run() -> None:
+    runs = _strategy_runs(
+        ("sim-new", "sim", "v2"), ("bt-other", "backtest", "v1"), ("sim-old", "sim", "v2")
+    )
+
+    assert queries.default_comparison("sim-new", "v2", runs) == "bt-other"
+    # An unversioned run has no version to match, even against another unversioned backtest.
+    runs = _strategy_runs(("sim", "sim", None), ("bt", "backtest", None), ("old", "sim", "v1"))
+    assert queries.default_comparison("sim", None, runs) == "bt"
+    assert queries.default_comparison("old", "v1", runs) == "sim"
+
+
+def test_a_strategy_with_one_run_has_nothing_to_compare() -> None:
+    assert queries.default_comparison("only", "v1", _strategy_runs(("only", "sim", "v1"))) is None
+
+
+def _version_run(revision: str | None, settings: dict | None, **environment: object) -> pd.Series:
+    return pd.Series(
+        {
+            "mode": "sim",
+            "code_revision": revision,
+            "version_settings": settings,
+            "started_at": pd.Timestamp("2026-12-01", tz="UTC"),
+            "ended_at": pd.NaT,
+            "data_source": "exchange",
+            "data_source_by_symbol": {},
+            "broker": None,
+            **environment,
+        }
+    )
+
+
+def test_version_differences_list_only_what_differs_with_the_code_revision_first() -> None:
+    settings = {"symbols": ["BTCUSDT"], "params": {"lookback": 20, "bands": {"upper": 2.0}}}
+    this = _version_run("sha256:aaaa", settings)
+    same = _version_run("sha256:aaaa", json.loads(json.dumps(settings)))
+    other = _version_run(
+        "sha256:bbbb",
+        {"symbols": ["BTCUSDT"], "params": {"lookback": 30, "bands": {"upper": 2.0}, "stop": 1}},
+    )
+
+    assert queries.version_differences(this, same) == []
+    assert queries.version_differences(this, other) == [
+        ("Code Revision", "sha256:aaaa", "sha256:bbbb"),
+        ("params.lookback", "20", "30"),
+        ("params.stop", queries.EMPTY, "1"),
+    ]
+
+
+def test_a_run_without_version_settings_is_compared_by_its_code_revision_only() -> None:
+    old = _version_run(None, None)
+    new = _version_run("sha256:aaaa", {"params": {"lookback": 20}})
+
+    assert queries.version_differences(old, new) == [
+        ("Code Revision", queries.EMPTY, "sha256:aaaa")
+    ]
+    assert queries.version_differences(old, old) == []
+
+
+def _cash(*accounts: tuple[str, str, float]) -> pd.DataFrame:
+    return pd.DataFrame(accounts, columns=["account_id", "currency", "initial_cash"])
+
+
+def test_environment_differences_cover_mode_window_source_broker_and_cash() -> None:
+    sim = _version_run("r", {}, broker="paper-broker")
+    backtest = _version_run(
+        "r",
+        {},
+        mode="backtest",
+        started_at=pd.Timestamp("2025-01-01", tz="UTC"),
+        ended_at=pd.Timestamp("2025-12-31", tz="UTC"),
+        data_source="vendor",
+        data_source_by_symbol={"ETHUSDT": "other"},
+    )
+    cash = _cash(("USD-main", "USD", 100000.0))
+    more_cash = _cash(("USD-main", "USD", 1000000.0))
+
+    shown = {
+        name: (a, b)
+        for name, a, b in queries.environment_differences(sim, cash, backtest, more_cash)
+    }
+
+    assert list(shown) == [
+        "Mode",
+        "Start",
+        "End",
+        "Data Source",
+        "Data Source By Symbol",
+        "Broker",
+        "Initial Cash",
+    ]
+    assert shown["Mode"] == ("sim", "backtest")
+    assert shown["Initial Cash"] == ("USD-main: 100,000.00 USD", "USD-main: 1,000,000.00 USD")
+    assert shown["Broker"] == ("paper-broker", queries.EMPTY)
+    assert shown["Data Source By Symbol"] == (queries.EMPTY, "ETHUSDT: other")
+
+
+def test_identical_environments_have_no_differences() -> None:
+    run = _version_run("r", {})
+    cash = _cash(("USD-main", "USD", 100000.0), ("USD-second", "USD", 5000.0))
+
+    assert queries.environment_differences(run, cash, run, cash) == []
+    # The account list is part of the environment.
+    assert [row[0] for row in queries.environment_differences(run, cash, run, cash.head(1))] == [
+        "Account",
+        "Initial Cash",
+    ]
+
+
+def test_the_comparison_reads_runs_by_strategy_name_not_the_recent_run_limit() -> None:
+    assert "WHERE strategy_name = %s" in queries.STRATEGY_RUNS
+    assert queries.COMPARE_RUNS != queries.RECENT_RUNS
+    for sql in (queries.RUNS, queries.SIGNAL_RUNS, queries.ACCOUNT_OVERVIEW):
+        assert "strategy_version" in sql and "code_revision" in sql

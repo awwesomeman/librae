@@ -26,6 +26,24 @@ PARAMS = {
     "run-backtest": {"zscore_window": 48, "entry_z": 2.0, "exit_z": 0.5},
 }
 
+# The version of the Momentum Trend runs: the sim and its backtest ran one image with one set
+# of settings, an earlier sim ran another image with another lookback; other runs have none.
+VERSIONS = {
+    "run-trend": "1a2b3c4d5e6f708192a3b4c5d6e7f801",
+    "run-trend-backtest": "1a2b3c4d5e6f708192a3b4c5d6e7f801",
+    "run-trend-2": "9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+}
+CODE_REVISIONS = {
+    "run-trend": "sha256:aaaa1111",
+    "run-trend-backtest": "sha256:aaaa1111",
+    "run-trend-2": "sha256:bbbb2222",
+}
+VERSION_SETTINGS = {
+    "run-trend": {"params": {"lookback": 20, "bands": {"upper": 2.0}}, "timeframe": "H1"},
+    "run-trend-backtest": {"params": {"lookback": 20, "bands": {"upper": 2.0}}, "timeframe": "H1"},
+    "run-trend-2": {"params": {"lookback": 30, "bands": {"upper": 2.0}}, "timeframe": "H1"},
+}
+
 # More strategies, so the strip of strategy cards scrolls and folds its backtests.
 EXTRA_RUNS = [
     (f"run-{name.lower().replace(' ', '-')}", name, mode, days, poll, 10 if poll else 0)
@@ -135,7 +153,25 @@ def _closed_market(minute: pd.Timestamp) -> tuple[str, str, pd.Timestamp]:
     raise AssertionError("no sample calendar is closed")
 
 
+_LATEST_QUERIES = {
+    queries.ACCOUNT_OVERVIEW_LATEST: queries.ACCOUNT_OVERVIEW,
+    queries.RECENT_DRAWDOWNS_LATEST: queries.RECENT_DRAWDOWNS,
+    queries.RECENT_MARKS_LATEST: queries.RECENT_MARKS,
+}
+
+
 def query(sql: str, params: tuple = ()) -> pd.DataFrame:
+    """The sample's rows for ``sql``; a run directory Latest query keeps each strategy and
+    mode's newest run, as its SQL does."""
+    if sql in _LATEST_QUERIES:
+        rows = _query(_LATEST_QUERIES[sql], params)
+        runs = _query(queries.RUNS).sort_values(["run_at", "run_id"], ascending=[False, True])
+        newest = runs.drop_duplicates(["strategy_name", "mode"])["run_id"]
+        return rows[rows["run_id"].isin(newest)].reset_index(drop=True)
+    return _query(sql, params)
+
+
+def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
     current = pd.Timestamp.now(tz="UTC").floor("min")
     times = pd.date_range(end=current.floor("h") - pd.Timedelta(hours=1), periods=240, freq="h")
     x = np.arange(len(times))
@@ -175,6 +211,8 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
             ]
         ]
     )
+    runs["strategy_version"] = runs["run_id"].map(VERSIONS)
+    runs["code_revision"] = runs["run_id"].map(CODE_REVISIONS)
     # The engine wrote its shutdown seconds after its last heartbeat; no other run did.
     runs["stopped_at"] = (runs["last_heartbeat_at"] + pd.Timedelta(seconds=5)).where(
         runs["run_id"] == STOPPED_RUN
@@ -371,6 +409,35 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
                 }
             ]
         )
+    if sql == queries.STRATEGY_RUNS:
+        of_strategy = runs[runs["strategy_name"] == params[0]]
+        return of_strategy[
+            ["run_id", "mode", "strategy_version", "code_revision", "run_at", "started_at"]
+        ].reset_index(drop=True)
+    if sql == queries.RUN_VERSION:
+        run = runs.loc[runs["run_id"] == params[0]].iloc[0]
+        backtest = run["mode"] == "backtest"
+        return pd.DataFrame(
+            [
+                {
+                    "run_id": params[0],
+                    "mode": run["mode"],
+                    "strategy_version": run["strategy_version"],
+                    "code_revision": run["code_revision"],
+                    "version_settings": VERSION_SETTINGS.get(params[0]),
+                    "started_at": run["started_at"],
+                    "ended_at": current if backtest else pd.NaT,
+                    "data_source": "exchange",
+                    "data_source_by_symbol": {},
+                    "broker": None,
+                }
+            ]
+        )
+    if sql == queries.RUN_ACCOUNT_CASH:
+        cash = 1_000_000.0 if params[0] == "run-trend-backtest" else 100_000.0
+        return pd.DataFrame(
+            {"account_id": ["USD-main"], "currency": ["USD"], "initial_cash": [cash]}
+        )
     if sql == queries.RUN_ACCOUNTS:
         if params[0] == "run-signals":
             return pd.DataFrame(columns=["account_id", "currency"])
@@ -423,6 +490,13 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
             ],
         ] = np.nan
         return overview
+    if sql == queries.RECENT_DRAWDOWNS:
+        rows = [
+            (run_id, "USD-main", queries.with_drawdown(curve(run_id, "USD-main"))["drawdown"].min())
+            for run_id in runs["run_id"]
+            if run_id in FINAL_EQUITY
+        ]
+        return pd.DataFrame(rows, columns=["run_id", "account_id", "max_drawdown"])
     if sql == queries.FIRST_EQUITY:
         return curve(params[0], params[1]).iloc[[0]][["equity"]].reset_index(drop=True)
     if sql == queries.LATEST_EQUITY:
