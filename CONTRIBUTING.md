@@ -57,8 +57,8 @@ uv run pytest -q -m sdk_contract tests/
   and the [failure handling policy](architecture.md#failure-handling-policy).
 - Fix the class of problem, not the one instance, and keep the diff minimal.
   Extend an existing mechanism before adding a new field, flag or path.
-- A behavior or structure change updates `architecture.md` and any affected
-  guide in the same change.
+- A behavior or structure change updates the architecture docs (`architecture.md` and
+  `docs/architecture/`) and any affected guide in the same change.
 - Never commit secrets or local state: `.env*` (except `*.example`),
   `.secrets/`, `.credentials/`, `logs/`, `.claude/` (except `.claude/settings.json`).
 

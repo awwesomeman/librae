@@ -112,11 +112,11 @@ market_data_workers: 1
 ```
 
 Each example config comments the values it chooses. The
-[execution and risk reference](../docs/guides/engine-usage.md#execution-policy-risk-controls-and-portfolio-diagnostics)
+[execution and risk reference](../docs/guides/engine-usage/execution-and-risk.md#execution-policy-risk-controls-and-portfolio-diagnostics)
 is the SSOT for defaults, liquidity composition, calendars, decision fields,
 protective-order timing, and failure behavior. Cost and instrument override
 priority is documented under the
-[Config API](../architecture.md#config-api).
+[Config API](../docs/architecture/run-configuration.md#config-api).
 
 ## Portfolio example behavior
 
@@ -184,7 +184,7 @@ others. The live runner submits each leg serially; if any leg in a group
 fails (rejected, cancelled, or times out), it cancels that group's remaining
 legs and alerts — unrelated groups and independent intents keep executing.
 The exact boundary is defined in the
-[multi-leg engine contract](../docs/guides/engine-usage.md#related-multi-leg-order-contract).
+[multi-leg engine contract](../docs/guides/engine-usage/order-contracts.md#related-multi-leg-order-contract).
 
 All legs in one runner use its single account:
 

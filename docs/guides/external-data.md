@@ -204,7 +204,7 @@ does not replay a confirmed fill or reuse that bar's liquidity.
 For backtests, perform the same point-in-time join before constructing
 `Backtest`. Librae stores no third-party factors: where they are kept, how
 revisions are versioned and how an as-of read works are the caller's (see
-[who owns which table](../../architecture.md#who-owns-which-table)).
+[who owns which table](../architecture/database.md#who-owns-which-table)).
 
 ## Database boundary
 

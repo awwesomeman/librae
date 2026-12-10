@@ -28,7 +28,7 @@ excluded from the documentation checks.
 
 | Location | Purpose | Maintenance rule |
 |---|---|---|
-| [`../architecture.md`](../architecture.md) | Current system state and design contract | Updated alongside the code whenever behavior or structure changes |
+| [`../architecture.md`](../architecture.md), [`architecture/`](architecture/data-ownership.md) | Current system state and design contract; the root file holds the policies and boundary, `architecture/` the topic pages | Updated alongside the code whenever behavior or structure changes |
 | `guides/` | Task-oriented guides for users and operators | Commands must stay runnable; deep detail links out to a reference |
 | [`decisions/`](decisions/README.md) | Architecture decision records (ADRs), indexed by topic | Preserve the view at the time; supersede rather than rewrite history |
 | `plans/` | Implementation plans and working notes | History; not maintained |

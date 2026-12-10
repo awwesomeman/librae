@@ -2,7 +2,7 @@
 
 A table belongs in timescale_init.sql only when engine code depends on its
 shape; data only the caller reads or writes is the caller's schema (see
-architecture.md, "Who owns which table"). This walks the code instead of
+docs/architecture/database.md, "Who owns which table"). This walks the code instead of
 trusting a list: a table counts as used when its name follows FROM, JOIN, INTO,
 UPDATE or TABLE in SQL that an engine path runs, either directly or through a
 librae/db helper it calls.
@@ -145,7 +145,7 @@ def test_every_schema_table_has_an_engine_reader_or_writer() -> None:
     assert not unused, (
         f"{unused} in timescale_init.sql has no reader or writer on an engine path. "
         "Librae's schema holds only tables the engine reads or writes; a table only "
-        "the caller uses is the caller's to define and migrate (architecture.md, "
+        "the caller uses is the caller's to define and migrate (docs/architecture/database.md, "
         "'Who owns which table'). Move it out, or add the engine path that uses it."
     )
 
