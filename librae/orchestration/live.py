@@ -17,6 +17,7 @@ import pandas as pd
 from librae.config.symbols import resolve_symbol
 from librae.core.cost_model import CostModel
 from librae.core.market_data import BarTimestampError
+from librae.core.run_config import version_settings
 from librae.core.trading_calendar import bar_start_problem
 from librae.core.utils import make_event_id
 from librae.integrations import AdapterFactory
@@ -241,9 +242,12 @@ class _TimescaleCallbacks:
         alerts: Alerts | None = None,
         subscriptions: Mapping[str, MarketDataSubscription] | None = None,
         execution_identity: ExecutionIdentity | None = None,
+        runtime_revision: str | None = None,
     ) -> None:
         self._config = config
         self._instruments = instruments
+        # The run's code revision: it versions the run (strategy_version).
+        self._runtime_revision = runtime_revision
         self._alerts = alerts or Alerts()
         self._subscriptions = dict(subscriptions or {})
         self._execution_identity = execution_identity
@@ -370,6 +374,8 @@ class _TimescaleCallbacks:
             execution_identity=(
                 self._execution_identity.to_dict() if self._execution_identity else None
             ),
+            version_settings=version_settings(self._config),
+            code_revision=self._runtime_revision,
         )
         # Seed a $0/0.0% baseline row up front — otherwise strategy_performance
         # has no row at all until the first close/reduce (on_performance is
@@ -781,6 +787,7 @@ def build_live_trader(
                 alerts,
                 market_data_snapshot.subscriptions,
                 execution_identity,
+                resolved_runtime_revision,
             )
             if database_enabled
             else None

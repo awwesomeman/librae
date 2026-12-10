@@ -53,7 +53,19 @@ separate `runtime_revision`. It is an opaque identity supplied by the caller's
 orchestration and is not part of `RunConfig` or `config_hash`. Live mode
 requires it, persists it in the checkpoint, and rejects a missing or different
 identity before broker reconciliation or order work. The engine does not
-inspect Git, package metadata, or container images to derive it.
+inspect Git, package metadata, or container images to derive it. A sim whose
+checkpoint names a different revision does not resume it: it starts a new run
+under the same state key, and that run's first checkpoint replaces the old one.
+
+Each run stores its strategy version: `code_revision` is the caller's
+revision (`runtime_revision` for sim and live, `backtest_revision` for a
+backtest), `version_settings` is the config without its environment (mode,
+range, data source, broker, account, per-symbol routing,
+`live_order_timeout_seconds`), and `strategy_version` hashes the two
+(`librae.core.run_config.strategy_version`). A run without a revision is
+unversioned. Both are fixed once written: rewriting a run under another
+revision is refused. The reasoning is in
+[the strategy version decision](../decisions/2026-12-10-strategy-version.md).
 
 Live mode also requires the selected order adapter to report a sanitized
 `ExecutionIdentity` before checkpoint lookup or run registration. Broker,

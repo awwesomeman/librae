@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields
 from functools import cached_property
 from math import isfinite
@@ -362,6 +363,16 @@ def _canonicalize_for_hash(obj: object) -> object:
     raise TypeError(f"RunConfig contains unsupported {type(obj).__name__}")
 
 
+def _hash(obj: object) -> str:
+    blob = json.dumps(
+        _canonicalize_for_hash(obj),
+        ensure_ascii=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(blob.encode()).hexdigest()[:32]
+
+
 @dataclass(frozen=True)
 class RunConfig:
     """Unified parameter container for all execution paths.
@@ -670,63 +681,105 @@ class RunConfig:
         symbol_cost_overrides, instrument_overrides, execution, risk.
         Excludes: runtime behavior and description.
         """
-        blob = json.dumps(
-            _canonicalize_for_hash(
-                {
-                    "strategy_name": self.strategy_name,
-                    # Primary-symbol order is observable engine behaviour.
-                    "symbols": self.symbols,
-                    # Result-affecting: a run that may proceed without an input
-                    # sees different data than one that blocks on it.
-                    # Sorted: unlike ``symbols``, optional membership has no
-                    # observable order, so declaration order must not change
-                    # the run identity.
-                    **(
-                        {"optional_symbols": tuple(sorted(self.optional_symbols))}
-                        if self.optional_symbols
-                        else {}
-                    ),
-                    # Sorted for the same reason as optional_symbols:
-                    # declaration order is not observable.
-                    **(
-                        {
-                            "auxiliary_subscriptions": tuple(
-                                sorted(
-                                    (auxiliary.symbol, auxiliary.timeframe)
-                                    for auxiliary in self.auxiliary_subscriptions
-                                )
-                            )
-                        }
-                        if self.auxiliary_subscriptions
-                        else {}
-                    ),
-                    "timeframe": self.timeframe,
-                    "market": self.market,
-                    "data_source": self.data_source,
-                    "mode": self.mode,
-                    "broker": self.broker,
-                    # ``extended`` is the implicit default. Omitting it keeps
-                    # live checkpoint/cache keys compatible with configs that
-                    # never set it, while any other session is a distinct input.
-                    **(
-                        {"session_mode": self.session_mode}
-                        if self.session_mode != "extended"
-                        else {}
-                    ),
-                    "calendar_id": self.calendar_id,
-                    "account": asdict(self.account),
-                    "start": self.start,
-                    "end": self.end,
-                    "params": self.params,
-                    "cost_overrides": self.cost_overrides,
-                    "symbol_cost_overrides": self.symbol_cost_overrides,
-                    "instrument_overrides": self.instrument_overrides,
-                    "execution": asdict(self.execution),
-                    "risk": asdict(self.risk),
-                }
+        return _hash(self._hash_input())
+
+    def _hash_input(self) -> dict[str, object]:
+        """The ``config_hash`` input, before canonicalization."""
+        return {
+            "strategy_name": self.strategy_name,
+            # Primary-symbol order is observable engine behaviour.
+            "symbols": self.symbols,
+            # Result-affecting: a run that may proceed without an input
+            # sees different data than one that blocks on it.
+            # Sorted: unlike ``symbols``, optional membership has no
+            # observable order, so declaration order must not change
+            # the run identity.
+            **(
+                {"optional_symbols": tuple(sorted(self.optional_symbols))}
+                if self.optional_symbols
+                else {}
             ),
-            ensure_ascii=True,
-            separators=(",", ":"),
-            allow_nan=False,
+            # Sorted for the same reason as optional_symbols:
+            # declaration order is not observable.
+            **(
+                {
+                    "auxiliary_subscriptions": tuple(
+                        sorted(
+                            (auxiliary.symbol, auxiliary.timeframe)
+                            for auxiliary in self.auxiliary_subscriptions
+                        )
+                    )
+                }
+                if self.auxiliary_subscriptions
+                else {}
+            ),
+            "timeframe": self.timeframe,
+            "market": self.market,
+            "data_source": self.data_source,
+            "mode": self.mode,
+            "broker": self.broker,
+            # ``extended`` is the implicit default. Omitting it keeps
+            # live checkpoint/cache keys compatible with configs that
+            # never set it, while any other session is a distinct input.
+            **({"session_mode": self.session_mode} if self.session_mode != "extended" else {}),
+            "calendar_id": self.calendar_id,
+            "account": asdict(self.account),
+            "start": self.start,
+            "end": self.end,
+            "params": self.params,
+            "cost_overrides": self.cost_overrides,
+            "symbol_cost_overrides": self.symbol_cost_overrides,
+            "instrument_overrides": self.instrument_overrides,
+            "execution": asdict(self.execution),
+            "risk": asdict(self.risk),
+        }
+
+
+# The run's environment: where and with what account it ran, not what it is.
+_ENVIRONMENT_FIELDS = ("mode", "start", "end", "data_source", "broker", "account")
+_ENVIRONMENT_INSTRUMENT_OVERRIDES = ("broker", "data_source", "data_adapter")
+_ENVIRONMENT_EXECUTION_FIELDS = ("live_order_timeout_seconds",)
+
+
+def version_settings(config: RunConfig) -> dict[str, object]:
+    """The strategy's settings that ``strategy_version`` hashes, as stored.
+
+    The ``config_hash`` input without the run's environment, so a backtest, a
+    sim and a live run of one strategy share it. A symbol whose overrides were
+    all environment drops out, as does an emptied ``instrument_overrides``:
+    routing one symbol to a broker must not read as a different strategy.
+    """
+    settings = config._hash_input()
+    for name in _ENVIRONMENT_FIELDS:
+        del settings[name]
+    overrides = {
+        symbol: kept
+        for symbol, override in (config.instrument_overrides or {}).items()
+        if (
+            kept := {
+                key: value
+                for key, value in override.items()
+                if key not in _ENVIRONMENT_INSTRUMENT_OVERRIDES
+            }
         )
-        return hashlib.sha256(blob.encode()).hexdigest()[:32]
+    }
+    settings["instrument_overrides"] = overrides or None
+    execution = cast(dict[str, object], settings["execution"])
+    for name in _ENVIRONMENT_EXECUTION_FIELDS:
+        del execution[name]
+    # A plain JSON document: it is stored as is and read back for comparison.
+    return cast(dict[str, object], json.loads(json.dumps(settings, allow_nan=False)))
+
+
+def strategy_version(config: RunConfig, code_revision: str | None) -> str | None:
+    """Hash of the code revision and ``version_settings``; None when unversioned."""
+    return version_from_settings(version_settings(config), code_revision)
+
+
+def version_from_settings(settings: Mapping[str, object], code_revision: str | None) -> str | None:
+    """``strategy_version`` from settings already computed or read back."""
+    if code_revision is None:
+        return None
+    if not isinstance(code_revision, str) or not code_revision.strip():
+        raise ValueError("code_revision must be a non-empty string or None")
+    return _hash({"code_revision": code_revision.strip(), "settings": dict(settings)})

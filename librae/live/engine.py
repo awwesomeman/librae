@@ -731,7 +731,8 @@ class LiveTrader:
         _market_data_snapshot: Internal deployment-factory handoff for an
             already-resolved source capability and subscription snapshot.
         runtime_revision: Caller-owned opaque runtime identity. Live mode
-            requires it so checkpoints cannot cross code or image revisions.
+            requires it so checkpoints cannot cross code or image revisions;
+            a sim whose checkpoint names another revision starts a new run.
         halt_file: Live-only path a halt is written to before it acts, in a
             writable directory that outlives the process. Live mode requires
             it, so a restart stays halted until ``reset_halt`` even when the
@@ -1250,6 +1251,24 @@ class LiveTrader:
         self._pending_ohlcv: list[PendingOhlcvDelivery] = []
         if self._state_store is not None:
             restored = self._state_store.load(self._state_key)
+            if (
+                restored is not None
+                and self._executor.simulation
+                and restored.runtime_revision != self._runtime_revision
+            ):
+                # One run is one strategy version: a sim on another revision
+                # starts a new run, whose first checkpoint replaces this one.
+                # The old run's rows stay. Live refuses instead (_restore_state).
+                logger.warning(
+                    "Sim checkpoint %s was written by runtime revision %r, not %r; "
+                    "starting run %s instead of resuming run %s",
+                    self._state_key,
+                    restored.runtime_revision,
+                    self._runtime_revision,
+                    self._run_id,
+                    restored.run_id,
+                )
+                restored = None
             if restored is not None:
                 self._restore_state(restored, on_run_registered)
 
