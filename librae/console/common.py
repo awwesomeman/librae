@@ -392,30 +392,17 @@ def as_of(ts: object) -> None:
 
 
 def _explain_status(row: pd.Series, status: str) -> str:
-    """What a run's status means, with the run's own check interval and Stalled limit."""
+    """One line on what a run's status means, with its check interval and Stalled limit."""
     poll = row["poll_seconds"]
-    valid_poll = pd.notna(poll) and poll > 0
-    limit = (
-        f"{float(poll) * HEARTBEAT_STALE_AFTER_POLLS:g} seconds"
-        if valid_poll
-        else "an unavailable threshold"
-    )
-    cadence = (
-        f" The engine fetches market data every {float(poll):g} seconds; after "
-        f"{HEARTBEAT_STALE_AFTER_POLLS} missed updates ({limit}) the run is marked Stalled."
-        if valid_poll
-        else ""
-    )
-    explanation = {
-        "running": f"Updated within {limit}.{cadence}",
-        "stale": f"No update for more than {limit}.{cadence}",
-        "not polling": "No update or valid check interval is recorded for this run.",
-        "stopped": "The engine recorded a stop and has not updated since: the run ended on "
-        "purpose.",
-    }[status]
-    if row["halted"] is False or (pd.notna(row["halted"]) and not row["halted"]):
-        explanation += " The checkpoint is not halted."
-    return explanation
+    if status == "stopped":
+        return "Stopped on purpose"
+    if pd.isna(poll) or poll <= 0:
+        return "No check interval recorded"
+    checks = f"checks every {float(poll):g}s"
+    limit = f"{float(poll) * HEARTBEAT_STALE_AFTER_POLLS:g} seconds"
+    if status == "stale":
+        return f"No update for over {limit}; {checks}"
+    return f"Updated within {limit}; {checks}"
 
 
 def _health_label(health: queries.RunHealth) -> str:
@@ -500,8 +487,8 @@ def _health_detail(
             case _:
                 detail = _explain_status(row, "running")
     if health.state not in ("halted", "bankrupt", "stopped") and pd.isna(row["halted"]):
-        detail += " No halt flag is recorded in the latest checkpoint."
-    return f"{detail} Checked {tz.label(current, '%H:%M:%S')}."
+        detail += "\nHalt flag: not recorded"
+    return f"{detail}\nChecked {tz.label(current, '%H:%M:%S')}"
 
 
 @st.fragment(run_every=REFRESH_SECONDS)
@@ -581,8 +568,8 @@ def freshness_line(run_id: str, mode: str) -> None:
                 if queries.is_stopped(row.get("stopped_at"), heartbeat)
                 else queries.run_status(heartbeat, row["poll_seconds"], current),
             )
-            + (f" Last updated: {tz.label(heartbeat)}." if pd.notna(heartbeat) else "")
-            + f" Checked {tz.label(current, '%H:%M:%S')}.",
+            + (f"\nLast updated: {tz.label(heartbeat)}" if pd.notna(heartbeat) else "")
+            + f"\nChecked {tz.label(current, '%H:%M:%S')}",
         )
         + '<span class="sep" aria-hidden="true">\u00b7</span>'
         + ui.hint(

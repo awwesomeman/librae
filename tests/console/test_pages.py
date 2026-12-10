@@ -783,9 +783,7 @@ def test_an_unknown_halt_flag_is_part_of_the_chips_hint_not_a_second_label(
     ).run()
     head = _html(app, 'class="strategy-head"')
     assert f"state-{state}" in head and "Halt Unknown" not in head
-    assert (
-        "No halt flag is recorded in the latest checkpoint." in head.split("strategy-head-meta")[0]
-    )
+    assert "Halt flag: not recorded" in head.split("strategy-head-meta")[0]
 
 
 def test_a_backtest_shows_no_status_and_never_reads_run_state(monkeypatch) -> None:
@@ -2029,7 +2027,7 @@ def test_a_stopped_run_is_not_called_stalled_anywhere_and_keeps_a_halt_reason(mo
     assert 'class="run-state state-stopped"' in head
     assert "Halted before stopping: Contract Bars Ended." in head
     meta = _html(app, 'class="strategy-head-meta"')
-    assert "Stalled" not in meta and "ended on purpose" in meta
+    assert "Stalled" not in meta and "Stopped on purpose" in meta
 
     # A stopped run's data is history even when bankruptcy outranks its chip.
     row = query(queries.ACCOUNT_OVERVIEW).set_index("run_id").loc[STOPPED_RUN].copy()
@@ -2053,7 +2051,7 @@ def test_a_versioned_run_shows_its_version_code_and_an_unversioned_one_says_so(
     head = _html(app, 'class="strategy-head"')
     assert f">{code}</button>" in head
     # The full version and the code behind it are the tag's hover text.
-    assert VERSIONS["run-trend"] in head and CODE_REVISIONS["run-trend"] in head
+    assert f"Version: {VERSIONS['run-trend']}\nImage: {CODE_REVISIONS['run-trend']}" in head
     labels = app.selectbox(key=common.RUN_KEY).options
     assert [label.split(" \u00b7 ")[-1] for label in labels] == [
         f"version {code}",
@@ -2063,7 +2061,7 @@ def test_a_versioned_run_shows_its_version_code_and_an_unversioned_one_says_so(
     app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("live").run()
     assert not app.exception
     head = _html(app, 'class="strategy-head"')
-    assert ">Unversioned</button>" in head and "No code revision was recorded" in head
+    assert ">Unversioned</button>" in head and "No image recorded" in head
 
 
 def test_the_run_directory_has_a_version_column_with_unversioned_runs_marked(
@@ -2127,3 +2125,33 @@ def test_a_strategy_with_one_run_has_nothing_to_compare_in_settings(monkeypatch)
     ).run()
     assert not app.exception
     assert any("no other run to compare" in info.value for info in app.info)
+
+
+def test_the_version_hover_is_short_lines_and_the_image_is_cut_to_twelve_digits() -> None:
+    from librae.console import ui
+
+    tag = ui.version_tag("1a2b3c4d5e6f708192a3b4c5d6e7f801", "sha256:" + "ab12" * 16)
+    assert (
+        "Same version = same code and settings\n"
+        "Version: 1a2b3c4d5e6f708192a3b4c5d6e7f801\n"
+        "Image: sha256:ab12ab12ab12" in tag
+    )
+    assert "ab12ab12ab12ab12" not in tag
+    assert "No image recorded (older run, or run outside a container)" in ui.version_tag(None, None)
+    assert "white-space: pre-line" in ui._stylesheet()
+
+
+@pytest.mark.parametrize(
+    ("status", "poll", "text"),
+    [
+        ("running", 30, "Updated within 90 seconds; checks every 30s"),
+        ("stale", 30, "No update for over 90 seconds; checks every 30s"),
+        ("not polling", None, "No check interval recorded"),
+        ("stopped", 30, "Stopped on purpose"),
+    ],
+)
+def test_a_status_explanation_is_one_short_line(status, poll, text) -> None:
+    from librae.console import common
+
+    row = pd.Series({"poll_seconds": poll, "halted": False})
+    assert common._explain_status(row, status) == text

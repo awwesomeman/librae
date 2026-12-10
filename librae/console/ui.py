@@ -104,24 +104,19 @@ STATE_LABELS = {
 
 
 def version_tag(version: object, code_revision: object) -> str:
-    """A run's short version code as a tag, with the full version and its code on hover.
+    """A run's short version code as a tag, with the full version and its image on hover.
 
-    A run without a version reads ``Unversioned``, and its hover text says why.
+    A run without a version reads ``Unversioned``, and its hover text says why. Hover text
+    is one ``Label: value`` per line.
     """
     label = queries.version_label(version)
     if queries.version_code(version) is None:
-        detail = (
-            "No code revision was recorded for this run, so it has no version: it ran before "
-            "versions were recorded, or outside a container."
-        )
+        detail = "No image recorded (older run, or run outside a container)"
     else:
-        detail = (
-            f"Strategy version {version}: the code revision and the strategy's settings, "
-            "without mode, date range, data source, broker or account. Runs of one strategy "
-            f"with the same version ran the same code and settings. Code revision: {code_revision}"
-            " (the container image ID; resolve an image reference to it with "
-            "docker buildx imagetools inspect)."
-        )
+        image = str(code_revision)
+        if len(image) > len("sha256:") + 12:
+            image = image[: len("sha256:") + 12]
+        detail = f"Same version = same code and settings\nVersion: {version}\nImage: {image}"
     return f'<span class="mode-badge">{hint(label, detail)}</span>'
 
 
