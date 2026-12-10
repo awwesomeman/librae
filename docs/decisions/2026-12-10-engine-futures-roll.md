@@ -497,7 +497,9 @@ Shioaji resolver as an `sdk_contract` test) come with the live roll.
 Each PR merges on its own and leaves every existing run unchanged.
 
 1. **Schema** (`feat(db)!`). `position_events.contract` and its record field;
-   schema revision 15. Always NULL until PR 3. Risk: a schema change, so an
+   schema revision 15, shared with the
+   [strategy version](2026-12-10-strategy-version.md#3-schema) columns in the
+   same PR. Always NULL until PR 3. Risk: a schema change, so an
    independent review; applying the migration to a production database is a
    deployment step that needs the maintainer's approval.
 2. **Schedule and helpers** (`feat(config)`). The TAIFEX index futures schedule
