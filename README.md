@@ -114,7 +114,7 @@ supplies timezone-aware OHLCV and any features; Librae owns validation,
 execution timing, portfolio state, costs, and output. `RunConfig` carries the
 same declarations for sim and live runs, and `Backtest(config=...)` takes it in
 place of the keyword arguments above (see
-[Engine usage](docs/guides/engine-usage.md#backtest)); `output` is a
+[Engine usage](docs/guides/engine-usage/backtest.md#backtest)); `output` is a
 `BacktestOutput` with metrics, trade events, and equity per account.
 
 ## Next steps

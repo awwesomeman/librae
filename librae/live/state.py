@@ -170,7 +170,7 @@ class TrackedOrder:
     executed_at: datetime | None = None
     # WHY: what a failed placement raised is for the order ledger only, so the
     # checkpoint document leaves it out and keeps its shape; see the
-    # ``state_store`` contract in architecture.md.
+    # ``state_store`` contract in docs/architecture/run-configuration.md.
     error: str = ""
 
     def __post_init__(self) -> None:

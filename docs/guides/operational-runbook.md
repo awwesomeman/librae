@@ -180,7 +180,7 @@ poll-error path below when `order_adapter` calls raise — see
 real broker calls.
 
 Poll cycle alerts (rules in
-[Engine usage → persistent poll errors](engine-usage.md#execution-policy-risk-controls-and-portfolio-diagnostics)):
+[Engine usage → persistent poll errors](engine-usage/execution-and-risk.md#execution-policy-risk-controls-and-portfolio-diagnostics)):
 
 | Alert or cause | Meaning | Action |
 |---|---|---|
@@ -199,7 +199,7 @@ accepts: after a real outage that long, the drawdown check stays off until
 `reset_halt()`.
 
 Periodic reconciliation alerts (thresholds and rules in
-[Engine usage → Reconciliation](engine-usage.md#reconciliation-live-only)):
+[Engine usage → Reconciliation](engine-usage/live-operations.md#reconciliation-live-only)):
 
 | Alert or cause | Meaning | Action |
 |---|---|---|
@@ -208,13 +208,13 @@ Periodic reconciliation alerts (thresholds and rules in
 | Periodic Reconciliation Failed, Periodic Position Reconciliation Mismatch | An unclassified read error (auth, permission, bad response) or a broker/local disagreement; halted at once | Find the cause before `reset_halt()` |
 
 Order placement alerts (rules in
-[Engine usage → order lifecycle](engine-usage.md#related-multi-leg-order-contract)):
+[Engine usage → order lifecycle](engine-usage/order-contracts.md#related-multi-leg-order-contract)):
 
 | Alert or cause | Meaning | Action |
 |---|---|---|
 | Order Rejected | The venue refused the order, with its reason after `venue:`, or reported it rejected. Nothing rests at the venue for it. Halted for an ungrouped order or an account-level refusal (credentials, permissions, clock); otherwise only its group was cancelled, and a target rebalance stopped until the next bar's decision. A target rebalance leg that fails unfilled when its symbol's leg also did on the previous target rebalance, with no fill since, halts instead, and the alert says so; so does one ending as Order Cancelled or Order Timeout. An alert that says `not recorded yet (<error>)` met a state store outage: the stop, and the group's unsent legs it dropped, hold in the process and Poll Failing follows while the store is down. Pushed as Halted, or as Order Group Failed when only its group was cancelled. A failed flatten or drawdown exit alerts as Exit Skipped, caused by Close Rejected or Close Cancelled, instead (see [Unclosable remainders](#unclosable-remainders)) | Fix what the reason names, then `reset_halt()` if halted; after a repeated rebalance leg failure the next decision sends the leg again, so fix its cause first. For a store outage, restore the store; a restart before it recovers may send the leg once more |
 | Ambiguous Order Placement | Placement failed with an error the adapter could not classify and the client-id lookup found nothing: the order may still exist at the venue; halted. The error is in the order's `broker_orders.error` | Check the broker's order history for the client order id. `reset_halt()` refuses (`unresolved_broker_orders`) until the engine resolves the order |
-| Entry Behind Unfilled Close | An entry to open a position was next in the queue while the ledger still held that symbol: the close queued ahead of it, as a [reversal](engine-usage.md#reversing-a-position)'s, ended without filling in full. A close of a grouped position fails only its group, so this is the alert that names it. Halted before the entry went out; the entry is dropped | Check how the close ended in the broker's order history, then `reset_halt()`; the next decision plans from the book as it stands |
+| Entry Behind Unfilled Close | An entry to open a position was next in the queue while the ledger still held that symbol: the close queued ahead of it, as a [reversal](engine-usage/order-contracts.md#reversing-a-position)'s, ended without filling in full. A close of a grouped position fails only its group, so this is the alert that names it. Halted before the entry went out; the entry is dropped | Check how the close ended in the broker's order history, then `reset_halt()`; the next decision plans from the book as it stands |
 | Post-fill Risk Breach | A confirmed entry fill, from a status read or a cancel's answer, took the account past `max_position_weight` or the gross or net exposure limit (the message names the limit and the order); halted, every tracked order cancelled. It takes precedence over Order Rejected, Order Cancelled or Order Timeout for that order | Find why the fill exceeded what was sized, such as a fill on a cancel that arrived late, then `reset_halt()` |
 | Order Report Not Applied | The venue's status answer for the named order does not match what the engine tracks, or the executor could not read it (the message says how). The order stays tracked and under its timeout, if one is set, which cancels it; without one the strategy stays blocked behind it. Not halted. Repeats as a [lasting problem](#lasting-problems); the cases met while cancelling are under [Halt not persisted](#halt-not-persisted) | Compare that order and its position at the broker with the ledger, and fix the adapter or venue cause |
 | Order Stuck | The named order is still tracked with nothing ending it, and no strategy decision runs while it is. One of: the venue has not confirmed a cancel the engine sent, a cycle after the one that first found it so, and the message says what the venue last answered or which status read and cancel failed; the venue has not finished a cancel it started itself, past the order's timeout or, with none, a bar after placement; or the order is still working a bar after placement with no `live_order_timeout_seconds`. Not halted: the engine keeps waiting, and resends its own cancel each cycle unless the venue reports it pending. Repeats as a [lasting problem](#lasting-problems) | Check the order at the venue: whether it is still working, and whether the venue answers for it at all. Cancel it there if it must not fill, or `halt()` to stop the account. An order without a timeout may rest by design, such as a `gtc` limit; set `live_order_timeout_seconds` if the strategy should not wait on one |
@@ -224,7 +224,7 @@ Order placement alerts (rules in
 
 A feed that stops advancing alerts; only an adapter that reports its
 session lost restarts the run (rules in
-[Engine usage → data readiness](engine-usage.md#data-readiness-and-staleness-live-and-sim)):
+[Engine usage → data readiness](engine-usage/live-operations.md#data-readiness-and-staleness-live-and-sim)):
 
 | Alert or cause | Meaning | Action |
 |---|---|---|
@@ -365,7 +365,7 @@ revalue and can reset immediately.
 
 `./deploy/trade.sh halt <deployment_id>` halts a running deployment without
 stopping it. It sends SIGUSR1, which the engine records as a halt request
-([engine behavior](engine-usage.md#execution-policy-risk-controls-and-portfolio-diagnostics)).
+([engine behavior](engine-usage/execution-and-risk.md#execution-policy-risk-controls-and-portfolio-diagnostics)).
 
 - It refuses a deployment that is not ready or not managed, and signals
   nothing: the engine installs its handlers before it reports ready, and a
@@ -406,14 +406,14 @@ stopping it. It sends SIGUSR1, which the engine records as a halt request
 To resume after the review in [Kill-switch rehearsal](#kill-switch-rehearsal),
 run `./deploy/trade.sh reset <deployment_id>`. It sends SIGUSR2, which the
 engine records as a request to `reset_halt()`
-([engine behavior](engine-usage.md#execution-policy-risk-controls-and-portfolio-diagnostics)),
+([engine behavior](engine-usage/execution-and-risk.md#execution-policy-risk-controls-and-portfolio-diagnostics)),
 and refuses a deployment that is not ready or not managed as `halt` does. A
 signal carries no answer back, so the outcome arrives as an alert:
 
 | Alert | Meaning | Action |
 |---|---|---|
 | ✅ Halted resolved, and ✅ Resumed Trading in the strategy chat | Reset; the next cycle reconciles with the broker before any new decision, as in the `reset_halt()` step of [Kill-switch rehearsal](#kill-switch-rehearsal). A pause stays in place ([Pausing entries](#pausing-entries)) | Watch for reconciliation alerts. A **Store Write Failing** alert saying `halt reset checkpoint not written` means the reset holds only in this process and a restart resumes halted: restore the state store |
-| Halt Reset Refused | Nothing changed; the message names why ([causes](engine-usage.md#execution-policy-risk-controls-and-portfolio-diagnostics)). A readiness reason comes with its required action | Act on the cause, then run `reset` again |
+| Halt Reset Refused | Nothing changed; the message names why ([causes](engine-usage/execution-and-risk.md#execution-policy-risk-controls-and-portfolio-diagnostics)). A readiness reason comes with its required action | Act on the cause, then run `reset` again |
 
 Until one of them arrives, the request lives only in the running process, as
 for `halt`. If the container restarts first, the new runner never saw it and
@@ -422,7 +422,7 @@ restarts halted; run `reset` again once `inspect` reports `phase=running`.
 ## Halt not persisted
 
 A halt whose checkpoint write fails is still applied in memory
-([engine behavior](engine-usage.md#execution-policy-risk-controls-and-portfolio-diagnostics)).
+([engine behavior](engine-usage/execution-and-risk.md#execution-policy-risk-controls-and-portfolio-diagnostics)).
 A live halt is first written to the halt file, which `trade.sh` keeps on the
 named volume `quant_<deployment_id>_halt`; until the checkpoint records the
 halt, that file keeps a restart halted.
@@ -569,7 +569,7 @@ Placement**. Once
 request on a halted account is refused with a **Flatten Refused** alert; right after `reset_halt()` it waits until reconciliation has verified
 the book. A request pending at a restart is dropped, so request it again. Engine
 behavior is in
-[engine-usage.md](engine-usage.md#execution-policy-risk-controls-and-portfolio-diagnostics).
+[engine-usage.md](engine-usage/execution-and-risk.md#execution-policy-risk-controls-and-portfolio-diagnostics).
 
 A **Max Drawdown Breach** alert that says `exits wait on the working orders'
 cancellation` met strategy orders still working: it cancelled them and
@@ -599,7 +599,7 @@ expose them, so the strategy's runner provides the entry point. They are safe
 from any thread but not from a signal handler, since they wait for the poll
 cycle in progress; `request_halt()` and `request_halt_reset()` are the
 signal-safe calls. Like `halt()`, they raise unless `run()` holds the account
-([engine behavior](engine-usage.md#execution-policy-risk-controls-and-portfolio-diagnostics)).
+([engine behavior](engine-usage/execution-and-risk.md#execution-policy-risk-controls-and-portfolio-diagnostics)).
 To start paused, pause before stopping; after a crash or on a first start,
 pause from the runner's `on_ready` callback, which runs once `run()` holds
 the account and before the first cycle.

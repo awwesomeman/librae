@@ -26,7 +26,8 @@ execution, notifications, monitoring, or deployment.
 
 These are replaceable integrations, not required dependencies of the
 calculation core. The exact callback and adapter signatures are in the Config
-API and callback reference in `architecture.md`.
+API and callback reference in
+[the run configuration page](../architecture/run-configuration.md).
 Third-party packages should import engine-facing contracts from
 `librae.integrations`.
 `librae.orchestration.live.build_live_trader()` is the convenience factory for the
@@ -80,7 +81,7 @@ ad hoc SQL. `timescale_reader.load_backtest_output(run_id)` rebuilds a stored ru
 fast instead of relying on the `CHECK` constraint at `INSERT`.
 The reference database stores a run's bars in `run_bars`, never collected
 market data; see
-[Data acquisition and ownership boundary](../../architecture.md#data-acquisition-and-ownership-boundary).
+[Data acquisition and ownership boundary](../architecture/data-ownership.md#data-acquisition-and-ownership-boundary).
 `write_run_bars()` takes one run and one complete `MarketDataSubscription`
 instead of a collection of optional scalar filters, and stores each
 `(ts, available_at)` version once.
@@ -89,7 +90,7 @@ restart, rows at or behind the durable event watermark can be replayed without
 re-running strategy or execution, so a custom sink must be idempotent on the
 exact subscription identity plus `(ts, available_at)`. A plain callback is
 best-effort; the built-in Timescale sink declares durable delivery (see
-[OHLCV audit delivery](engine-usage.md#ohlcv-audit-delivery)) and writes
+[OHLCV audit delivery](engine-usage/live-operations.md#ohlcv-audit-delivery)) and writes
 `run_bars`.
 
 Backtest database reuse is disabled unless the caller supplies
@@ -290,10 +291,10 @@ without a run ID are not selectable in the console.
   unavailable.
 - Accounts are never combined: every account-level panel shows one
   account in its own currency. Combined PnL and reporting-currency conversion
-  stay caller-owned, per `architecture.md`.
+  stay caller-owned, per [the run configuration page](../architecture/run-configuration.md).
 - Price panels read the bars the run stored in `run_bars`, the latest version
   of each. A sim or live run stores the bars behind its decisions (see
-  [architecture.md](../../architecture.md#data-acquisition-and-ownership-boundary));
+  [data ownership](../architecture/data-ownership.md#data-acquisition-and-ownership-boundary));
   a backtest only when saved with `store_bars=True`, so one saved without it
   has no price chart, no mark for its open positions, and no forward-return
   statistics.
@@ -400,7 +401,8 @@ The reference factory also reads, from the environment:
 What each audience gets, how loud and how it reads is in the
 [operational runbook](operational-runbook.md#alert-delivery).
 
-See the LiveTrader callback signatures in `architecture.md` for the exact
+See the LiveTrader callback signatures in
+[the run configuration page](../architecture/run-configuration.md#livetrader-callback-signatures-writing-your-own-db-sink-or-notifier) for the exact
 callable contracts. Callbacks such as `on_bar`, `on_position_event`, and
 `on_heartbeat` can feed an existing observability stack.
 `on_financing_cash_flow` receives each applied shadow-simulation financing

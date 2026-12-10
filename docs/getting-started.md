@@ -184,7 +184,7 @@ before promoting a strategy beyond research.
 A registered symbol needs no configuration; any other symbol is declared in
 `instrument_overrides`. The fields, which broker rules apply, and where to
 look up the real-world values are in
-[Declaring an instrument](guides/engine-usage.md#declaring-an-instrument).
+[Declaring an instrument](guides/engine-usage/instruments-and-futures.md#declaring-an-instrument).
 
 ## Environment variables
 

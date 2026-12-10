@@ -415,7 +415,7 @@ END $$;
 -- values. A correction is stored beside the version it corrects, so what a
 -- decision saw is never overwritten; a repeat of a stored version is ignored
 -- and keeps the time it was first received. Which bars are stored is in
--- architecture.md ("Data acquisition and ownership boundary").
+-- docs/architecture/data-ownership.md ("Data acquisition and ownership boundary").
 -- observed_at is when a sim/live engine received the version; NULL for bars a
 -- backtest stored, which it replayed rather than observed.
 CREATE TABLE IF NOT EXISTS run_bars (
