@@ -15,6 +15,7 @@ from librae.core.trading_calendar import (
     next_session_open,
     session_bounds,
     session_label,
+    sessions_in_range,
 )
 from librae.core.utils import validate_contract_month
 
@@ -87,3 +88,40 @@ def final_settlement_follows(session: date) -> bool:
         taifex_final_settlement_day(f"{index // 12}{index % 12 + 1:02d}") == following
         for index in (month_index - 1, month_index)
     )
+
+
+@cache
+def taifex_roll_session(contract_month: str) -> date:
+    """First session on which a rolled series no longer holds ``contract_month``.
+
+    The session before the month's final settlement session: a roll there
+    trades both months in an ordinary session and leaves a whole session to
+    recover a failed roll before the month is cash-settled.
+    """
+    day = taifex_final_settlement_day(contract_month) - timedelta(days=1)
+    while not sessions_in_range(day, day, TAIFEX_INDEX_CALENDAR):
+        day -= timedelta(days=1)
+    return day
+
+
+@cache
+def taifex_rolled_month(session: date) -> str:
+    """Contract month, ``"YYYYMM"``, a rolled TAIFEX index futures series holds on ``session``.
+
+    The nearest month whose roll session (``taifex_roll_session``) is still
+    ahead, so from the first bar of that session on the series holds the next
+    month.
+    """
+    if type(session) is not date:
+        raise TypeError("session must be a date")
+    if not sessions_in_range(session, session, TAIFEX_INDEX_CALENDAR):
+        raise ValueError(f"{session.isoformat()} is not a {TAIFEX_INDEX_CALENDAR} session")
+    # A closure only defers settlement past the third Wednesday; the roll
+    # session, the last one before settlement, still precedes it, so no
+    # earlier month is held in this one.
+    month_index = session.year * 12 + session.month - 1
+    while True:
+        month = f"{month_index // 12}{month_index % 12 + 1:02d}"
+        if taifex_roll_session(month) > session:
+            return month
+        month_index += 1

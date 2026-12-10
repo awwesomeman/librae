@@ -48,6 +48,8 @@ from numbers import Real
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
+    from datetime import date
+
     import pandas as pd
 
     from librae.core.run_config import RunConfig
@@ -56,6 +58,7 @@ if TYPE_CHECKING:
 from librae.config.market_config import load_market_configs
 from librae.config.taifex_margin import taifex_index_margin
 from librae.core.margin import MarginSpec
+from librae.core.taifex import taifex_rolled_month
 from librae.core.utils import (
     ceil_to_step,
     floor_to_step,
@@ -758,7 +761,9 @@ class ProductInfo:
     select. ``commission_per_contract`` is the per-side broker fee per
     contract, and ``margin`` the exchange's margin for every contract of it,
     built by ``margin_schedule`` on first use (TAIFEX's schedule needs the
-    trading calendar).
+    trading calendar). ``roll_schedule`` maps a session of ``calendar_id`` to
+    the contract month, ``"YYYYMM"``, a rolled series of the product holds on
+    it, or is None for a product without one.
     """
 
     product: str
@@ -775,11 +780,18 @@ class ProductInfo:
     margin_schedule: Callable[[], MarginSpec] | None = field(
         default=None, compare=False, repr=False
     )
+    roll_schedule: Callable[[date], str] | None = field(default=None, compare=False, repr=False)
 
     @property
     def margin(self) -> MarginSpec | None:
         """The exchange's margin for every contract of this product."""
         return self.margin_schedule() if self.margin_schedule is not None else None
+
+    def rolled_contract(self, session: date) -> str:
+        """The contract a rolled series holds on ``session``, as ``<product><YYYYMM>``."""
+        if self.roll_schedule is None:
+            raise ValueError(f"product {self.product!r} has no roll schedule")
+        return f"{self.product}{self.roll_schedule(session)}"
 
     def __post_init__(self) -> None:
         validate_instrument_type(
@@ -836,6 +848,7 @@ def _taifex_index_future(product: str, multiplier: float, fee: float) -> Product
         quantity_step=1.0,
         min_quantity=1.0,
         margin_schedule=partial(taifex_index_margin, product),
+        roll_schedule=taifex_rolled_month,
     )
 
 

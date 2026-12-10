@@ -33,6 +33,9 @@ AVAILABLE_AT_COLUMN = "available_at"
 # The contract a continuous series' bar is priced on (e.g. "TX202611"); a
 # change between two bars is a roll.
 CONTRACT_COLUMN = "contract"
+# On the first bar of a rolled series' new contract only: the expiring
+# contract's price at that bar's open.
+PREVIOUS_CONTRACT_OPEN_COLUMN = "previous_contract_open"
 # When a sim/live engine received a bar version: wall clock, not a bar clock.
 OBSERVED_AT_COLUMN = "observed_at"
 
