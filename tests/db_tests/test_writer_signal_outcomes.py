@@ -1792,3 +1792,22 @@ def test_save_backtest_output_writes_the_contract_each_fill_traded(
     )
     columns = [c.strip() for c in sql[sql.index("(") + 1 : sql.index(")")].split(",")]
     assert dict(zip(columns, rows[0], strict=True))["contract"] == "TX202702"
+
+
+def test_version_settings_with_nan_are_refused_before_the_database() -> None:
+    cursor = MagicMock(rowcount=1)
+
+    with pytest.raises(ValueError, match="JSON compliant"):
+        write_run_metadata(
+            "run-1",
+            "strategy",
+            ["BTCUSDT"],
+            "H1",
+            "backtest",
+            data_source="test",
+            primary_subscriptions=(_subscription(),),
+            version_settings={"params": {"x": float("nan")}},
+            cur=cursor,
+        )
+
+    cursor.execute.assert_not_called()

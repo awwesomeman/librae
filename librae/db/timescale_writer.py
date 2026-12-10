@@ -337,7 +337,11 @@ def write_run_metadata(
         json.dumps(execution_identity) if execution_identity is not None else None,
         description,
         strategy_version,
-        json.dumps(version_settings) if version_settings is not None else None,
+        (
+            json.dumps(dict(version_settings), allow_nan=False)
+            if version_settings is not None
+            else None
+        ),
         code_revision,
     )
     if cur is not None:

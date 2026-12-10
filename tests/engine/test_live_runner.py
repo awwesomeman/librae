@@ -4584,7 +4584,15 @@ class TestLiveExecutionLifecycle:
         assert resumed.run_id == first.run_id
         assert resumed._cash == first._cash
 
-        registered: list[str] = []
+        # A durable store refuses a checkpoint for a run not registered yet.
+        calls: list[tuple[str, str]] = []
+        save = store.save
+
+        def recording_save(state, orders=()):
+            calls.append(("save", state.run_id))
+            save(state, orders)
+
+        store.save = recording_save
         upgraded = LiveTrader(
             _HoldStrategy(),
             _simple_feature_fn,
@@ -4593,12 +4601,13 @@ class TestLiveExecutionLifecycle:
             cost_model=_zero_cost_model(),
             state_store=store,
             runtime_revision="image-b",
-            on_run_registered=registered.append,
+            on_run_registered=lambda run_id: calls.append(("register", run_id)),
         )
 
         assert upgraded._state_key == first._state_key
         assert upgraded.run_id != first.run_id
-        assert registered == [upgraded.run_id]
+        assert calls[:2] == [("register", upgraded.run_id), ("save", upgraded.run_id)]
+        assert [call for call in calls if call[0] == "register"] == [("register", upgraded.run_id)]
         assert upgraded._cash == config.account.initial_cash
         checkpoint = store.load(first._state_key)
         assert checkpoint is not None
