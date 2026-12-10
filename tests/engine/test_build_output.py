@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -229,6 +231,26 @@ class TestBuildOutputValid:
         final_ts = result.equity_curve[-1].ts
         assert all(snapshot.ts != final_ts for snapshot in result.position_snapshots)
         assert all(snapshot.ts != final_ts for snapshot in output.position_snapshots)
+
+
+class TestEventRecords:
+    def test_each_record_keeps_the_contract_its_fill_traded(self) -> None:
+        bt = Backtest(
+            _make_df(),
+            BuyBar5CloseBar15(),
+            data_source="test",
+            cost_model=CostModel.zero(),
+            currency="USDT",
+        )
+        result = bt.run()
+        events = [
+            replace(e, contract=f"TX20270{i + 1}") for i, e in enumerate(result.position_events)
+        ]
+        assert events
+
+        records = bt._build_event_records(replace(result, position_events=events), "run-1")
+
+        assert [r.contract for r in records] == [e.contract for e in events]
 
 
 class TestBuildOutputBeforeRun:

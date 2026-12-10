@@ -143,8 +143,9 @@ CREATE TABLE IF NOT EXISTS backtest_runs (
     -- The strategy's free-text description for readers; not part of config_hash.
     description     TEXT,
     -- The strategy version: a hash of code_revision (the image ID) and
-    -- version_settings (the run's settings without its environment). A run
-    -- without a code revision is unversioned and has neither.
+    -- version_settings (the run's settings without its environment).
+    -- strategy_version and code_revision are set together; a run without a
+    -- code revision is unversioned. version_settings may be set either way.
     strategy_version VARCHAR(32),
     version_settings JSONB,
     code_revision   TEXT,

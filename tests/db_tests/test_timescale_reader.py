@@ -163,6 +163,16 @@ class TestLoadPositionEvents:
         sql = " ".join(mock_read_sql.call_args.args[0].split())
         assert sql.endswith("ORDER BY ts, length(event_id), event_id")
 
+    @patch("librae.db.timescale_reader.pd.read_sql", return_value=pd.DataFrame())
+    @patch("librae.db.timescale_reader.get_conn")
+    def test_reads_the_contract_each_fill_traded(self, mock_conn_ctx, mock_read_sql):
+        mock_conn_ctx.return_value = _mock_conn(MagicMock())
+
+        load_position_events("run-1")
+
+        sql = " ".join(mock_read_sql.call_args.args[0].split())
+        assert "cash_flow, contract FROM position_events" in sql
+
 
 class TestLoadSignalEvents:
     @patch("librae.db.timescale_reader.pd.read_sql")

@@ -1,7 +1,7 @@
 # Futures positions roll in the engine, on the product's schedule
 
 Date: 2026-12-10
-Status: Proposed
+Status: Accepted
 
 ## Contents
 
