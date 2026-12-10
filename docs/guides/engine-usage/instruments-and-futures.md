@@ -204,3 +204,49 @@ bt = Backtest(
 )
 bt.run()
 ```
+
+### Rolled series from per-contract bars
+
+A rolled series is each held contract's raw bars, switched on the product's
+roll schedule (`roll_schedule` on `ProductInfo`). For TAIFEX index futures
+(`TX`, `MTX`, `TMF`) a month is held until the session before its final
+settlement session (`taifex_final_settlement_day`, which defers past
+closures); from that session's first bar, in every `session_mode` and
+intraday, the series holds the next month. When a closure precedes the
+settlement session, the switch is the last session before the closure. The
+[futures roll decision](../../decisions/2026-12-10-engine-futures-roll.md#2-the-schedule-belongs-to-the-product)
+gives the reasons.
+
+`splice_contract_bars` builds the series from one frame per dated contract,
+keyed `<product><YYYYMM>`:
+
+```python
+from librae import splice_contract_bars
+
+rolled = splice_contract_bars({"TX202611": nov, "TX202612": dec}, "TX")
+```
+
+Every bar gets `contract`; the first bar of each new contract also gets
+`previous_contract_open`, the expiring contract's open at that bar's start
+(the price a roll's close trades at). The splice refuses a contract the
+schedule holds with no bar in its sessions, and an expiring contract without
+a bar at the switch. Until the engine rolls positions, the `contract` column
+puts the series under the rule above: exit before the switch.
+
+Executions use raw prices. Features may use an additive adjustment, built from
+the same two columns, but only back to the contract held at the decision:
+
+- `roll_offset(bars)` sums each switch bar's spread (`open` minus
+  `previous_contract_open`) up to each bar. `bars["close"] - roll_offset(bars)`
+  is the forward-adjusted series: point-in-time, but its level depends on
+  where the data starts, so precompute only its differences (point returns,
+  ranges, the gap between two averages).
+- `adjust_to_held_contract(window)` moves a window's prices to its last bar's
+  contract. On a window ending at the decision bar it uses no later bar and
+  does not depend on where the window starts. Applied once to the whole
+  sample, it is look-ahead: earlier values carry later rolls, and
+  `validate_feature_causality` fails.
+- Anything divided by a price (percentage returns, ratios, volatility as a
+  fraction) takes a raw price as its denominator, or is computed on
+  `adjust_to_held_contract` of the window ending at the decision. Features on
+  price levels use that window too.
