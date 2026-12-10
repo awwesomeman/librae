@@ -40,6 +40,7 @@ read them as history.
 - [Executable quantity and execution equity](2026-09-08-executable-quantity-and-execution-equity.md)
 - [Live rebalance replans from fresh facts](2026-09-08-live-rebalance-replans-from-fresh-facts.md)
 - [Futures positions roll in the engine](2026-12-10-engine-futures-roll.md)
+- [When a strategy decides is set apart from its bar timeframe](2026-12-10-scheduled-decisions.md)
 - [Market adapter and hub abstraction](2026-03-26-market-adapter-architecture.md)
 
 ## Database and data storage
