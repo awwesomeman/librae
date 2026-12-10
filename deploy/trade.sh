@@ -104,7 +104,7 @@ HALT_TIMEOUT_SECONDS="${TRADE_HALT_TIMEOUT_SECONDS:-30}"
 #   REQUIRED_DEPLOY_PROTOCOL: the runner then speaks the ready, halt, signal
 #   and argument contract used below.
 # Tests fail when either value differs from the Librae beside this script.
-REQUIRED_SCHEMA_REVISION=14
+REQUIRED_SCHEMA_REVISION=15
 REQUIRED_DEPLOY_PROTOCOL=0
 
 container_name() {

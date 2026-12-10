@@ -158,3 +158,75 @@ def test_bootstrap_checks_tables_only_in_the_current_schema() -> None:
     for block in re.findall(r"DO \$\$.*?END\s*\$\$;", schema, flags=re.DOTALL):
         if "to_regclass(" in block:
             assert "target text := quote_ident(current_schema());" in block
+
+
+def _table_body(schema: str, table: str) -> str:
+    match = re.search(rf"CREATE TABLE IF NOT EXISTS {table} \((.*?)\n\);", schema, flags=re.DOTALL)
+    assert match, f"no CREATE TABLE {table}"
+    return match.group(1)
+
+
+def _integrity_check(schema: str) -> str:
+    """The final DO block, which refuses a bootstrap missing any part of the revision."""
+    end = schema.index("did not produce the complete Librae schema revision")
+    return schema[schema.rindex("DO $$", 0, end) : end]
+
+
+# Every column a revision adds is nullable, so rows written before it stay valid.
+NULLABLE_COLUMNS = {
+    "backtest_runs": {
+        "strategy_version": "VARCHAR(32)",
+        "version_settings": "JSONB",
+        "code_revision": "TEXT",
+    },
+    "position_events": {"contract": "TEXT"},
+}
+RUN_CONSTRAINTS = {
+    "chk_version_settings_object": (
+        "CHECK (version_settings IS NULL OR jsonb_typeof(version_settings) = 'object')"
+    ),
+    "chk_strategy_version_code_revision": (
+        "CHECK ((strategy_version IS NULL) = (code_revision IS NULL))"
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("table", "column", "sql_type"),
+    [(t, c, sql_type) for t, cols in NULLABLE_COLUMNS.items() for c, sql_type in cols.items()],
+)
+def test_bootstrap_declares_each_revision_15_column_nullable(
+    table: str, column: str, sql_type: str
+) -> None:
+    body = _table_body(BOOTSTRAP.read_text(encoding="utf-8"), table)
+
+    declared = re.findall(rf"^\s{{4}}{column}\s+(.*?),?$", body, flags=re.MULTILINE)
+    assert declared == [sql_type]
+
+
+@pytest.mark.parametrize(("name", "check"), RUN_CONSTRAINTS.items())
+def test_bootstrap_constrains_the_strategy_version_columns(name: str, check: str) -> None:
+    body = " ".join(_table_body(BOOTSTRAP.read_text(encoding="utf-8"), "backtest_runs").split())
+
+    assert f"CONSTRAINT {name} {check}" in body
+
+
+def test_bootstrap_indexes_runs_by_strategy_version() -> None:
+    schema = " ".join(BOOTSTRAP.read_text(encoding="utf-8").split())
+
+    assert (
+        "CREATE INDEX IF NOT EXISTS idx_backtest_runs_strategy_version "
+        "ON backtest_runs(strategy_name, strategy_version);"
+    ) in schema
+
+
+def test_integrity_check_refuses_a_bootstrap_without_a_revision_15_part() -> None:
+    check = _integrity_check(BOOTSTRAP.read_text(encoding="utf-8"))
+
+    assert "column_name IN ('strategy_version', 'version_settings', 'code_revision')" in check
+    assert ") <> 3" in check
+    assert (
+        "conname IN ('chk_version_settings_object', 'chk_strategy_version_code_revision')" in check
+    )
+    assert ") <> 2" in check
+    assert "AND table_name = 'position_events'\n             AND column_name = 'contract'" in check

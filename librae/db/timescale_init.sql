@@ -31,12 +31,12 @@ CREATE TABLE IF NOT EXISTS librae_schema_revision (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 INSERT INTO librae_schema_revision (singleton, revision)
-VALUES (TRUE, 14)
+VALUES (TRUE, 15)
 ON CONFLICT (singleton) DO NOTHING;
 DO $$
 BEGIN
-    IF (SELECT revision FROM librae_schema_revision WHERE singleton = TRUE) <> 14 THEN
-        RAISE EXCEPTION 'database schema revision does not match bootstrap revision 14';
+    IF (SELECT revision FROM librae_schema_revision WHERE singleton = TRUE) <> 15 THEN
+        RAISE EXCEPTION 'database schema revision does not match bootstrap revision 15';
     END IF;
 END
 $$;
@@ -142,6 +142,12 @@ CREATE TABLE IF NOT EXISTS backtest_runs (
     execution_identity JSONB,
     -- The strategy's free-text description for readers; not part of config_hash.
     description     TEXT,
+    -- The strategy version: a hash of code_revision (the image ID) and
+    -- version_settings (the run's settings without its environment). A run
+    -- without a code revision is unversioned and has neither.
+    strategy_version VARCHAR(32),
+    version_settings JSONB,
+    code_revision   TEXT,
     CONSTRAINT chk_mode CHECK (mode IN ('backtest', 'sim', 'live')),
     CONSTRAINT chk_run_data_sources_object
         CHECK (jsonb_typeof(data_source_by_symbol) = 'object'),
@@ -155,12 +161,18 @@ CREATE TABLE IF NOT EXISTS backtest_runs (
         ),
     CONSTRAINT chk_session_mode CHECK (session_mode IN ('regular', 'extended', 'overnight')),
     CONSTRAINT chk_execution_identity_object
-        CHECK (execution_identity IS NULL OR jsonb_typeof(execution_identity) = 'object')
+        CHECK (execution_identity IS NULL OR jsonb_typeof(execution_identity) = 'object'),
+    CONSTRAINT chk_version_settings_object
+        CHECK (version_settings IS NULL OR jsonb_typeof(version_settings) = 'object'),
+    CONSTRAINT chk_strategy_version_code_revision
+        CHECK ((strategy_version IS NULL) = (code_revision IS NULL))
 );
 CREATE INDEX IF NOT EXISTS idx_backtest_runs_config_hash
     ON backtest_runs(config_hash) WHERE config_hash IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_backtest_runs_cache_key
     ON backtest_runs(backtest_cache_key) WHERE backtest_cache_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_backtest_runs_strategy_version
+    ON backtest_runs(strategy_name, strategy_version);
 
 -- ============================================================
 -- execution_runtime_state -- atomic sim/live restart checkpoint
@@ -286,6 +298,9 @@ CREATE TABLE IF NOT EXISTS position_events (
     -- Contracts: only the costs, plus the gross PnL a reduce or close
     -- realizes; margin is a requirement on equity, never moved through cash.
     cash_flow       DOUBLE PRECISION,
+    -- The dated contract this fill traded, <product><YYYYMM> such as TX202701;
+    -- NULL for a symbol the engine does not roll.
+    contract        TEXT,
     CONSTRAINT chk_event_side CHECK (side IN ('long', 'short')),
     CONSTRAINT chk_event_type CHECK (event_type IN ('open', 'add', 'reduce', 'close')),
     CONSTRAINT chk_event_mode CHECK (mode IN ('backtest', 'sim', 'live')),
@@ -509,6 +524,19 @@ BEGIN
              AND table_name = 'backtest_runs'
              AND column_name = 'stopped_at'
        )
+       OR (
+           SELECT count(*)
+           FROM information_schema.columns
+           WHERE table_schema = current_schema()
+             AND table_name = 'backtest_runs'
+             AND column_name IN ('strategy_version', 'version_settings', 'code_revision')
+       ) <> 3
+       OR (
+           SELECT count(*)
+           FROM pg_constraint
+           WHERE conrelid = to_regclass(target || '.backtest_runs')
+             AND conname IN ('chk_version_settings_object', 'chk_strategy_version_code_revision')
+       ) <> 2
        OR NOT EXISTS (
            SELECT 1
            FROM information_schema.columns
@@ -530,6 +558,13 @@ BEGIN
              AND table_name = 'position_events'
              AND column_name = 'initial_margin'
        )
+       OR NOT EXISTS (
+           SELECT 1
+           FROM information_schema.columns
+           WHERE table_schema = current_schema()
+             AND table_name = 'position_events'
+             AND column_name = 'contract'
+       )
        OR EXISTS (
            SELECT 1
            FROM information_schema.columns
@@ -550,7 +585,7 @@ BEGIN
            WHERE indexrelid = to_regclass(target || '.idx_run_bars_unique')
              AND indnullsnotdistinct
        ) THEN
-        RAISE EXCEPTION 'bootstrap did not produce the complete Librae schema revision 14';
+        RAISE EXCEPTION 'bootstrap did not produce the complete Librae schema revision 15';
     END IF;
 END
 $$;
