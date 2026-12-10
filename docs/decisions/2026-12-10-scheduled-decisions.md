@@ -41,13 +41,10 @@ open. A strategy that acts at a few fixed points in the session cannot say so.
   with time rules anchored to the security's open and close plus an offset in
   minutes, and fixed clock times (`TimeRules.At`). A backtest fires an event
   with the next data slice; live fires on the wall clock [1].
-- zipline `schedule_function(func, date_rule, time_rule)`: `time_rules.
-  market_open/market_close(offset)`, while `handle_data` still runs every
-  bar [2].
 - backtrader `add_timer(when=SESSION_START|SESSION_END, offset, weekdays,
-  monthdays)`; `notify_timer` may arrive after `when` [3].
+  monthdays)`; `notify_timer` may arrive after `when` [2].
 - NautilusTrader `clock.set_time_alert` and `set_timer` in strategy code; live
-  fires an overdue alert at once [4].
+  fires an overdue alert at once [3].
 
 Common to these: when to decide and the data frequency are two settings, and
 the decision time is a session open or close plus an offset, with date rules
@@ -222,9 +219,7 @@ Read in the original by the design this record adopts.
 
 1. QuantConnect documentation, Scheduled Events,
    https://www.quantconnect.com/docs/v2/writing-algorithms/scheduled-events
-2. zipline-reloaded API reference, `schedule_function`,
-   https://zipline.ml4trade.ai/api-reference.html
-3. backtrader documentation, Timers,
+2. backtrader documentation, Timers,
    https://www.backtrader.com/docu/timers/timers/
-4. NautilusTrader documentation, Strategies (timers and time alerts),
+3. NautilusTrader documentation, Strategies (timers and time alerts),
    https://nautilustrader.io/docs/latest/concepts/strategies
