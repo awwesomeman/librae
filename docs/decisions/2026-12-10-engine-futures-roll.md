@@ -108,7 +108,8 @@ Bracketed numbers refer to [Sources](#sources); each was read in the original.
 
 What this design takes from them:
 
-- Orders and positions are on real contracts (LEAN); the continuous symbol is
+- Orders and positions are on real contracts, and a roll is two ordinary orders,
+  closing the old contract and opening the new (LEAN); the continuous symbol is
   the strategy's handle, not something traded.
 - The schedule is chosen per product. For TAIFEX index futures it is of the
   `LastTradingDay` kind: hold until the session before expiry. Liquidity
@@ -227,9 +228,8 @@ stays the caller's choice, as all data acquisition does.
 ### 4. Backtest and sim: the switch bar
 
 Backtest and sim share the core executor (`librae/core/executor.py`); the roll
-is one function there, which updates the held position in place rather than
-deleting it and opening a new one. At the open of a switch bar, before anything
-else fills on it, a held rolled position is processed in this order:
+is one function there. At the open of a switch bar, before anything else fills
+on it, a held rolled position is processed in this order:
 
 1. Market exits of the position (a strategy close or reduce, the close of a
    reversal, a queued engine exit such as a margin-call reduction) fill on the
@@ -264,11 +264,16 @@ Roll legs:
   `can_sell`); otherwise a backtest raises and a sim halts. The old contract's
   tradability is not in the data and is assumed.
 
-The position continues: side, quantity, `entry_at`, `periods_held` and
-`group_id` carry over; the entry price and entry costs become the open leg's;
-the position records the contract it holds (a new `PositionState.contract`); a
-protective stop and take-profit move by the roll spread (the bar's open minus
-`previous_contract_open`), keeping their distance from the market.
+The two legs are ordinary fills: the close ends the position on the old
+contract and the open starts a new one on the new contract, with its own entry
+price, costs, `entry_at` and `periods_held` (§6). The open takes the closed
+position's `group_id`, so the strategy's later intents under that group are not
+refused, and its stop and take-profit moved by the roll spread (the bar's open
+minus `previous_contract_open`): dropping them would leave the position
+unprotected without the strategy deciding it, and unmoved they would sit at the
+old contract's prices. The held contract needs no new state: it is the
+schedule's contract at the position's `entry_at`, since entries and adds go to
+the scheduled contract and every roll restarts the position.
 
 The end-of-contract checks apply to the held contract: one held past its last
 trade raises in a backtest and halts a sim (`Contract Bars Ended`), which can
@@ -283,59 +288,42 @@ a rolled strategy graduates to live is under
 
 ### 6. Accounting and records
 
-**The ledger is per leg.** The roll writes two position events at the switch
-bar, reason `roll`: a `close` on the old contract and an `open` on the new one,
-each with its own costs. The close's `realized_pnl` is the old contract's move
-from its basis to the roll, net of that segment's entry costs and the close's
-own costs; the open's costs become the new segment's entry costs, which the
-holding's later exits net, as for any position. The spread never becomes P&L
-because no held contract's price moves by it: across a roll, equity changes by
-the old contract's move up to the roll, the new contract's move after it, and
-the two legs' costs.
+**Each leg is its own trade.** LEAN's documented roll is the same two orders,
+liquidating the old contract and ordering the new [4]. The roll writes two
+ordinary position events at the switch bar, both with reason `roll`: a `close` on the old
+contract and an `open` on the new one, each paying its own costs. The close is a
+closed trade like any other, in `closed_trades`, `BacktestResult.trades`, the
+trade count and the lifecycle analytics; the open starts a new position and
+lifecycle, and is an entry anchor like any other. Reports label or filter roll
+trades by their reason.
+
+The spread never becomes P&L because no position is marked across the switch.
+For a contract only costs and realized P&L move cash (`cash_notional` in
+`librae/core/executor.py`): the close realizes the old contract's move from its
+basis to `previous_contract_open`, net of that position's entry costs and its
+own; the open pays its costs and starts at its own fill, marked from then on by
+the new contract's bars. At the roll's instant, equity therefore changes by the
+two legs' costs only. Lifecycle excursions need no rule either: a lifecycle's bars lie
+between its events, all on one contract, and an event bar contributes only its
+fill price (`compute_trade_lifecycle_outcomes`).
+
+After a roll `Context.positions` shows the new position: the open leg's entry
+price, with `entry_at` and `periods_held` restarting at the roll, as a strategy
+re-entering itself would see. A strategy whose exits depend on holding age or on
+its first entry across rolls measures them itself, for example on the adjusted
+series of §7.
+
+One analysis rule remains. A forward walk from an anchor over a rolled symbol's
+bars (`compute_trade_entry_outcomes`, `compute_signal_outcomes`, through
+`_walk_forward_matrices`) ends at the anchor's contract's last bar, so a horizon
+never crosses a switch bar, where the raw spliced bars would turn the spread into
+a `forward_return`, MFE or MAE. Longer horizons are missing, as past the end of
+the data.
 
 **Position events gain `contract`**, the contract each fill traded, NULL for a
 symbol that is not rolled. Without it a trade list shows a close and an open at
 one timestamp at prices a spread apart, with no way to tie either to a broker
 statement.
-
-**Trades and analytics count holdings, not contract segments.** Every consumer
-that walks position events treats a roll's close and open at one timestamp as
-the holding continuing:
-
-- `closed_trades` (`librae/core/metrics.py`): a roll's close is not a trade of
-  its own. Its `realized_pnl` and its cost columns (entry plus exit) are carried
-  to the holding's later exits, in proportion to the quantity each closes. The
-  open leg's costs are not carried: they are already in the new segment's entry
-  costs, which the later exits report. A trade's `entry_notional`, and so its
-  `net_return`, is anchored to the holding's original entry, adjusted for adds
-  and reduces, not to the last contract's fill price.
-- `BacktestResult.trades` and the runtime's trade count (`_trade_count`, which
-  sim increments per closed trade) leave out roll closes.
-- Lifecycle analytics (`_reconstruct_position_lifecycles`,
-  `compute_trade_lifecycle_outcomes`): the lifecycle continues through a roll
-  and its basis stays the holding's, on its entry contract. Excursions (MFE and
-  MAE, percentages of that basis) are measured on bars adjusted to the holding's
-  entry contract, `raw - (offset - offset_entry)` with `offset` from §7 and
-  `offset_entry` its value at the entry, and a later add's fill price is
-  adjusted the same way, so the spread jump on the raw spliced bars is not an
-  excursion. `realized_exits` counts the holding's exits without roll closes,
-  while `net_pnl` still sums the roll closes' `realized_pnl`; both are derived
-  from one list of exit events today, so the roll closes are separated there.
-- Entry outcomes (`compute_trade_entry_outcomes`): a roll's open is not an entry
-  anchor, and the forward path of every `open` or `add` anchor is adjusted to
-  the anchor's contract the same way, `raw - (offset - offset_anchor)`, so a
-  horizon that crosses a switch bar does not turn the spread into a
-  `forward_return`, MFE or MAE.
-- Financing attribution (`attribute_financing_to_closes` in
-  `librae/core/financing.py`): a roll pair does not end the holding the flows
-  are attributed to.
-- `Context.positions` shows the open leg's entry price after a roll (the held
-  contract's basis, as a broker reports it) with `entry_at` and `periods_held`
-  unchanged. A strategy measuring from its original entry reads the adjusted
-  series (§7) at `entry_at`.
-
-Without these, a strategy holding for weeks would have its trade count, win
-rate and returns dominated by monthly rolls.
 
 **Database.** `position_events.contract TEXT`, nullable. librae owns the table,
 so this is a schema change: `librae/db/timescale_init.sql` and
@@ -346,12 +334,9 @@ is breaking (`!` and a `BREAKING CHANGE:` footer). No CHECK constraint changes:
 event types are unchanged, `roll` is a reason, `contract_roll` is a
 `decision_skipped` reason, and halts are `halted` runtime events with detail.
 
-**Checkpoint.** For backtest and sim the one new field is
-`PositionState.contract`, which bumps `_STATE_SCHEMA_VERSION` in
-`librae/live/state.py`. The current version is additive for it, since no build
-writing it could hold a rolled position, so it joins
-`_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS` and running sims restart from their
-checkpoints. The live roll adds more (below).
+**Checkpoint.** Unchanged for backtest and sim: the held contract follows from
+the schedule and the position's `entry_at` (§4). The live roll adds a field
+(below).
 
 ### 7. Signals: raw prices execute, adjusted prices are point-in-time
 
@@ -424,11 +409,9 @@ settle.
   Close first, because a failure after it leaves the account flat, where open
   first would leave it holding twice the exposure and margin.
 
-**Holding continuity.** `apply_execution_fill` deletes the position on the close
-leg and opens a new one with `entry_at` at the fill and `periods_held` zero
-(fact 5). The open leg's queued request therefore carries the holding's
-`entry_at`, `periods_held` and `group_id`, written with the queue, and applying
-its fill restores them. They survive a restart between the legs.
+Each leg is applied by `apply_execution_fill` as an ordinary fill (fact 5), as
+in §6; the open leg's request takes the closed position's `group_id`, a field
+`OrderRequest` already has.
 
 **Failures halt.** A roll that does not complete halts the account with
 `Roll Incomplete`, naming the contracts and quantities held: either leg ending in
@@ -442,13 +425,12 @@ it as an entry, since the roll leaves exposure unchanged. A halt before the
 switch leaves the expiring contract held; once the scheduled roll passes
 without running, the engine alerts (`Roll Skipped While Halted`).
 
-**Persisted state.** Beyond `PositionState.contract`: each queued order's
-`not_before`, and the holding carried on the open leg's request; both change the
-checkpoint's shape. A restart finds one of four states, all handled by the
-existing serial queue: the close not sent; the close sent with no answer,
-resolved by the lookup by client order id; the close filled and the open not
-sent, with the ledger flat and the carried holding waiting on the open; the open
-sent with no answer, resolved the same way.
+**Persisted state.** The one new field is each queued order's `not_before`,
+which changes the checkpoint's shape. A restart finds one of four states, all
+handled by the existing serial queue: the close not sent; the close sent with no
+answer, resolved by the lookup by client order id; the close filled and the
+open not sent, with the ledger flat; the open sent with no answer, resolved the
+same way.
 
 **Reconciliation** reads positions per dated contract: for each rolled symbol,
 the held contract, the scheduled contract and the contracts of queued roll legs
@@ -490,18 +472,12 @@ Each new test fails on the code before the change that adds it.
   rolls; a reduce fills on the old contract and the rest rolls; a reversal; an
   add after the roll; a priced intent skipped with `contract_roll`; a stop
   moved by the spread; an untradable open-leg side raises or halts.
-- **Records.** Two events with `contract` and reason `roll`; `entry_at`,
-  `periods_held` and `group_id` carry over; the entry price is the open leg's
-  fill.
-- **Analytics.** For a holding rolled twice, with an add and a reduce between
-  rolls: `closed_trades` has one row per exit of the holding, its P&L and costs
-  equal the sum of the events' with the open legs' costs counted once, and its
-  `entry_notional` is the original entry's; `BacktestResult.trades` and the sim's
-  trade count leave out roll closes; the lifecycle continues, its MFE and MAE
-  equal those of the same prices with a zero spread, its `realized_exits`
-  leaves out roll closes and its `net_pnl` includes them; no entry outcome is
-  anchored at a roll open, and an anchor whose horizon crosses a switch bar has
-  the `forward_return`, MFE and MAE of the same prices with a zero spread.
+- **Records.** Two events with `contract` and reason `roll`; the roll close is a
+  closed trade and the open a new position with `entry_at` at the roll, the
+  closed position's `group_id`, and its stop and take-profit moved by the
+  spread; the sum of `closed_trades`' net P&L equals the change in equity.
+- **Analytics.** A forward walk from an anchor (entry outcomes, signal
+  outcomes) ends at its contract's last bar: no horizon crosses a switch bar.
 - **Backtest equals sim.** The same spliced bars feed a `Backtest` and a sim
   runtime (the harness in `tests/engine/test_bar_grid_alignment.py`), with a
   strategy holding across two switches and exiting on a third switch bar: the
@@ -529,21 +505,26 @@ Each PR merges on its own and leaves every existing run unchanged.
    yet: nothing in a run changes, and data preparation can start. Risk: low.
 3. **Backtest and sim roll** (`feat(engine)`). The `roll` key and its
    validation (§1), backtest and sim validation of both columns, §4,
-   `PositionState.contract` with the checkpoint bump, `exit_before_roll` without
-   rolled symbols, the sim halts, the `closed_trades`, trade-count and metrics
-   changes of §6, the tests above, and the guides (instruments and futures,
+   `exit_before_roll` without rolled symbols, the sim halts, the forward-walk
+   rule of §6, the tests above, and the guides (instruments and futures,
    backtest data contract, order contracts) and architecture pages. Risk: high,
    since it changes what the engine writes and adds sim halts; two independent
    reviewers.
 4. **Live roll, later.** When a rolled strategy graduates to live, after the
    open questions above are answered; it sends real orders, so two independent
    reviewers, and its first live deployment is the maintainer's.
-5. **Only on need.** A schedule for another product or rank, a liquidity
-   schedule, a calendar-spread order, a reference Shioaji data route for rolled
-   series.
 
 A sim of a rolled strategy needs, after PR 3, a data route that returns the
 spliced series; the route is the caller's, built on PR 2's splice function.
+
+### Not now
+
+- A schedule for another product or rank, or a liquidity schedule.
+- A calendar-spread order (with the live roll).
+- A reference Shioaji data route for rolled series.
+- A whole-holding view across rolls: one trade, lifecycle and holding age from
+  the first entry to the last exit. Roll trades carry reason `roll`, so a report
+  can join them when a study needs it.
 
 ## Alternatives considered (not adopted)
 
@@ -565,6 +546,12 @@ spliced series; the route is the caller's, built on PR 2's splice function.
 - **One roll event keeping the original basis.** Equity would be the same, but
   the ledger's entry price would never match a broker's average price, so live
   reconciliation would halt, and per-contract realized P&L would be lost.
+- **One trade per holding across rolls.** It needs roll-specific rules in every
+  consumer of position events (P&L and costs carried to later exits, the entry
+  notional anchored to the first entry, excursions and forward paths adjusted to
+  the entry contract, trade counts and lifecycles that skip roll legs), each a
+  place to double-count. Per-leg trades already give the right P&L and equity,
+  and match what a broker statement shows.
 - **Translate priced intents by the spread.** Backtest and sim could, but live
   would have to rewrite a checkpointed order request with a spread known only
   after the roll's fills, on the order path.
@@ -577,8 +564,9 @@ spliced series; the route is the caller's, built on PR 2's splice function.
   migration every deployment applies.
 - A rolled symbol needs per-contract bars; no vendor's continuous series is used
   as-is.
-- Trade statistics of a rolled symbol count holdings; per-contract fills stay in
-  the position events.
+- Trade statistics of a rolled symbol include one roll trade per contract month
+  held, and a strategy's holding age restarts at each roll; reports filter roll
+  trades by reason.
 - A roll costs two legs per contract month, on the session before settlement.
 - A rolled strategy runs in backtest and sim only, until the live roll is built.
 
