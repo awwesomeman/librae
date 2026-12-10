@@ -38,6 +38,7 @@ read them as history.
 - [Bounded whole-book rebalance deferral](2026-09-04-bounded-whole-book-rebalance-deferral.md)
 - [Executable quantity and execution equity](2026-09-08-executable-quantity-and-execution-equity.md)
 - [Live rebalance replans from fresh facts](2026-09-08-live-rebalance-replans-from-fresh-facts.md)
+- [Futures positions roll in the engine](2026-12-10-engine-futures-roll.md)
 - [Market adapter and hub abstraction](2026-03-26-market-adapter-architecture.md)
 
 ## Database and data storage
