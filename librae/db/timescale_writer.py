@@ -622,6 +622,7 @@ def save_backtest_output(
                     ev.initial_margin,
                     ev.leverage,
                     ev.cash_flow,
+                    ev.contract,
                 )
                 for ev in output.position_events
             ]
@@ -637,7 +638,7 @@ def save_backtest_output(
                     entry_commission, entry_slippage, entry_tax,
                     realized_pnl, net_return,
                     entry_at, periods_held, reason, group_id, time_in_force,
-                    initial_margin, leverage, cash_flow)
+                    initial_margin, leverage, cash_flow, contract)
                    VALUES %s
                    ON CONFLICT (event_id, ts) DO NOTHING""",
                 event_rows,
@@ -1025,6 +1026,7 @@ def write_trade_event(
     initial_margin: float | None = None,
     leverage: float | None = None,
     cash_flow: float | None = None,
+    contract: str | None = None,
     dsn: str | None = None,
 ) -> None:
     """Write a single trade event (upsert by event_id + ts)."""
@@ -1041,10 +1043,10 @@ def write_trade_event(
                 entry_commission, entry_slippage, entry_tax,
                 realized_pnl, net_return,
                 entry_at, periods_held, reason, group_id, time_in_force,
-                initial_margin, leverage, cash_flow)
+                initial_margin, leverage, cash_flow, contract)
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
                        %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                       %s,%s,%s,%s,%s,%s,%s,%s)
+                       %s,%s,%s,%s,%s,%s,%s,%s,%s)
                ON CONFLICT (event_id, ts) DO NOTHING""",
             (
                 event_id,
@@ -1079,6 +1081,7 @@ def write_trade_event(
                 initial_margin,
                 leverage,
                 cash_flow,
+                contract,
             ),
         )
         cur.close()

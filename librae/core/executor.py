@@ -373,6 +373,8 @@ class PositionEvent:
     initial_margin: float | None = None
     leverage: float | None = None
     cash_flow: float | None = None
+    # The dated contract this fill traded; None for a symbol that is not rolled.
+    contract: str | None = None
 
 
 RuntimeEventType = Literal[

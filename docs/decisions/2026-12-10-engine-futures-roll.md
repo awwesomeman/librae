@@ -1,7 +1,7 @@
 # Futures positions roll in the engine, on the product's schedule
 
 Date: 2026-12-10
-Status: Proposed
+Status: Accepted
 
 ## Contents
 
@@ -13,7 +13,7 @@ Status: Proposed
 - [Implementation plan](#implementation-plan)
 - [Alternatives considered (not adopted)](#alternatives-considered-not-adopted)
 - [Consequences](#consequences)
-- [Decision needed from the maintainer](#decision-needed-from-the-maintainer)
+- [Per-contract bar source](#per-contract-bar-source)
 - [Sources](#sources)
 
 ## Context
@@ -572,16 +572,14 @@ spliced series; the route is the caller's, built on PR 2's splice function.
 - A roll costs two legs per contract month, on the session before settlement.
 - A rolled strategy runs in backtest and sim only, until the live roll is built.
 
-## Decision needed from the maintainer
+## Per-contract bar source
 
-Which store serves per-contract bars to sims of a rolled symbol: a market data
-store the deployment already runs, through the run's caller-owned data route,
-or Shioaji's dated-contract K bars, through a reference route in librae.
-Recommended: the deployment's own store, through the caller's route, built with
-the splice function. Its daily per-contract bars cover the warm-up history a
-strategy needs, whereas whether Shioaji serves bars of expired months is
-unverified. A reference Shioaji route can follow when an intraday rolled
-strategy needs it.
+Decided: a sim of a rolled symbol reads per-contract bars from the market data
+store the deployment already runs, through the strategy's own data adapter, and
+the splice function stitches them on the schedule. Its daily per-contract bars
+cover the warm-up history a strategy needs, whereas whether Shioaji serves bars
+of expired months is unverified. A reference Shioaji route can follow when an
+intraday rolled strategy needs it.
 
 ## Sources
 

@@ -138,6 +138,7 @@ class PositionEventRecord:
     initial_margin: float | None = None
     leverage: float | None = None
     cash_flow: float | None = None
+    contract: str | None = None
 
 
 @dataclass(frozen=True)

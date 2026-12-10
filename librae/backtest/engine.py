@@ -2870,6 +2870,7 @@ class Backtest:
                 initial_margin=(float(e.initial_margin) if e.initial_margin is not None else None),
                 leverage=float(e.leverage) if e.leverage is not None else None,
                 cash_flow=float(e.cash_flow) if e.cash_flow is not None else None,
+                contract=e.contract,
             )
             for i, e in enumerate(result.position_events)
         ]

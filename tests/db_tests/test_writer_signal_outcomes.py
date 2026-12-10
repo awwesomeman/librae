@@ -492,12 +492,15 @@ def test_write_trade_event_sql_matches_persisted_cost_fields(mock_conn_ctx) -> N
         notional=110.0,
         commission=0.2,
         entry_commission=0.1,
+        contract="TX202701",
     )
 
     sql, values = mock_cur.execute.call_args.args
-    assert sql.count("%s") == len(values) == 32
+    assert sql.count("%s") == len(values) == 33
     assert "entry_commission, entry_slippage, entry_tax" in sql
     assert values[19:22] == (0.1, None, None)
+    assert "cash_flow, contract)" in sql
+    assert values[-1] == "TX202701"
 
 
 def test_write_run_bars_requires_real_volume() -> None:
@@ -1559,3 +1562,71 @@ def test_update_stopped_at_stamps_only_its_own_run_with_the_database_clock(get_c
     sql, values = cursor.execute.call_args.args
     assert "SET stopped_at = NOW()" in sql and "WHERE run_id = %s" in sql
     assert values == ("run-1",)
+
+
+@patch("librae.db.timescale_writer.write_run_metadata")
+@patch("librae.db.timescale_writer._claim_backtest_cache_key", return_value=True)
+@patch("librae.db.timescale_writer.psycopg2.extras.execute_values")
+@patch("librae.db.timescale_writer.get_conn")
+def test_save_backtest_output_writes_the_contract_each_fill_traded(
+    get_conn, execute_values, _claim, _metadata
+) -> None:
+    from librae.backtest.schema import (
+        AccountPerformance,
+        BacktestOutput,
+        PositionEventRecord,
+        RunMetadata,
+    )
+    from librae.db.timescale_writer import save_backtest_output
+
+    get_conn.return_value.__enter__.return_value = get_conn.return_value
+    ts = datetime(2027, 1, 20, 5, tzinfo=UTC)
+    event = PositionEventRecord(
+        event_id="tx-20270120t0500-abcdef-e0",
+        ts=ts,
+        account_id="tw",
+        currency="TWD",
+        symbol="TX",
+        side="long",
+        event_type="open",
+        fill_quantity=1.0,
+        price=23_000.0,
+        entry_price=23_000.0,
+        remaining_quantity=1.0,
+        notional=4_600_000.0,
+        contract="TX202702",
+    )
+    output = BacktestOutput(
+        run_metadata=RunMetadata(
+            run_id="tx-20270120t0500-abcdef",
+            strategy_name="tx",
+            symbols=("TX",),
+            timeframe="D1",
+            data_source="test",
+            started_at=ts,
+            ended_at=ts,
+            run_at=ts,
+        ),
+        account=AccountPerformance(
+            account_id="tw",
+            currency="TWD",
+            initial_cash=1_000_000.0,
+            final_equity=1_000_000.0,
+            net_pnl=0.0,
+            equity_curve=(),
+            metrics=StrategyMetrics(total_return=0.0),
+        ),
+        position_events=(event,),
+        position_snapshots=(),
+        allocation_snapshots=(),
+    )
+
+    save_backtest_output(output)
+
+    _, sql, rows = next(
+        call.args
+        for call in execute_values.call_args_list
+        if "INSERT INTO position_events" in call.args[1]
+    )
+    columns = [c.strip() for c in sql[sql.index("(") + 1 : sql.index(")")].split(",")]
+    assert dict(zip(columns, rows[0], strict=True))["contract"] == "TX202702"
