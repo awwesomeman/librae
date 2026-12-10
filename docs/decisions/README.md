@@ -16,6 +16,7 @@ read them as history.
 - [Strategy folder convention](2026-03-28-strategy-folder-convention.md)
 - [Platform architecture and Signal Engine](2026-03-26-platform-architecture.md)
 - [One run owns one account and one execution venue](2026-09-09-one-run-owns-one-execution-venue.md)
+- [A strategy version is the image plus the strategy's settings](2026-12-10-strategy-version.md)
 - [Keep strategy instances outside the runtime checkpoint](2026-09-08-strategy-instances-are-not-checkpointed.md)
 
 ## Backtest engine and metrics
