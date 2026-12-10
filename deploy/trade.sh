@@ -84,8 +84,9 @@
 #
 # backtest runs one strategy's backtest in the selected image and saves it to
 # the database, then checks what was saved. It runs the same Librae,
-# configuration and schema checks as start, with mode backtest, which binds no
-# account and needs no description. The run is a foreground `docker run --rm`
+# configuration and schema checks as start, requiring
+# REQUIRED_BACKTEST_PROTOCOL, with mode backtest, which binds no account and
+# needs no description. The run is a foreground `docker run --rm`
 # named BACKTEST_CONTAINER, with no restart policy, readiness, halt or
 # notifications, limited to --memory (default 2g, no swap); the fixed name
 # lets one backtest run on a host at a time. The runner receives --mode
@@ -94,10 +95,11 @@
 # strategy version), and --force to replace a run already saved under the same
 # key. Afterwards a check in the same image rebuilds the run's configuration
 # with Librae's build_run under the strategy's package name and fails unless
-# backtest_runs has the row with that configuration's backtest_cache_key and
-# run_bars holds bars for every symbol. A runner that builds its own
-# configuration, ignores the window or the revision, or saves nothing fails
-# here. --credentials works as for start; a backtest that reads market data
+# backtest_runs has the row with that configuration's backtest_cache_key, its
+# last bar lies in the window, run_bars holds bars for every symbol, and, with
+# --force, it is not the run saved under that key before. A runner that builds
+# its own configuration, ignores the window, the revision or --force, or saves
+# nothing fails here. --credentials works as for start; a backtest that reads market data
 # from a database names that login here.
 set -euo pipefail
 
@@ -128,11 +130,16 @@ BACKTEST_MEMORY="2g"
 #   the runner refuses a database at any other revision, and start migrates
 #   nothing;
 # - librae.orchestration.live.DEPLOY_PROTOCOL, 0 when absent, at least
-#   REQUIRED_DEPLOY_PROTOCOL: the runner then speaks the ready, halt, signal
-#   and argument contract used below.
-# Tests fail when either value differs from the Librae beside this script.
+#   REQUIRED_DEPLOY_PROTOCOL for start and check-image, and at least
+#   REQUIRED_BACKTEST_PROTOCOL for backtest: the runner then speaks the ready,
+#   halt, signal and argument contract that subcommand uses. Each subcommand
+#   requires only what it uses, so a new backtest flag does not refuse the
+#   images sim and live deployments already run.
+# Tests fail when the schema revision, or the higher of the two protocols,
+# differs from the Librae beside this script.
 REQUIRED_SCHEMA_REVISION=15
-REQUIRED_DEPLOY_PROTOCOL=1
+REQUIRED_DEPLOY_PROTOCOL=0
+REQUIRED_BACKTEST_PROTOCOL=1
 
 container_name() {
     local deployment_id="$1"
@@ -521,12 +528,13 @@ if schema != required_schema or type(protocol) is not int or protocol < required
 LIBRAE_PY
 
 # Check that the Librae installed in the image meets REQUIRED_SCHEMA_REVISION
-# and REQUIRED_DEPLOY_PROTOCOL, and print its version.
+# and the deploy protocol given (default REQUIRED_DEPLOY_PROTOCOL), and print
+# its version.
 check_image_librae() {
-    local image="$1"
+    local image="$1" required_protocol="${2:-${REQUIRED_DEPLOY_PROTOCOL}}"
     echo "Checking Librae in ${image}..."
     docker run --rm --network none "${image}" \
-        python -c "${LIBRAE_CHECK_PY}" "${REQUIRED_SCHEMA_REVISION}" "${REQUIRED_DEPLOY_PROTOCOL}"
+        python -c "${LIBRAE_CHECK_PY}" "${REQUIRED_SCHEMA_REVISION}" "${required_protocol}"
 }
 
 # Check, from the image on the given network, that the database is at the
@@ -1341,26 +1349,39 @@ cmd_stop() {
     fi
 }
 
-# Run in the image, on the database network, by cmd_backtest after the run;
-# its arguments are the strategy and the runner's arguments. read exits
-# non-zero at the end of the here-document, which is where it stops reading.
+# Run in the image, on the database network, by cmd_backtest before a --force
+# run and after every run. read exits non-zero at the end of the
+# here-document, which is where it stops reading.
 IFS= read -r -d '' BACKTEST_VERIFY_PY <<'VERIFY_PY' || true
-"""Check, after ``trade.sh backtest``, that the run saved what the platform reads.
+"""Check, around ``trade.sh backtest``, that the run saved what the platform reads.
 
-Runs in the image that ran the backtest, on the database network, with the
-runner's own arguments. It rebuilds the run's configuration with the image's
-``build_run`` under the strategy's package name, so a runner that builds its
-own configuration, ignores ``--start``/``--end`` or the revision, or saves
-nothing, finds no row under the key below. A cache hit from an earlier
-identical run passes, as it should.
+Runs in the image that runs the backtest, on the database network, as
+``python -c <this> <action> <strategy> <previous> <runner arguments>...``. It
+rebuilds the run's configuration with the image's ``build_run`` under the
+strategy's package name, so a runner that builds its own configuration,
+ignores the revision, or saves nothing finds no row under that
+configuration's ``backtest_cache_key``.
+
+- ``lookup`` prints the run saved under that key, as ``<run_id>|<run_at>``,
+  or nothing; ``trade.sh`` keeps it as ``previous`` before a ``--force`` run.
+- ``verify`` fails unless a run is saved under the key, its last bar lies in
+  the requested window, ``run_bars`` holds bars for every symbol, and, when
+  ``previous`` is not ``-``, it is not that earlier run. Without ``--force`` an
+  earlier identical run passes as a cache hit.
 """
 
 import importlib.util
 import sys
+from datetime import UTC, datetime, timedelta
 
 
-def verify(strategy, runner_args, *, find_run, count_bars):
-    """Problems with the saved backtest, or an empty list and a summary line."""
+def _as_utc(value):
+    parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def cache_key(strategy, runner_args):
+    """The run's configuration and its backtest_cache_key, or a problem."""
     from librae.backtest.cache import build_backtest_cache_key
     from librae.orchestration.cli import build_run
 
@@ -1370,7 +1391,7 @@ def verify(strategy, runner_args, *, find_run, count_bars):
     except ImportError:
         spec = None
     if spec is None or spec.origin is None:
-        return [f"missing strategy module: {module}"], ""
+        return None, None, f"missing strategy module: {module}"
     argv = sys.argv
     sys.argv = [spec.origin, *runner_args]
     try:
@@ -1378,32 +1399,73 @@ def verify(strategy, runner_args, *, find_run, count_bars):
     finally:
         sys.argv = argv
     key = build_backtest_cache_key(config.config_hash, options.backtest_revision)
-    run_id = find_run(key)
-    if run_id is None:
+    return config, key, None
+
+
+def verify(strategy, runner_args, *, previous, find_run, count_bars):
+    """Problems with the saved backtest, or an empty list and a summary line.
+
+    ``find_run(key)`` returns the run saved under ``key`` as a mapping with
+    ``run_id``, ``run_at``, ``started_at`` and ``ended_at``, or None;
+    ``previous`` is the ``lookup`` output before a ``--force`` run, or ``-``.
+    """
+    config, key, problem = cache_key(strategy, runner_args)
+    if problem is not None:
+        return [problem], ""
+    run = find_run(key)
+    if run is None:
         return [
             f"backtest_runs has no row with backtest_cache_key {key} (config_hash "
-            f"{config.config_hash}, revision {options.backtest_revision}). The runner must "
-            f"take its config from build_run({strategy!r}, __file__) and pass "
-            "options.backtest_revision to save_strategy_results."
+            f"{config.config_hash}). The runner must take its config from "
+            f"build_run({strategy!r}, __file__) and pass options.backtest_revision to "
+            "save_strategy_results."
         ], ""
+    run_id = run["run_id"]
+    problems = []
+    if previous != "-":
+        previous_id, _, previous_run_at = previous.partition("|")
+        if run_id == previous_id and _as_utc(run["run_at"]) <= _as_utc(previous_run_at):
+            problems.append(
+                f"--force was given, but run {run_id} saved before this backtest is still the "
+                "one under this key: the runner must pass options.replace_existing to "
+                "save_strategy_results."
+            )
+    window_start = _as_utc(config.start)
+    window_end = _as_utc(config.end) + timedelta(days=1)
+    ended_at = run.get("ended_at")
+    if ended_at is None or not window_start <= _as_utc(ended_at) < window_end:
+        problems.append(
+            f"run {run_id} ends at {ended_at}, outside the requested window {config.start} to "
+            f"{config.end}: the runner must read config.start and config.end."
+        )
     bars = count_bars(run_id)
     missing = [symbol for symbol in config.symbols if not bars.get(symbol)]
     if missing:
-        return [
+        problems.append(
             f"run {run_id} has no run_bars for {missing}; save it with "
-            "save_strategy_results(..., store_bars=True)."
-        ], ""
+            "save_strategy_results(..., store_bars=True), and rerun with --force when an "
+            "earlier run under this key was saved without bars."
+        )
+    if problems:
+        return problems, ""
     counts = ", ".join(f"{symbol}={bars[symbol]}" for symbol in config.symbols)
     return [], f"run_id={run_id} backtest_cache_key={key} run_bars: {counts}"
 
 
 def main():
     from librae.db import get_conn
-    from librae.db.timescale_reader import get_run_by_backtest_cache_key
 
     def find_run(key):
-        found = get_run_by_backtest_cache_key(key)
-        return None if found is None else found["run_id"]
+        with get_conn() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT run_id, run_at, started_at, ended_at FROM backtest_runs "
+                "WHERE backtest_cache_key = %s ORDER BY run_at DESC LIMIT 1",
+                (key,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            return None
+        return dict(zip(("run_id", "run_at", "started_at", "ended_at"), row, strict=True))
 
     def count_bars(run_id):
         with get_conn() as connection, connection.cursor() as cursor:
@@ -1413,8 +1475,18 @@ def main():
             )
             return dict(cursor.fetchall())
 
+    action, strategy, previous, *runner_args = sys.argv[1:]
+    if action == "lookup":
+        _, key, problem = cache_key(strategy, runner_args)
+        if problem is not None:
+            print(problem, file=sys.stderr)
+            return 1
+        run = find_run(key)
+        if run is not None:
+            print(f"{run['run_id']}|{_as_utc(run['run_at']).isoformat()}")
+        return 0
     problems, summary = verify(
-        sys.argv[1], sys.argv[2:], find_run=find_run, count_bars=count_bars
+        strategy, runner_args, previous=previous, find_run=find_run, count_bars=count_bars
     )
     if problems:
         print("backtest verification failed:", file=sys.stderr)
@@ -1430,9 +1502,28 @@ if __name__ == "__main__":
 VERIFY_PY
 
 validate_backtest_date() {
-    local value="$1" name="$2"
-    if [[ ! "${value}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+    local value="$1" name="$2" year month day days_in_month
+    if [[ ! "${value}" =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})$ ]]; then
         echo "${name} must be a date, YYYY-MM-DD, got: ${value}" >&2
+        exit 1
+    fi
+    year=$((10#${BASH_REMATCH[1]}))
+    month=$((10#${BASH_REMATCH[2]}))
+    day=$((10#${BASH_REMATCH[3]}))
+    case "${month}" in
+        1|3|5|7|8|10|12) days_in_month=31 ;;
+        4|6|9|11) days_in_month=30 ;;
+        2)
+            if (( (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 )); then
+                days_in_month=29
+            else
+                days_in_month=28
+            fi
+            ;;
+        *) days_in_month=0 ;;
+    esac
+    if (( day < 1 || day > days_in_month )); then
+        echo "${name} is not a calendar date: ${value}" >&2
         exit 1
     fi
 }
@@ -1511,10 +1602,9 @@ cmd_backtest() {
     image="${SELECTED_IMAGE}"
     backtest_revision="${SELECTED_RUNTIME_REVISION}"
 
-    check_image_librae "${image}"
+    check_image_librae "${image}" "${REQUIRED_BACKTEST_PROTOCOL}"
     echo "Checking strategy configuration in ${image}..."
     run_image_check "${image}" "${strategy}" "${container_config}" "" "" backtest false \
-        "${credential_args[@]+"${credential_args[@]}"}" \
         "${config_mount_args[@]+"${config_mount_args[@]}"}"
     check_database_schema "${image}" "${network}" "${trade_timescale_dsn}"
 
@@ -1531,8 +1621,22 @@ cmd_backtest() {
         --backtest-revision "${backtest_revision}"
         "${runner_config_args[@]+"${runner_config_args[@]}"}"
     )
+    # A run --force must replace; without it an earlier run under the same key
+    # is a cache hit and passes.
+    local previous_run="-"
     if [[ "${force}" == "true" ]]; then
         runner_args+=(--force)
+        echo "Looking up the run saved under this backtest's key..."
+        previous_run="$(
+            TIMESCALE_DSN="${trade_timescale_dsn}" \
+            docker run --rm \
+                --network "${network}" \
+                -e TIMESCALE_DSN \
+                "${config_mount_args[@]+"${config_mount_args[@]}"}" \
+                "${image}" \
+                python -c "${BACKTEST_VERIFY_PY}" lookup "${strategy}" - "${runner_args[@]}"
+        )"
+        previous_run="${previous_run:--}"
     fi
 
     echo "Running backtest of ${strategy} from ${start} to ${end} in ${image} (memory ${memory})..."
@@ -1569,7 +1673,8 @@ cmd_backtest() {
         -e TIMESCALE_DSN \
         "${config_mount_args[@]+"${config_mount_args[@]}"}" \
         "${image}" \
-        python -c "${BACKTEST_VERIFY_PY}" "${strategy}" "${runner_args[@]}"
+        python -c "${BACKTEST_VERIFY_PY}" verify "${strategy}" "${previous_run}" \
+        "${runner_args[@]}"
     echo "Backtest of ${strategy} saved and verified."
 }
 

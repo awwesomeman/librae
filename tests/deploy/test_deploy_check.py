@@ -249,7 +249,33 @@ def test_trade_sh_requires_the_schema_revision_and_protocol_of_the_librae_beside
     from librae.orchestration.live import DEPLOY_PROTOCOL
 
     assert check_script.required("REQUIRED_SCHEMA_REVISION") == CURRENT_SCHEMA_REVISION
-    assert check_script.required("REQUIRED_DEPLOY_PROTOCOL") == DEPLOY_PROTOCOL
+    # Each subcommand requires only the protocol it uses; the newest equals the
+    # Librae beside this script.
+    required = (
+        check_script.required("REQUIRED_DEPLOY_PROTOCOL"),
+        check_script.required("REQUIRED_BACKTEST_PROTOCOL"),
+    )
+    assert max(required) == DEPLOY_PROTOCOL
+
+
+def test_a_protocol_0_image_passes_the_sim_and_live_check_and_not_the_backtest_one(
+    tmp_path: Path,
+) -> None:
+    """Deployments already running protocol-0 images keep starting."""
+    path = _fake_librae(
+        tmp_path / "site", schema=check_script.required("REQUIRED_SCHEMA_REVISION"), protocol=None
+    )
+
+    start = _run_librae_check(
+        tmp_path, path, protocol=check_script.required("REQUIRED_DEPLOY_PROTOCOL")
+    )
+    backtest = _run_librae_check(
+        tmp_path, path, protocol=check_script.required("REQUIRED_BACKTEST_PROTOCOL")
+    )
+
+    assert start.returncode == 0, start.stderr
+    assert backtest.returncode == 1
+    assert "deploy protocol 0;" in backtest.stderr
 
 
 def _run_librae_check(
@@ -487,23 +513,45 @@ def _expected_key(package: Path, monkeypatch: pytest.MonkeyPatch, args: list[str
     return build_backtest_cache_key(config.config_hash, options.backtest_revision)
 
 
+def _run(run_id: str = "run-1", **fields: str) -> dict[str, object]:
+    """A saved run as ``find_run`` returns it, inside the requested window."""
+    return {
+        "run_id": run_id,
+        "run_at": "2026-12-11T10:00:00+00:00",
+        "started_at": "2024-01-02T00:00:00+00:00",
+        "ended_at": "2024-06-28T00:00:00+00:00",
+        **fields,
+    }
+
+
+_BARS = {"TXFR1": 120, "MXFR1": 121}
+
+
+def _verify(**kwargs: object) -> tuple[list[str], str]:
+    arguments = {
+        "previous": "-",
+        "find_run": lambda key: _run(),
+        "count_bars": lambda run_id: _BARS,
+        **kwargs,
+    }
+    return check_script.load_backtest_verify().verify("window_probe", _RUNNER_ARGS, **arguments)
+
+
 def test_a_run_saved_under_the_rebuilt_key_with_bars_passes(
     backtest_strategy: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     key = _expected_key(backtest_strategy, monkeypatch, _RUNNER_ARGS)
     asked: list[object] = []
 
-    def find_run(cache_key: str) -> str | None:
+    def find_run(cache_key: str) -> dict[str, object] | None:
         asked.append(cache_key)
-        return "run-1" if cache_key == key else None
+        return _run() if cache_key == key else None
 
     def count_bars(run_id: str) -> dict[str, int]:
         asked.append(run_id)
-        return {"TXFR1": 120, "MXFR1": 121}
+        return _BARS
 
-    problems, summary = check_script.load_backtest_verify().verify(
-        "window_probe", _RUNNER_ARGS, find_run=find_run, count_bars=count_bars
-    )
+    problems, summary = _verify(find_run=find_run, count_bars=count_bars)
 
     assert problems == []
     assert asked == [key, "run-1"]
@@ -528,40 +576,67 @@ def test_a_run_saved_under_another_key_fails(
 ) -> None:
     saved_key = _expected_key(backtest_strategy, monkeypatch, saved_args)
 
-    problems, _ = check_script.load_backtest_verify().verify(
-        "window_probe",
-        _RUNNER_ARGS,
-        find_run=lambda key: "run-1" if key == saved_key else None,
-        count_bars=lambda run_id: {"TXFR1": 1, "MXFR1": 1},
-    )
+    problems, _ = _verify(find_run=lambda key: _run() if key == saved_key else None)
 
     assert len(problems) == 1
     assert "backtest_runs has no row with backtest_cache_key" in problems[0]
     assert "build_run('window_probe', __file__)" in problems[0]
 
 
-def test_a_run_without_bars_for_a_symbol_fails(
-    backtest_strategy: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "ended_at",
+    [None, "2023-12-29T00:00:00+00:00", "2024-07-01T00:00:00+00:00", "2026-12-10T00:00:00+00:00"],
+)
+def test_a_run_that_ends_outside_the_window_fails(
+    backtest_strategy: Path, ended_at: str | None
 ) -> None:
-    problems, _ = check_script.load_backtest_verify().verify(
-        "window_probe",
-        _RUNNER_ARGS,
-        find_run=lambda key: "run-1",
-        count_bars=lambda run_id: {"TXFR1": 120},
-    )
+    """A runner that saves under the right key but reads its own window."""
+    problems, _ = _verify(find_run=lambda key: _run(ended_at=ended_at))
+
+    assert len(problems) == 1
+    assert "outside the requested window 2024-01-01 to 2024-06-30" in problems[0]
+
+
+def test_the_last_day_of_the_window_counts(backtest_strategy: Path) -> None:
+    problems, _ = _verify(find_run=lambda key: _run(ended_at="2024-06-30T13:30:00+00:00"))
+
+    assert problems == []
+
+
+def test_a_forced_run_that_left_the_earlier_run_in_place_fails(backtest_strategy: Path) -> None:
+    """The runner exited 0 without replacing: a cache hit or an ignored --force."""
+    previous = "run-1|2026-12-11T10:00:00+00:00"
+
+    problems, _ = _verify(previous=previous)
+
+    assert len(problems) == 1
+    assert "--force was given, but run run-1 saved before this backtest" in problems[0]
+
+
+@pytest.mark.parametrize("saved", [_run(run_id="run-2"), _run(run_at="2026-12-11T10:05:00+00:00")])
+def test_a_forced_run_that_replaced_the_earlier_run_passes(
+    backtest_strategy: Path, saved: dict[str, object]
+) -> None:
+    problems, _ = _verify(previous="run-1|2026-12-11T10:00:00+00:00", find_run=lambda key: saved)
+
+    assert problems == []
+
+
+def test_a_run_without_bars_for_a_symbol_fails(backtest_strategy: Path) -> None:
+    problems, _ = _verify(count_bars=lambda run_id: {"TXFR1": 120})
 
     assert problems == [
         "run run-1 has no run_bars for ['MXFR1']; save it with "
-        "save_strategy_results(..., store_bars=True)."
+        "save_strategy_results(..., store_bars=True), and rerun with --force when an "
+        "earlier run under this key was saved without bars."
     ]
 
 
-def test_a_missing_strategy_module_fails_the_verification(
-    backtest_strategy: Path,
-) -> None:
+def test_a_missing_strategy_module_fails_the_verification(backtest_strategy: Path) -> None:
     problems, _ = check_script.load_backtest_verify().verify(
         "absent_probe",
         _RUNNER_ARGS,
+        previous="-",
         find_run=lambda key: pytest.fail("no lookup without a module"),
         count_bars=lambda run_id: {},
     )
@@ -572,8 +647,6 @@ def test_a_missing_strategy_module_fails_the_verification(
 def test_the_verification_restores_argv(backtest_strategy: Path) -> None:
     argv = list(sys.argv)
 
-    check_script.load_backtest_verify().verify(
-        "window_probe", _RUNNER_ARGS, find_run=lambda key: None, count_bars=lambda run_id: {}
-    )
+    _verify(find_run=lambda key: None)
 
     assert sys.argv == argv

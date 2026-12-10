@@ -55,8 +55,10 @@ _DB_FAILURE_ALERT_THRESHOLD = 3
 # (LIBRAE_HALT_FILE), SIGUSR1/SIGUSR2 as halt and reset, the runner's
 # --mode, --poll-seconds, --runtime-revision and --config, and for a backtest
 # its --start, --end and --backtest-revision. A Librae without this constant
-# speaks protocol 0. Bump it only when that contract changes, and raise
-# REQUIRED_DEPLOY_PROTOCOL in trade.sh with it.
+# speaks protocol 0. Bump it only when that contract changes, and raise the
+# required protocol of the trade.sh subcommands that use the change with it
+# (REQUIRED_DEPLOY_PROTOCOL for start and check-image,
+# REQUIRED_BACKTEST_PROTOCOL for backtest).
 DEPLOY_PROTOCOL = 1
 _READY_FILE_ENV = "LIBRAE_READY_FILE"
 _READY_TOKEN_ENV = "LIBRAE_READY_TOKEN"

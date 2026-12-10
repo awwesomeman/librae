@@ -498,10 +498,11 @@ in the image and with no network, that the Librae installed there is one this
 - `librae.db.schema.CURRENT_SCHEMA_REVISION` equals `REQUIRED_SCHEMA_REVISION`
   in `trade.sh`, the revision the runner demands of the database;
 - `librae.orchestration.live.DEPLOY_PROTOCOL`, 0 for a Librae without it, is
-  at least `REQUIRED_DEPLOY_PROTOCOL` in `trade.sh`, so the runner speaks the
-  ready, halt, signal and argument contract `trade.sh` uses, including the
-  backtest's `--start`, `--end` and `--backtest-revision`. Both rise only
-  when that contract changes.
+  at least the protocol the subcommand requires: `REQUIRED_DEPLOY_PROTOCOL`
+  for `start` and `check-image`, `REQUIRED_BACKTEST_PROTOCOL` for `backtest`,
+  whose runner also takes `--start`, `--end` and `--backtest-revision`. Each
+  rises only when the contract that subcommand uses changes, so a new backtest
+  flag does not refuse the images sim and live deployments already run.
 
 Any Librae commit that meets both works; the image need not carry the commit
 `trade.sh` came from. A failure prints what the image has, what is required
@@ -772,14 +773,17 @@ version as a sim of that image:
   already saved under the same configuration and image.
 - Afterwards it rebuilds the run's configuration in the image with
   `build_run("<strategy>", …)` and the same arguments, and fails unless
-  `backtest_runs` holds the row with that `backtest_cache_key` and `run_bars`
-  holds bars for every symbol. An earlier identical run passes as a cache hit.
+  `backtest_runs` holds the row with that `backtest_cache_key`, the run's last
+  bar lies between `--start` and the end of `--end`, and `run_bars` holds bars
+  for every symbol. Without `--force` an earlier identical run passes as a
+  cache hit; with it, the run must not be the one saved under that key before
+  the backtest started.
 
 The runner therefore names its strategy after its package, builds its
 configuration with `build_run`, and saves through `save_strategy_results()`
-with `options.backtest_revision` and `store_bars=True`. A runner that builds
-its own configuration, ignores the window or the revision, or saves nothing
-fails the check. The data is whatever the market data store holds when the
+with `options.backtest_revision`, `options.replace_existing` and
+`store_bars=True`. A runner that builds its own configuration, ignores the
+window, the revision or `--force`, or saves nothing fails the check. The data is whatever the market data store holds when the
 backtest runs.
 
 `--start` and `--end` belong to the runner CLI and replace
