@@ -11,6 +11,7 @@ from pathlib import Path
 TRADE_SH = Path(__file__).resolve().parents[2] / "deploy" / "trade.sh"
 _EMBEDDED = re.compile(r"<<'PY'\n(.*?)\nPY\n", re.DOTALL)
 _LIBRAE_CHECK = re.compile(r"<<'LIBRAE_PY'.*?\n(.*?)\nLIBRAE_PY\n", re.DOTALL)
+_BACKTEST_VERIFY = re.compile(r"<<'VERIFY_PY'.*?\n(.*?)\nVERIFY_PY\n", re.DOTALL)
 
 
 def source() -> str:
@@ -30,6 +31,19 @@ def librae_check_source() -> str:
     found = _LIBRAE_CHECK.findall(TRADE_SH.read_text(encoding="utf-8"))
     assert len(found) == 1, "trade.sh must define LIBRAE_CHECK_PY exactly once"
     return found[0] + "\n"
+
+
+def backtest_verify_source() -> str:
+    """The script `trade.sh backtest` passes to the image's ``python -c`` after the run."""
+    found = _BACKTEST_VERIFY.findall(TRADE_SH.read_text(encoding="utf-8"))
+    assert len(found) == 1, "trade.sh must define BACKTEST_VERIFY_PY exactly once"
+    return found[0] + "\n"
+
+
+def load_backtest_verify() -> types.ModuleType:
+    module = types.ModuleType("backtest_verify")
+    exec(compile(backtest_verify_source(), str(TRADE_SH), "exec"), module.__dict__)
+    return module
 
 
 def required(name: str) -> int:

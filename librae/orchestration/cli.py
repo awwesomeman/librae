@@ -87,6 +87,24 @@ class RunOptions:
         )
 
 
+def _iso_datetime_text(value: str) -> str:
+    """Accept an ISO 8601 date or datetime and keep the text as given.
+
+    The text, not a parsed value, enters ``config_hash``, so a caller that
+    recomputes the hash from the same arguments gets the same key.
+    """
+    try:
+        datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"not an ISO 8601 date or datetime: {value!r}") from exc
+    return value
+
+
+def _as_utc(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
 def base_parser(description: str) -> argparse.ArgumentParser:
     """Build argument parser with common strategy runner arguments.
 
@@ -118,6 +136,19 @@ def base_parser(description: str) -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="bounded concurrent market-data fetches (default: 1)",
+    )
+    p.add_argument(
+        "--start",
+        type=_iso_datetime_text,
+        default=None,
+        help="backtest only: first bar, ISO 8601; overrides strategy.params.start "
+        "and periods (requires --end)",
+    )
+    p.add_argument(
+        "--end",
+        type=_iso_datetime_text,
+        default=None,
+        help="backtest only: last bar, ISO 8601; overrides strategy.params.end (requires --start)",
     )
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--no-db", action="store_true", help="skip writing to TimescaleDB")
@@ -304,7 +335,7 @@ def build_run(strategy_name: str, run_file: str) -> tuple[RunConfig, RunOptions]
     """Build engine config and orchestration options from CLI + YAML.
 
     This is the canonical repository runner factory. It:
-    1. Parse start/end from params (or convert periods -> start/end)
+    1. Parse start/end from --start/--end, else params (or convert periods -> start/end)
     2. Extract per-run and per-symbol overrides
     3. Derive dry-run behavior and database wiring
     """
@@ -404,22 +435,33 @@ def build_run(strategy_name: str, run_file: str) -> tuple[RunConfig, RunOptions]
         except KeyError as exc:
             raise ValueError("strategy.account requires currency and initial_cash") from exc
 
-    # 1. Parse start/end (pop from params so they don't enter config_hash via params)
+    # 1. Parse start/end (pop from params so they don't enter config_hash via
+    # params). periods is a data-window specifier, not a strategy param, so it
+    # is popped even when start/end are given.
     start = params.pop("start", None)
     end = params.pop("end", None)
-    if start is None and "periods" in params:
+    periods = params.pop("periods", None)
+    if args.start is not None or args.end is not None:
+        # Sim and live run from now and never read start/end; accepting the
+        # flags there would suggest a window the run does not have.
+        if args.mode != "backtest":
+            raise ValueError(
+                f"--start and --end apply to backtest only; mode={args.mode!r} runs "
+                "from now and does not read them"
+            )
+        if args.start is None or args.end is None:
+            raise ValueError("--start and --end must be given together")
+        if _as_utc(args.start) >= _as_utc(args.end):
+            raise ValueError(f"--start {args.start} must be before --end {args.end}")
+        start, end = args.start, args.end
+    elif start is None and periods is not None:
         from librae.core.utils import interval_to_timedelta
 
-        periods = params.pop("periods")
         now = datetime.now(UTC)
         end_dt = floor_to_timeframe(now, timeframe)
         start_dt = end_dt - interval_to_timedelta(timeframe) * periods
         start = start_dt.isoformat()
         end = end_dt.isoformat()
-    else:
-        # WHY: periods is a data-window specifier, not a strategy param.
-        # Pop it even when start/end are provided, to keep params clean.
-        params.pop("periods", None)
 
     # 2. Extract per-run and per-symbol configuration
     cost_overrides = scfg.get("cost_overrides")
@@ -492,6 +534,13 @@ def build_run(strategy_name: str, run_file: str) -> tuple[RunConfig, RunOptions]
     )
     if config.mode == "live" and options.runtime_revision is None:
         raise ValueError("--runtime-revision is required for live mode")
+    if config.mode == "backtest" and options.database_enabled and config.auxiliary_subscriptions:
+        # The backtest writer refuses them; failing here saves running the
+        # whole backtest only to lose it at the write.
+        raise ValueError(
+            "a backtest with strategy.auxiliary_subscriptions cannot be saved to the "
+            "database; pass --no-db to run it without saving"
+        )
     return config, options
 
 

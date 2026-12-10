@@ -13,6 +13,9 @@
 #   ./deploy/trade.sh reset <deployment_id>     (reset the halt; outcome by alert)
 #   ./deploy/trade.sh stop <deployment_id> [--force]
 #   ./deploy/trade.sh stop --all [--force]
+#   ./deploy/trade.sh backtest <strategy> --start <YYYY-MM-DD> --end <YYYY-MM-DD> \
+#       [--config <path>] [--credentials <path>]... \
+#       [--image <repository>@sha256:<digest>] [--memory <size>] [--force]
 #   mode: sim (default, no real orders) | live (places real orders)
 #
 # Examples:
@@ -28,6 +31,8 @@
 #   ./deploy/trade.sh halt momentum-live
 #   ./deploy/trade.sh reset momentum-live
 #   ./deploy/trade.sh stop momentum-live
+#   ./deploy/trade.sh backtest momentum --start 2024-01-01 --end 2024-12-31 \
+#       --credentials .credentials/market-db.env
 #
 # check-image runs the database-free checks in the image start would use, and
 # starts no deployment. First it checks that the Librae installed in the image
@@ -76,6 +81,24 @@
 # recorded the halt. Nothing here removes that volume. `halt` on such a run
 # succeeds only once the engine has written the halt file there, within
 # TRADE_HALT_TIMEOUT_SECONDS (default 30).
+#
+# backtest runs one strategy's backtest in the selected image and saves it to
+# the database, then checks what was saved. It runs the same Librae,
+# configuration and schema checks as start, with mode backtest, which binds no
+# account and needs no description. The run is a foreground `docker run --rm`
+# named BACKTEST_CONTAINER, with no restart policy, readiness, halt or
+# notifications, limited to --memory (default 2g, no swap); the fixed name
+# lets one backtest run on a host at a time. The runner receives --mode
+# backtest, --start, --end, --backtest-revision set to the image ID (the
+# runtime revision a sim of the same image gets, so both carry the same
+# strategy version), and --force to replace a run already saved under the same
+# key. Afterwards a check in the same image rebuilds the run's configuration
+# with Librae's build_run under the strategy's package name and fails unless
+# backtest_runs has the row with that configuration's backtest_cache_key and
+# run_bars holds bars for every symbol. A runner that builds its own
+# configuration, ignores the window or the revision, or saves nothing fails
+# here. --credentials works as for start; a backtest that reads market data
+# from a database names that login here.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -96,6 +119,10 @@ HALT_MOUNT="/var/lib/librae"
 START_TIMEOUT_SECONDS="${TRADE_START_TIMEOUT_SECONDS:-30}"
 STOP_TIMEOUT_SECONDS="${TRADE_STOP_TIMEOUT_SECONDS:-90}"
 HALT_TIMEOUT_SECONDS="${TRADE_HALT_TIMEOUT_SECONDS:-30}"
+# Not quant_<deployment_id>, so no deployment can take the name, and not
+# managed, so stop --all leaves a running backtest alone.
+BACKTEST_CONTAINER="librae_backtest"
+BACKTEST_MEMORY="2g"
 # An image is compatible with this script when the Librae installed in it has
 # - librae.db.schema.CURRENT_SCHEMA_REVISION equal to REQUIRED_SCHEMA_REVISION:
 #   the runner refuses a database at any other revision, and start migrates
@@ -105,7 +132,7 @@ HALT_TIMEOUT_SECONDS="${TRADE_HALT_TIMEOUT_SECONDS:-30}"
 #   and argument contract used below.
 # Tests fail when either value differs from the Librae beside this script.
 REQUIRED_SCHEMA_REVISION=15
-REQUIRED_DEPLOY_PROTOCOL=0
+REQUIRED_DEPLOY_PROTOCOL=1
 
 container_name() {
     local deployment_id="$1"
@@ -224,6 +251,32 @@ env_file_problems() {
             }
         }
     ' "$@"
+}
+
+# Resolve the --credentials files given and refuse a missing or unsafe one.
+# Sets CREDENTIAL_FILES (the resolved paths) and CREDENTIAL_ARGS (one
+# --env-file per file, in order) for the caller.
+resolve_credential_files() {
+    CREDENTIAL_FILES=()
+    CREDENTIAL_ARGS=()
+    local credentials_file credentials_problems
+    [[ $# -gt 0 ]] || return 0
+    for credentials_file in "$@"; do
+        credentials_file="$(resolve_project_path "${credentials_file}")"
+        if [[ ! -f "${credentials_file}" ]]; then
+            echo "Credential file not found: ${credentials_file}" >&2
+            exit 1
+        fi
+        CREDENTIAL_FILES+=("${credentials_file}")
+        CREDENTIAL_ARGS+=(--env-file "${credentials_file}")
+    done
+
+    credentials_problems="$(env_file_problems "${CREDENTIAL_FILES[@]}")"
+    if [[ -n "${credentials_problems}" ]]; then
+        echo "Credential files cannot be used:" >&2
+        echo "${credentials_problems}" >&2
+        exit 1
+    fi
 }
 
 container_exists() {
@@ -476,6 +529,38 @@ check_image_librae() {
         python -c "${LIBRAE_CHECK_PY}" "${REQUIRED_SCHEMA_REVISION}" "${REQUIRED_DEPLOY_PROTOCOL}"
 }
 
+# Check, from the image on the given network, that the database is at the
+# schema revision the image's Librae requires.
+check_database_schema() {
+    local image="$1" network="$2" timescale_dsn="$3"
+    echo "Checking TimescaleDB schema revision from ${image} on ${network}..."
+    # WHY the DSN is passed by name only: the assignment in front of the
+    # command puts it in this script's environment for Docker to read, so it
+    # never reaches /proc/<pid>/cmdline, which every local user can read. The
+    # DSN embeds POSTGRES_APP_PASSWORD, so `-e NAME=value` would publish that
+    # password to anyone with a shell here. This does not change what
+    # `docker inspect` shows -- the value lands in Config.Env either way, and
+    # so would --env-file -- so do not fold it back into the argument list.
+    TIMESCALE_DSN="${timescale_dsn}" \
+    docker run --rm \
+        --network "${network}" \
+        -e TIMESCALE_DSN \
+        "${image}" \
+        python -c '
+import os
+
+import psycopg2
+from librae.db.schema import require_current_schema
+
+connection = psycopg2.connect(os.environ["TIMESCALE_DSN"])
+try:
+    with connection.cursor() as cursor:
+        require_current_schema(cursor)
+finally:
+    connection.close()
+'
+}
+
 # Run the database-free configuration check in the image: strategy module
 # present, config readable, account and currency matching the deployment,
 # description written for sim and live. The Python below is streamed to the
@@ -510,7 +595,8 @@ environment:
 
 - ``TRADE_RUN_MODULE``: the strategy's runner module, e.g. ``strategies.x.run``
 - ``TRADE_CONFIG_PATH``: the strategy config file the runner will read
-- ``TRADE_ACCOUNT_ID``, ``TRADE_CURRENCY``: the account the deployment binds to
+- ``TRADE_ACCOUNT_ID``, ``TRADE_CURRENCY``: the account the deployment binds
+  to; a backtest binds none, so it needs neither
 - ``TRADE_MODE``: ``backtest``, ``sim`` or ``live``
 
 It lists every problem it finds and exits non-zero, so one run reports all of
@@ -594,6 +680,10 @@ def config_problems(config_path: Path, *, account_id: str, currency: str, mode: 
     account = account if isinstance(account, dict) else {}
 
     problems: list[str] = []
+    if mode == "backtest":
+        # A backtest binds no account: the config's own account is the one it
+        # simulates, and it needs no description.
+        return problems
     if account.get("account_id") != account_id:
         problems.append(
             f"strategy account_id mismatch: expected {account_id!r}, "
@@ -629,13 +719,9 @@ def live_credential_problems(environ: Mapping[str, str]) -> list[str]:
 
 def check(environ: Mapping[str, str], *, live_credentials: bool = False) -> list[str]:
     """Every problem for the deployment the environment describes."""
-    names = (
-        "TRADE_RUN_MODULE",
-        "TRADE_CONFIG_PATH",
-        "TRADE_ACCOUNT_ID",
-        "TRADE_CURRENCY",
-        "TRADE_MODE",
-    )
+    names = ["TRADE_RUN_MODULE", "TRADE_CONFIG_PATH", "TRADE_MODE"]
+    if environ.get("TRADE_MODE") != "backtest":
+        names[2:2] = ["TRADE_ACCOUNT_ID", "TRADE_CURRENCY"]
     absent = [name for name in names if not environ.get(name)]
     if absent:
         return [f"missing environment variable: {name}" for name in absent]
@@ -649,8 +735,8 @@ def check(environ: Mapping[str, str], *, live_credentials: bool = False) -> list
         problems.append(module_problem)
     problems += config_problems(
         Path(environ["TRADE_CONFIG_PATH"]),
-        account_id=environ["TRADE_ACCOUNT_ID"],
-        currency=environ["TRADE_CURRENCY"],
+        account_id=environ.get("TRADE_ACCOUNT_ID", ""),
+        currency=environ.get("TRADE_CURRENCY", ""),
         mode=mode,
     )
     if live_credentials and mode == "live":
@@ -838,24 +924,9 @@ cmd_start() {
     # container's process environment via Docker, never sourced as shell
     # code in this script.
     if [[ ${#credentials_given[@]} -gt 0 ]]; then
-        local credentials_files=() credentials_file
-        for credentials_file in "${credentials_given[@]}"; do
-            credentials_file="$(resolve_project_path "${credentials_file}")"
-            if [[ ! -f "${credentials_file}" ]]; then
-                echo "Credential file not found: ${credentials_file}" >&2
-                exit 1
-            fi
-            credentials_files+=("${credentials_file}")
-            credential_args+=(--env-file "${credentials_file}")
-        done
-
-        local credentials_problems
-        credentials_problems="$(env_file_problems "${credentials_files[@]}")"
-        if [[ -n "${credentials_problems}" ]]; then
-            echo "Credential files cannot be used:" >&2
-            echo "${credentials_problems}" >&2
-            exit 1
-        fi
+        resolve_credential_files "${credentials_given[@]}"
+        local credentials_files=("${CREDENTIAL_FILES[@]}")
+        credential_args=("${CREDENTIAL_ARGS[@]}")
 
         local ibkr_host
         ibkr_host="$(read_env_files_value "IBKR_HOST" "${credentials_files[@]}")"
@@ -910,32 +981,7 @@ cmd_start() {
         "${credential_args[@]+"${credential_args[@]}"}" \
         "${config_mount_args[@]+"${config_mount_args[@]}"}"
 
-    echo "Checking TimescaleDB schema revision from ${image} on ${network}..."
-    # WHY the DSN is passed by name only: the assignment in front of the
-    # command puts it in this script's environment for Docker to read, so it
-    # never reaches /proc/<pid>/cmdline, which every local user can read. The
-    # DSN embeds POSTGRES_APP_PASSWORD, so `-e NAME=value` would publish that
-    # password to anyone with a shell here. This does not change what
-    # `docker inspect` shows -- the value lands in Config.Env either way, and
-    # so would --env-file -- so do not fold it back into the argument list.
-    TIMESCALE_DSN="${trade_timescale_dsn}" \
-    docker run --rm \
-        --network "${network}" \
-        -e TIMESCALE_DSN \
-        "${image}" \
-        python -c '
-import os
-
-import psycopg2
-from librae.db.schema import require_current_schema
-
-connection = psycopg2.connect(os.environ["TIMESCALE_DSN"])
-try:
-    with connection.cursor() as cursor:
-        require_current_schema(cursor)
-finally:
-    connection.close()
-'
+    check_database_schema "${image}" "${network}" "${trade_timescale_dsn}"
 
     if container_exists "${container}"; then
         validate_existing_binding "${container}" "account_id" "${account_id}"
@@ -1295,7 +1341,239 @@ cmd_stop() {
     fi
 }
 
-SUBCOMMAND="${1:?Usage: trade.sh <start|stop|inspect|restart|halt|reset|check-image> ...}"
+# Run in the image, on the database network, by cmd_backtest after the run;
+# its arguments are the strategy and the runner's arguments. read exits
+# non-zero at the end of the here-document, which is where it stops reading.
+IFS= read -r -d '' BACKTEST_VERIFY_PY <<'VERIFY_PY' || true
+"""Check, after ``trade.sh backtest``, that the run saved what the platform reads.
+
+Runs in the image that ran the backtest, on the database network, with the
+runner's own arguments. It rebuilds the run's configuration with the image's
+``build_run`` under the strategy's package name, so a runner that builds its
+own configuration, ignores ``--start``/``--end`` or the revision, or saves
+nothing, finds no row under the key below. A cache hit from an earlier
+identical run passes, as it should.
+"""
+
+import importlib.util
+import sys
+
+
+def verify(strategy, runner_args, *, find_run, count_bars):
+    """Problems with the saved backtest, or an empty list and a summary line."""
+    from librae.backtest.cache import build_backtest_cache_key
+    from librae.orchestration.cli import build_run
+
+    module = f"strategies.{strategy}.run"
+    try:
+        spec = importlib.util.find_spec(module)
+    except ImportError:
+        spec = None
+    if spec is None or spec.origin is None:
+        return [f"missing strategy module: {module}"], ""
+    argv = sys.argv
+    sys.argv = [spec.origin, *runner_args]
+    try:
+        config, options = build_run(strategy, spec.origin)
+    finally:
+        sys.argv = argv
+    key = build_backtest_cache_key(config.config_hash, options.backtest_revision)
+    run_id = find_run(key)
+    if run_id is None:
+        return [
+            f"backtest_runs has no row with backtest_cache_key {key} (config_hash "
+            f"{config.config_hash}, revision {options.backtest_revision}). The runner must "
+            f"take its config from build_run({strategy!r}, __file__) and pass "
+            "options.backtest_revision to save_strategy_results."
+        ], ""
+    bars = count_bars(run_id)
+    missing = [symbol for symbol in config.symbols if not bars.get(symbol)]
+    if missing:
+        return [
+            f"run {run_id} has no run_bars for {missing}; save it with "
+            "save_strategy_results(..., store_bars=True)."
+        ], ""
+    counts = ", ".join(f"{symbol}={bars[symbol]}" for symbol in config.symbols)
+    return [], f"run_id={run_id} backtest_cache_key={key} run_bars: {counts}"
+
+
+def main():
+    from librae.db import get_conn
+    from librae.db.timescale_reader import get_run_by_backtest_cache_key
+
+    def find_run(key):
+        found = get_run_by_backtest_cache_key(key)
+        return None if found is None else found["run_id"]
+
+    def count_bars(run_id):
+        with get_conn() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT symbol, count(*) FROM run_bars WHERE run_id = %s GROUP BY symbol",
+                (run_id,),
+            )
+            return dict(cursor.fetchall())
+
+    problems, summary = verify(
+        sys.argv[1], sys.argv[2:], find_run=find_run, count_bars=count_bars
+    )
+    if problems:
+        print("backtest verification failed:", file=sys.stderr)
+        for problem in problems:
+            print(f"  - {problem}", file=sys.stderr)
+        return 1
+    print(f"Backtest saved: {summary}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+VERIFY_PY
+
+validate_backtest_date() {
+    local value="$1" name="$2"
+    if [[ ! "${value}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+        echo "${name} must be a date, YYYY-MM-DD, got: ${value}" >&2
+        exit 1
+    fi
+}
+
+cmd_backtest() {
+    local usage="Usage: trade.sh backtest <strategy> --start <YYYY-MM-DD> --end <YYYY-MM-DD> [--config <path>] [--credentials <path>]... [--image <repository>@sha256:<digest>] [--memory <size>] [--force]"
+    local strategy="${1:?${usage}}"
+    shift
+
+    local start="" end="" config_file="" image_flag="" memory="${BACKTEST_MEMORY}" force="false"
+    local credentials_given=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --start|--end|--config|--image|--memory)
+                [[ $# -ge 2 ]] || { echo "${usage}" >&2; exit 1; }
+                case "$1" in
+                    --start) start="$2" ;;
+                    --end) end="$2" ;;
+                    --config) config_file="$2" ;;
+                    --image) image_flag="$2" ;;
+                    --memory) memory="$2" ;;
+                esac
+                shift 2
+                ;;
+            --credentials)
+                [[ $# -ge 2 && -n "$2" ]] || { echo "${usage}" >&2; exit 1; }
+                credentials_given+=("$2")
+                shift 2
+                ;;
+            --force)
+                force="true"
+                shift
+                ;;
+            *)
+                echo "Unknown backtest option: $1" >&2
+                echo "${usage}" >&2
+                exit 1
+                ;;
+        esac
+    done
+
+    validate_strategy_name "${strategy}"
+    [[ -n "${start}" && -n "${end}" ]] || { echo "${usage}" >&2; exit 1; }
+    validate_backtest_date "${start}" "--start"
+    validate_backtest_date "${end}" "--end"
+    if [[ ! "${start}" < "${end}" ]]; then
+        echo "--start ${start} must be before --end ${end}" >&2
+        exit 1
+    fi
+    if [[ ! "${memory}" =~ ^[1-9][0-9]*[kmg]$ ]]; then
+        echo "--memory must be a Docker size such as 2g or 512m, got: ${memory}" >&2
+        exit 1
+    fi
+    local trade_timescale_dsn="${TRADE_TIMESCALE_DSN:?Set TRADE_TIMESCALE_DSN in .env.secrets}"
+    local network="${TRADE_DOCKER_NETWORK:-quant_network}"
+
+    resolve_credential_files "${credentials_given[@]+"${credentials_given[@]}"}"
+    local credential_args=("${CREDENTIAL_ARGS[@]+"${CREDENTIAL_ARGS[@]}"}")
+
+    local container_config="/app/strategies/${strategy}/config.yaml"
+    local config_mount_args=()
+    local runner_config_args=()
+    if [[ -n "${config_file}" ]]; then
+        config_file="$(resolve_project_path "${config_file}")"
+        if [[ ! -f "${config_file}" ]]; then
+            echo "Strategy config file not found: ${config_file}" >&2
+            exit 1
+        fi
+        container_config="/app/deployment/config.yaml"
+        config_mount_args+=(-v "${config_file}:${container_config}:ro")
+        runner_config_args+=(--config "${container_config}")
+    fi
+
+    local image backtest_revision
+    select_trade_image "${image_flag}"
+    image="${SELECTED_IMAGE}"
+    backtest_revision="${SELECTED_RUNTIME_REVISION}"
+
+    check_image_librae "${image}"
+    echo "Checking strategy configuration in ${image}..."
+    run_image_check "${image}" "${strategy}" "${container_config}" "" "" backtest false \
+        "${credential_args[@]+"${credential_args[@]}"}" \
+        "${config_mount_args[@]+"${config_mount_args[@]}"}"
+    check_database_schema "${image}" "${network}" "${trade_timescale_dsn}"
+
+    if container_exists "${BACKTEST_CONTAINER}"; then
+        echo "${BACKTEST_CONTAINER} exists: another backtest is running on this host." >&2
+        echo "Wait for it to finish, or remove a stale one with: docker rm --force ${BACKTEST_CONTAINER}" >&2
+        exit 1
+    fi
+
+    local runner_args=(
+        --mode backtest
+        --start "${start}"
+        --end "${end}"
+        --backtest-revision "${backtest_revision}"
+        "${runner_config_args[@]+"${runner_config_args[@]}"}"
+    )
+    if [[ "${force}" == "true" ]]; then
+        runner_args+=(--force)
+    fi
+
+    echo "Running backtest of ${strategy} from ${start} to ${end} in ${image} (memory ${memory})..."
+    local exit_code=0
+    # The DSN is passed by name only, for the reason given in
+    # check_database_schema.
+    TIMESCALE_DSN="${trade_timescale_dsn}" \
+    docker run --rm \
+        --name "${BACKTEST_CONTAINER}" \
+        --network "${network}" \
+        --memory "${memory}" \
+        --memory-swap "${memory}" \
+        --label "io.librae.strategy=${strategy}" \
+        --label "io.librae.mode=backtest" \
+        --label "io.librae.backtest_revision=${backtest_revision}" \
+        "${credential_args[@]+"${credential_args[@]}"}" \
+        -e TIMESCALE_DSN \
+        "${config_mount_args[@]+"${config_mount_args[@]}"}" \
+        "${image}" \
+        python -m "strategies.${strategy}.run" \
+        "${runner_args[@]}" || exit_code=$?
+    if [[ "${exit_code}" != "0" ]]; then
+        echo "Backtest of ${strategy} failed with exit code ${exit_code}; nothing was verified." >&2
+        if [[ "${exit_code}" == "137" ]]; then
+            echo "Exit code 137 is a kill, often the memory limit; retry with a larger --memory." >&2
+        fi
+        exit 1
+    fi
+
+    echo "Verifying the saved backtest from ${image}..."
+    TIMESCALE_DSN="${trade_timescale_dsn}" \
+    docker run --rm \
+        --network "${network}" \
+        -e TIMESCALE_DSN \
+        "${config_mount_args[@]+"${config_mount_args[@]}"}" \
+        "${image}" \
+        python -c "${BACKTEST_VERIFY_PY}" "${strategy}" "${runner_args[@]}"
+    echo "Backtest of ${strategy} saved and verified."
+}
+
+SUBCOMMAND="${1:?Usage: trade.sh <start|stop|inspect|restart|halt|reset|check-image|backtest> ...}"
 shift
 
 # Load non-trading deployment settings from the project root. Live credentials
@@ -1330,8 +1608,9 @@ case "${SUBCOMMAND}" in
     halt) cmd_halt "$@" ;;
     reset) cmd_reset "$@" ;;
     check-image) cmd_check_image "$@" ;;
+    backtest) cmd_backtest "$@" ;;
     *)
-        echo "Unknown subcommand: ${SUBCOMMAND} (expected start|stop|inspect|restart|halt|reset|check-image)" >&2
+        echo "Unknown subcommand: ${SUBCOMMAND} (expected start|stop|inspect|restart|halt|reset|check-image|backtest)" >&2
         exit 1
         ;;
 esac

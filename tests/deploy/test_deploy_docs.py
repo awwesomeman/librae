@@ -87,7 +87,16 @@ def test_cited_scripts_exist() -> None:
 def test_cited_trade_commands_exist() -> None:
     header = (DEPLOY / "trade.sh").read_text(encoding="utf-8")
     commands = set(re.findall(r"^#   \./deploy/trade\.sh ([a-z][a-z-]*)", header, re.MULTILINE))
-    assert {"start", "inspect", "restart", "halt", "reset", "stop", "check-image"} <= commands
+    assert {
+        "start",
+        "inspect",
+        "restart",
+        "halt",
+        "reset",
+        "stop",
+        "check-image",
+        "backtest",
+    } <= commands
 
     missing: list[str] = []
     for relative, text in _cited_texts():

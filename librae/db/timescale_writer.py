@@ -1618,7 +1618,14 @@ def save_strategy_results(
     signal_inputs_by_symbol: dict[str, pd.Series] = {}
     symbol_frames: dict[str, pd.DataFrame] = {}
     for symbol in config.symbols:
-        symbol_df, signal_series = _extract_signals(df, symbol, signal_column)
+        if signal_column in df.columns:
+            symbol_df, signal_series = _extract_signals(df, symbol, signal_column)
+        else:
+            # A strategy that trades from another column (a target, a weight)
+            # has no entry signal to record; sim reads the column as optional
+            # too, so a backtest must not fail at the end for lacking it.
+            symbol_df = df.xs(symbol, level="symbol") if isinstance(df.index, pd.MultiIndex) else df
+            signal_series = pd.Series(dtype=float)
         symbol_frames[symbol] = symbol_df
         signal_series_by_symbol[symbol] = signal_series
         exit_signal_series_by_symbol[symbol] = _extract_exit_signals(df, symbol)

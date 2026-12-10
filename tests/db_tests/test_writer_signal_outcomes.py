@@ -963,6 +963,21 @@ class TestPersistBacktest:
         assert 0.0 not in signal_series.values
 
     @patch("librae.db.timescale_writer.save_backtest_output", return_value={})
+    def test_a_frame_without_entry_signal_records_no_signals(self, mock_write_bt):
+        """A strategy that trades from a target column still saves its run and bars."""
+        df, symbol = self._make_featured_df(n=4)
+        df = df.drop(columns="entry_signal").assign(target=1.0)
+        config = _test_cfg()
+        output = MagicMock()
+        output.run_metadata.primary_subscriptions = _config_subscriptions(config)
+
+        save_strategy_results(output, df, config, store_bars=True)
+
+        kwargs = mock_write_bt.call_args.kwargs
+        assert kwargs["signal_series_by_symbol"][symbol].empty
+        assert len(kwargs["bars_by_symbol"][symbol]) == 4
+
+    @patch("librae.db.timescale_writer.save_backtest_output", return_value={})
     def test_stored_bars_cover_every_configured_symbol(self, mock_write_bt):
         timestamps = pd.date_range("2024-01-01", periods=3, freq="1h", tz="UTC")
         index = pd.MultiIndex.from_product(

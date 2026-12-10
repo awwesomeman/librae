@@ -192,6 +192,13 @@ deployed, since its queries read the new columns. The deployment repo then pins
 the new librae and documents how to request a backtest, and strategy repos
 rebuild their images on it.
 
+Follow-up to step 4: the runner's `--start` and `--end` also require each
+other and an increasing window; a backtest with auxiliary subscriptions is
+refused before it runs unless `--no-db`, and a frame without `entry_signal`
+saves no signals instead of failing. The `check-image` command keeps its sim
+and live arguments; `trade.sh backtest` runs the same checks with mode
+`backtest`. The write check also requires `run_bars` for every symbol.
+
 ## Alternatives considered (not adopted)
 
 - **Change `config_hash` to exclude the environment.** It is the cache key and
