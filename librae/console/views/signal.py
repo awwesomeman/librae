@@ -14,7 +14,14 @@ def render() -> None:
         return
     run = selected.run
     with header.title:
-        common.title_line(run["run_id"], run["strategy_name"], run["mode"], run["timeframe"])
+        common.title_line(
+            run["run_id"],
+            run["strategy_name"],
+            run["mode"],
+            run["timeframe"],
+            run["strategy_version"],
+            run["code_revision"],
+        )
     with header.facts:
         common.freshness_line(run["run_id"], run["mode"])
         common.refresh_button("signal")

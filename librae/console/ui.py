@@ -11,7 +11,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from librae.console import tz
+from librae.console import queries, tz
 
 _FONTS = Path(__file__).with_name("frontend") / "fonts"
 
@@ -101,6 +101,28 @@ STATE_LABELS = {
     "halted": "Halted",
     "bankrupt": "Bankrupt",
 }
+
+
+def version_tag(version: object, code_revision: object) -> str:
+    """A run's short version code as a tag, with the full version and its code on hover.
+
+    A run without a version reads ``Unversioned``, and its hover text says why.
+    """
+    label = queries.version_label(version)
+    if queries.version_code(version) is None:
+        detail = (
+            "No code revision was recorded for this run, so it has no version: it ran before "
+            "versions were recorded, or outside a container."
+        )
+    else:
+        detail = (
+            f"Strategy version {version}: the code revision and the strategy's settings, "
+            "without mode, date range, data source, broker or account. Runs of one strategy "
+            f"with the same version ran the same code and settings. Code revision: {code_revision}"
+            " (the container image ID; resolve an image reference to it with "
+            "docker buildx imagetools inspect)."
+        )
+    return f'<span class="mode-badge">{hint(label, detail)}</span>'
 
 
 def status_chip(state: str, label: str, detail: str) -> str:

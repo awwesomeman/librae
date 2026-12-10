@@ -39,6 +39,9 @@ logger = logging.getLogger(__name__)
 RECENT_RUNS = 200
 HISTORY_ROWS = 50_000
 RECENT_EVENTS = 1_000
+# Runs of one strategy offered for comparison: the newest ones, by name rather than
+# among the RECENT_RUNS of every strategy.
+COMPARE_RUNS = 100
 # The Price And Fills chart loads bars by time, not by count: the newest
 # DEFAULT_WINDOW_BARS bar lengths, or a trade with TRADE_PAD_BARS either side.
 DEFAULT_WINDOW_BARS = 1_000
@@ -46,7 +49,7 @@ TRADE_PAD_BARS = 50
 
 RUNS = """
     SELECT run_id, strategy_name, mode, timeframe, run_at, started_at, poll_seconds,
-           last_heartbeat_at
+           last_heartbeat_at, strategy_version, code_revision
     FROM backtest_runs
     ORDER BY run_at DESC, run_id
     LIMIT %s
@@ -54,7 +57,7 @@ RUNS = """
 
 SIGNAL_RUNS = """
     SELECT br.run_id, br.strategy_name, br.mode, br.timeframe, br.run_at, br.started_at,
-           br.poll_seconds, br.last_heartbeat_at
+           br.poll_seconds, br.last_heartbeat_at, br.strategy_version, br.code_revision
     FROM backtest_runs br
     WHERE EXISTS (SELECT 1 FROM signal_events s WHERE s.run_id = br.run_id)
     ORDER BY br.run_at DESC, br.run_id
@@ -92,6 +95,33 @@ RUN_INFO = """
     WHERE run_id = %s
 """
 
+# The runs of one strategy a run can be compared with, newest first.
+STRATEGY_RUNS = """
+    SELECT run_id, mode, strategy_version, code_revision, run_at, started_at
+    FROM backtest_runs
+    WHERE strategy_name = %s
+    ORDER BY run_at DESC, run_id
+    LIMIT %s
+"""
+
+# What the settings comparison reads of one run: its version settings and the
+# environment recorded beside them. ``broker`` is recorded for live runs only.
+RUN_VERSION = """
+    SELECT run_id, mode, strategy_version, code_revision, version_settings, started_at,
+           ended_at, data_source, data_source_by_symbol,
+           execution_identity->>'broker' AS broker
+    FROM backtest_runs
+    WHERE run_id = %s
+"""
+
+# The accounts a run reported and the cash each started with.
+RUN_ACCOUNT_CASH = """
+    SELECT account_id, currency, initial_cash
+    FROM strategy_performance
+    WHERE run_id = %s
+    ORDER BY account_id
+"""
+
 # The latest equity snapshot of each recent run's accounts, its first equity
 # point, and the positions open at that snapshot. Every account takes its own latest row, so one that
 # stopped writing still shows, with its older timestamp. The accounts of a run
@@ -102,7 +132,7 @@ RUN_INFO = """
 ACCOUNT_OVERVIEW = """
     WITH RECURSIVE recent_runs AS (
       SELECT run_id, strategy_name, mode, timeframe, poll_seconds, last_heartbeat_at,
-             run_at, started_at, stopped_at
+             run_at, started_at, stopped_at, strategy_version, code_revision
       FROM backtest_runs
       ORDER BY run_at DESC, run_id
       LIMIT %s
@@ -152,7 +182,8 @@ ACCOUNT_OVERVIEW = """
     SELECT r.strategy_name, r.mode, r.timeframe, r.run_id, le.account_id, le.currency,
            le.ts AS last_equity_at, le.equity, le.first_equity, le.gross_exposure,
            le.net_exposure, le.concentration, pc.open_positions, r.poll_seconds, r.last_heartbeat_at,
-           r.run_at, r.started_at, r.stopped_at, rs.halted, rs.last_decision_bar, sp.bankrupt
+           r.run_at, r.started_at, r.stopped_at, r.strategy_version, r.code_revision,
+           rs.halted, rs.last_decision_bar, sp.bankrupt
     FROM recent_runs r
     LEFT JOIN latest_equity le ON le.run_id = r.run_id
     LEFT JOIN position_counts pc ON pc.run_id = le.run_id AND pc.account_id = le.account_id
@@ -1076,3 +1107,106 @@ def settings_groups(row: pd.Series) -> list[tuple[str, list[tuple[str, str]]]]:
         ("Risk Policy", flatten_settings(row["risk_policy"])),
     ]
     return [(title, rows) for title, rows in groups if rows]
+
+
+# A version is a 32-character hash; this many leading characters tell versions apart on screen.
+VERSION_CODE_LENGTH = 8
+UNVERSIONED = "Unversioned"
+
+
+def version_code(version: object) -> str | None:
+    """The short code of a ``strategy_version``; None for an unversioned run."""
+    if version is None or (not isinstance(version, str) and pd.isna(version)):
+        return None
+    return str(version)[:VERSION_CODE_LENGTH] or None
+
+
+def version_label(version: object) -> str:
+    """A run's short version code, or ``Unversioned`` where it has none."""
+    return version_code(version) or UNVERSIONED
+
+
+def default_comparison(run_id: str, version: object, runs: pd.DataFrame) -> str | None:
+    """The run to compare ``run_id`` with: its version's latest backtest, else the strategy's latest.
+
+    ``runs`` is ``STRATEGY_RUNS`` (newest first). The run itself is never its own comparison;
+    None when the strategy has no other run.
+    """
+    others = runs[runs["run_id"] != run_id]
+    if others.empty:
+        return None
+    if version_code(version) is not None:
+        same = others[(others["strategy_version"] == version) & (others["mode"] == "backtest")]
+        if not same.empty:
+            return str(same["run_id"].iloc[0])
+    return str(others["run_id"].iloc[0])
+
+
+def _differences(
+    this: list[tuple[str, str]], other: list[tuple[str, str]]
+) -> list[tuple[str, str, str]]:
+    """Rows whose value differs between two labelled lists; a row one side lacks reads as a dash."""
+    mine, theirs = dict(this), dict(other)
+    names = [*mine, *(name for name in theirs if name not in mine)]
+    return [
+        (name, mine.get(name, EMPTY), theirs.get(name, EMPTY))
+        for name in names
+        if mine.get(name, EMPTY) != theirs.get(name, EMPTY)
+    ]
+
+
+def version_differences(this: pd.Series, other: pd.Series) -> list[tuple[str, str, str]]:
+    """Name and both values of every version field two runs differ in, code revision first.
+
+    ``this`` and ``other`` are rows of ``RUN_VERSION``. Settings are the flattened
+    ``version_settings``; when either run recorded none, they are not compared (the
+    whole of one side would read as different) and only the code revision is.
+    """
+    comparable = isinstance(this["version_settings"], dict) and isinstance(
+        other["version_settings"], dict
+    )
+
+    def rows(run: pd.Series) -> list[tuple[str, str]]:
+        revision = ("Code Revision", _text(run["code_revision"]))
+        return [revision, *flatten_settings(run["version_settings"] if comparable else None)]
+
+    return _differences(rows(this), rows(other))
+
+
+def _initial_cash(accounts: pd.DataFrame) -> str:
+    cash = [
+        f"{row.account_id}: {row.initial_cash:,.2f} {row.currency}" for row in accounts.itertuples()
+    ]
+    return _text(cash)
+
+
+def environment_rows(run: pd.Series, accounts: pd.DataFrame) -> list[tuple[str, str]]:
+    """Label and text of what a run ran on, which its version leaves out.
+
+    ``run`` is a row of ``RUN_VERSION`` and ``accounts`` is ``RUN_ACCOUNT_CASH``.
+    """
+    by_symbol = run["data_source_by_symbol"]
+    return [
+        ("Mode", _text(run["mode"])),
+        ("Start", _text(run["started_at"])),
+        ("End", _text(run["ended_at"])),
+        ("Data Source", _text(run["data_source"])),
+        (
+            "Data Source By Symbol",
+            _text([f"{k}: {v}" for k, v in by_symbol.items()])
+            if isinstance(by_symbol, dict)
+            else EMPTY,
+        ),
+        ("Broker", _text(run["broker"])),
+        ("Account", _text(accounts["account_id"].tolist())),
+        ("Initial Cash", _initial_cash(accounts)),
+    ]
+
+
+def environment_differences(
+    this: pd.Series, this_accounts: pd.DataFrame, other: pd.Series, other_accounts: pd.DataFrame
+) -> list[tuple[str, str, str]]:
+    """Name and both values of every environment field two runs differ in."""
+    return _differences(
+        environment_rows(this, this_accounts), environment_rows(other, other_accounts)
+    )

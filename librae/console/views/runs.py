@@ -22,6 +22,13 @@ _COLUMNS = {
         "Not Polling is a backtest.",
     ),
     "mode": st.column_config.TextColumn("Mode"),
+    "version": st.column_config.TextColumn(
+        "Version",
+        help="The first characters of the strategy version: the code revision and the "
+        "strategy's settings, without mode, date range, data source, broker or account. "
+        "Runs of a strategy with the same code show the same version, in any mode. "
+        "Unversioned = no code revision was recorded for the run.",
+    ),
     "freshness": st.column_config.TextColumn(
         "Data Freshness",
         help="Latest stored bar against its market's calendar: Current = the next bar is "
@@ -107,6 +114,7 @@ def _overview() -> None:
     ui.section_header("Run Directory", f"Latest {queries.RECENT_RUNS} runs · Open a strategy name")
     table = queries.directory_order(table)
     table["freshness"] = [freshness_label(row) for _, row in table.iterrows()]
+    table["version"] = table["strategy_version"].map(queries.version_label)
     st.session_state[_SHOWN_KEY] = table["run_id"].tolist()
     st.session_state[_ACCOUNTS_KEY] = (
         table["account_id"].where(table["account_id"].notna(), None).tolist()

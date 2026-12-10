@@ -633,6 +633,7 @@ def test_identical_run_labels_still_expose_distinct_ids(monkeypatch) -> None:
             for column in ("run_at", "started_at"):
                 frame.loc[mask, column] = frame.loc[mask, column].iloc[0]
             frame.loc[mask, "mode"] = "sim"
+            frame.loc[mask, ["strategy_version", "code_revision"]] = None
         return frame
 
     monkeypatch.setattr(db, "query", same_time)
@@ -1743,7 +1744,7 @@ def test_the_run_selector_names_a_run_by_its_start_not_its_last_restart(monkeypa
     app = _strategy_app().run()
 
     run = app.selectbox(key=common.RUN_KEY)
-    assert "started 2026-12-01 08:15" in run.options
+    assert any(label.startswith("started 2026-12-01 08:15") for label in run.options)
     assert not [label for label in run.options if "12-05 09:30" in label]
     assert run.value == "run-trend"
 
@@ -2036,3 +2037,93 @@ def test_a_stopped_run_is_not_called_stalled_anywhere_and_keeps_a_halt_reason(mo
     assert runs.freshness_label(row) == "Historical"
     row["stopped_at"] = pd.NaT
     assert runs.freshness_label(row) == "Current"
+
+
+def test_a_versioned_run_shows_its_version_code_and_an_unversioned_one_says_so(
+    monkeypatch,
+) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import CODE_REVISIONS, VERSIONS, query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app().run()
+    assert not app.exception
+    code = VERSIONS["run-trend"][: queries.VERSION_CODE_LENGTH]
+    head = _html(app, 'class="strategy-head"')
+    assert f">{code}</button>" in head
+    # The full version and the code behind it are the tag's hover text.
+    assert VERSIONS["run-trend"] in head and CODE_REVISIONS["run-trend"] in head
+    labels = app.selectbox(key=common.RUN_KEY).options
+    assert [label.split(" \u00b7 ")[-1] for label in labels] == [
+        f"version {code}",
+        "version 9f8e7d6c",
+    ]
+
+    app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("live").run()
+    assert not app.exception
+    head = _html(app, 'class="strategy-head"')
+    assert ">Unversioned</button>" in head and "No code revision was recorded" in head
+
+
+def test_the_run_directory_has_a_version_column_with_unversioned_runs_marked(
+    monkeypatch,
+) -> None:
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = AppTest.from_string("from librae.console.views import runs\nruns.render()").run()
+    assert not app.exception
+    table = app.dataframe[0].value.set_index("run_id")["version"]
+    assert table["run-trend"] == table["run-trend-backtest"] == "1a2b3c4d"
+    assert table["run-trend-2"] == "9f8e7d6c"
+    assert table["run-carry"] == "Unversioned"
+    assert "Unversioned" in _labels(app.dataframe[0])["version"]["help"]
+
+
+def test_settings_compare_with_the_same_versions_backtest_and_show_only_differences(
+    monkeypatch,
+) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app("Settings").run()
+    assert not app.exception
+    # The sim of the version compares with that version's backtest by default.
+    assert app.selectbox(key="librae_compare_run-trend").value == "run-trend-backtest"
+    assert "Same version" in " ".join(c.value for c in app.caption)
+    tables = [d.value for d in app.dataframe]
+    environment = tables[-1].set_index("Setting")
+    assert list(environment.index) == ["Mode", "Start", "End", "Initial Cash"]
+    assert environment.loc["Mode", "This Run"] == "sim"
+    assert environment.loc["Mode", "Compared Run"] == "backtest"
+    assert "1,000,000.00" in environment.loc["Initial Cash", "Compared Run"]
+
+    # Another run of the strategy, whose image and lookback differ.
+    app.selectbox(key="librae_compare_run-trend").set_value("run-trend-2").run()
+    assert not app.exception
+    version = app.dataframe[0].value.set_index("Setting")
+    assert list(version.index) == ["Code Revision", "params.lookback"]
+    assert version.loc["params.lookback", "This Run"] == "20"
+    assert version.loc["params.lookback", "Compared Run"] == "30"
+    assert common.SECTION_KEY in app.session_state
+
+
+def test_a_strategy_with_one_run_has_nothing_to_compare_in_settings(monkeypatch) -> None:
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = AppTest.from_string(
+        "import streamlit as st\n"
+        "from librae.console import common\n"
+        "from librae.console.views import strategy\n"
+        "st.session_state.setdefault(common.SECTION_KEY, 'Settings')\n"
+        "st.session_state.setdefault(common.STRATEGY_KEY, 'Funding Carry')\n"
+        "st.session_state.setdefault(common.MODE_KEY, 'live')\n"
+        "common.sidebar()\nstrategy.render()",
+        default_timeout=30,
+    ).run()
+    assert not app.exception
+    assert any("no other run to compare" in info.value for info in app.info)

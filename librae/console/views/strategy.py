@@ -5,7 +5,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from librae.console import common, db, queries, ui
+from librae.console import common, db, queries, tz, ui
 from librae.console.views import events, performance, positions
 
 
@@ -21,6 +21,85 @@ def _settings(selected: common.Selection) -> None:
         st.info("No settings are recorded for this run.")
         return
     ui.settings(queries.settings_groups(row), queries.RUN_INFO_HINTS)
+    _comparison(selected.run)
+
+
+def _compared_label(run: pd.Series) -> str:
+    code = queries.version_code(run["strategy_version"])
+    return (
+        f"{str(run['mode']).title()} \u00b7 started "
+        f"{tz.local(run['started_at'] if pd.notna(run['started_at']) else run['run_at']):%Y-%m-%d %H:%M}"
+        f" \u00b7 {'unversioned' if code is None else f'version {code}'}"
+    )
+
+
+def _comparison(run: pd.Series) -> None:
+    """What differs between this run and another run of its strategy, by default the one
+    that ran the same version as a backtest, else the strategy's latest run."""
+    ui.section_header(
+        "Compare With Another Run",
+        "Only the settings that differ, from this strategy's other runs",
+    )
+    runs = db.query(queries.STRATEGY_RUNS, (run["strategy_name"], queries.COMPARE_RUNS))
+    others = runs[runs["run_id"] != run["run_id"]].set_index("run_id")
+    if others.empty:
+        st.info("This strategy has no other run to compare with.")
+        return
+    key = f"librae_compare_{run['run_id']}"
+    if st.session_state.get(key) not in others.index:
+        st.session_state[key] = queries.default_comparison(
+            run["run_id"], run["strategy_version"], runs
+        )
+    other_id = st.selectbox(
+        "Compare With",
+        others.index.tolist(),
+        key=key,
+        format_func=lambda run_id: _compared_label(others.loc[run_id]),
+        width=420,
+    )
+    this = _run_version(run["run_id"])
+    other = _run_version(other_id)
+    if this is None or other is None:
+        st.info("The run's version record is no longer available.")
+        return
+    this_accounts = db.query(queries.RUN_ACCOUNT_CASH, (run["run_id"],))
+    other_accounts = db.query(queries.RUN_ACCOUNT_CASH, (other_id,))
+    if this["strategy_version"] == other["strategy_version"] and pd.notna(this["strategy_version"]):
+        ui.control_label("Version")
+        st.caption("Same version: the code revision and settings are identical.")
+    else:
+        if not isinstance(this["version_settings"], dict) or not isinstance(
+            other["version_settings"], dict
+        ):
+            st.caption(
+                "A run recorded before versions has no version settings, so its settings "
+                "cannot be compared."
+            )
+        _differences("Version", queries.version_differences(this, other), other_id)
+    _differences(
+        "Environment",
+        queries.environment_differences(this, this_accounts, other, other_accounts),
+        other_id,
+    )
+
+
+def _run_version(run_id: str) -> pd.Series | None:
+    version = db.query(queries.RUN_VERSION, (run_id,))
+    return None if version.empty else version.iloc[0]
+
+
+def _differences(title: str, rows: list[tuple[str, str, str]], other_id: str) -> None:
+    ui.control_label(title)
+    if not rows:
+        st.caption("No differences.")
+        return
+    st.dataframe(
+        pd.DataFrame(rows, columns=["Setting", "This Run", "Compared Run"]),
+        hide_index=True,
+        column_config={
+            "Compared Run": st.column_config.TextColumn("Compared Run", help=f"Run ID: {other_id}")
+        },
+    )
 
 
 _SECTIONS = {
@@ -41,7 +120,14 @@ def render() -> None:
     with header.controls:
         selected = common.account_control(selected)
     with header.title:
-        common.title_line(run["run_id"], run["strategy_name"], run["mode"], run["timeframe"])
+        common.title_line(
+            run["run_id"],
+            run["strategy_name"],
+            run["mode"],
+            run["timeframe"],
+            run["strategy_version"],
+            run["code_revision"],
+        )
     signal_runs = db.query(queries.SIGNAL_RUNS, (queries.RECENT_RUNS,))
     with header.facts:
         common.freshness_line(run["run_id"], run["mode"])

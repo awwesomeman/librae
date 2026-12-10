@@ -213,6 +213,7 @@ def run_selectors(*, signal: bool = False) -> Header | None:
     labels = {
         row.run_id: f"started {tz.local(row.start):%Y-%m-%d %H:%M}"
         + (f" \u00b7 {row.timeframe}" if with_timeframe else "")
+        + f" \u00b7 {_version_text(row.strategy_version)}"
         for row in shown.itertuples()
     }
     duplicate_labels = pd.Series(labels, dtype=str).duplicated(keep=False)
@@ -262,10 +263,16 @@ def run_selectors(*, signal: bool = False) -> Header | None:
                         format_func=labels.get,
                         placeholder="No runs recorded",
                         label_visibility="collapsed",
-                        width=250,
+                        width=340,
                     )
                     ui.control_note(f"{len(run_ids)} runs")
     return Header(panel, title, controls, facts)
+
+
+def _version_text(version: object) -> str:
+    """A run's version as a run-list label: ``version`` and its code, or ``unversioned``."""
+    code = queries.version_code(version)
+    return "unversioned" if code is None else f"version {code}"
 
 
 def _control_group(key: str) -> DeltaGenerator:
@@ -498,14 +505,23 @@ def _health_detail(
 
 
 @st.fragment(run_every=REFRESH_SECONDS)
-def title_line(run_id: str, name: str, mode: str, timeframe: str) -> None:
-    """Strategy name, the run's one status chip, then the timeframe tag.
+def title_line(
+    run_id: str,
+    name: str,
+    mode: str,
+    timeframe: str,
+    strategy_version: str | None = None,
+    code_revision: str | None = None,
+) -> None:
+    """Strategy name, the run's one status chip, then the timeframe and version tags.
 
     The chip is the run's only status: ``queries.run_health`` decides it and its hover text
     says why. The run id is the name's hover text. A backtest has no runtime, so it shows
     only the name and tag.
     """
-    tags = f'<span class="mode-badge">{escape(str(timeframe))}</span>'
+    tags = f'<span class="mode-badge">{escape(str(timeframe))}</span>' + ui.version_tag(
+        strategy_version, code_revision
+    )
     title = f'<h1 class="strategy-title">{ui.hint(name, f"Run ID: {run_id}")}</h1>'
     state = None if mode == "backtest" else db.query(queries.RUN_STATE, (run_id,))
     chip = ""
