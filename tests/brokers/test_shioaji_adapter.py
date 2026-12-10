@@ -2027,6 +2027,9 @@ class TestUnansweredReads:
 
         for name in _UNANSWERED_ERRORS:
             assert issubclass(getattr(sj, name), sj.ShioajiError)
+        # The live stream counts every ShioajiError toward a lost session, and a
+        # lost session raised ShioajiValueError on 2026-12-09.
+        assert issubclass(sj.ShioajiValueError, sj.ShioajiError)
 
 
 class TestLifecycle:

@@ -52,8 +52,10 @@ Part of the [architecture](../../architecture.md).
   minute that may lack trades is not served as complete. While `kbars()`
   fails or answers without settling such a minute, its retries back off and
   a poll for complete bars raises, so the engine reports a failing fetch
-  rather than a quiet feed. A `ShioajiConnectionError` that lasts two query
-  spacings raises `BrokerSessionLostError` (`librae.integrations`), which
+  rather than a quiet feed. Once the SDK's calls, the poll's contract lookup
+  included, have raised any SDK error for two query spacings with none going
+  through, the next poll that fails while the market is in session raises
+  `BrokerSessionLostError` (`librae.integrations`), which
   ends `LiveTrader.run` without a clean stop, once its state is written, so the
   process supervisor starts it again with a new login
   ([rules](../guides/engine-usage/live-operations.md#data-readiness-and-staleness-live-and-sim)). The rules and
