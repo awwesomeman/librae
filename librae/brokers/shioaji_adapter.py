@@ -349,14 +349,25 @@ class ShioajiAdapter:
         where ``ts`` is the true UTC-aware bar-start datetime and
         ``available_at`` comes from ``market_data_available_at``.
         """
-        contract = self._resolve_contract(symbol)
-        self._validate_contract_selection(
-            contract,
-            continuous_alias=continuous_alias,
-            contract_month=contract_month,
+
+        def selected_contract() -> object:
+            contract = self._resolve_contract(symbol)
+            self._validate_contract_selection(
+                contract,
+                continuous_alias=continuous_alias,
+                contract_month=contract_month,
+            )
+            return contract
+
+        dateless = not start and not end
+        # A live poll's lookup counts toward a lost session; only a future,
+        # on its default calendar unless given one, is polled.
+        contract = (
+            self._bar_stream.contract(selected_contract, calendar_id or TAIFEX_INDEX_CALENDAR)
+            if dateless
+            else selected_contract()
         )
         security_type = getattr(contract, "security_type", None)
-        dateless = not start and not end
         if dateless and security_type != "FUT":
             # The tick path is verified on TAIFEX futures only; how stock,
             # index and option ticks make kbars() minutes is unverified.
