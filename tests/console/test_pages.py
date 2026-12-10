@@ -684,7 +684,7 @@ def test_title_line_carries_the_tag_and_one_status_chip_and_the_freshness_line_t
     assert (
         ">H1<" in main and main.count("run-state") == 1 and 'class="run-state state-halted"' in main
     )
-    assert "Halted" in main and "no new entries are placed" in main
+    assert "Halted" in main and "no new entries until an operator resets it" in main
     # The halt's recorded reason, such as an expired contract, is in the chip's hover text.
     assert "Reason: Contract Bars Ended." in main and "its last trading day has passed" in main
     assert "Run ID: run-carry" in main and 'class="mode-badge mode-' not in main
@@ -760,7 +760,7 @@ def test_a_closed_market_is_not_reported_as_stalled_until_it_reopens(monkeypatch
 
     monkeypatch.setattr(db, "query", reporting)
     head = _html(AppTest.from_string(script).run(), 'class="strategy-head"')
-    assert "state-stalled" in head and "next bar of BTCUSDT is overdue" in head
+    assert "state-stalled" in head and "No new bar of BTCUSDT since" in head
 
 
 @pytest.mark.parametrize(
@@ -1996,7 +1996,7 @@ def test_a_stopped_strategy_shows_stopped_in_its_chip_card_and_overview(monkeypa
     assert not app.exception and app.session_state["librae_run_id"] == STOPPED_RUN
     head = _html(app, 'class="strategy-head"')
     assert 'class="run-state state-stopped"' in head and "Stalled" not in head
-    assert "not a fault" in head
+    assert "Stopped on purpose" in head
     card = next(
         e.proto.body
         for e in app.get("html")
@@ -2025,7 +2025,7 @@ def test_a_stopped_run_is_not_called_stalled_anywhere_and_keeps_a_halt_reason(mo
     assert not app.exception
     head = _html(app, 'class="strategy-head"')
     assert 'class="run-state state-stopped"' in head
-    assert "Halted before stopping: Contract Bars Ended." in head
+    assert "Halted before: Contract Bars Ended." in head
     meta = _html(app, 'class="strategy-head-meta"')
     assert "Stalled" not in meta and "Stopped on purpose" in meta
 
@@ -2155,3 +2155,26 @@ def test_a_status_explanation_is_one_short_line(status, poll, text) -> None:
 
     row = pd.Series({"poll_seconds": poll, "halted": False})
     assert common._explain_status(row, status) == text
+
+
+def test_the_state_explanations_are_one_or_two_short_lines() -> None:
+    from librae.console import common
+
+    now = pd.Timestamp("2026-12-07 10:00", tz="UTC")
+    row = pd.Series(
+        {"poll_seconds": 30, "halted": False, "stopped_at": pd.NaT, "last_heartbeat_at": now}
+    )
+
+    def detail(state: str, cause: str = "", **fields) -> list[str]:
+        health = queries.RunHealth(state, cause, **fields)
+        return common._health_detail(health, row, pd.DataFrame(), now).split("\n")[:-1]
+
+    assert detail("bankrupt") == ["Equity at or below zero", "Trading stopped"]
+    assert detail("closed", next_open=now) == [
+        "Market closed until 2026-12-07 10:00:00 UTC",
+        "Updated within 90 seconds; checks every 30s",
+    ]
+    assert detail("stalled", "unplaced") == [
+        "Newest bar is too old, and no calendar places it",
+        "A market closure cannot be ruled out",
+    ]

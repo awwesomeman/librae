@@ -412,7 +412,7 @@ def _health_label(health: queries.RunHealth) -> str:
 
 
 # A halt's own message can run long (a contract halt names each contract); the hover keeps its head.
-_HALT_MESSAGE_CHARS = 400
+_HALT_MESSAGE_CHARS = 160
 
 
 def _halt_reason(halt: pd.DataFrame) -> str:
@@ -449,38 +449,38 @@ def _health_detail(
     Halted run adds to the explanation.
     """
     detail = {
-        "bankrupt": "The account's equity reached zero or below; the run has stopped trading.",
-        "stopped": "The engine recorded a shutdown"
-        + (f" at {tz.label(row['stopped_at'])}" if pd.notna(row.get("stopped_at")) else "")
-        + " and has not reported since. The run is not trading; this is not a fault."
+        "bankrupt": "Equity at or below zero\nTrading stopped",
+        "stopped": "Stopped on purpose"
         + (
-            _reason_sentence(" Halted before stopping: ", halt)
+            f"\nStopped at: {tz.label(row['stopped_at'])}"
+            if pd.notna(row.get("stopped_at"))
+            else ""
+        )
+        + (
+            _reason_sentence("\nHalted before: ", halt)
             if pd.notna(row["halted"]) and row["halted"]
             else ""
         ),
-        "halted": "The checkpoint is halted; no new entries are placed until an operator "
-        "resets it." + _reason_sentence(" Reason: ", halt),
+        "halted": "Halted: no new entries until an operator resets it"
+        + _reason_sentence("\nReason: ", halt),
     }.get(health.state)
     if detail is None:
         match (health.state, health.cause):
             case ("closed", _):
                 detail = (
-                    f"The market is closed until {tz.label(health.next_open)}, so no new bar is "
-                    f"due before then. {_explain_status(row, 'running')}"
+                    f"Market closed until {tz.label(health.next_open)}\n"
+                    f"{_explain_status(row, 'running')}"
                 )
             case ("stalled", "data"):
                 late = marks[marks["symbol"] == health.symbol]
                 detail = (
-                    f"The market is open but the next bar of {health.symbol} is overdue: the "
-                    f"newest stored one starts at {tz.label(late['ts'].iloc[0])}, and none "
-                    f"arrived within {HEARTBEAT_STALE_AFTER_POLLS} check intervals of its "
-                    "close."
+                    f"No new bar of {health.symbol} since {tz.label(late['ts'].iloc[0])}\n"
+                    "Market is open, so the bar is overdue"
                 )
             case ("stalled", "unplaced"):
                 detail = (
-                    "The newest bar is older than two bars plus "
-                    f"{HEARTBEAT_STALE_AFTER_POLLS} check intervals. No trading calendar could "
-                    "place it (or no bar is stored), so a market closure cannot be ruled out."
+                    "Newest bar is too old, and no calendar places it\n"
+                    "A market closure cannot be ruled out"
                 )
             case ("stalled", cause):
                 detail = _explain_status(row, "stale" if cause == "heartbeat" else "not polling")
