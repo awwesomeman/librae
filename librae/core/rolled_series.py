@@ -130,6 +130,44 @@ def splice_contract_bars(
     return spliced.assign(**{PREVIOUS_CONTRACT_OPEN_COLUMN: previous_open})
 
 
+def validate_rolled_bars(bars: pd.DataFrame, product: str) -> None:
+    """Refuse bars of a rolled series that leave ``product``'s schedule.
+
+    Every bar names the contract the schedule holds on its session, and
+    ``previous_contract_open`` is positive and finite on each bar where the
+    contract changes and missing on every other; the first bar may or may not
+    be a switch. A window without a switch may leave the column out. The
+    engine checks a rolled symbol's bars with it, as ``splice_contract_bars``
+    builds them.
+
+    Raises:
+        ValueError: naming the first bar that breaks the rule.
+    """
+    spec = get_product(product)
+    if spec.roll_schedule is None or spec.calendar_id is None:
+        raise ValueError(f"product {product!r} has no roll schedule")
+    if CONTRACT_COLUMN not in bars.columns:
+        raise ValueError(f"a rolled series needs a {CONTRACT_COLUMN!r} column")
+    held: dict[date, str] = {}
+    for ts, contract, session in zip(
+        bars.index,
+        bars[CONTRACT_COLUMN],
+        session_labels(pd.DatetimeIndex(bars.index), spec.calendar_id),
+        strict=True,
+    ):
+        if session not in held:
+            held[session] = spec.rolled_contract(session)
+        if contract != held[session]:
+            raise ValueError(
+                f"the bar at {pd.Timestamp(ts).isoformat()} names {CONTRACT_COLUMN} "
+                f"{contract!r}, but the {product} schedule holds {held[session]!r} on its "
+                f"{session.isoformat()} session"
+            )
+    if PREVIOUS_CONTRACT_OPEN_COLUMN not in bars.columns:
+        bars = bars.assign(**{PREVIOUS_CONTRACT_OPEN_COLUMN: np.nan})
+    _previous_contract_open(bars)
+
+
 def roll_offset(bars: pd.DataFrame) -> pd.Series:
     """Sum of the roll spreads up to each bar of a rolled series.
 

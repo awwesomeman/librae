@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from librae.backtest.schema import PositionEventRecord, StrategyMetrics
 
 from librae.core import EPSILON
+from librae.core.market_data import CONTRACT_COLUMN
 
 logger = logging.getLogger(__name__)
 
@@ -886,6 +887,11 @@ def _walk_forward_matrices(
     fewer than ``max_periods`` bars remaining are NaN-padded past their
     available bars.
 
+    Bars that name their contract (``contract``, as a rolled series does)
+    end each walk at the last bar of the contract the entry's bar is on: a
+    horizon past the switch would count the spread between two contracts as
+    a return. Longer horizons are missing, as past the end of the data.
+
     Returns:
         ``(kept_indices, return_mat, mfe_mat, mae_mat)`` — the input index
         of each kept entry and three ``(n_kept, max_periods)`` matrices.
@@ -893,6 +899,9 @@ def _walk_forward_matrices(
     _validate_positive_integer(max_periods, "max_periods")
     normalized, index_is_aware = _normalize_ohlcv(ohlcv)
 
+    contracts = (
+        normalized[CONTRACT_COLUMN].to_numpy() if CONTRACT_COLUMN in normalized.columns else None
+    )
     kept_indices: list[int] = []
     return_rows: list[np.ndarray] = []
     mfe_rows: list[np.ndarray] = []
@@ -906,6 +915,11 @@ def _walk_forward_matrices(
         # first actually observed bar strictly after the entry point.
         start_pos = normalized.index.searchsorted(entry_ts, side="right")
         window = normalized.iloc[start_pos : start_pos + max_periods]
+        if contracts is not None and not window.empty:
+            # The entry's bar is the last at or before it.
+            anchor = contracts[max(start_pos - 1, 0)]
+            same = contracts[start_pos : start_pos + len(window)] == anchor
+            window = window.iloc[: len(same) if same.all() else int(np.argmin(same))]
         if window.empty:
             continue
         sign = -1.0 if validated_direction == "short" else 1.0
@@ -960,7 +974,9 @@ def compute_signal_outcomes(
     Args:
         signal_timestamps: Raw signal timestamps (``signal_events.ts``).
         ohlcv: Single-symbol OHLCV DataFrame with DatetimeIndex and
-            'open'/'close'/'high'/'low'.
+            'open'/'close'/'high'/'low'. With a ``contract`` column, a curve
+            ends at its reference bar's contract's last bar
+            (``_walk_forward_matrices``).
         max_periods: How many bars forward to compute, per signal.
         direction: Expected "long" or "short" price direction for this batch.
             This is independent of an event's entry/exit label.
@@ -1216,7 +1232,11 @@ def compute_trade_entry_outcomes(
     ohlcv_by_symbol: Mapping[str, pd.DataFrame],
     max_periods: int,
 ) -> pd.DataFrame:
-    """Return hypothetical fixed-horizon outcomes for each post-open/add entry basis."""
+    """Return hypothetical fixed-horizon outcomes for each post-open/add entry basis.
+
+    A symbol whose bars name their contract ends each anchor's horizons at
+    its contract's last bar (``_walk_forward_matrices``).
+    """
     columns = [
         "symbol",
         "lifecycle_ordinal",

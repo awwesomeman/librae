@@ -98,16 +98,21 @@ responsibility and must not use information unavailable at T.
 
 **Unshifted is a timing contract, not a price-adjustment flag.** The engine
 cannot infer whether OHLCV is adjusted. Execution-oriented tests should
-normally supply historically observable, unadjusted prices. Librae currently
-has no ledger model for splits, dividends/coupons, futures rolls, FX/base
-currency conversion, cash yield, or settlement lag. Adjusted/continuous
+normally supply historically observable, unadjusted prices. Librae has no
+ledger model for splits, dividends/coupons, FX/base currency conversion, cash
+yield, or settlement lag, and rolls futures only on a series declared `roll`
+(below). Adjusted/continuous
 series can be research inputs, but using them as fill prices makes the
 cash-and-position simulation economically incomplete.
 
-**A continuous series cannot be held through a contract switch.** A
-continuous series splices one contract onto the next, and a backtest has no
-roll ledger, so a position held across the switch would book the price gap
-between the two contracts as PnL. Where the switch is comes from the data:
+**A continuous series cannot be held through a contract switch**, unless it
+is declared `roll`. A continuous series splices one contract onto the next,
+so a position held across the switch would book the price gap between the
+two contracts as PnL. A series declared `roll` names each bar's contract on
+its product's schedule and the expiring contract's open on each switch bar,
+checked before the first bar, and the engine rolls its positions
+([Rolling a position on the schedule](instruments-and-futures.md#rolling-a-position-on-the-schedule)).
+For any other, where the switch is comes from the data:
 
 - **Bars that name their contract.** A `contract` column, a non-empty string
   on every bar of the symbol (for example `TX202611`), gives the contract each
@@ -312,7 +317,10 @@ summaries.
 
 Trade analytics require `Mapping[str, pd.DataFrame]`, with one sorted, unique,
 timezone-aware OHLCV frame per event symbol. Horizons advance by subsequent
-observed bars of that symbol, never by a portfolio-wide row shift. The public
+observed bars of that symbol, never by a portfolio-wide row shift. A frame
+that names each bar's `contract` ends an anchor's horizons at its contract's
+last bar, as `compute_signal_outcomes` does: past it, the gap between two
+contracts would count as a return. The public
 fact/summary split is:
 
 | Analysis | Facts | Summary weight |

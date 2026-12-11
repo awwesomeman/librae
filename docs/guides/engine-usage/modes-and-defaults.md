@@ -38,6 +38,7 @@ live capital.
 | Cross-account arbitrage | Separate independent runs; no synchronized engine contract ([why](../../decisions/2026-09-09-one-run-owns-one-execution-venue.md)) | Same | Strategy-owned external orchestration; no shared funding or atomicity |
 | Dynamic stock universe | Point-in-time selection within a predeclared candidate superset | Same predeclared universe | No runtime symbol add/remove, subscription changes, or automatic warm-up |
 | Short borrow/funding | Timestamped perpetual funding; borrow costs remain upstream | Same funding contract | Broker/account responsibility; no engine borrow/locate ledger |
+| Futures roll | Engine roll of a `roll` series on its product's schedule ([how](instruments-and-futures.md#rolling-a-position-on-the-schedule)) | Same | Refused at configuration; the strategy exits before the switch |
 
 Daily strategy frequency reduces throughput requirements but not timestamp,
 data, order, and restart synchronization requirements. The observed-data event

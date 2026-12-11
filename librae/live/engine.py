@@ -32,23 +32,28 @@ from librae.core import EPSILON
 from librae.core.executor import (
     REASON_DRAWDOWN_BREACH,
     REASON_OPERATOR_FLATTEN,
+    ContractSwitch,
     ExecutionLiquidityUnavailableError,
     ExecutionPriceUnavailableError,
     ExecutionResult,
     ExecutionSideUnavailableError,
     ExecutionUnavailableError,
     PositionEvent,
+    RollUnavailableError,
     RuntimeEvent,
     RuntimeEventType,
     apply_execution_fill,
     calc_equity,
     calculate_position_weights,
     check_stop_targets,
+    coalesce_runtime_events,
+    execute_contract_switches,
     execute_order_intents,
     execute_pending_decision_and_stops,
     execute_portfolio_weights,
     log_opposite_side_refusals,
     merge_pending_decisions,
+    name_bar_contracts,
     normalize_order_intents,
     order_side_is_tradable,
     partition_pending_decision,
@@ -79,8 +84,10 @@ from librae.core.margin import (
 )
 from librae.core.market_data import (
     AVAILABLE_AT_COLUMN,
+    CONTRACT_COLUMN,
     OBSERVED_AT_COLUMN,
     OHLCV_COLUMNS,
+    ROLL_COLUMNS,
     BatchFeatureFn,
     FeatureBatch,
     MarketDataSubscription,
@@ -100,6 +107,7 @@ from librae.core.resting_orders import (
     require_resting_sessions,
     resting_session_of,
 )
+from librae.core.rolled_series import validate_rolled_bars
 from librae.core.strategy import (
     SIGNAL_INPUTS_COLUMN,
     AccountSnapshot,
@@ -871,6 +879,10 @@ class LiveTrader:
             )
             for symbol in self._symbols
         }
+        # Rolled on their product's schedule (``execute_contract_switches``).
+        self._rolled = frozenset(
+            symbol for symbol, instrument in self._instruments.items() if instrument.roll
+        )
         self._account_id = config.account_id
         self._currency = config.account.currency
 
@@ -2262,8 +2274,8 @@ class LiveTrader:
         ended: dict[str, str] = {}
         awaiting: set[str] = set()
         for symbol in sorted(self._positions):
-            info = self._instruments[symbol]
-            if info.contract_month is None:
+            month = self._held_contract_month(symbol)
+            if month is None:
                 continue
             listed = self._listed_last_trade(symbol)
             if listed is None:
@@ -2275,10 +2287,12 @@ class LiveTrader:
             basis, final_bar_due = verdict
             position = self._positions[symbol]
             ended[symbol] = (
-                f"{symbol} (contract month {info.contract_month}) holds a "
+                f"{symbol} (contract month {month}) holds a "
                 f"{position.quantity:g} {position.side} position, but {basis}"
             )
-            if final_bar_due:
+            # A rolled series' bars are the next contract's by then, so a
+            # kept close would fill on the wrong one.
+            if final_bar_due and symbol not in self._rolled:
                 awaiting.add(symbol)
         if not ended:
             return
@@ -2297,10 +2311,18 @@ class LiveTrader:
             keep_closes_of=frozenset(awaiting),
         )
 
+    def _held_contract_month(self, symbol: str) -> str | None:
+        """A dated contract's month, or the one a rolled position holds; None for any other."""
+        info = self._instruments[symbol]
+        if symbol in self._rolled and symbol in self._positions:
+            return info.rolled_contract(self._positions[symbol].entry_at)[-6:]
+        return info.contract_month
+
     def _listed_last_trade(self, symbol: str) -> pd.Timestamp | None:
-        """``SymbolInfo.last_trading_close``, or None where the calendar cannot place it."""
+        """``SymbolInfo.last_trading_close`` of the contract held, or None where the
+        calendar cannot place it."""
         try:
-            return self._instruments[symbol].last_trading_close()
+            return self._instruments[symbol].last_trading_close(self._held_contract_month(symbol))
         except ValueError as exc:  # a month past the calendar's range
             self._warn_contract_unjudged(symbol, exc)
             return None
@@ -4228,7 +4250,7 @@ class LiveTrader:
             return []
         ended = []
         for symbol in sorted(self._positions):
-            if self._instruments[symbol].contract_month is None:
+            if self._held_contract_month(symbol) is None:
                 continue
             listed = self._listed_last_trade(symbol)
             if (
@@ -8731,6 +8753,7 @@ class LiveTrader:
             symbol
             for symbol, start in bar_starts.items()
             if self._instruments[symbol].continuous_alias
+            and symbol not in self._rolled
             and self._instruments[symbol].calendar_id == TAIFEX_INDEX_CALENDAR
             and final_settlement_follows(session_label(start, TAIFEX_INDEX_CALENDAR))
         )
@@ -8753,6 +8776,14 @@ class LiveTrader:
         ``periods_held`` already counts: the strategy sees the count before
         it, as a backtest's decision on that bar does.
         """
+        bars = {
+            symbol: (
+                {name: value for name, value in bar.items() if name not in ROLL_COLUMNS}
+                if symbol in self._rolled
+                else bar
+            )
+            for symbol, bar in bars.items()
+        }
         equity, position_snapshot = self._calc_account_snapshot()
         position_snapshot = {
             symbol: replace(position, periods_held=position.periods_held - 1)
@@ -8883,6 +8914,10 @@ class LiveTrader:
         step_bars: dict[datetime, dict[str, dict[str, float]]] = {}
         previous_volumes: dict[datetime, dict[str, float]] = {}
         lagged_adv: dict[datetime, dict[str, float]] = {}
+        # Simulation: each rolled symbol's switches by bar, and its bars off
+        # its schedule, which halt the run and fill nothing.
+        switches: dict[datetime, dict[str, ContractSwitch]] = {}
+        off_schedule: dict[tuple[str, datetime], str] = {}
         for symbol in resolved_active_symbols:
             raw_df = raw_frames[symbol]
             for start in starts[symbol]:
@@ -8892,6 +8927,14 @@ class LiveTrader:
                 history = audit_history.drop(columns=[AVAILABLE_AT_COLUMN], errors="ignore")
                 raw_bar = self._raw_bar(symbol, history, start)
                 step_bars.setdefault(start, {})[symbol] = raw_bar
+                if self._executor.simulation and symbol in self._rolled:
+                    try:
+                        switch = self._contract_switch(symbol, raw_df, start)
+                    except ValueError as exc:
+                        off_schedule[(symbol, start)] = f"{symbol} rolls, but {exc}"
+                    else:
+                        if switch is not None:
+                            switches.setdefault(start, {})[symbol] = switch
                 if len(history) > 1:
                     previous_volume = history.iloc[-2].get("volume")
                     if previous_volume is not None and not pd.isna(previous_volume):
@@ -8941,15 +8984,19 @@ class LiveTrader:
                     at for at in (decided_at, self._last_feature_as_of) if at is not None
                 )
 
-        def observe(start: datetime, bars: Mapping[str, Mapping[str, float]]) -> None:
+        def observe_sessions(start: datetime, bars: Mapping[str, Mapping[str, float]]) -> None:
+            if self._adv_lookback_sessions is not None:
+                for symbol in bars:
+                    self._reset_adv_session(symbol, self._adv_session(symbol, start))
+
+        def observe_prices(bars: Mapping[str, Mapping[str, float]]) -> None:
             for symbol, bar in bars.items():
                 self._last_prices[symbol] = float(bar["close"])
-                if self._adv_lookback_sessions is not None:
-                    self._reset_adv_session(symbol, self._adv_session(symbol, start))
 
         if not self._executor.simulation:
             for start, bars in steps:
-                observe(start, bars)
+                observe_prices(bars)
+                observe_sessions(start, bars)
 
         if self._stop_holds_next_bar:
             # The leg that stopped the rebalance went out ahead of this bar.
@@ -8978,19 +9025,46 @@ class LiveTrader:
             for symbol in resolved_active_symbols
             if self._last_execution_bar_ts.get(symbol) in starts[symbol]
         }
+        if off_schedule and not self._halted and not execution_already_committed:
+            self._halt_live(
+                title="Contract Schedule Mismatch",
+                message=(
+                    "; ".join(off_schedule.values())
+                    + ". Nothing fills on those bars. See Contract Schedule Mismatch in the "
+                    "operational runbook"
+                ),
+            )
         if self._executor.simulation:
             for start, bars in steps:
-                observe(start, bars)
+                observe_sessions(start, bars)
+                # A bar off its schedule, or of a contract other than the one a
+                # rolled position holds, neither fills nor values it.
+                checked = {
+                    symbol: bar
+                    for symbol, bar in bars.items()
+                    if (symbol, start) not in off_schedule
+                }
                 if not execution_already_committed:
+                    stranded = self._rolled_off_their_contract(
+                        start, checked, switches.get(start, {})
+                    )
                     self._execute_simulated_step(
                         start,
-                        bars,
+                        {symbol: bar for symbol, bar in checked.items() if symbol not in stranded},
+                        switches=switches.get(start, {}),
                         execution_symbols=execution_symbols,
                         previous_volumes=previous_volumes.get(start, {}),
                         lagged_adv=lagged_adv.get(start, {}),
                         used_quantity=newest_used_quantity,
                         primary_symbol=primary_symbol,
                     )
+                observe_prices(
+                    {
+                        symbol: bar
+                        for symbol, bar in checked.items()
+                        if self._prices_held_contract(symbol, bar)
+                    }
+                )
         elif not execution_already_committed:
             self._pending_decision = self._without_halted_account(self._pending_decision)
             # Live sends now, so the send time, not the bar's start, must be
@@ -9087,7 +9161,8 @@ class LiveTrader:
         bars: dict[str, dict[str, float]] = {}
         for symbol, (bar, price) in evaluated_bars.items():
             bars[symbol] = bar
-            self._last_prices[symbol] = price
+            if self._prices_held_contract(symbol, raw_bars.get(symbol, {})):
+                self._last_prices[symbol] = price
 
             if self._on_signal_outcome:
                 sig = bar.get("entry_signal")
@@ -9184,6 +9259,7 @@ class LiveTrader:
         ts: datetime,
         bars: dict[str, dict[str, float]],
         *,
+        switches: Mapping[str, ContractSwitch],
         execution_symbols: Container[str],
         previous_volumes: Mapping[str, float],
         lagged_adv: Mapping[str, float],
@@ -9192,8 +9268,11 @@ class LiveTrader:
     ) -> None:
         """Fill the pending decision, stops and financing on the bars starting at ``ts``.
 
-        ``used_quantity`` carries the bar volume each symbol's newest bar has
-        filled and is updated with what fills here.
+        ``switches`` are the rolled symbols whose bar here starts a new
+        contract: what belongs to the expiring one fills first, and the rest
+        rolls (``execute_contract_switches``). ``used_quantity`` carries the
+        bar volume each symbol's newest bar has filled and is updated with
+        what fills here.
         """
         used_bar_quantity = {
             symbol: quantity
@@ -9228,6 +9307,34 @@ class LiveTrader:
                 if bar.get("open") is not None
             }
         )
+        switched = {
+            symbol: switch
+            for symbol, switch in switches.items()
+            if symbol in bars and symbol in execution_symbols
+        }
+        roll_result: ExecutionResult | None = None
+        cash = self._cash
+        if switched:
+            ready_decision, roll_result = self._switch_contracts(
+                ts,
+                bars,
+                ready_decision,
+                switched,
+                eligible_exit_symbols=eligible_stop_symbols,
+                previous_volumes=previous_volumes,
+                exposure_prices=exposure_prices,
+                primary_symbol=primary_symbol,
+            )
+            cash += roll_result.cash_delta
+            # A position the account did not roll is still on the expiring
+            # contract, which nothing on this bar prices.
+            unrolled = {
+                symbol
+                for symbol in switched
+                if not self._prices_held_contract(symbol, bars[symbol])
+            }
+            bars = {symbol: bar for symbol, bar in bars.items() if symbol not in unrolled}
+            exposure_prices.update({symbol: self._last_prices[symbol] for symbol in unrolled})
         # A halted account runs only engine-owned exits, and any closes its
         # halt kept (_enter_halt), which then fill as a decision does.
         if self._halted and not ready_decision:
@@ -9248,12 +9355,12 @@ class LiveTrader:
                 get_executable_quantity=self._get_executable_quantity,
                 round_up_quantity=self._round_up_quantity,
             )
-            staged_cash = self._cash + step_result.cash_delta
+            staged_cash = cash + step_result.cash_delta
         else:
             max_position_notional = None
             if self._risk_policy.max_position_weight:
                 execution_equity, _ = calc_equity(
-                    self._cash,
+                    cash,
                     self._positions,
                     get_price=lambda symbol, _position: exposure_prices[symbol],
                     get_cost_model=self._get_cost_model,
@@ -9265,7 +9372,7 @@ class LiveTrader:
             staged_cash, step_result = execute_pending_decision_and_stops(
                 ts,
                 self._positions,
-                self._cash,
+                cash,
                 ready_decision,
                 bars,
                 get_cost_model=self._get_cost_model,
@@ -9293,6 +9400,25 @@ class LiveTrader:
                 entries_refused=self._margin_call_active,
                 quantity_step_of=self._quantity_step,
             )
+        name_bar_contracts(
+            step_result,
+            {
+                symbol: str(bar[CONTRACT_COLUMN])
+                for symbol, bar in bars.items()
+                if symbol in self._rolled
+            },
+        )
+        if roll_result is not None:
+            step_result = ExecutionResult(
+                trades=[*roll_result.trades, *step_result.trades],
+                events=[*roll_result.events, *step_result.events],
+                cash_delta=roll_result.cash_delta + step_result.cash_delta,
+                runtime_events=coalesce_runtime_events(
+                    [*roll_result.runtime_events, *step_result.runtime_events]
+                ),
+                pending_rebalance=step_result.pending_rebalance,
+                resting_intents=step_result.resting_intents,
+            )
         self._commit_simulated_results(
             cash=staged_cash,
             positions=self._positions,
@@ -9310,6 +9436,135 @@ class LiveTrader:
         self._apply_financing_cash_flows(ts, bars)
         for symbol in bars.keys() | used_bar_quantity.keys():
             used_quantity[symbol] = used_bar_quantity.get(symbol, 0.0)
+
+    def _contract_switch(
+        self, symbol: str, raw_df: pd.DataFrame, start: datetime
+    ) -> ContractSwitch | None:
+        """Simulation: the switch a rolled symbol's bar at ``start`` starts, if any.
+
+        The bar is checked with the one before it against its product's
+        schedule (``validate_rolled_bars``), which raises ValueError naming
+        what is off.
+        """
+        window = raw_df[raw_df["ts"] <= start].iloc[-2:].set_index("ts")
+        product = self._instruments[symbol].product
+        assert product is not None  # validated with the roll key
+        validate_rolled_bars(window, product)
+        if len(window) < 2:
+            return None
+        expiring, contract = (str(value) for value in window[CONTRACT_COLUMN])
+        return ContractSwitch(expiring, contract) if expiring != contract else None
+
+    def _prices_held_contract(self, symbol: str, bar: Mapping[str, object]) -> bool:
+        """Simulation: whether ``bar`` prices the position held in ``symbol``.
+
+        Always, but for a rolled position the account did not roll, still on
+        a contract its series has moved off.
+        """
+        position = self._positions.get(symbol)
+        return (
+            symbol not in self._rolled
+            or position is None
+            or bar.get(CONTRACT_COLUMN)
+            == self._instruments[symbol].rolled_contract(position.entry_at)
+        )
+
+    def _rolled_off_their_contract(
+        self,
+        start: datetime,
+        bars: Mapping[str, Mapping[str, object]],
+        switches: Mapping[str, ContractSwitch],
+    ) -> set[str]:
+        """Simulation: rolled symbols whose bar at ``start`` cannot price their position.
+
+        A position rolls on its series' switch bar. One the account did not
+        roll there, halted then, is still on the expiring contract while the
+        bars price the next, so nothing fills on them. A bar starting at or
+        after that contract's last trade halts the run (``Contract Bars
+        Ended``), as it fails a backtest.
+        """
+        stranded: set[str] = set()
+        ended: list[str] = []
+        for symbol, bar in bars.items():
+            position = self._positions.get(symbol)
+            if symbol not in self._rolled or position is None:
+                continue
+            held = self._instruments[symbol].rolled_contract(position.entry_at)
+            listed = self._listed_last_trade(symbol)
+            if listed is not None and pd.Timestamp(start) >= listed:
+                stranded.add(symbol)
+                ended.append(
+                    f"{symbol} holds {held}, a {position.quantity:g} {position.side} position, "
+                    f"but its last trade was at {listed.isoformat()}, before the "
+                    f"{pd.Timestamp(start).isoformat()} bar"
+                )
+                continue
+            switch = switches.get(symbol)
+            if not self._prices_held_contract(symbol, bar) and (
+                switch is None or switch.expiring != held
+            ):
+                stranded.add(symbol)
+        if ended and not self._halted:
+            self._halt_live(
+                title="Contract Bars Ended",
+                message=(
+                    "; ".join(ended) + ". A rolled position rolls on its switch bar, which it "
+                    "missed. See Contract Bars Ended in the operational runbook"
+                ),
+            )
+        return stranded
+
+    def _switch_contracts(
+        self,
+        ts: datetime,
+        bars: dict[str, dict[str, float]],
+        decision: StrategyDecision,
+        switches: Mapping[str, ContractSwitch],
+        *,
+        eligible_exit_symbols: set[str],
+        previous_volumes: Mapping[str, float],
+        exposure_prices: Mapping[str, float],
+        primary_symbol: str,
+    ) -> tuple[StrategyDecision, ExecutionResult]:
+        """``execute_contract_switches`` on this step; a roll that cannot run halts.
+
+        A halted account does not roll; its exits on the expiring contract
+        still fill. A roll that cannot run (``RollUnavailableError``) halts
+        the account (``Roll Incomplete``), which then only exits.
+        """
+
+        def switch(decision: StrategyDecision) -> tuple[StrategyDecision, ExecutionResult]:
+            return execute_contract_switches(
+                ts,
+                self._positions,
+                self._cash,
+                decision,
+                bars,
+                switches,
+                roll=not self._halted,
+                get_cost_model=self._get_cost_model,
+                is_spot=self._is_spot,
+                get_margin=self._get_margin,
+                primary_symbol=primary_symbol,
+                eligible_exit_symbols=eligible_exit_symbols,
+                get_previous_volume=lambda symbol: previous_volumes.get(symbol),
+                # A halted account's exits only reduce exposure, as below.
+                max_gross_exposure=None if self._halted else self._risk_policy.max_gross_exposure,
+                max_net_exposure=None if self._halted else self._risk_policy.max_net_exposure,
+                exposure_prices=exposure_prices,
+                get_executable_quantity=self._get_executable_quantity,
+                round_up_quantity=self._round_up_quantity,
+                quantity_step_of=self._quantity_step,
+            )
+
+        try:
+            return switch(decision)
+        except RollUnavailableError as exc:
+            self._halt_live(
+                title="Roll Incomplete",
+                message=f"{exc}. See Roll Incomplete in the operational runbook",
+            )
+            return switch(self._without_halted_account(decision))
 
     def _age_positions(self, steps: Sequence[tuple[datetime, Mapping[str, object]]]) -> None:
         """Count each held position's bars in the event, one per bar.
@@ -9735,6 +9990,8 @@ class LiveTrader:
             return
         moved = False
         for symbol, frame in frames.items():
+            if not self._prices_held_contract(symbol, frame.iloc[-1]):
+                continue
             close = float(frame["close"].iloc[-1])
             if not isfinite(close) or close <= 0:
                 raise ValueError(f"{symbol} has invalid latest close: {close}")

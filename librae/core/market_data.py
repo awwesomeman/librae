@@ -36,6 +36,9 @@ CONTRACT_COLUMN = "contract"
 # On the first bar of a rolled series' new contract only: the expiring
 # contract's price at that bar's open.
 PREVIOUS_CONTRACT_OPEN_COLUMN = "previous_contract_open"
+# What a rolled symbol's bars carry for the engine's roll alone: neither
+# reaches ``Context`` bars.
+ROLL_COLUMNS = frozenset({CONTRACT_COLUMN, PREVIOUS_CONTRACT_OPEN_COLUMN})
 # When a sim/live engine received a bar version: wall clock, not a bar clock.
 OBSERVED_AT_COLUMN = "observed_at"
 

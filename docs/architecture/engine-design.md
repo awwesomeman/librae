@@ -82,7 +82,7 @@ document scoped to layering, boundaries, and naming conventions.
 | Type | Description |
 |------|------|
 | `Strategy` | abstract base class, implements `on_bar(ctx) -> list[OrderIntent] \| PortfolioWeights` |
-| `Context` | immutable event snapshot: current bars, positions, one account snapshot, callback period index, and the continuous series to exit before their next contract switch |
+| `Context` | immutable event snapshot: current bars, positions, one account snapshot, callback period index, and the continuous series to exit before their next contract switch (never one the engine rolls) |
 | `StrategyDecision` | return type: `list[OrderIntent] \| PortfolioWeights`; `[]` means no decision; one intent per symbol, except a `[close, opposite-side entry]` reversal ([engine guide](../guides/engine-usage/order-contracts.md#reversing-a-position)) |
 | `PositionSide` / `OrderAction` / `PositionEventType` | canonical literals reused by strategy, execution, live, and persistence schemas |
 | `OrderIntent` | symbol-level instruction: `action` = long / short / close; `group_id` identifies related legs — backtest/sim stage them as one local fill-or-kill unit, while live preflights them before serial broker submission and does not claim venue atomicity (see the [related multi-leg contract](../guides/engine-usage/order-contracts.md#related-multi-leg-order-contract)); `time_in_force` (`day`/`gtc`/`ioc`/`fok`) sets the order lifetime — backtest/sim model it from bar data (eligible-event count plus whether a short fill counts, measured against the engine's own participation limits, never book depth), while live delegates the real lifetime to the broker |
@@ -135,6 +135,7 @@ document scoped to layering, boundaries, and naming conventions.
 | `compute_performance_series(period_returns, ...)` | selectable return, wealth, cumulative-return, and drawdown paths |
 | `queue_market_exit_all(positions, reason=...)` | queues completed-bar risk decisions for the next observed open |
 | `liquidate_all(positions, bars, ts, ...)` | liquidity-aware terminal close under the documented end-of-run convention |
+| `execute_contract_switches(...)` | backtest and sim's roll: on a rolled symbol's switch bar, its market exits fill on the expiring contract, the rest rolls, and its priced intents are skipped ([rolling a position](../guides/engine-usage/instruments-and-futures.md#rolling-a-position-on-the-schedule)) |
 | `scale_into_position(pos, fill, cost_model)` | add to a position in the same direction (weighted-average entry) |
 | `reduce_position(pos, closed_qty)` | pro-rate position state after a partial close |
 | `calc_trade_pnl(...)` | single-trade PnL breakdown |

@@ -106,12 +106,13 @@ class Context:
         market_data: Immutable, exact-subscription as-of history. ``None``
             preserves the legacy single-frame contract.
         exit_before_roll: Continuous series that move to another contract
-            soon after this bar. Positions are not rolled, so close them on
-            this bar or an earlier one: in a backtest whose bars name their
-            contract, this is the last bar whose close fills on it; for a
-            registered TAIFEX alias read from its own source without that,
+            soon after this bar. Their positions are not rolled, so close
+            them on this bar or an earlier one: in a backtest whose bars name
+            their contract, this is the last bar whose close fills on it; for
+            a registered TAIFEX alias read from its own source without that,
             and in sim and live, every bar of the session before its final
-            settlement session.
+            settlement session. A rolled series (``roll`` in its
+            ``instrument_overrides``) is never in it: the engine rolls it.
     """
 
     ts: datetime

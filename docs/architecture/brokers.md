@@ -91,12 +91,16 @@ cannot silently select `MUU`.
 in that catalog snapshot. Selecting such a dated result pins its
 `contract_month`; it does not roll later. A venue-native R1/R2 result has
 `continuous_alias=True` and may change its target. This distinction prevents a
-discovery convenience from silently changing live exposure. Backtests have no
-roll ledger, so they refuse a continuous-series position held through a
-contract switch rather than booking the gap between contracts: where the bars
-name their contract, the switch is where it changes; a registered TAIFEX
-alias read from its own source switches in its final settlement session; any
-other continuous series without contracts is refused (see the
+discovery convenience from silently changing live exposure. Backtest and sim
+roll a continuous series only when it is declared `roll`, on its product's
+schedule and from bars naming each contract
+([rolling a position](../guides/engine-usage/instruments-and-futures.md#rolling-a-position-on-the-schedule));
+a live run refuses the key. Otherwise a backtest refuses a continuous-series
+position held through a contract switch rather than booking the gap between
+contracts: where the bars name their contract, the switch is where it
+changes; a registered TAIFEX alias read from its own source switches in its
+final settlement session; any other continuous series without contracts is
+refused (see the
 [backtest data contract](../guides/engine-usage/backtest.md#backtest-data-contract)).
 Neither runtime settles a contract at expiry: a dated contract still held
 once it has stopped trading, by its listed last trading day or a whole

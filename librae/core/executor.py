@@ -40,7 +40,7 @@ from .margin import (
     entry_requirement,
     initial_requirement,
 )
-from .market_data import CAN_BUY_COLUMN, CAN_SELL_COLUMN
+from .market_data import CAN_BUY_COLUMN, CAN_SELL_COLUMN, PREVIOUS_CONTRACT_OPEN_COLUMN
 from .run_config import RebalanceResidualPolicy
 from .strategy import (
     RESTING_TIME_IN_FORCE,
@@ -69,6 +69,8 @@ REASON_FORCE_CLOSE = "force_close"
 REASON_DRAWDOWN_BREACH = "drawdown_breach"
 # Live only: the exits of LiveTrader.request_flatten.
 REASON_OPERATOR_FLATTEN = "operator_flatten"
+# Both legs of a roll: the close of the expiring contract and the open of the next.
+REASON_ROLL = "roll"
 
 
 class ExecutionUnavailableError(ValueError):
@@ -4696,6 +4698,316 @@ def _commit_book(positions: dict[str, PositionState], book: Mapping[str, Positio
             continue
         for item in fields(PositionState):
             setattr(current, item.name, getattr(staged, item.name))
+
+
+class RollUnavailableError(ValueError):
+    """A position held into its rolled symbol's switch bar cannot roll there.
+
+    A backtest raises it and a simulation halts on it, the position left on
+    the expiring contract. It is not an ``ExecutionUnavailableError``: no
+    later bar prices the expiring contract, so nothing waits for one.
+    """
+
+
+@dataclass(frozen=True)
+class ContractSwitch:
+    """A rolled symbol's switch bar: the first bar of ``contract``, after ``expiring``.
+
+    The bar's ``open`` is ``contract``'s and its ``previous_contract_open``
+    is ``expiring``'s price at that open.
+    """
+
+    expiring: str
+    contract: str
+
+
+def execute_contract_switches(
+    ts: datetime,
+    positions: dict[str, PositionState],
+    cash: float,
+    decision: StrategyDecision,
+    bars: Mapping[str, dict[str, float]],
+    switches: Mapping[str, ContractSwitch],
+    *,
+    roll: bool,
+    get_cost_model: Callable[[str], CostModel],
+    is_spot: Callable[[str], bool],
+    get_margin: Callable[[str], MarginSpec | None],
+    primary_symbol: str,
+    eligible_exit_symbols: Container[str] | None = None,
+    get_previous_volume: Callable[[str], float | None] | None = None,
+    max_gross_exposure: float | None = None,
+    max_net_exposure: float | None = None,
+    exposure_prices: Mapping[str, float] | None = None,
+    get_executable_quantity: Callable[[str, float], float] | None = None,
+    round_up_quantity: Callable[[str, float], float] | None = None,
+    quantity_step_of: Callable[[str], float | None] | None = None,
+) -> tuple[StrategyDecision, ExecutionResult]:
+    """Fill the expiring contracts' part of the switch bars at their open, before anything else.
+
+    For each symbol in ``switches``, in this order:
+
+    1. The market exits of its held position fill on the expiring contract at
+       ``previous_contract_open``: its ``close`` intents without a limit (one
+       in a group fills on its own, the rest of the group then trades as
+       usual), a ``PortfolioWeights`` target of zero or of the other side, which
+       closes it whole, and then a queued engine exit of a symbol in
+       ``eligible_exit_symbols``. The exposure limits apply as to any
+       decision.
+    2. What remains rolls, unless ``roll`` is False (a halted account): a
+       close at ``previous_contract_open``, then an open of the same side and
+       quantity at the bar's open, with the closed position's ``group_id``
+       and its stop and take-profit moved by the roll spread (the open
+       minus ``previous_contract_open``), both with reason ``roll``.
+    3. Is left to the caller: entries and adds fill on the new contract at
+       the open, and stops and take-profits are checked there, as on any bar.
+    4. Every intent for it carrying a price (a limit, stop or take-profit),
+       with the rest of its group, is skipped as ``contract_roll``: its price
+       was set against the expiring contract.
+
+    Steps 1 and 2 are neither capped by volume or ADV nor count against
+    either budget, and assume the expiring contract tradable; the open leg
+    needs its side tradable on the bar, or ``RollUnavailableError`` is
+    raised with nothing changed. A target that only resizes the position,
+    and a rebalance residual, trade on the new contract after the roll.
+    Each event names its contract.
+
+    Returns the decision left for the bar and what filled; ``positions``
+    holds the result.
+    """
+    runtime_events: list[RuntimeEvent] = []
+    if not isinstance(decision, PortfolioWeights):
+        priced_groups = {
+            intent.group_id
+            for intent in decision
+            if intent.group_id is not None
+            and _carries_switched_price(intent, switches, primary_symbol)
+        }
+        skipped = [
+            intent
+            for intent in decision
+            if _carries_switched_price(intent, switches, primary_symbol)
+            or intent.group_id in priced_groups - {None}
+        ]
+        runtime_events.extend(
+            _skipped(
+                ts,
+                "contract_roll",
+                symbol=intent.symbol or primary_symbol,
+                action=intent.action,
+                **({"group_id": intent.group_id} if intent.group_id is not None else {}),
+            )
+            for intent in skipped
+        )
+        skipped_ids = {id(intent) for intent in skipped}
+        decision = [intent for intent in decision if id(intent) not in skipped_ids]
+
+    held = [symbol for symbol in switches if symbol in positions]
+    if not held:
+        return decision, ExecutionResult(
+            trades=[], events=[], cash_delta=0.0, runtime_events=runtime_events
+        )
+    book = deepcopy(positions)
+    trades: list[TradeResult] = []
+    events: list[PositionEvent] = []
+    cash_delta = 0.0
+
+    def take(result: ExecutionResult) -> None:
+        nonlocal cash_delta
+        trades.extend(result.trades)
+        events.extend(result.events)
+        runtime_events.extend(result.runtime_events)
+        cash_delta += result.cash_delta
+
+    # The expiring contract at the open: tradable, and priced at the open alone.
+    expiring_bars = {
+        symbol: dict.fromkeys(
+            ("open", "high", "low", "close"),
+            float(bars[symbol][PREVIOUS_CONTRACT_OPEN_COLUMN]),
+        )
+        for symbol in held
+    }
+    if isinstance(decision, PortfolioWeights):
+        exits = [
+            OrderIntent(action="close", symbol=symbol, reason=decision.reason)
+            for symbol in held
+            if decision.weights.get(symbol, 0.0) * side_multiplier(positions[symbol].side)
+            <= EPSILON
+        ]
+    else:
+        exits = [
+            intent for intent in decision if _exits_switched_position(intent, held, primary_symbol)
+        ]
+        decision = [
+            intent
+            for intent in decision
+            if not _exits_switched_position(intent, held, primary_symbol)
+        ]
+    if exits:
+        before = deepcopy(book)
+        result = execute_order_intents(
+            exits,
+            book,
+            cash,
+            ts,
+            get_price=lambda symbol, intent: resolve_fill_price(
+                expiring_bars[symbol], intent, position_side=book[symbol].side
+            ),
+            get_cost_model=get_cost_model,
+            is_spot=is_spot,
+            get_margin=get_margin,
+            primary_symbol=primary_symbol,
+            get_volume=get_previous_volume,
+            get_executable_quantity=get_executable_quantity,
+            round_up_quantity=round_up_quantity,
+            quantity_step_of=quantity_step_of,
+        )
+        if max_gross_exposure is not None or max_net_exposure is not None:
+            if exposure_prices is None:
+                raise ValueError("portfolio exposure limits require explicit exposure_prices")
+            validate_exposure_transition(
+                positions_before=before,
+                cash_before=cash,
+                positions_after=book,
+                cash_after=cash + result.cash_delta,
+                prices={
+                    **exposure_prices,
+                    **{symbol: bar["open"] for symbol, bar in expiring_bars.items()},
+                },
+                get_cost_model=get_cost_model,
+                is_spot=is_spot,
+                max_gross_exposure=max_gross_exposure,
+                max_net_exposure=max_net_exposure,
+            )
+        take(result)
+        count_closes_toward_call(
+            book, _closed_quantities(result.events), round_up_quantity=round_up_quantity
+        )
+    take(
+        check_stop_targets(
+            book,
+            expiring_bars,
+            ts,
+            get_cost_model=get_cost_model,
+            is_spot=is_spot,
+            get_margin=get_margin,
+            get_volume=get_previous_volume,
+            eligible_symbols=(
+                None
+                if eligible_exit_symbols is None
+                else {symbol for symbol in held if symbol in eligible_exit_symbols}
+            ),
+            get_executable_quantity=get_executable_quantity,
+            round_up_quantity=round_up_quantity,
+            queued_exits=True,
+        )
+    )
+    events[:] = [replace(event, contract=switches[event.symbol].expiring) for event in events]
+
+    for symbol in held:
+        position = book.get(symbol)
+        if position is None or not roll:
+            continue
+        switch = switches[symbol]
+        bar = bars[symbol]
+        open_side: Literal["buy", "sell"] = "buy" if position.side == "long" else "sell"
+        if not order_side_is_tradable(bar, open_side):
+            raise RollUnavailableError(
+                f"{symbol} holds {position.quantity:g} {position.side} of {switch.expiring} into "
+                f"its switch bar at {ts.isoformat()}, but {switch.contract} cannot be "
+                f"{'bought' if open_side == 'buy' else 'sold'} on it, so the roll's open leg "
+                "cannot fill"
+            )
+        cost_model = get_cost_model(symbol)
+        volume = get_previous_volume(symbol) if get_previous_volume is not None else None
+        expiring_price = expiring_bars[symbol]["open"]
+        price = float(bar["open"])
+        trade, close_event, proceeds, _ = build_close_event(
+            position,
+            ts,
+            expiring_price,
+            cost_model,
+            REASON_ROLL,
+            spot=is_spot(symbol),
+            margin=get_margin(symbol),
+            bar_volume=volume,
+        )
+        del book[symbol]
+        trades.append(trade)
+        events.append(replace(close_event, contract=switch.expiring))
+        cash_delta += proceeds
+        quantity = position.quantity
+        _, opened = apply_execution_fill(
+            book,
+            cash + cash_delta,
+            Fill(
+                symbol=symbol,
+                side=position.side,
+                price=price,
+                quantity=quantity,
+                commission=cost_model.calc_commission(price, quantity),
+                slippage=cost_model.calc_slippage(quantity, bar_volume=volume),
+                tax=cost_model.calc_tax(price, quantity),
+            ),
+            ts,
+            order_side=open_side,
+            cost_model=cost_model,
+            spot=is_spot(symbol),
+            margin=get_margin(symbol),
+            reason=REASON_ROLL,
+            group_id=position.group_id,
+            quantity_step=position.quantity_step,
+        )
+        events.extend(replace(event, contract=switch.contract) for event in opened.events)
+        cash_delta += opened.cash_delta
+        rolled = book[symbol]
+        spread = price - expiring_price
+        if position.stop_price is not None:
+            rolled.stop_price = position.stop_price + spread
+        if position.take_profit_price is not None:
+            rolled.take_profit_price = position.take_profit_price + spread
+        # An engine exit not yet eligible here stays owed on the new contract.
+        rolled.pending_market_exit_reason = position.pending_market_exit_reason
+        rolled.pending_market_exit_quantity = position.pending_market_exit_quantity
+
+    _commit_book(positions, book)
+    return decision, ExecutionResult(
+        trades=trades, events=events, cash_delta=cash_delta, runtime_events=runtime_events
+    )
+
+
+def _carries_switched_price(
+    intent: OrderIntent, switches: Container[str], primary_symbol: str
+) -> bool:
+    return (intent.symbol or primary_symbol) in switches and (
+        intent.limit_price is not None
+        or intent.stop_price is not None
+        or intent.take_profit_price is not None
+    )
+
+
+def _exits_switched_position(
+    intent: OrderIntent, held: Container[str], primary_symbol: str
+) -> bool:
+    return (
+        intent.action == "close"
+        and intent.limit_price is None
+        and (intent.symbol or primary_symbol) in held
+    )
+
+
+def name_bar_contracts(result: ExecutionResult, contracts: Mapping[str, str]) -> None:
+    """Name the contract of each fill of a rolled symbol that names none: its bar's.
+
+    ``contracts`` maps each rolled symbol to its bar's contract; a fill that
+    traded the expiring contract on a switch bar is named already.
+    """
+    result.events[:] = [
+        replace(event, contract=contracts[event.symbol])
+        if event.contract is None and event.symbol in contracts
+        else event
+        for event in result.events
+    ]
 
 
 def execute_pending_decision_and_stops(
