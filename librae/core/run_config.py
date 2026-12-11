@@ -645,6 +645,7 @@ class RunConfig:
             overrides=self.instrument_overrides or {},
         )
         object.__setattr__(self, "timeframe", to_canonical(self.timeframe))
+        self._refuse_unsupported_rolls()
         if self.runtime.poll_seconds is None:
             object.__setattr__(
                 self,
@@ -685,6 +686,22 @@ class RunConfig:
             raise ValueError(
                 f"params {misplaced} name run settings; set them in their RunConfig section"
             )
+
+    def _refuse_unsupported_rolls(self) -> None:
+        """A rolled series runs in backtest and sim, on bars of a session or shorter."""
+        from librae.config.symbols import refuse_roll_on_long_bars
+
+        rolled = sorted(
+            symbol
+            for symbol, route in (self.instrument_overrides or {}).items()
+            if route.get("roll") is True
+        )
+        if rolled and self.mode == "live":
+            raise ValueError(
+                f"instrument_overrides set roll for {rolled}, but a live run does not roll "
+                "positions yet; run it in backtest or sim"
+            )
+        refuse_roll_on_long_bars(rolled, self.timeframe)
 
     def _refuse_margin_in_cost_overrides(self) -> None:
         """Margin belongs to the instrument, so a cost override may not set it."""

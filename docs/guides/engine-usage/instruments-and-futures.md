@@ -11,7 +11,8 @@ working example. An unregistered contract of a built-in futures product
 (`ProductInfo` in `librae/config/symbols.py`) sets `product` in its
 `instrument_overrides` and inherits the product's specs and fee, leaving only
 its route (`data_source`, `data_adapter`, `continuous_alias` or
-`contract_month`). Any other unregistered symbol needs `instrument_overrides`
+`contract_month`, and `roll` for a continuous series the engine
+[rolls](#rolling-a-position-on-the-schedule)). Any other unregistered symbol needs `instrument_overrides`
 in `config.yaml`, resolved from three separate sources:
 
 1. **The field schema** — routing and identity fields such as
@@ -141,14 +142,16 @@ must equal the product's.
 ### Which roll rule applies
 
 A continuous series cannot be held through a contract switch (the rule and
-its checks are under [Backtest data contract](backtest.md#backtest-data-contract)). A
-direct `Backtest` and a `RunConfig` choose the rule the same way:
+its checks are under [Backtest data contract](backtest.md#backtest-data-contract)),
+unless the engine rolls it. A direct `Backtest` and a `RunConfig` choose the
+rule the same way:
 
 | Your series | Declare | Roll rule |
 |---|---|---|
 | A registered alias read from its own source, such as Shioaji's `TXFR1` | nothing | the venue's alias rule, or the `contract` column when the bars carry one |
 | Your own continuous series of a known product, such as `TXR1` | `{"product": "TX", "continuous_alias": True}` in `instrument_overrides` | a `contract` column on every bar; without it the run is refused |
 | One exact contract | `{"product": "TX", "contract_month": "202611"}` | no switch, but an end: exit so the order fills by the contract's last bar |
+| A continuous series the engine rolls, in backtest or sim | `"roll": True` added to the series' declaration | the product's schedule: the engine [rolls the position](#rolling-a-position-on-the-schedule) |
 
 A dated contract (one with a `contract_month`) still held once it has
 stopped trading has no bar to close on and is never settled. It has stopped
@@ -232,8 +235,9 @@ Every bar gets `contract`; the first bar of each new contract also gets
 schedule holds with no bar in its sessions, a new contract whose bars miss
 the start of its roll session, and a switch bar without a positive open on
 either contract. It labels each bar's session in Python, which suits D1 and
-H1 bars but is slow for years of M1 bars. Until the engine rolls positions, the `contract` column
-puts the series under the rule above: exit before the switch.
+H1 bars but is slow for years of M1 bars. Without `roll` the `contract`
+column puts the series under the rule above, exit before the switch; with it
+the engine [rolls the position](#rolling-a-position-on-the-schedule).
 
 Executions use raw prices. Features may use an additive adjustment, built from
 the same two columns, but only back to the contract held at the decision:
@@ -252,3 +256,70 @@ the same two columns, but only back to the contract held at the decision:
   fraction) takes a raw price as its denominator, or is computed on
   `adjust_to_held_contract` of the window ending at the decision. Features on
   price levels use that window too.
+
+### Rolling a position on the schedule
+
+`roll: true` in a symbol's `instrument_overrides` has the engine roll its
+positions on its product's schedule, in backtest and sim; the
+[futures roll decision](../../decisions/2026-12-10-engine-futures-roll.md)
+gives the reasons. The strategy orders the continuous symbol as before,
+`Context.positions` stays keyed by it, and it is never in
+`Context.exit_before_roll`. The key is refused on a symbol that is not a
+continuous series, on a registered next-month alias (`TXFR2`, `MXFR2`,
+`TMFR2`), on a product without a schedule, on bars longer than a session
+(`W1`), and in a `live` run. Without it nothing changes.
+
+**Bars.** A rolled symbol's bars are the held contract's raw bars, as
+`splice_contract_bars` builds them: `contract` on every bar, the contract the
+schedule holds on its session, and a positive `previous_contract_open` on each
+switch bar (the first bar of a new contract) and on no other. The alias rule
+is not accepted. A backtest checks every bar before its first and raises; a
+simulation checks each bar it processes and halts
+(`Contract Schedule Mismatch`), filling nothing on it. Neither column reaches
+`Context` bars; features read them from the frame or `ctx.market_data`.
+
+**The switch bar**, at its open, before anything else fills on the symbol:
+
+1. Market exits of a held position fill on the expiring contract at
+   `previous_contract_open`: a `close` without a limit (a reversal's close
+   included; one in a group fills on its own, and the rest of the group then
+   trades as usual), a `PortfolioWeights` target of zero or of the other
+   side, which closes it whole, and then a queued engine exit such as a
+   margin-call reduction. The exposure limits apply as on any bar.
+2. What remains rolls: a close at `previous_contract_open`, then an open of
+   the same side and quantity at the bar's open, both with reason `roll`. The
+   open keeps the closed position's `group_id`, and its stop and take-profit
+   move by the spread, the bar's open minus `previous_contract_open`.
+3. Entries and adds fill on the new contract at the open, and stops and
+   take-profits are checked on it, as on any bar.
+4. An intent for the symbol carrying a price (a limit, stop or take-profit),
+   decided on the bar before or resting, is skipped with the rest of its
+   group (`decision_skipped`, reason `contract_roll`): its price was set
+   against the expiring contract. A market entry with a stop or take-profit
+   attached is skipped too.
+
+Steps 1 and 2 pay the cost model's costs, are neither capped by bar volume or
+ADV nor count against them (the bar's volume is the new contract's), and
+assume the expiring contract tradable. The open leg needs its side tradable
+on the bar (`can_buy`/`can_sell`), or a backtest raises and a simulation halts
+(`Roll Incomplete`) with the position left on the expiring contract. A halted
+account does not roll: its exits still fill at step 1, and a backtest raises
+if a position is left. A target that only resizes the position, and a
+rebalance residual, trade on the new contract after the roll.
+
+**Records.** Each leg is an ordinary position event, and `contract` names the
+contract every fill of a rolled symbol traded (NULL for any other symbol).
+The roll's close is a closed trade like any other; the open starts a new
+position at the new contract's open, with `entry_at` and `periods_held`
+restarting there. At the roll's instant equity moves by the two legs' costs
+only: the spread is not PnL. Reports separate roll trades by reason `roll`.
+The trade and signal outcome analytics end a forward walk at its anchor
+contract's last bar, so no horizon crosses a switch.
+
+**Expiry.** A rolled position holds the contract the schedule names at its
+`entry_at`. One still held at a bar starting after that contract's last
+trade, because the bars stopped or the account halted before the switch,
+fails a backtest and halts a simulation (`Contract Bars Ended`), keeping no
+close. Until then a simulation neither fills nor values a position its
+halted account did not roll on the bars that price the next contract: the
+position keeps its last mark.

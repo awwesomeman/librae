@@ -39,8 +39,9 @@ must be selected by the caller.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from decimal import Decimal
 from functools import partial
 from math import isfinite
@@ -48,7 +49,7 @@ from numbers import Real
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
-    from datetime import date
+    from datetime import date, datetime
 
     import pandas as pd
 
@@ -62,6 +63,7 @@ from librae.core.taifex import taifex_rolled_month
 from librae.core.utils import (
     ceil_to_step,
     floor_to_step,
+    interval_to_timedelta,
     validate_contract_month,
     validate_futures_selector,
 )
@@ -124,6 +126,7 @@ INSTRUMENT_OVERRIDE_FIELDS = frozenset(
         "price_increment",
         "product",
         "quantity_step",
+        "roll",
         "security_type",
         "venue_symbol",
     }
@@ -250,6 +253,59 @@ def validate_instrument_overrides(
         if "product" in route:
             product_of(symbol, route)
         _validate_margin_route(symbol, route)
+        if "roll" in route:
+            _validate_roll_route(symbol, route)
+
+
+# Registered aliases of a product's next month. The registry records no rank,
+# so without this refusal one would pass and roll on the front month's schedule.
+_NEXT_MONTH_ALIASES = frozenset({"TXFR2", "MXFR2", "TMFR2"})
+
+
+def _validate_roll_route(symbol: str, route: Mapping[str, object]) -> None:
+    """Refuse ``roll`` on anything but a front-month continuous series whose
+    product has a roll schedule."""
+    roll = route["roll"]
+    if not isinstance(roll, bool):
+        raise TypeError(f"instrument_overrides[{symbol!r}]['roll'] must be a bool")
+    if not roll:
+        return
+    registered = _BUILTIN_SYMBOLS.get(symbol)
+    continuous = route.get("continuous_alias", registered.continuous_alias if registered else False)
+    if continuous is not True:
+        raise ValueError(
+            f"instrument_overrides[{symbol!r}]['roll'] is set, but {symbol!r} is not a "
+            "continuous series; only one with continuous_alias=True rolls"
+        )
+    if symbol in _NEXT_MONTH_ALIASES:
+        raise ValueError(
+            f"instrument_overrides[{symbol!r}]['roll'] is set on a next-month alias; only "
+            "the nearest month rolls"
+        )
+    product = product_of(symbol, route)
+    if product is None or product.roll_schedule is None:
+        owner = (
+            f"its product {product.product!r}"
+            if product is not None
+            else "a symbol with no product"
+        )
+        raise ValueError(
+            f"instrument_overrides[{symbol!r}]['roll'] is set, but {owner} has no roll schedule"
+        )
+
+
+def refuse_roll_on_long_bars(rolled: Iterable[str], timeframe: str) -> None:
+    """Refuse rolled series on bars longer than one session.
+
+    A series switches contracts at the first bar of a session, so a bar of
+    several sessions would hold both contracts' prices.
+    """
+    rolled = sorted(rolled)
+    if rolled and interval_to_timedelta(timeframe) > timedelta(days=1):
+        raise ValueError(
+            f"{rolled} roll, but {timeframe} bars span more than one session and a switch "
+            "could fall inside one; roll on bars of a session or shorter"
+        )
 
 
 def _validate_margin_route(symbol: str, route: Mapping[str, object]) -> None:
@@ -587,6 +643,7 @@ class SymbolInfo:
     product: str | None = None
     margin: MarginSpec | None = None
     leverage: float | None = None
+    roll: bool = False
 
     def __post_init__(self) -> None:
         validate_instrument_type(self.instrument_type, context=f"{self.symbol!r} instrument_type")
@@ -647,6 +704,8 @@ class SymbolInfo:
                 raise ValueError(f"{self.symbol!r} {field_name} must be positive when supplied")
         if not isinstance(self.continuous_alias, bool):
             raise TypeError(f"{self.symbol!r} continuous_alias must be a bool")
+        if not isinstance(self.roll, bool):
+            raise TypeError(f"{self.symbol!r} roll must be a bool")
         validate_contract_month(self.contract_month)
         dated_contract = self.instrument_type in _DATED_CONTRACT_TYPES
         # security_type picks the venue contract that bars and orders use,
@@ -685,23 +744,38 @@ class SymbolInfo:
         """
         return self.instrument_type != "spot" or self.margin is not None
 
-    def last_trading_close(self) -> pd.Timestamp | None:
-        """When this dated contract last trades, where its venue's rule is known.
+    def last_trading_close(self, contract_month: str | None = None) -> pd.Timestamp | None:
+        """When this dated contract, or ``contract_month`` of its product, last
+        trades, where its venue's rule is known.
 
         Known for TAIFEX index futures (``taifex_final_settlement_day``); None
-        for any other contract, a continuous series, or a non-contract.
+        for any other contract, a continuous series without ``contract_month``
+        (a rolled one passes its held contract's), or a non-contract.
         """
         from librae.core.taifex import taifex_last_trading_close
         from librae.core.trading_calendar import TAIFEX_INDEX_CALENDAR
 
+        month = contract_month if contract_month is not None else self.contract_month
         product = _BUILTIN_PRODUCTS.get(self.product) if self.product is not None else None
-        if (
-            self.contract_month is None
-            or product is None
-            or product.calendar_id != TAIFEX_INDEX_CALENDAR
-        ):
+        if month is None or product is None or product.calendar_id != TAIFEX_INDEX_CALENDAR:
             return None
-        return taifex_last_trading_close(self.contract_month)
+        return taifex_last_trading_close(month)
+
+    def rolled_contract(self, ts: datetime) -> str:
+        """The contract this rolled series holds at the bar starting at ``ts``,
+        as ``<product><YYYYMM>``: its product's schedule on the bar's session.
+
+        A position entered at ``entry_at`` holds ``rolled_contract(entry_at)``,
+        since entries fill on the scheduled contract and each roll restarts
+        the position.
+        """
+        from librae.core.trading_calendar import session_label
+
+        if not self.roll or self.product is None:
+            raise ValueError(f"{self.symbol!r} is not a rolled series")
+        product = _BUILTIN_PRODUCTS[self.product]
+        assert product.calendar_id is not None  # a product with a roll schedule has one
+        return product.rolled_contract(session_label(ts, product.calendar_id))
 
     def normalize_quantity(self, quantity: float) -> float:
         """Round a requested quantity toward zero and enforce its minimum."""
@@ -1399,6 +1473,7 @@ def _resolve_instrument(
         price_increment=(float(price_increment) if price_increment is not None else None),
         min_notional=float(min_notional) if min_notional is not None else None,
         product=route.get("product") or (registered.product if registered else None),
+        roll=route.get("roll", False) is True,
     )
     margin, leverage = _resolve_margin(
         symbol, route, specs, instrument_type=instrument_type, market=market

@@ -56,6 +56,7 @@ from librae.core.cost_model import CostModel
 from librae.core.executor import (
     REASON_DRAWDOWN_BREACH,
     REASON_FORCE_CLOSE,
+    ContractSwitch,
     ExecutionResult,
     ExecutionUnavailableError,
     PortfolioRebalanceState,
@@ -68,10 +69,12 @@ from librae.core.executor import (
     calculate_signed_position_notionals,
     check_stop_targets,
     coalesce_runtime_events,
+    execute_contract_switches,
     execute_pending_decision_and_stops,
     liquidate_all,
     log_opposite_side_refusals,
     merge_pending_decisions,
+    name_bar_contracts,
     partition_pending_decision,
     queue_market_exit_all,
     refuse_cross_grid_legs,
@@ -97,6 +100,7 @@ from librae.core.margin import (
 from librae.core.market_data import (
     AVAILABLE_AT_COLUMN,
     CONTRACT_COLUMN,
+    ROLL_COLUMNS,
     BatchFeatureFn,
     FeatureBatch,
     MarketDataSubscription,
@@ -116,6 +120,7 @@ from librae.core.resting_orders import (
     require_resting_sessions,
     resting_session_of,
 )
+from librae.core.rolled_series import validate_rolled_bars
 from librae.core.run_config import (
     MARKET_DATA_SESSION_MODES,
     ExecutionPolicy,
@@ -743,6 +748,16 @@ def _last_exits_before_roll(contracts: Mapping[pd.Timestamp, str]) -> set[pd.Tim
     }
 
 
+def _contract_switches(contracts: Mapping[pd.Timestamp, str]) -> dict[pd.Timestamp, ContractSwitch]:
+    """A rolled symbol's switch bars, each the first bar of a contract after another's."""
+    stamps = list(contracts)
+    return {
+        stamps[i]: ContractSwitch(contracts[stamps[i - 1]], contracts[stamps[i]])
+        for i in range(1, len(stamps))
+        if contracts[stamps[i]] != contracts[stamps[i - 1]]
+    }
+
+
 class _RollGuard:
     """Refuse a continuous-series position held through a contract change.
 
@@ -907,6 +922,29 @@ def _contract_ends(
             info.contract_month,
         )
     return ends
+
+
+def _refuse_rolled_positions_past_contract_end(
+    ts: pd.Timestamp,
+    positions: Mapping[str, PositionState],
+    held_contract_end: Callable[[str, PositionState], tuple[str, pd.Timestamp] | None],
+) -> None:
+    """Refuse a rolled position whose contract stopped trading before it rolled.
+
+    It rolls only on its switch bar, a session before the contract's last
+    trade, so the bars stopped or the account halted before then.
+    """
+    for symbol, position in positions.items():
+        end = held_contract_end(symbol, position)
+        if end is None or ts < end[1]:
+            continue
+        contract, last_trade = end
+        raise ValueError(
+            f"{symbol!r} still holds {contract}, a {position.quantity:g} {position.side} "
+            f"position, at {ts.isoformat()}, but its last trade was at "
+            f"{last_trade.isoformat()}: it did not roll on its series' switch bar, and "
+            "backtests do not settle an expired contract"
+        )
 
 
 def _refuse_positions_past_contract_end(
@@ -2168,9 +2206,30 @@ class Backtest:
         # its symbol's first bar starting at or after then.
         market_exit_origins: dict[str, pd.Timestamp] = {}
         contracts = _bar_contracts(self._data)
-        roll_guard = _RollGuard(contracts, self._alias_rule_session_labels(contracts))
         timeframe = self._timeframe
         assert timeframe is not None  # resolved above
+        rolled_contracts = self._rolled_contracts(contracts, timeframe)
+        roll_guard = _RollGuard(contracts, self._alias_rule_session_labels(contracts))
+        switches_by_ts: dict[pd.Timestamp, dict[str, ContractSwitch]] = {}
+        for symbol, by_bar in rolled_contracts.items():
+            for switch_ts, switch in _contract_switches(by_bar).items():
+                switches_by_ts.setdefault(switch_ts, {})[symbol] = switch
+        held_contract_ends: dict[tuple[str, pd.Timestamp], tuple[str, pd.Timestamp] | None] = {}
+
+        def held_contract_end(
+            symbol: str, position: PositionState
+        ) -> tuple[str, pd.Timestamp] | None:
+            """A rolled position's contract and its last trade, when librae knows it."""
+            if symbol not in rolled_contracts:
+                return None
+            key = (symbol, pd.Timestamp(position.entry_at))
+            if key not in held_contract_ends:
+                info = self._instruments[symbol]
+                contract = info.rolled_contract(position.entry_at)
+                listed = info.last_trading_close(contract[-6:])
+                held_contract_ends[key] = None if listed is None else (contract, listed)
+            return held_contract_ends[key]
+
         timeframes = dict.fromkeys(self._instruments, timeframe)
         timeframes.update({item.symbol: item.timeframe for item in self._primary_subscriptions})
         contract_ends = _contract_ends(
@@ -2209,6 +2268,7 @@ class Backtest:
                 latest_bar_starts.update(dict.fromkeys(bars, ts))
                 roll_guard.before_fills(ts, bars, positions)
                 _refuse_positions_past_contract_end(ts, positions, contract_ends)
+                _refuse_rolled_positions_past_contract_end(ts, positions, held_contract_end)
                 lagged_adv = all_lagged_adv.get(ts, {})
                 current_session_labels = all_session_labels.get(ts, {})
                 for symbol, label in current_session_labels.items():
@@ -2270,6 +2330,61 @@ class Backtest:
                     raise ValueError(
                         "cannot execute a new decision while a rebalance residual is pending"
                     )
+                stop_eligible_symbols = {
+                    symbol
+                    for symbol in positions
+                    if symbol not in market_exit_origins or ts >= market_exit_origins[symbol]
+                }
+                bar_contracts = {
+                    symbol: rolled_contracts[symbol][ts]
+                    for symbol in bars
+                    if symbol in rolled_contracts
+                }
+
+                # ── Step 0: on a rolled symbol's switch bar, what belongs to
+                # the expiring contract fills first, and the rest rolls ──
+                step_switches = {
+                    symbol: switch
+                    for symbol, switch in switches_by_ts.get(ts, {}).items()
+                    if symbol in bars
+                }
+                roll_result: ExecutionResult | None = None
+                if step_switches:
+                    decision_to_execute, roll_result = execute_contract_switches(
+                        ts,
+                        positions,
+                        cash,
+                        decision_to_execute,
+                        bars,
+                        step_switches,
+                        roll=not halted,
+                        get_cost_model=self._get_cost_model,
+                        is_spot=self._is_spot,
+                        get_margin=self._get_margin,
+                        primary_symbol=primary_symbol,
+                        eligible_exit_symbols=stop_eligible_symbols,
+                        get_previous_volume=get_previous_volume,
+                        max_gross_exposure=self._risk_policy.max_gross_exposure,
+                        max_net_exposure=self._risk_policy.max_net_exposure,
+                        exposure_prices=exposure_prices,
+                        get_executable_quantity=self._get_executable_quantity,
+                        round_up_quantity=self._round_up_quantity,
+                        quantity_step_of=self._quantity_step,
+                    )
+                    cash += roll_result.cash_delta
+                    # A rolled position starts at this bar; one still on the
+                    # expiring contract started before it.
+                    unrolled = sorted(
+                        symbol
+                        for symbol in step_switches
+                        if symbol in positions and positions[symbol].entry_at < ts
+                    )
+                    if unrolled:
+                        raise ValueError(
+                            f"{unrolled} are held into their switch bar at {ts.isoformat()} by "
+                            "a halted account, whose exits were not yet due there; a halted "
+                            "account does not roll, and the expiring contract has no later bar"
+                        )
 
                 # ── Steps 1+1.5: fill the previous pending decision at current
                 # bar's price, then check stop-loss/take-profit — shared with
@@ -2290,12 +2405,7 @@ class Backtest:
                         used_adv_quantity_by_symbol=used_adv_quantity_by_symbol,
                         exposure_prices=exposure_prices,
                         rebalance_state=pending_rebalance,
-                        stop_eligible_symbols={
-                            symbol
-                            for symbol in positions
-                            if symbol not in market_exit_origins
-                            or ts >= market_exit_origins[symbol]
-                        },
+                        stop_eligible_symbols=stop_eligible_symbols,
                     )
                     # WHY: only an executed target is the active one. Recording it
                     # before this call would let a deferred target show up in the
@@ -2370,6 +2480,11 @@ class Backtest:
                     ),
                     *pending_envelopes,
                 ]
+                name_bar_contracts(step_result, bar_contracts)
+                if roll_result is not None:
+                    trades.extend(roll_result.trades)
+                    all_events.extend(roll_result.events)
+                    runtime_events.extend(roll_result.runtime_events)
                 trades.extend(step_result.trades)
                 all_events.extend(step_result.events)
                 runtime_events.extend(step_result.runtime_events)
@@ -2589,6 +2704,15 @@ class Backtest:
                         )
                     evaluated_bars[subscription.symbol] = bar
                 strategy_bars = evaluated_bars
+            if rolled_contracts:
+                strategy_bars = {
+                    symbol: (
+                        {name: value for name, value in bar.items() if name not in ROLL_COLUMNS}
+                        if symbol in rolled_contracts
+                        else bar
+                    )
+                    for symbol, bar in strategy_bars.items()
+                }
 
             # ── Step 3: strategy decision (becomes eligible on a later bar) ──
             calls: list[_StrategyCall] = []
@@ -2813,6 +2937,14 @@ class Backtest:
                 for symbol in close_symbols or ():
                     if symbol not in closing:
                         del positions[symbol]
+                name_bar_contracts(
+                    close_result,
+                    {
+                        symbol: by_bar[close_ts]
+                        for symbol, by_bar in rolled_contracts.items()
+                        if close_ts in by_bar
+                    },
+                )
                 trades.extend(close_result.trades)
                 all_events.extend(close_result.events)
                 cash += close_result.cash_delta
@@ -3206,6 +3338,37 @@ class Backtest:
             timeframe=self._timeframe,
         )
 
+    def _rolled_contracts(
+        self, contracts: dict[str, dict[pd.Timestamp, str]], timeframe: str
+    ) -> dict[str, dict[pd.Timestamp, str]]:
+        """Take each rolled symbol's contracts out of ``contracts``, checked against its schedule.
+
+        A rolled symbol is not under the roll guard: it rolls. Its bars must
+        name their contracts on its product's schedule, with the expiring
+        contract's open on each switch bar, or the run is refused before its
+        first bar.
+        """
+        from librae.config.symbols import refuse_roll_on_long_bars
+
+        rolled = sorted(symbol for symbol, info in self._instruments.items() if info.roll)
+        refuse_roll_on_long_bars(rolled, timeframe)
+        result: dict[str, dict[pd.Timestamp, str]] = {}
+        for symbol in rolled:
+            if symbol not in contracts:
+                raise ValueError(
+                    f"{symbol!r} rolls (instrument_overrides roll), but its bars do not name "
+                    f"their contract; add {CONTRACT_COLUMN!r} and the expiring contract's open "
+                    "on each switch bar, as splice_contract_bars builds them"
+                )
+            product = self._instruments[symbol].product
+            assert product is not None  # validated with the roll key
+            try:
+                validate_rolled_bars(self._data.xs(symbol, level="symbol"), product)
+            except ValueError as exc:
+                raise ValueError(f"{symbol!r} rolls, but {exc}") from exc
+            result[symbol] = contracts.pop(symbol)
+        return result
+
     def _alias_rule_session_labels(
         self, contracts: Mapping[str, object]
     ) -> dict[str, dict[pd.Timestamp, date]]:
@@ -3223,7 +3386,11 @@ class Backtest:
         sources = {item.symbol: item.data_source for item in self._primary_subscriptions}
         result: dict[str, dict[pd.Timestamp, date]] = {}
         for symbol, symbol_data in self._data.groupby(level="symbol", sort=False):
-            if not self._instruments[symbol].continuous_alias or symbol in contracts:
+            if (
+                not self._instruments[symbol].continuous_alias
+                or symbol in contracts
+                or self._instruments[symbol].roll
+            ):
                 continue
             registered = registry.get(symbol)
             source = sources.get(symbol, self._data_source)

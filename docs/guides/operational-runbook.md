@@ -700,6 +700,14 @@ has no bar left to close on. A live run is unaffected: the venue settles it.
 A strategy avoids both by exiting a dated contract so the order fills by
 its last bar.
 
+A series the engine rolls (`roll`) holds the contract its schedule names at
+the position's entry. Two more halts concern it:
+
+| Alert or cause | Meaning | Action |
+|---|---|---|
+| Contract Schedule Mismatch | A bar of the series names another contract than its schedule's, or omits, misplaces or zeroes `previous_contract_open`; the message names the bar. Halted, and nothing fills on that bar, so a position held into a switch bar it rejects stays on the expiring contract | Fix the data route, which builds the series with `splice_contract_bars`. With no position left on an expiring contract, `reset_halt()`; otherwise recover as for Roll Incomplete |
+| Roll Incomplete | The side the roll's open leg needs is not tradable on the switch bar (`can_buy` or `can_sell` false). Halted before either leg, with the position on the expiring contract | The series now prices the next contract, so nothing fills for the position, which keeps its last mark, and a reset does not roll it: stop the run and start the same configuration over with `--reset-state`, as for Contract Bars Ended |
+
 ## DB backup and restore
 
 **Scripts:** `deploy/db_backup.sh` and `deploy/db_restore.sh`, against the
