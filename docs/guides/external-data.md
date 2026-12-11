@@ -132,16 +132,18 @@ They intentionally remain separate:
   active orders, runs reconciliation when its separate interval is due, emits
   a heartbeat, and checks the completed-bar endpoint.
 
-Sim/live requires an explicit polling cadence. Polling faster than the
-timeframe may reduce detection latency but consumes more API quota; polling
-slower than one bar emits a warning because bars may be observed late.
+Left unset, the cadence is a tenth of the timeframe, at least 5 and at most
+300 seconds: 6 s for M1, 30 s for 5m, 300 s for H1 and longer. An explicit
+value overrides it. Polling faster may reduce detection latency but consumes
+more API quota; polling slower than one bar emits a warning because bars may
+be observed late.
 Only a newly completed bar recalculates equity/drawdown and invokes the
 strategy. The current OHLCV polling path does not fetch an independent
 intrabar quote, so it must not be described as high-frequency mark-to-market
 risk monitoring. Streaming subscriptions and tick-driven strategies are not
 currently supported.
 
-Configure the value at the top level of strategy YAML or on the CLI:
+To override it, set the value at the top level of strategy YAML or on the CLI:
 
 ```yaml
 poll_seconds: 60

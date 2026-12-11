@@ -36,7 +36,6 @@ except ModuleNotFoundError as exc:
 from librae.backtest.cache import build_backtest_cache_key, normalize_backtest_revision
 from librae.config.env import RedactSecrets
 from librae.core.run_config import (
-    DEFAULT_POLL_SECONDS,
     AccountConfig,
     AuxiliarySubscription,
     ExecutionPolicy,
@@ -122,8 +121,8 @@ def base_parser(description: str) -> argparse.ArgumentParser:
         "--poll-seconds",
         type=int,
         default=None,
-        help="seconds between runtime poll cycles (required for sim/live; "
-        "independent of the strategy bar timeframe)",
+        help="seconds between runtime poll cycles (default: a tenth of the "
+        "timeframe, 5 to 300 seconds)",
     )
     p.add_argument(
         "--reconciliation-interval-seconds",
@@ -363,6 +362,7 @@ def build_run(strategy_name: str, run_file: str) -> tuple[RunConfig, RunOptions]
         "rebalance_residual_policy",
         "live_order_timeout_seconds",
         "warmup_periods",
+        "decide_at",
     }
     if unknown_execution_keys:
         raise ValueError(f"unknown strategy.execution settings: {sorted(unknown_execution_keys)}")
@@ -476,15 +476,6 @@ def build_run(strategy_name: str, run_file: str) -> tuple[RunConfig, RunOptions]
         )
     no_db = args.no_db or dry_run
 
-    # poll_seconds has no implicit default in sim/live: it is an API polling
-    # cadence, not the strategy's bar timeframe, and must be chosen explicitly.
-    if args.mode in ("sim", "live") and args.poll_seconds is None:
-        raise ValueError(
-            "--poll-seconds is required for sim/live mode. "
-            f"Set it explicitly for timeframe={timeframe!r}; it should normally "
-            "be no slower than one completed bar."
-        )
-    poll_seconds = args.poll_seconds if args.poll_seconds is not None else DEFAULT_POLL_SECONDS
     reconciliation_interval_seconds = (
         args.reconciliation_interval_seconds
         if args.reconciliation_interval_seconds is not None
@@ -518,7 +509,7 @@ def build_run(strategy_name: str, run_file: str) -> tuple[RunConfig, RunOptions]
         instrument_overrides=instrument_overrides,
         description=scfg.get("description"),
         runtime=RuntimePolicy(
-            poll_seconds=poll_seconds,
+            poll_seconds=args.poll_seconds,
             reconciliation_interval_seconds=reconciliation_interval_seconds,
             market_data_workers=market_data_workers,
         ),

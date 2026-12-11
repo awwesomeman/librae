@@ -119,6 +119,7 @@ from librae.core.trading_calendar import (
     TAIFEX_INDEX_CALENDAR,
     bucket_geometry_is_known,
     close_of_next_period,
+    decision_clock_text,
     execution_session_label,
     period_start,
     session_label,
@@ -3754,10 +3755,14 @@ class LiveTrader:
             self._timeframe,
             self._poll_seconds,
         )
-        self._alerts.fire(
-            "run_started",
-            f"run {self._run_id} on {', '.join(self._symbols)} {self._timeframe}",
-        )
+        started = f"run {self._run_id} on {', '.join(self._symbols)} {self._timeframe}"
+        decide_at = self._config.execution.decide_at
+        calendar_id = self._primary_subscriptions[0].calendar_id
+        if decide_at is not None and calendar_id is not None:
+            started += ", decides at " + decision_clock_text(
+                decide_at, calendar_id, self._utc_now().date()
+            )
+        self._alerts.fire("run_started", started)
 
         shutdown_reason = "normal"
         stopped_cleanly = False

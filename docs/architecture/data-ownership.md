@@ -83,8 +83,9 @@ semantics: callers pass the canonical `(symbol, datetime)` UTC index.
 `timeframe` defines the completed strategy bar and data-event clock.
 `poll_seconds` independently defines the runtime loop cadence: each cycle may
 refresh active orders, run due reconciliation/heartbeat work, and check the
-completed-bar endpoint. Sim/live makes it explicit and warns when it is slower
-than one bar. A faster poll does not create a strategy event or an intrabar
+completed-bar endpoint. Unset, it is a tenth of the timeframe, 5 to 300
+seconds; sim/live warns when an explicit value is not shorter than one bar.
+A faster poll does not create a strategy event or an intrabar
 PnL/risk mark; only a newly completed bar does. Streaming market-data
 subscriptions and an independent quote-driven risk clock are not implemented.
 Third-party data is joined point-in-time by the caller and returned as extra
@@ -152,6 +153,7 @@ Within those events:
   completion floor.
 
 Runtime health follows that polling contract rather than the strategy bar
-timeframe. `poll_seconds` is persisted with run metadata, and a heartbeat is
+timeframe. The resolved `poll_seconds` is persisted with run metadata, and a
+heartbeat is
 stale after three missed poll cycles. The standalone watchdog and the console
 consume the same multiplier.

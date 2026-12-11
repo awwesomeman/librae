@@ -138,8 +138,13 @@ from librae.core.trading_calendar import (
     TAIFEX_INDEX_CALENDAR,
     bucket_geometry_is_known,
     close_of_next_period,
+    decision_bar_start,
+    decision_time_problem,
+    decision_times,
     period_start,
     segment_closes,
+    session_bounds,
+    session_label,
     session_labels,
     session_ordinals,
     validate_calendar_id,
@@ -168,6 +173,10 @@ class _DecisionEnvelope:
     # would expire it before it was ever eligible — on daily data, always.
     # None until the decision has actually rested.
     resting_since: pd.Timestamp | None = None
+    # A decision made at a decide_at time is cancelled at the first bar
+    # starting at or after this, the close of the time's session, if it has
+    # not reached the executor by then: it never fills in a later session.
+    cancel_at: pd.Timestamp | None = None
 
 
 def _enveloped_decision(envelopes: Sequence[_DecisionEnvelope]) -> StrategyDecision:
@@ -188,6 +197,7 @@ def _merge_enveloped_decision(
     *,
     decision_at: pd.Timestamp | None,
     primary_symbol: str,
+    cancel_at: pd.Timestamp | None,
 ) -> list[_DecisionEnvelope]:
     """Apply legacy pending-decision merge rules while preserving causal time."""
     pending = _enveloped_decision(envelopes)
@@ -214,6 +224,7 @@ def _merge_enveloped_decision(
         if not isinstance(new_decision, PortfolioWeights)
         else new_decision,
         decision_at=decision_at,
+        cancel_at=cancel_at,
     )
     if isinstance(pending, PortfolioWeights):
         return [envelope]
@@ -243,13 +254,9 @@ def _partition_enveloped_decisions(
             primary_symbol=primary_symbol,
         )
         if executable:
-            ready.append(
-                _DecisionEnvelope(executable, envelope.decision_at, envelope.resting_since)
-            )
+            ready.append(replace(envelope, decision=executable))
         if data_waiting:
-            waiting.append(
-                _DecisionEnvelope(data_waiting, envelope.decision_at, envelope.resting_since)
-            )
+            waiting.append(replace(envelope, decision=data_waiting))
     return _enveloped_decision(ready), waiting, ready
 
 
@@ -281,8 +288,63 @@ def _expire_day_intents(
             continue
         expired.extend(gone)
         if live:
-            kept.append(_DecisionEnvelope(live, envelope.decision_at, envelope.resting_since))
+            kept.append(replace(envelope, decision=live))
     return kept, expired
+
+
+def _cancel_decisions_past_session(
+    envelopes: Sequence[_DecisionEnvelope], ts: pd.Timestamp
+) -> tuple[list[_DecisionEnvelope], list[RuntimeEvent]]:
+    """Drop decide_at decisions whose session closed before the bar at ``ts``."""
+    kept: list[_DecisionEnvelope] = []
+    cancelled: list[RuntimeEvent] = []
+    for envelope in envelopes:
+        if envelope.cancel_at is None or ts < envelope.cancel_at:
+            kept.append(envelope)
+            continue
+        logger.warning(
+            "Decision made for %s cancelled: no tradable bar before its session closed at %s",
+            envelope.decision_at,
+            envelope.cancel_at,
+        )
+        cancelled.append(
+            RuntimeEvent(
+                ts=ts.to_pydatetime(),
+                event_type="decision_skipped",
+                detail={
+                    "reason": "decision_session_closed",
+                    "decision_at": envelope.decision_at.isoformat()
+                    if envelope.decision_at is not None
+                    else None,
+                },
+            )
+        )
+    return kept, cancelled
+
+
+@dataclass(frozen=True, slots=True)
+class _StrategyCall:
+    """One strategy call of a backtest event and what its decision carries."""
+
+    ts: pd.Timestamp
+    bars: dict[str, dict[str, float]]
+    # Context.decision_at.
+    decision_at: pd.Timestamp | None
+    # The envelope's decision_at: the decision fills on the first bar starting then.
+    fills_from: pd.Timestamp | None
+    # See _DecisionEnvelope.cancel_at; set only for a decide_at time.
+    cancel_at: pd.Timestamp | None
+
+
+@dataclass(frozen=True, slots=True)
+class _DecisionTrigger:
+    """One decide_at time a backtest fires, with what its decision reads."""
+
+    at: pd.Timestamp
+    # Start of the calendar bar the decision reads (decision_bar_start).
+    bar_start: pd.Timestamp
+    # Close of the time's session; see _DecisionEnvelope.cancel_at.
+    session_close: pd.Timestamp
 
 
 def _refuse_envelope_entries(
@@ -329,7 +391,7 @@ def _replace_resting_intents(
             continue
         replaced.extend(gone)
         if live:
-            kept.append(_DecisionEnvelope(live, envelope.decision_at, envelope.resting_since))
+            kept.append(replace(envelope, decision=live))
     return kept, replaced
 
 
@@ -1767,6 +1829,7 @@ class Backtest:
         self._max_rebalance_delay_bars = resolved_execution.max_rebalance_delay_bars
         self._rebalance_residual_policy = resolved_execution.rebalance_residual_policy
         self._batch_history_limit = resolved_execution.warmup_periods
+        self._decide_at = resolved_execution.decide_at
         self._risk_policy = config.risk if config else risk or RiskPolicy()
 
         if strategy_name is not None:
@@ -1894,6 +1957,52 @@ class Backtest:
         )
 
     # --- Private helpers ---
+
+    def _decision_triggers(self, events: Sequence[_PrimaryEvent]) -> list[_DecisionTrigger]:
+        """Check ``decide_at`` against the calendar and list the times this run fires.
+
+        Every decision time of the sessions the bars span must be a bar start
+        with a completed bar before it, or the run is refused before it starts.
+        A time fires once the run has seen a bar before it, and only up to the
+        one whose decision bar is the run's last.
+        """
+        assert self._decide_at is not None and self._timeframe is not None
+        calendars = set(self._calendar_ids.values())
+        if len(calendars) != 1 or None in calendars:
+            raise ValueError(
+                "execution.decide_at needs every symbol on one calendar; got "
+                f"{dict(sorted(self._calendar_ids.items()))}"
+            )
+        (calendar_id,) = calendars
+        assert calendar_id is not None  # refused above
+        if not events:
+            return []
+        first, last = events[0].key, events[-1].key
+        triggers: list[_DecisionTrigger] = []
+        for at in decision_times(
+            self._decide_at,
+            session_label(first, calendar_id),
+            session_label(last, calendar_id),
+            calendar_id,
+        ):
+            problem = decision_time_problem(
+                at, self._timeframe, calendar_id, session_mode=self._session_mode
+            )
+            if problem is not None:
+                raise ValueError(
+                    f"execution.decide_at gives {at.isoformat()}, which {calendar_id} "
+                    f"{self._timeframe} bars cannot decide at: {problem}"
+                )
+            bar_start = decision_bar_start(
+                at, self._timeframe, calendar_id, session_mode=self._session_mode
+            )
+            if at <= first or bar_start > last:
+                continue
+            _, session_close = session_bounds(
+                session_label(at, calendar_id), calendar_id, session_mode=self._session_mode
+            )
+            triggers.append(_DecisionTrigger(at, bar_start, session_close))
+        return triggers
 
     def _get_cost_model(self, symbol: str) -> CostModel:
         """Get a symbol override or the constructor-created default model."""
@@ -2073,9 +2182,11 @@ class Backtest:
             self._symbols,
             by_availability=self._events_by_availability,
         )
+        triggers = self._decision_triggers(events) if self._decide_at is not None else None
+        trigger_position = 0
         decided_at: pd.Timestamp | None = None
         event_start_index = 0
-        for primary_event in events:
+        for event_position, primary_event in enumerate(events):
             # When this event's decision is made: the latest availability seen
             # so far. Its fills, and a drawdown exit it may queue, wait for it.
             if primary_event.available_at is not None:
@@ -2128,6 +2239,8 @@ class Backtest:
 
                 if halted:
                     pending_envelopes = []
+                pending_envelopes, cancelled = _cancel_decisions_past_session(pending_envelopes, ts)
+                runtime_events.extend(cancelled)
                 pending_envelopes, expired_day_symbols = _expire_day_intents(
                     pending_envelopes,
                     ts,
@@ -2478,6 +2591,42 @@ class Backtest:
                 strategy_bars = evaluated_bars
 
             # ── Step 3: strategy decision (becomes eligible on a later bar) ──
+            calls: list[_StrategyCall] = []
+            if triggers is None:
+                calls.append(
+                    _StrategyCall(
+                        ts=ts,
+                        bars=strategy_bars,
+                        decision_at=decided_at if market_data_replay is not None else None,
+                        fills_from=decided_at,
+                        cancel_at=None,
+                    )
+                )
+            else:
+                # The decision times after this event and no later than the
+                # next one: their decision bar is this event's, or had no
+                # trades. After the last event, those that read it.
+                following = (
+                    events[event_position + 1].key if event_position + 1 < len(events) else None
+                )
+                while trigger_position < len(triggers) and (
+                    triggers[trigger_position].at <= following
+                    if following is not None
+                    else triggers[trigger_position].bar_start <= ts
+                ):
+                    trigger = triggers[trigger_position]
+                    trigger_position += 1
+                    calls.append(
+                        _StrategyCall(
+                            ts=trigger.bar_start,
+                            bars=strategy_bars if trigger.bar_start == ts else {},
+                            decision_at=trigger.at,
+                            fills_from=(
+                                trigger.at if decided_at is None else max(trigger.at, decided_at)
+                            ),
+                            cancel_at=trigger.session_close,
+                        )
+                    )
             if halted:
                 if pending_rebalance is not None:
                     runtime_events.extend(
@@ -2487,21 +2636,29 @@ class Backtest:
                     )
                 pending_envelopes = []
                 pending_rebalance = None
-            else:
+                calls = []
+            for call in calls:
+                if call.cancel_at is not None and call.decision_at is not None:
+                    # Several decision times can fall in one gap of the data;
+                    # an earlier one whose session has closed by this one is
+                    # cancelled before this decision is made.
+                    pending_envelopes, cancelled = _cancel_decisions_past_session(
+                        pending_envelopes, call.decision_at
+                    )
+                    runtime_events.extend(cancelled)
+                context_bars = call.bars
                 ctx = Context(
-                    ts=ts,
+                    ts=call.ts,
                     symbol=primary_symbol,
                     symbols=self._symbols,
-                    bar=strategy_bars.get(primary_symbol, {}),
-                    bars=strategy_bars,
+                    bar=context_bars.get(primary_symbol, {}),
+                    bars=context_bars,
                     positions=position_view,
                     account_id=self._account_id,
                     account=account_snapshot,
                     period_index=decision_index,
                     decision_at=(
-                        decided_at.to_pydatetime()
-                        if market_data_replay is not None and decided_at is not None
-                        else None
+                        call.decision_at.to_pydatetime() if call.decision_at is not None else None
                     ),
                     market_data=market_data_view,
                     exit_before_roll=roll_guard.exit_before_roll(bar_ts_by_symbol),
@@ -2509,13 +2666,13 @@ class Backtest:
                 new_decision = self._strategy.on_bar(ctx)
                 if self._events_by_availability:
                     refuse_cross_grid_legs(
-                        new_decision, strategy_bars, positions, ts, primary_symbol=primary_symbol
+                        new_decision, context_bars, positions, ts, primary_symbol=primary_symbol
                     )
                 validate_strategy_decision(
                     new_decision,
                     universe,
                     primary_symbol=primary_symbol,
-                    bars=strategy_bars,
+                    bars=context_bars,
                     positions=positions,
                     broker_for=(self._config.broker_for if self._config is not None else None),
                     can_short=self._can_short,
@@ -2571,8 +2728,9 @@ class Backtest:
                 pending_envelopes = _merge_enveloped_decision(
                     pending_envelopes,
                     new_decision,
-                    decision_at=decided_at,
+                    decision_at=call.fills_from,
                     primary_symbol=primary_symbol,
+                    cancel_at=call.cancel_at,
                 )
                 decision_index += 1
 

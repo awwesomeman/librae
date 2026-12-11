@@ -34,6 +34,8 @@ from pandas.tseries.holiday import (
 if TYPE_CHECKING:
     from exchange_calendars import ExchangeCalendar
 
+    from librae.core.run_config import DecideAt
+
 logger = logging.getLogger(__name__)
 
 _DAY_SECONDS = 24 * 60 * 60
@@ -1207,6 +1209,118 @@ def bar_start_problem(
     if expected != timestamp:
         return f"its {canonical} bar starts at {expected.isoformat()}"
     return None
+
+
+def decision_times(
+    decide_at: Iterable[DecideAt], first: date, last: date, calendar_id: str
+) -> tuple[pd.Timestamp, ...]:
+    """The decision times of the sessions labelled ``first`` to ``last``, in
+    time order and each once.
+
+    An anchor is the session's regular open or close: the first open and the
+    final close of its ``regular`` segments, whatever segments the feed
+    carries. Every mode takes its decision times from here.
+    """
+    entries = tuple(decide_at)
+    times: set[pd.Timestamp] = set()
+    for label in sessions_in_range(first, last, calendar_id):
+        segments = _segments_in_mode(calendar_id, label, "regular")
+        anchors = {"regular_open": segments[0][0], "regular_close": segments[-1][1]}
+        times.update(
+            anchors[entry.anchor] + pd.Timedelta(minutes=entry.offset_minutes) for entry in entries
+        )
+    return tuple(sorted(times))
+
+
+def decision_bar_start(
+    value: object, timeframe: str, calendar_id: str, *, session_mode: str
+) -> pd.Timestamp:
+    """Start of the bar a decision at ``value`` reads: the last bar of the
+    calendar that closes by ``value``.
+
+    That is the bar holding the instant before ``value``, or, when that
+    instant falls between segments, the last bar of the segment before it: a
+    decision at a TAIFEX day open reads the night's last bar. It comes from
+    the calendar, not the data, so a bar without trades is still the one
+    read. Raises ``ValueError`` when the calendar does not describe the
+    feed's bars (``bucket_geometry_is_known``) or holds no bar before
+    ``value``.
+    """
+    from librae.core.utils import to_canonical
+
+    timestamp = _timestamp(value)
+    canonical = to_canonical(timeframe)
+    intraday = canonical.startswith(("M", "H")) and not canonical.startswith("MN")
+    if intraday and not bucket_geometry_is_known(
+        calendar_id=calendar_id, session_mode=session_mode
+    ):
+        raise ValueError(
+            f"the {calendar_id} calendar does not describe the bars of an intraday feed "
+            f"in session_mode={session_mode!r}, so the bar read at a decision time is "
+            "unknown; use session_mode='regular'"
+        )
+    instant = pd.Timedelta(1, unit="ns")
+    if calendar_id == ALWAYS_OPEN_CALENDAR:
+        return period_start(timestamp - instant, canonical, calendar_id, session_mode=session_mode)
+    calendar = _exchange_calendar(calendar_id)
+    # A session can open on a date before its label (see execution_session_label).
+    label = calendar.date_to_session(
+        pd.Timestamp(timestamp.date() + timedelta(days=1)), direction="next"
+    )
+    while True:
+        for segment_open, segment_close in reversed(
+            _session_segments(calendar_id, label.date(), session_mode)
+        ):
+            if segment_open < timestamp:
+                return period_start(
+                    min(timestamp, segment_close) - instant,
+                    canonical,
+                    calendar_id,
+                    session_mode=session_mode,
+                )
+        label = calendar.previous_session(label)
+
+
+def decision_time_problem(
+    value: object, timeframe: str, calendar_id: str, *, session_mode: str
+) -> str | None:
+    """Why a decision cannot be made at ``value``, else None.
+
+    The decision fills at the bar starting at ``value``, so ``value`` must be
+    a bar start of the feed (``bar_start_problem``), and it reads a completed
+    bar before it (``decision_bar_start``). Checked before a run starts
+    rather than moving ``value`` to a nearby bar, which would decide at a
+    time the strategy did not ask for.
+    """
+    problem = bar_start_problem(value, timeframe, calendar_id, session_mode=session_mode)
+    if problem is not None:
+        return f"not a bar start: {problem}"
+    try:
+        decision_bar_start(value, timeframe, calendar_id, session_mode=session_mode)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def decision_clock_text(decide_at: Iterable[DecideAt], calendar_id: str, on: date) -> str:
+    """The decision times as local clock times, for example
+    ``13:44 and 08:45 Asia/Taipei, every session``.
+
+    Read from the first session on or after ``on``: a session with other
+    hours, such as an early close, decides at other clock times.
+    """
+    label = _first_session_on_or_after(on, calendar_id)
+    timezone = (
+        "UTC" if calendar_id == ALWAYS_OPEN_CALENDAR else str(_exchange_calendar(calendar_id).tz)
+    )
+    clocks: list[str] = []
+    for entry in decide_at:
+        (at,) = decision_times((entry,), label, label, calendar_id)
+        clock = at.tz_convert(timezone).strftime("%H:%M")
+        if clock not in clocks:
+            clocks.append(clock)
+    listed = clocks[0] if len(clocks) == 1 else f"{', '.join(clocks[:-1])} and {clocks[-1]}"
+    return f"{listed} {timezone}, every session"
 
 
 def period_close(
