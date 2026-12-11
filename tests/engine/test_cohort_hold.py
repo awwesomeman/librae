@@ -15,7 +15,7 @@ import pytest
 from librae import Backtest, FeatureBatch, MarketDataSubscription
 from librae.brokers.base import settled_available_at, with_settled_available_at
 from librae.core.cost_model import CostModel
-from librae.core.run_config import ExecutionPolicy
+from librae.core.run_config import DecideAt, ExecutionPolicy
 from librae.core.strategy import Context, OrderIntent, Strategy
 from librae.core.trading_calendar import next_session_open, session_label
 from librae.live.engine import LiveTrader
@@ -55,6 +55,7 @@ def _trader(
     strategy: Strategy | None = None,
     plain: bool = False,
     symbols: tuple[str, ...] = ("A", "B"),
+    decide_at: tuple[DecideAt, ...] | None = None,
 ):
     """A sim of ``symbols``; with ``plain``, through ``feature_fn`` rather than batch features."""
     symbols = list(symbols)
@@ -90,7 +91,9 @@ def _trader(
                 for symbol in symbols
             },
             symbol_cost_overrides={symbol: {"multiplier": 1.0} for symbol in symbols},
-            execution=ExecutionPolicy(max_bar_volume_participation_rate=None, warmup_periods=2),
+            execution=ExecutionPolicy(
+                max_bar_volume_participation_rate=None, warmup_periods=2, decide_at=decide_at
+            ),
         ),
         batch_feature_fn=None if plain else features,
         adapter=adapters
@@ -180,6 +183,36 @@ def test_nothing_is_held_when_the_next_poll_comes_after_the_next_bar_closes():
     trader._poll_cycle()
 
     assert decided[-1] == (bar, ["A"])
+
+
+def test_a_decision_time_due_before_the_next_poll_holds_its_bar_for_a_late_symbol():
+    """As above, but the 02:00 bar is the one the 02:01 decision reads: the
+    loop retries soon after that time, well before the next bar closes, so
+    the bar waits for B."""
+    bar = pd.Timestamp("2026-01-01T02:00Z")
+    newest = {"A": bar - pd.Timedelta(minutes=1), "B": bar - pd.Timedelta(minutes=1)}
+    clock = {"now": (bar + pd.Timedelta(seconds=30)).to_pydatetime()}
+    decided: list = []
+    trader = _trader(
+        newest,
+        clock,
+        decided,
+        start="2026-01-01T01:57Z",
+        timeframe="M1",
+        poll_seconds=55,
+        decide_at=(DecideAt("regular_open", 121),),
+    )
+    trader._poll_cycle()
+
+    newest["A"] = bar
+    clock["now"] = (bar + pd.Timedelta(minutes=1, seconds=5)).to_pydatetime()
+    trader._poll_cycle()
+    assert decided[-1][0] == bar - pd.Timedelta(minutes=1)
+
+    newest["B"] = bar
+    clock["now"] = (bar + pd.Timedelta(minutes=1, seconds=10)).to_pydatetime()
+    trader._poll_cycle()
+    assert decided[-1] == (bar, ["A", "B"])
 
 
 class _TaifexSource:

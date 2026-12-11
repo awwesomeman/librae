@@ -91,7 +91,8 @@ and an M15 run with close−1, rather than moving T to the nearest bar.
   is T; if it had no trades, `ctx.bar` is empty, as already happens with
   several instruments.
 - **Fill**: the open of the first bar in T's session that starts at or after
-  T, normally the bar at T. Live sends a market order at T.
+  T, normally the bar at T. Live sends a market order at T, each instrument
+  priced on its last close by T, so none waits for a bar closing after T.
 - **No tradable bar in T's session** (a session cancelled after the calendar
   was built): the decision is cancelled and an alert raised; it never carries
   into the next session.
@@ -105,14 +106,21 @@ and an M15 run with close−1, rather than moving T to the nearest bar.
 
 - **Firing**: at `max(T, expected availability of the decision bar)`: when the
   decision bar has arrived and T has passed, or a later bar arrives first (the
-  decision bar had no trades). If neither by the existing staleness grace, it
-  fires on the data at hand with a data-readiness alert.
+  decision bar had no trades). If neither by the existing staleness grace, sim
+  fires on the data at hand with a data-readiness alert. Live never sends a
+  late order: a T it reaches past T + grace, or once T's session has closed,
+  is skipped with an alert instead. Either mode reads the decision bar, with
+  its warmup window, whenever it has arrived, processed or not.
 - **Waking**: the loop sleeps until the earlier of the next check and the wake
   target `max(T, expected availability)`, so halt, order, reconciliation and
   heartbeat checks keep their cadence between triggers. Past the wake target it
-  retries at a short interval until it fires.
-- **Checkpoint**: `last_trigger_at` is added; `_STATE_SCHEMA_VERSION` rises by
-  one and the previous version joins `_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS`. A
+  retries at a short interval while a new bar can still make T fire: not past
+  T + grace, and not while the run cannot decide (halted, data or broker
+  failing, orders working).
+- **Checkpoint**: `last_trigger_at` is added, with each pending intent's T so
+  its session-close cancellation survives a restart; `_STATE_SCHEMA_VERSION`
+  rises by one and the previous version joins
+  `_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS`. A
   run without `decide_at` never reads it; a run with it has a new
   `config_hash` and so no older checkpoint.
 - **Restart**: sim replays unfired triggers with T ≤ now through its existing

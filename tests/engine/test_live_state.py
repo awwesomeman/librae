@@ -129,6 +129,8 @@ def test_runtime_state_round_trip_preserves_restart_fields():
         pending_decided_at={"BTC/USDT": datetime(2025, 1, 2, 1, tzinfo=UTC)},
         pending_decided_on={"BTC/USDT": datetime(2025, 1, 2, tzinfo=UTC)},
         market_exit_decided_at={"BTC/USDT": datetime(2025, 1, 2, 1, 30, tzinfo=UTC)},
+        pending_trigger_at={"BTC/USDT": datetime(2025, 1, 2, 1, tzinfo=UTC)},
+        last_trigger_at=datetime(2025, 1, 2, 1, tzinfo=UTC),
         active_orders=[_order()],
         equity_peak=1_050.0,
         prev_equity=1_002.0,
@@ -539,7 +541,7 @@ def test_memory_store_lease_is_exclusive_until_release():
     assert store.acquire_lease("live:abc") is True
 
 
-@pytest.mark.parametrize("version_delta", [-1, 1])
+@pytest.mark.parametrize("version_delta", [-2, 1])
 def test_runtime_state_rejects_non_current_schema(version_delta):
     raw = LiveRuntimeState(
         state_key="sim:abc",
@@ -555,6 +557,27 @@ def test_runtime_state_rejects_non_current_schema(version_delta):
 
     with pytest.raises(ValueError, match=r"this build writes version \d+"):
         LiveRuntimeState.from_dict(raw)
+
+
+def test_the_previous_version_loads_without_decision_times():
+    """Only a run with decide_at writes them, and none ran in sim or live before."""
+    raw = LiveRuntimeState(
+        state_key="sim:abc",
+        run_id="run-1",
+        config_hash="abc",
+        mode="sim",
+        account_id="default",
+        cash=1_000.0,
+        pending_trigger_at={"BTC/USDT": datetime(2025, 1, 2, 1, tzinfo=UTC)},
+        last_trigger_at=datetime(2025, 1, 2, 1, tzinfo=UTC),
+    ).to_dict()
+    raw["schema_version"] -= 1
+    del raw["pending_trigger_at"], raw["last_trigger_at"]
+
+    restored = LiveRuntimeState.from_dict(raw)
+
+    assert restored.pending_trigger_at == {}
+    assert restored.last_trigger_at is None
 
 
 def test_runtime_state_rejects_missing_required_fact_instead_of_defaulting():

@@ -574,8 +574,6 @@ class RunConfig:
             )
         if self.mode == "live" and self.execution.rebalance_residual_policy != "discard":
             raise ValueError("rebalance_residual_policy is supported only when mode='backtest'")
-        if self.mode != "backtest" and self.execution.decide_at is not None:
-            raise ValueError("execution.decide_at is supported only when mode='backtest'")
         if len(self.symbols) != len(set(self.symbols)):
             raise ValueError("symbols must not contain duplicates")
         if len(self.symbols) > 1 and "commission_per_contract" in (self.cost_overrides or {}):

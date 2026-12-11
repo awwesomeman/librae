@@ -14,7 +14,18 @@ nothing migrates automatically, and what the operator does next.
 from __future__ import annotations
 
 import pytest
-from librae.live.state import _STATE_SCHEMA_VERSION, LiveRuntimeState
+from librae.live.state import (
+    _ADDITIVE_PREVIOUS_SCHEMA_VERSIONS,
+    _STATE_SCHEMA_VERSION,
+    LiveRuntimeState,
+)
+
+# The newest earlier version that is not loadable.
+_REFUSED_PREVIOUS = max(
+    version
+    for version in range(_STATE_SCHEMA_VERSION)
+    if version not in _ADDITIVE_PREVIOUS_SCHEMA_VERSIONS
+)
 
 
 def _document(version: object) -> dict:
@@ -35,7 +46,11 @@ class TestOlderCheckpointsAreStillRejected:
     @pytest.mark.parametrize(
         "version",
         [
-            *(_STATE_SCHEMA_VERSION - back for back in range(1, 5)),
+            *(
+                version
+                for version in range(_STATE_SCHEMA_VERSION - 5, _STATE_SCHEMA_VERSION)
+                if version not in _ADDITIVE_PREVIOUS_SCHEMA_VERSIONS
+            ),
             _STATE_SCHEMA_VERSION + 1,
             None,
             "26",
@@ -50,12 +65,12 @@ class TestTheRefusalIsActionable:
     @pytest.fixture
     def message(self) -> str:
         with pytest.raises(ValueError) as excinfo:
-            LiveRuntimeState.from_dict(_document(_STATE_SCHEMA_VERSION - 1))
+            LiveRuntimeState.from_dict(_document(_REFUSED_PREVIOUS))
         return str(excinfo.value)
 
     def test_it_still_reports_both_versions(self, message: str) -> None:
         assert str(_STATE_SCHEMA_VERSION) in message
-        assert str(_STATE_SCHEMA_VERSION - 1) in message
+        assert str(_REFUSED_PREVIOUS) in message
 
     def test_it_says_why_no_automatic_migration_happens(self, message: str) -> None:
         """Otherwise this reads as a missing feature rather than a decision."""
@@ -77,5 +92,5 @@ class TestTheRefusalIsActionable:
         """A per-version changelog in an error string is drift-prone: it would
         need editing on every bump and would silently go stale when it was
         not. The procedure is the same whatever the stored version is."""
-        for version in range(_STATE_SCHEMA_VERSION - 9, _STATE_SCHEMA_VERSION - 1):
+        for version in range(_STATE_SCHEMA_VERSION - 9, _REFUSED_PREVIOUS):
             assert str(version) not in message

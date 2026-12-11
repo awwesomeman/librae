@@ -119,9 +119,13 @@ from librae.core.trading_calendar import (
     TAIFEX_INDEX_CALENDAR,
     bucket_geometry_is_known,
     close_of_next_period,
+    decision_bar_start,
     decision_clock_text,
+    decision_time_problem,
+    decision_times,
     execution_session_label,
     period_start,
+    session_bounds,
     session_label,
     session_labels,
     validate_calendar_id,
@@ -219,6 +223,14 @@ class _MarketDataFetchResult:
     error: Exception | None = None
     # Whether ``frame``, fetched or cached, is past its next observation's due time.
     stale: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _DecisionTime:
+    """One ``decide_at`` time T and the start of the calendar bar its decision reads."""
+
+    at: datetime
+    bar_start: datetime
 
 
 def _validate_feature_output(
@@ -920,6 +932,29 @@ class LiveTrader:
         self._primary_subscriptions = tuple(
             self._market_data_subscriptions[symbol] for symbol in self._symbols
         )
+        # With decide_at the strategy is called only at those times of each
+        # session (docs/decisions/2026-12-10-scheduled-decisions.md), all on
+        # one calendar, so the symbols share one bar grid.
+        self._decide_at = config.execution.decide_at
+        self._decision_calendar: str | None = None
+        if self._decide_at is not None:
+            calendar_ids = {
+                subscription.symbol: subscription.calendar_id
+                for subscription in self._primary_subscriptions
+            }
+            calendars = set(calendar_ids.values())
+            if len(calendars) != 1 or None in calendars:
+                raise ValueError(
+                    "execution.decide_at needs every symbol on one calendar; got "
+                    f"{dict(sorted(calendar_ids.items()))}"
+                )
+            (self._decision_calendar,) = calendars
+            # The coming week's times are checked before the run starts; a
+            # later one the feed cannot decide at is skipped with an alert
+            # when it comes up (_decision_times).
+            now = self._utc_now()
+            self._decision_times(now, now + timedelta(days=7), refuse_invalid=True)
+        self._invalid_decision_times: set[datetime] = set()
         if config.execution.adv_lookback_sessions is not None and self._interval_delta.days < 1:
             for subscription in self._market_data_subscriptions.values():
                 validate_calendar_id(subscription.calendar_id)
@@ -1178,6 +1213,13 @@ class LiveTrader:
         self._pending_decided_at: dict[str, datetime] = {}
         self._pending_decided_on: dict[str, datetime] = {}
         self._market_exit_decided_at: dict[str, datetime] = {}
+        # With decide_at: the decision time each pending intent was decided at,
+        # whose session's close cancels it if it has not reached the executor
+        # (_cancel_decisions_past_session), and the last time fired or passed
+        # over. A new run starts the latter at its first event, so no earlier
+        # time fires.
+        self._pending_trigger_at: dict[str, datetime] = {}
+        self._last_trigger_at: datetime | None = None
         self._active_orders: list[TrackedOrder] = []
         self._live_rebalance: LiveRebalance | None = None
         self._equity_peak = self._cash
@@ -1422,6 +1464,9 @@ class LiveTrader:
             for symbol, event in self._pending_decided_on.items()
             if symbol in still_pending
         }
+        self._pending_trigger_at = {
+            symbol: at for symbol, at in self._pending_trigger_at.items() if symbol in still_pending
+        }
 
     def _record_decision(
         self,
@@ -1606,6 +1651,8 @@ class LiveTrader:
             pending_decided_at=dict(self._pending_decided_at),
             pending_decided_on=dict(self._pending_decided_on),
             market_exit_decided_at=dict(self._market_exit_decided_at),
+            pending_trigger_at=dict(self._pending_trigger_at),
+            last_trigger_at=self._last_trigger_at,
             pending_ohlcv=list(self._pending_ohlcv),
             active_orders=deepcopy(self._active_orders),
             live_rebalance=deepcopy(self._live_rebalance),
@@ -1699,6 +1746,8 @@ class LiveTrader:
         self._pending_decided_at = dict(state.pending_decided_at)
         self._pending_decided_on = dict(state.pending_decided_on)
         self._market_exit_decided_at = dict(state.market_exit_decided_at)
+        self._pending_trigger_at = dict(state.pending_trigger_at)
+        self._last_trigger_at = state.last_trigger_at
         self._pending_ohlcv = list(state.pending_ohlcv)
         self._active_orders = state.active_orders
         self._unstarted_groups = set(state.unstarted_groups)
@@ -2005,6 +2054,12 @@ class LiveTrader:
     # bar stale, which a backtest never does. Past the hold the late symbols
     # are decided on their own, a poll later.
     COHORT_HOLD = timedelta(seconds=30)
+
+    # How often a poll past a decision time's wake target (_decision_wake)
+    # retries until the time fires: the floor of the default cadence
+    # (default_poll_seconds), so waiting on a decision bar never fetches
+    # faster than the shortest default poll does.
+    DECISION_RETRY_SECONDS = 5
 
     # The retry queue is in memory, one event per fill, so this sits far above
     # what a book trades through an outage. Reaching it means the sink keeps
@@ -3756,11 +3811,9 @@ class LiveTrader:
             self._poll_seconds,
         )
         started = f"run {self._run_id} on {', '.join(self._symbols)} {self._timeframe}"
-        decide_at = self._config.execution.decide_at
-        calendar_id = self._primary_subscriptions[0].calendar_id
-        if decide_at is not None and calendar_id is not None:
+        if self._decide_at is not None and self._decision_calendar is not None:
             started += ", decides at " + decision_clock_text(
-                decide_at, calendar_id, self._utc_now().date()
+                self._decide_at, self._decision_calendar, self._utc_now().date()
             )
         self._alerts.fire("run_started", started)
 
@@ -3799,7 +3852,11 @@ class LiveTrader:
                 if self._running:
                     diagnostics = self._last_cycle_diagnostics
                     cycle_seconds = diagnostics.cycle_seconds if diagnostics else 0.0
-                    self._sleep(max(0.0, self._poll_seconds - cycle_seconds))
+                    delay = self._poll_seconds - cycle_seconds
+                    if self._decide_at is not None:
+                        now = self._utc_now()
+                        delay = min(delay, (self._next_poll_at(now) - now).total_seconds())
+                    self._sleep(max(0.0, delay))
             stopped_cleanly = True
         except BrokerSessionLostError as exc:
             shutdown_reason = "broker session lost"
@@ -4499,7 +4556,10 @@ class LiveTrader:
         # A required subscription with no usable observation blocks evaluation
         # rather than letting the strategy silently decide on a partial view.
         # Reconciliation, order monitoring and heartbeat above stay running.
+        # A decision time past its grace still fires, on the data at hand.
         if data_not_ready:
+            if self._decide_at is not None:
+                self._fire_decision_times()
             return
 
         # Each symbol's bars past its watermark, oldest first.
@@ -4575,6 +4635,10 @@ class LiveTrader:
 
             if not advanced_symbols:
                 continue
+            if self._decide_at is not None:
+                # A decision time this bar starts at or after decides first,
+                # on the bars before it, as in a backtest.
+                self._fire_decision_times(before=cycle_ts)
             logger.info(
                 "New market-data event: ts=%s symbols=%s",
                 cycle_ts,
@@ -4608,10 +4672,15 @@ class LiveTrader:
                 self._last_feature_as_of = max(
                     committed_feature_as_of, self._last_feature_as_of or committed_feature_as_of
                 )
+            if self._decide_at is not None and self._last_trigger_at is None:
+                # A new run fires no decision time before its first event.
+                self._last_trigger_at = cycle_ts
             self._persist_state()
             # A contract whose final bar this event processed halts before the
             # next event trades on, in a catch-up as on any poll.
             self._check_ended_contracts(frames)
+        if self._decide_at is not None:
+            self._fire_decision_times()
         self._trim_runtime_caches()
 
     def _availability_events(
@@ -4669,7 +4738,7 @@ class LiveTrader:
         only each symbol's newest bar and would skip the held one.
         """
         now = self._utc_now()
-        next_poll = now + timedelta(seconds=self._poll_seconds)
+        next_poll = self._next_poll_at(now)
         available = {
             symbol: frame.set_index("ts")[AVAILABLE_AT_COLUMN] for symbol, frame in frames.items()
         }
@@ -4748,6 +4817,446 @@ class LiveTrader:
                 )
                 return event_ts
         return None
+
+    def _next_poll_at(self, now: datetime) -> datetime:
+        """When the poll after one starting at ``now`` starts.
+
+        ``poll_seconds`` later, or sooner at the wake target of the next
+        decision time. Past that target the poll retries every
+        ``DECISION_RETRY_SECONDS`` while the time can still fire on a bar
+        that arrives: not once the grace after it has passed, nor while the
+        run cannot decide (``_decisions_blocked``).
+        """
+        next_check = now + timedelta(seconds=self._poll_seconds)
+        if self._decide_at is None or self._last_trigger_at is None:
+            return next_check
+        upcoming = self._decision_times(self._last_trigger_at, next_check)
+        if not upcoming:
+            return next_check
+        decision = upcoming[0]
+        wake = self._decision_wake(decision)
+        if wake > now:
+            return min(next_check, wake)
+        grace = self._staleness_grace(self._primary_subscriptions[0])
+        if now >= decision.at + grace or self._decisions_blocked():
+            return next_check
+        return min(next_check, now + timedelta(seconds=self.DECISION_RETRY_SECONDS))
+
+    def _decisions_blocked(self) -> bool:
+        """Whether the run cannot decide now, whatever bar arrives: halted,
+        its broker session or a required feed failing, its store failing,
+        warming up, or, live, behind working orders, a rebalance or an
+        unverified resume."""
+        return (
+            self._halted
+            or self._session_lost is not None
+            or self._checkpoint_failing
+            or not self.warmup_ready
+            or any(
+                self._market_data_fetch_failures.get(symbol)
+                for symbol in self._symbols
+                if symbol not in self._optional_symbols
+            )
+            or (
+                not self._executor.simulation
+                and bool(
+                    self._active_orders
+                    or self._resume_unverified
+                    or self._live_rebalance is not None
+                )
+            )
+        )
+
+    def _decision_times(
+        self, after: datetime, until: datetime, *, refuse_invalid: bool = False
+    ) -> list[_DecisionTime]:
+        """The ``decide_at`` times in ``(after, until]``, oldest first.
+
+        Each is checked as before the run starts (``decision_time_problem``),
+        rather than moved to a nearby bar: with ``refuse_invalid`` a time the
+        feed cannot decide at raises; otherwise it is skipped, alerted once.
+        """
+        assert self._decide_at is not None and self._decision_calendar is not None
+        calendar_id = self._decision_calendar
+        subscription = self._primary_subscriptions[0]
+        times: list[_DecisionTime] = []
+        for at in decision_times(
+            self._decide_at,
+            (after - timedelta(days=1)).date(),
+            (until + timedelta(days=1)).date(),
+            calendar_id,
+        ):
+            if not after < at <= until:
+                continue
+            problem = decision_time_problem(
+                at, subscription.timeframe, calendar_id, session_mode=subscription.session_mode
+            )
+            if problem is not None:
+                message = (
+                    f"execution.decide_at gives {at.isoformat()}, which {calendar_id} "
+                    f"{subscription.timeframe} bars cannot decide at: {problem}"
+                )
+                if refuse_invalid:
+                    raise ValueError(message)
+                self._skip_invalid_decision_time(at.to_pydatetime(), message)
+                continue
+            bar_start = decision_bar_start(
+                at, subscription.timeframe, calendar_id, session_mode=subscription.session_mode
+            )
+            times.append(_DecisionTime(at.to_pydatetime(), bar_start.to_pydatetime()))
+        return times
+
+    def _skip_invalid_decision_time(self, at: datetime, message: str) -> None:
+        """Alert, once, a decision time past the startup check that the feed
+        cannot decide at; the run goes on without it."""
+        if at in self._invalid_decision_times:
+            return
+        self._invalid_decision_times.add(at)
+        logger.error("%s; that time is skipped", message)
+        self._record_runtime_event(
+            "decision_skipped",
+            {"reason": "decision_time_invalid", "decision_at": at.isoformat()},
+            ts=at,
+        )
+        self._alerts.fire(
+            "decision_skipped",
+            f"{message}. That time is skipped; the run goes on.",
+            key="decision time invalid",
+        )
+
+    def _decision_wake(self, decision: _DecisionTime) -> datetime:
+        """When a decision time is first due: once it has passed and its
+        decision bar is expected available (``_expected_available_at``)."""
+        available = max(
+            self._expected_available_at(symbol, pd.Timestamp(decision.bar_start))
+            for symbol in self._symbols
+        )
+        return max(decision.at, available.to_pydatetime())
+
+    def _decision_session_close(self, at: datetime) -> datetime:
+        """The close of the session of the decision time ``at``."""
+        assert self._decision_calendar is not None
+        _, close = session_bounds(
+            session_label(at, self._decision_calendar),
+            self._decision_calendar,
+            session_mode=self._primary_subscriptions[0].session_mode,
+        )
+        return close.to_pydatetime()
+
+    def _fire_decision_times(self, *, before: datetime | None = None) -> None:
+        """Call the strategy at each ``decide_at`` time now due, oldest first; each fires once.
+
+        A time is due once it has passed and its decision bar is processed,
+        or, with ``before``, when a bar starting at or after it is about to
+        be: the decision bar then had no trades. With neither by the
+        staleness grace past its wake target (``_decision_wake``), it fires
+        on the data at hand with an alert. Live sends no late order: a time
+        it reaches more than the grace after it, or once its session has
+        closed, is passed over, with an alert.
+        """
+        if self._last_trigger_at is None:
+            return
+        now = self._utc_now()
+        grace = self._staleness_grace(self._primary_subscriptions[0])
+        due = self._decision_times(self._last_trigger_at, now if before is None else before)
+        if not self._executor.simulation:
+            # Each later time has a later grace and session close, so the
+            # missed ones lead.
+            missed = [
+                decision
+                for decision in due
+                if now > decision.at + grace or now >= self._decision_session_close(decision.at)
+            ]
+            if missed:
+                self._pass_over_decision_times(missed, grace, now)
+                due = due[len(missed) :]
+        for decision in due:
+            processed = (
+                self._last_cycle_ts is not None and self._last_cycle_ts >= decision.bar_start
+            )
+            late = before is None and not processed
+            if late and now < self._decision_wake(decision) + grace:
+                return
+            if not self._decide_at_time(decision, late=late):
+                return
+
+    def _pass_over_decision_times(
+        self, missed: Sequence[_DecisionTime], grace: timedelta, now: datetime
+    ) -> None:
+        """Live: record decision times reached too late as skipped, sending nothing.
+
+        Alerted before the checkpoint, so a store outage cannot lose the alert
+        of a time the run has already passed over.
+        """
+        self._last_trigger_at = missed[-1].at
+        logger.warning(
+            "Decision times passed over, reached more than %s after each or after its "
+            "session closed: %s",
+            grace,
+            [decision.at.isoformat() for decision in missed],
+        )
+        for decision in missed:
+            closed = now >= self._decision_session_close(decision.at)
+            self._record_runtime_event(
+                "decision_skipped",
+                {
+                    "reason": "decision_session_closed" if closed else "decision_time_missed",
+                    "decision_at": decision.at.isoformat(),
+                },
+                ts=decision.at,
+            )
+        first, last = missed[0].at, missed[-1].at
+        times = (
+            self._alerts.format_time(first)
+            if first == last
+            else f"{len(missed)} from {self._alerts.format_time(first)} to "
+            f"{self._alerts.format_time(last)}"
+        )
+        self._alerts.fire(
+            "decision_skipped",
+            f"decision time {times} was reached more than {grace} after it or after its "
+            "session closed; no late order is sent, and the next decision time decides "
+            "as usual.",
+            key="decision time missed",
+        )
+        self._persist_state()
+
+    def _decide_at_time(self, decision: _DecisionTime, *, late: bool) -> bool:
+        """Call the strategy at one decision time on the newest bars before it.
+
+        It reads the newest cached bar starting at or before the decision
+        bar: the decision bar itself when it has arrived, whether or not the
+        loop processed it, else an earlier bar and an empty ``ctx.bar``. In
+        sim that bar's event is the last processed, so the strategy decides
+        as a backtest's call after that event does. Live sends the orders at
+        once, each priced on its symbol's last close by the decision time.
+        Returns False while live orders or a live rebalance hold decisions,
+        so the time waits.
+        """
+        primary_symbol = self._symbols[0]
+        if self._halted:
+            # A halted account decides nothing; the time passes, as in a backtest.
+            self._last_trigger_at = decision.at
+            self._persist_state()
+            return True
+        if not self._executor.simulation and (
+            self._live_rebalance is not None or self._active_orders
+        ):
+            return False
+        now = self._utc_now()
+        if late:
+            logger.warning(
+                "The %s bar the %s decision reads has not arrived; deciding on the data at hand",
+                decision.bar_start,
+                decision.at,
+            )
+            self._alerts.fire(
+                "decision_bar_missing",
+                f"the {self._alerts.format_time(decision.bar_start)} bar the "
+                f"{self._alerts.format_time(decision.at)} decision reads had not arrived by "
+                "its staleness grace; decided on the data at hand.",
+                key="decided without its bar",
+            )
+        self._cancel_decisions_past_session(
+            decision.at if self._executor.simulation else now, primary_symbol=primary_symbol
+        )
+
+        # Each usable symbol's history up to its newest bar by the decision time.
+        histories: dict[str, pd.DataFrame] = {}
+        for symbol in self._symbols:
+            frame = self._ohlcv_cache.get(symbol)
+            # An optional symbol still warming up is stepped over, as a bar's
+            # decision steps over it.
+            if frame is None or (
+                symbol in self._optional_symbols and self._warmup_gap(symbol, frame) is not None
+            ):
+                continue
+            starts = pd.to_datetime(frame["ts"], utc=True)
+            before = starts[starts <= pd.Timestamp(decision.bar_start)]
+            if before.empty:
+                continue
+            history = self._history_at(frame, before.iloc[-1].to_pydatetime())
+            assert history is not None
+            histories[symbol] = history
+        if not histories:
+            raise ValueError(
+                f"no bar at or before {decision.bar_start}, which the {decision.at} decision "
+                "reads, is cached"
+            )
+        event = max(pd.Timestamp(history.index[-1]) for history in histories.values())
+        event = event.to_pydatetime()
+        event_symbols = [
+            symbol
+            for symbol, history in histories.items()
+            if pd.Timestamp(history.index[-1]) == pd.Timestamp(event)
+        ]
+        bar_ts = dict.fromkeys(event_symbols, event)
+        frames = {symbol: self._ohlcv_cache[symbol] for symbol in histories}
+        # When the event's decision is made, as _process_cycle has it.
+        decided_at = max(
+            (
+                pd.Timestamp(value).to_pydatetime()
+                for symbol in event_symbols
+                if (value := histories[symbol].iloc[-1].get(AVAILABLE_AT_COLUMN)) is not None
+                and not pd.isna(value)
+            ),
+            default=None,
+        )
+        if self._last_feature_as_of is not None:
+            decided_at = max(at for at in (decided_at, self._last_feature_as_of) if at is not None)
+        features = {
+            symbol: histories[symbol].drop(columns=[AVAILABLE_AT_COLUMN], errors="ignore")
+            for symbol in event_symbols
+        }
+        market_data: MarketDataView | None = None
+        if self._batch_feature_fn is not None:
+            feature_batch, evaluated = self._evaluate_batch_features(
+                frames, tuple(event_symbols), event, bar_ts=bar_ts, as_of=None
+            )
+            decided_at = feature_batch.as_of
+            market_data = feature_batch.market_data
+        else:
+            evaluated = self._evaluate_feature_fn(features, bar_ts, event)
+            if self._auxiliary_subscriptions:
+                market_data = self._build_feature_batch(
+                    frames, tuple(event_symbols), event, bar_ts=bar_ts
+                ).market_data
+        reads_bar = event == decision.bar_start
+        bars = {symbol: bar for symbol, (bar, _) in evaluated.items()} if reads_bar else {}
+
+        intent = self._decide(
+            ts=decision.bar_start,
+            bars=bars,
+            # A processed event has counted its bars into periods_held; a
+            # backtest decides before counting them.
+            counted=frozenset(
+                symbol for symbol in event_symbols if self._last_bar_ts.get(symbol) == event
+            ),
+            decision_at=decision.at,
+            market_data=market_data,
+            exit_before_roll=self._exit_before_roll(bar_ts),
+            latest_bar_starts=self._terms_times(),
+            primary_symbol=primary_symbol,
+        )
+        self._last_trigger_at = decision.at
+        if self._executor.simulation:
+            self._replace_resting_intents(intent, event, primary_symbol=primary_symbol)
+            self._pending_decision = merge_pending_decisions(
+                self._pending_decision, intent, primary_symbol=primary_symbol
+            )
+            # It fills on the first bar starting at or after the decision time.
+            fills_from = decision.at if decided_at is None else max(decision.at, decided_at)
+            self._record_decision(intent, event, fills_from, primary_symbol=primary_symbol)
+            self._record_trigger(intent, decision.at, primary_symbol=primary_symbol)
+        else:
+            # Each symbol's last close by the decision time prices its order,
+            # so none waits for a bar that would close after the time.
+            raw_bars = {
+                symbol: self._raw_bar(
+                    symbol,
+                    history.drop(columns=[AVAILABLE_AT_COLUMN], errors="ignore"),
+                    history.index[-1],
+                )
+                for symbol, history in histories.items()
+            }
+            ready, waiting = partition_pending_decision(
+                intent, raw_bars, self._positions, primary_symbol=primary_symbol
+            )
+            self._pending_decision = merge_pending_decisions(
+                self._pending_decision, waiting, primary_symbol=primary_symbol
+            )
+            self._record_trigger(waiting, decision.at, primary_symbol=primary_symbol)
+            if ready:
+                self._execute_live_decision(
+                    ready,
+                    raw_bars,
+                    decision.bar_start,
+                    lagged_adv_by_symbol={
+                        symbol: adv
+                        for symbol, history in histories.items()
+                        if (adv := self._lagged_adv(symbol, history)) is not None
+                    },
+                )
+        self._persist_state()
+        return True
+
+    def _record_trigger(
+        self, decision: StrategyDecision, at: datetime, *, primary_symbol: str
+    ) -> None:
+        """Note the decision time a pending decision was made at, whose session's
+        close cancels it (``_cancel_decisions_past_session``)."""
+        if not decision:
+            return
+        if isinstance(decision, PortfolioWeights):
+            self._pending_trigger_at = dict.fromkeys(self._symbols, at)
+            return
+        for intent in decision:
+            self._pending_trigger_at[intent.symbol or primary_symbol] = at
+
+    def _forget_triggers(self, executed: StrategyDecision, *, primary_symbol: str) -> None:
+        """Drop the decision time of intents that reached the executor: one left
+        resting lasts as its time in force says, as in a backtest."""
+        if not self._pending_trigger_at or not executed:
+            return
+        if isinstance(executed, PortfolioWeights):
+            self._pending_trigger_at = {}
+            return
+        for intent in executed:
+            self._pending_trigger_at.pop(intent.symbol or primary_symbol, None)
+
+    def _cancel_decisions_past_session(self, ts: datetime, *, primary_symbol: str) -> None:
+        """Cancel the pending ``decide_at`` intents whose session closed by ``ts``.
+
+        One that has not reached the executor by the first bar starting at
+        its decision time's session close never fills in a later session, at
+        an unrelated price. Each is recorded, and the run alerts.
+        """
+        if not self._pending_trigger_at:
+            return
+        pending = self._pending_decision
+        pending_symbols = (
+            set(self._symbols)
+            if isinstance(pending, PortfolioWeights)
+            else {intent.symbol or primary_symbol for intent in pending}
+        )
+        closes = {
+            at: self._decision_session_close(at) for at in set(self._pending_trigger_at.values())
+        }
+        closed = {
+            symbol: at
+            for symbol, at in self._pending_trigger_at.items()
+            if symbol in pending_symbols and ts >= closes[at]
+        }
+        if not closed:
+            return
+        self._pending_decision = (
+            []
+            if isinstance(pending, PortfolioWeights)
+            else [intent for intent in pending if (intent.symbol or primary_symbol) not in closed]
+        )
+        self._prune_pending_submissions(primary_symbol=primary_symbol)
+        for symbol, at in sorted(closed.items()):
+            logger.warning(
+                "Decision made at %s for %s cancelled: no tradable bar before its session "
+                "closed at %s",
+                at,
+                symbol,
+                closes[at],
+            )
+            self._record_runtime_event(
+                "decision_skipped",
+                {"reason": "decision_session_closed", "decision_at": at.isoformat()},
+                symbol=symbol,
+                ts=ts,
+            )
+        at = max(closed.values())
+        self._alerts.fire(
+            "decision_skipped",
+            f"the {self._alerts.format_time(at)} decision for {', '.join(sorted(closed))} found "
+            f"no tradable bar before its session closed at "
+            f"{self._alerts.format_time(closes[at])}; cancelled, not carried into the next session.",
+            key="no bar before the session closed",
+        )
 
     def _fetch_with_cache(self, symbol: str) -> pd.DataFrame | None:
         """Fetch OHLCV and keep a complete, deduplicated rolling cache."""
@@ -5004,7 +5513,7 @@ class LiveTrader:
             )
             return self._ohlcv_cache.get(symbol)
         if not queued_rows:
-            merged = merged.iloc[-self._warmup_periods :]
+            merged = merged.iloc[-self._retained_rows(merged) :]
         merged = merged.reset_index(drop=True)
         self._ohlcv_cache[symbol] = merged
         head = pd.Timestamp(merged["ts"].iloc[0]).value
@@ -5024,12 +5533,13 @@ class LiveTrader:
 
     def _warmup_request_sizes(self, symbol: str, gap: str) -> list[int]:
         """1x/2x/4x the warmup window and, for a full window that does not
-        reach back to a sim's watermark, doubling on up to ``_replay_reach``."""
+        reach back to a sim's watermark or to the bar a decision time reads,
+        doubling on up to ``_replay_reach``."""
         sizes = [
             (self._warmup_periods + 1) * 2**attempt
             for attempt in range(self.WARMUP_MAX_FETCH_ATTEMPTS)
         ]
-        if gap == "warmup_replay_history_incomplete":
+        if gap in ("warmup_replay_history_incomplete", "warmup_decision_history_incomplete"):
             reach = self._replay_reach(symbol)
             while sizes[-1] < reach:
                 sizes.append(min(2 * sizes[-1], reach))
@@ -5485,6 +5995,11 @@ class LiveTrader:
                     f"missing={missing_periods} periods before its next replay candidate "
                     f"(cached total={usable_periods}, requested up to {requested_periods})"
                 )
+            elif gap_reason == "warmup_decision_history_incomplete":
+                summary = (
+                    f"missing={missing_periods} periods up to the bar a decision time reads "
+                    f"(cached total={usable_periods}, requested up to {requested_periods})"
+                )
             else:
                 summary = (
                     f"missing={missing_periods} periods "
@@ -5541,6 +6056,47 @@ class LiveTrader:
                 content=summary,
             )
 
+    def _oldest_due_decision(self) -> _DecisionTime | None:
+        """The oldest decision time that has passed and will still fire,
+        whose decision bar ``_decide_at_time`` reads with its warmup window."""
+        if self._decide_at is None or self._last_trigger_at is None:
+            return None
+        now = self._utc_now()
+        due = self._decision_times(self._last_trigger_at, now)
+        if not self._executor.simulation:
+            # Live passes over these instead of reading their bars.
+            grace = self._staleness_grace(self._primary_subscriptions[0])
+            due = [
+                decision
+                for decision in due
+                if now <= decision.at + grace and now < self._decision_session_close(decision.at)
+            ]
+        return due[0] if due else None
+
+    def _decision_history_missing(self, frame: pd.DataFrame) -> int:
+        """Rows ``frame`` lacks of the warmup window ending at the bar the oldest
+        due decision time reads (``_oldest_due_decision``).
+
+        That bar can precede the newest ones: live steps over all but the
+        newest, a restarted live run fetches a window ending at its newest
+        bar, and a restarted sim's replay window ends a bar short of it.
+        """
+        decision = self._oldest_due_decision()
+        if decision is None:
+            return 0
+        starts = pd.to_datetime(frame["ts"], utc=True)
+        held = int((starts <= pd.Timestamp(decision.bar_start)).sum())
+        return max(0, self._warmup_periods - held)
+
+    def _retained_rows(self, frame: pd.DataFrame) -> int:
+        """Rows of ``frame`` the cache keeps: the warmup window, reaching back
+        to cover the bar the oldest due decision time reads."""
+        decision = self._oldest_due_decision()
+        if decision is None:
+            return self._warmup_periods
+        starts = pd.to_datetime(frame["ts"], utc=True)
+        return self._warmup_periods + int((starts > pd.Timestamp(decision.bar_start)).sum())
+
     def _warmup_missing_periods(
         self,
         symbol: str,
@@ -5549,6 +6105,9 @@ class LiveTrader:
         """Return the actual feature-history shortfall at the next event."""
         if frame is None or len(frame) < self._warmup_periods:
             return self._warmup_periods - (len(frame) if frame is not None else 0)
+        missing = self._decision_history_missing(frame)
+        if missing:
+            return missing
         if not self._executor.simulation:
             return 0
         watermark = self._last_bar_ts.get(symbol)
@@ -5564,6 +6123,8 @@ class LiveTrader:
         """Return why a symbol cannot safely evaluate its next runtime event."""
         if frame is None or len(frame) < self._warmup_periods:
             return "warmup_incomplete"
+        if self._decision_history_missing(frame):
+            return "warmup_decision_history_incomplete"
         if not self._executor.simulation:
             return None
         watermark = self._last_bar_ts.get(symbol)
@@ -5591,10 +6152,9 @@ class LiveTrader:
     def _trim_runtime_caches(self) -> None:
         """Return temporary simulation replay windows to configured retention."""
         for symbol, frame in self._ohlcv_cache.items():
-            if len(frame) > self._warmup_periods:
-                self._ohlcv_cache[symbol] = frame.iloc[-self._warmup_periods :].reset_index(
-                    drop=True
-                )
+            retained = self._retained_rows(frame)
+            if len(frame) > retained:
+                self._ohlcv_cache[symbol] = frame.iloc[-retained:].reset_index(drop=True)
 
     def _publish_action_results(self, result: ExecutionResult) -> None:
         """Publish notifications and analytics after state is committed."""
@@ -8044,6 +8604,216 @@ class LiveTrader:
             self._adv_filled_quantities.get(symbol, 0.0) + quantity
         )
 
+    def _history_at(self, raw_df: pd.DataFrame, start: datetime) -> pd.DataFrame | None:
+        """The warmup window of rows ending at the bar starting at ``start``,
+        indexed by ts and keeping ``available_at``; None without that bar."""
+        audit_history = raw_df[raw_df["ts"] <= start].iloc[-self._warmup_periods :].set_index("ts")
+        audit_history.index.name = "ts"
+        if audit_history.empty or pd.Timestamp(audit_history.index[-1]).to_pydatetime() != start:
+            return None
+        return audit_history
+
+    @staticmethod
+    def _raw_bar(symbol: str, history: pd.DataFrame, start: datetime) -> dict[str, float]:
+        """The newest row of ``history``, refused without a positive close."""
+        raw_bar = history.iloc[-1].to_dict()
+        close = float(raw_bar.get("close", float("nan")))
+        if not isfinite(close) or close <= 0:
+            raise ValueError(f"{symbol} has invalid close at {start}: {close}")
+        return raw_bar
+
+    def _lagged_adv(self, symbol: str, history: pd.DataFrame) -> float | None:
+        """The lagged ADV at the newest bar of ``history``, when the run limits by it."""
+        if self._adv_lookback_sessions is None:
+            return None
+        calendar_id = self._market_data_subscriptions[symbol].calendar_id
+        labels = None
+        if self._interval_delta.days < 1:
+            labels = session_labels(
+                pd.DatetimeIndex(history.index),
+                calendar_id,
+            )
+        adv = calculate_lagged_adv(
+            history["volume"],
+            self._adv_lookback_sessions,
+            session_labels=labels,
+        ).iloc[-1]
+        return None if pd.isna(adv) else float(adv)
+
+    def _evaluate_batch_features(
+        self,
+        raw_frames: Mapping[str, pd.DataFrame],
+        active_symbols: tuple[str, ...],
+        ts: datetime,
+        *,
+        bar_ts: Mapping[str, datetime],
+        as_of: datetime | None,
+    ) -> tuple[FeatureBatch, dict[str, tuple[dict[str, float], float]]]:
+        """The event's feature batch and each active symbol's featured bar and close."""
+        assert self._batch_feature_fn is not None
+        evaluated_bars: dict[str, tuple[dict[str, float], float]] = {}
+        try:
+            feature_batch = self._build_feature_batch(
+                raw_frames,
+                active_symbols,
+                ts,
+                bar_ts=bar_ts,
+                as_of=as_of,
+            )
+            featured_batch = evaluate_batch_features(self._batch_feature_fn, feature_batch)
+            for subscription in feature_batch.active_primary_subscriptions:
+                featured = featured_batch[subscription]
+                bar = (
+                    featured.iloc[-1].drop(labels=[AVAILABLE_AT_COLUMN], errors="ignore").to_dict()
+                )
+                price = float(bar.get("close", float("nan")))
+                if not isfinite(price) or price <= 0:
+                    raise ValueError(
+                        f"{subscription.symbol} feature output has invalid close at "
+                        f"{bar_ts[subscription.symbol]}: {price}"
+                    )
+                evaluated_bars[subscription.symbol] = (bar, price)
+        except Exception:
+            logger.exception(
+                "Batch feature processing failed; cycle %s remains uncommitted",
+                ts,
+            )
+            # Execution of an already-pending order is independent of
+            # feature computation. Persist that fill, but leave the market
+            # data watermark unchanged so the decision phase is retried.
+            self._persist_state()
+            raise
+        return feature_batch, evaluated_bars
+
+    def _evaluate_feature_fn(
+        self,
+        histories: Mapping[str, pd.DataFrame],
+        bar_ts: Mapping[str, datetime],
+        ts: datetime,
+    ) -> dict[str, tuple[dict[str, float], float]]:
+        """Each symbol's featured bar and close from ``feature_fn`` on its history."""
+        if self._feature_fn is None:  # pragma: no cover - constructor invariant
+            raise RuntimeError("missing feature callback")
+        evaluated_bars: dict[str, tuple[dict[str, float], float]] = {}
+        for symbol, history in histories.items():
+            try:
+                featured = _validate_feature_output(
+                    self._feature_fn(history),
+                    symbol=symbol,
+                    event_ts=bar_ts[symbol],
+                )
+                bar = (
+                    featured.iloc[-1].drop(labels=[AVAILABLE_AT_COLUMN], errors="ignore").to_dict()
+                )
+                price = float(bar.get("close", float("nan")))
+                if not isfinite(price) or price <= 0:
+                    raise ValueError(
+                        f"{symbol} feature output has invalid close at {bar_ts[symbol]}: {price}"
+                    )
+            except Exception:
+                logger.exception(
+                    "Feature processing failed for %s; cycle %s remains uncommitted",
+                    symbol,
+                    ts,
+                )
+                # Execution of an already-pending order is independent of
+                # feature computation. Persist that fill, but leave the market
+                # data watermark unchanged so the decision phase is retried.
+                self._persist_state()
+                raise
+            evaluated_bars[symbol] = (bar, price)
+        return evaluated_bars
+
+    def _exit_before_roll(self, bar_starts: Mapping[str, datetime]) -> frozenset[str]:
+        """The continuous TAIFEX index futures whose bar at its start is the
+        last before a final settlement (``Context.exit_before_roll``)."""
+        return frozenset(
+            symbol
+            for symbol, start in bar_starts.items()
+            if self._instruments[symbol].continuous_alias
+            and self._instruments[symbol].calendar_id == TAIFEX_INDEX_CALENDAR
+            and final_settlement_follows(session_label(start, TAIFEX_INDEX_CALENDAR))
+        )
+
+    def _decide(
+        self,
+        *,
+        ts: datetime,
+        bars: dict[str, dict[str, float]],
+        counted: Container[str],
+        decision_at: datetime | None,
+        market_data: MarketDataView | None,
+        exit_before_roll: frozenset[str],
+        latest_bar_starts: Mapping[str, datetime],
+        primary_symbol: str,
+    ) -> StrategyDecision:
+        """Call the strategy on ``bars`` at ``ts`` and return its checked decision.
+
+        ``counted`` holds the symbols whose bar at ``ts`` a held position's
+        ``periods_held`` already counts: the strategy sees the count before
+        it, as a backtest's decision on that bar does.
+        """
+        equity, position_snapshot = self._calc_account_snapshot()
+        position_snapshot = {
+            symbol: replace(position, periods_held=position.periods_held - 1)
+            if symbol in counted
+            else position
+            for symbol, position in position_snapshot.items()
+        }
+        ctx = Context(
+            ts=ts,
+            symbol=primary_symbol,
+            symbols=self._symbols,
+            bar=bars.get(primary_symbol, {}),
+            bars=bars,
+            positions=position_snapshot,
+            account_id=self._account_id,
+            account=AccountSnapshot(
+                currency=self._currency,
+                cash=self._cash,
+                equity=equity,
+                available_margin=calc_available_margin(
+                    self._cash,
+                    self._positions,
+                    get_price=self._get_last_price,
+                    get_cost_model=self._get_cost_model,
+                    is_spot=self._is_spot,
+                    get_margin=self._get_margin,
+                    at=latest_bar_starts,
+                ),
+            ),
+            period_index=self._period_index,
+            decision_at=decision_at,
+            market_data=market_data,
+            exit_before_roll=exit_before_roll,
+        )
+        strategy_started = perf_counter()
+        try:
+            intent = self._strategy.on_bar(ctx)
+        finally:
+            self._cycle_strategy_seconds += perf_counter() - strategy_started
+        if self._events_by_availability:
+            refuse_cross_grid_legs(intent, bars, self._positions, ts, primary_symbol=primary_symbol)
+        validate_strategy_decision(
+            intent,
+            set(self._symbols),
+            primary_symbol=primary_symbol,
+            bars=bars,
+            positions=self._positions,
+            broker_for=self._config.broker_for,
+            can_short=self._can_short,
+        )
+        intent = self._without_halted_account(intent)
+        if self._margin_call_active and intent:
+            intent, refusals = refuse_entries_in_margin_call(
+                ts, intent, primary_symbol=primary_symbol
+            )
+            self._record_margin_call_refusals(refusals)
+        self._period_index += 1
+        if self._executor.simulation:
+            self._validate_resting_sessions(intent, primary_symbol=primary_symbol)
+        return intent
+
     def _process_cycle(
         self,
         raw_frames: dict[str, pd.DataFrame],
@@ -8116,40 +8886,19 @@ class LiveTrader:
         for symbol in resolved_active_symbols:
             raw_df = raw_frames[symbol]
             for start in starts[symbol]:
-                audit_history = (
-                    raw_df[raw_df["ts"] <= start].iloc[-self._warmup_periods :].set_index("ts")
-                )
-                audit_history.index.name = "ts"
-                if (
-                    audit_history.empty
-                    or pd.Timestamp(audit_history.index[-1]).to_pydatetime() != start
-                ):
+                audit_history = self._history_at(raw_df, start)
+                if audit_history is None:
                     continue
                 history = audit_history.drop(columns=[AVAILABLE_AT_COLUMN], errors="ignore")
-                raw_bar = history.iloc[-1].to_dict()
-                close = float(raw_bar.get("close", float("nan")))
-                if not isfinite(close) or close <= 0:
-                    raise ValueError(f"{symbol} has invalid close at {start}: {close}")
+                raw_bar = self._raw_bar(symbol, history, start)
                 step_bars.setdefault(start, {})[symbol] = raw_bar
                 if len(history) > 1:
                     previous_volume = history.iloc[-2].get("volume")
                     if previous_volume is not None and not pd.isna(previous_volume):
                         previous_volumes.setdefault(start, {})[symbol] = float(previous_volume)
-                if self._adv_lookback_sessions is not None:
-                    calendar_id = self._market_data_subscriptions[symbol].calendar_id
-                    labels = None
-                    if self._interval_delta.days < 1:
-                        labels = session_labels(
-                            pd.DatetimeIndex(history.index),
-                            calendar_id,
-                        )
-                    adv = calculate_lagged_adv(
-                        history["volume"],
-                        self._adv_lookback_sessions,
-                        session_labels=labels,
-                    ).iloc[-1]
-                    if not pd.isna(adv):
-                        lagged_adv.setdefault(start, {})[symbol] = float(adv)
+                adv = self._lagged_adv(symbol, history)
+                if adv is not None:
+                    lagged_adv.setdefault(start, {})[symbol] = adv
                 if start != bar_ts[symbol]:
                     continue
                 histories[symbol] = history
@@ -8244,11 +8993,15 @@ class LiveTrader:
                     )
         elif not execution_already_committed:
             self._pending_decision = self._without_halted_account(self._pending_decision)
+            # Live sends now, so the send time, not the bar's start, must be
+            # before the decision's session close.
+            self._cancel_decisions_past_session(self._utc_now(), primary_symbol=primary_symbol)
             self._expire_resting_day_intents(ts, raw_bars, primary_symbol=primary_symbol)
             if not live_rebalance_blocks_decisions:
                 ready_decision, self._pending_decision = self._partition_pending(
                     ts, raw_bars, primary_symbol=primary_symbol
                 )
+                self._forget_triggers(ready_decision, primary_symbol=primary_symbol)
                 if ready_decision and not self._execute_live_decision(
                     ready_decision,
                     raw_bars,
@@ -8267,40 +9020,14 @@ class LiveTrader:
 
         evaluated_bars: dict[str, tuple[dict[str, float], float]] = {}
         if self._batch_feature_fn is not None:
-            try:
-                feature_batch = self._build_feature_batch(
-                    raw_frames,
-                    resolved_active_symbols,
-                    ts,
-                    bar_ts=bar_ts,
-                    as_of=decided_at if self._events_by_availability else None,
-                )
-                decided_at = feature_batch.as_of
-                featured_batch = evaluate_batch_features(self._batch_feature_fn, feature_batch)
-                for subscription in feature_batch.active_primary_subscriptions:
-                    featured = featured_batch[subscription]
-                    bar = (
-                        featured.iloc[-1]
-                        .drop(labels=[AVAILABLE_AT_COLUMN], errors="ignore")
-                        .to_dict()
-                    )
-                    price = float(bar.get("close", float("nan")))
-                    if not isfinite(price) or price <= 0:
-                        raise ValueError(
-                            f"{subscription.symbol} feature output has invalid close at "
-                            f"{bar_ts[subscription.symbol]}: {price}"
-                        )
-                    evaluated_bars[subscription.symbol] = (bar, price)
-            except Exception:
-                logger.exception(
-                    "Batch feature processing failed; cycle %s remains uncommitted",
-                    ts,
-                )
-                # Execution of an already-pending order is independent of
-                # feature computation. Persist that fill, but leave the market
-                # data watermark unchanged so the decision phase is retried.
-                self._persist_state()
-                raise
+            feature_batch, evaluated_bars = self._evaluate_batch_features(
+                raw_frames,
+                resolved_active_symbols,
+                ts,
+                bar_ts=bar_ts,
+                as_of=decided_at if self._events_by_availability else None,
+            )
+            decided_at = feature_batch.as_of
 
         # ── Step 1.5: equity/drawdown check — right after this bar's fills
         # and stops are applied, before the strategy sees the bar. Mirrors
@@ -8352,38 +9079,7 @@ class LiveTrader:
             ).market_data
 
         if feature_batch is None:
-            if self._feature_fn is None:  # pragma: no cover - constructor invariant
-                raise RuntimeError("missing feature callback")
-            for symbol, history in histories.items():
-                try:
-                    featured = _validate_feature_output(
-                        self._feature_fn(history),
-                        symbol=symbol,
-                        event_ts=bar_ts[symbol],
-                    )
-                    bar = (
-                        featured.iloc[-1]
-                        .drop(labels=[AVAILABLE_AT_COLUMN], errors="ignore")
-                        .to_dict()
-                    )
-                    price = float(bar.get("close", float("nan")))
-                    if not isfinite(price) or price <= 0:
-                        raise ValueError(
-                            f"{symbol} feature output has invalid close at {bar_ts[symbol]}: "
-                            f"{price}"
-                        )
-                except Exception:
-                    logger.exception(
-                        "Feature processing failed for %s; cycle %s remains uncommitted",
-                        symbol,
-                        ts,
-                    )
-                    # Execution of an already-pending order is independent of
-                    # feature computation. Persist that fill, but leave the market
-                    # data watermark unchanged so the decision phase is retried.
-                    self._persist_state()
-                    raise
-                evaluated_bars[symbol] = (bar, price)
+            evaluated_bars = self._evaluate_feature_fn(histories, bar_ts, ts)
 
         # Validate every symbol before publishing feature-derived facts or
         # invoking the strategy, so one malformed plugin result cannot leave a
@@ -8417,41 +9113,22 @@ class LiveTrader:
                         inputs=inputs,
                     )
 
+        if self._decide_at is not None:
+            # The strategy is called only at the decision times, between
+            # events (_fire_decision_times).
+            self._age_positions(steps)
+            self._commit_cycle_bars(audit_bars, audit_histories, bar_ts)
+            return feature_batch.as_of if feature_batch is not None else None
+
         # PortfolioWeights and grouped OrderIntents must be immediately
         # executable when returned (validate_strategy_decision enforces
         # this), so on_bar is never gated waiting for one to become ready.
-        equity, position_snapshot = self._calc_account_snapshot()
-        # A bar decided again was counted when first decided; the strategy
-        # sees the count it saw then, as a backtest's one decision on it does.
-        position_snapshot = {
-            symbol: replace(position, periods_held=position.periods_held - 1)
-            if symbol in decided_before
-            else position
-            for symbol, position in position_snapshot.items()
-        }
-        ctx = Context(
+        intent = self._decide(
             ts=ts,
-            symbol=primary_symbol,
-            symbols=self._symbols,
-            bar=bars.get(primary_symbol, {}),
             bars=bars,
-            positions=position_snapshot,
-            account_id=self._account_id,
-            account=AccountSnapshot(
-                currency=self._currency,
-                cash=self._cash,
-                equity=equity,
-                available_margin=calc_available_margin(
-                    self._cash,
-                    self._positions,
-                    get_price=self._get_last_price,
-                    get_cost_model=self._get_cost_model,
-                    is_spot=self._is_spot,
-                    get_margin=self._get_margin,
-                    at=latest_bar_starts,
-                ),
-            ),
-            period_index=self._period_index,
+            # A bar decided again was counted when first decided; the strategy
+            # sees the count it saw then, as a backtest's one decision on it does.
+            counted=decided_before,
             decision_at=(
                 decided_at
                 if self._events_by_availability
@@ -8460,39 +9137,11 @@ class LiveTrader:
                 else None
             ),
             market_data=market_data_view,
-            exit_before_roll=frozenset(
-                symbol
-                for symbol in bars
-                if self._instruments[symbol].continuous_alias
-                and self._instruments[symbol].calendar_id == TAIFEX_INDEX_CALENDAR
-                and final_settlement_follows(session_label(bar_ts[symbol], TAIFEX_INDEX_CALENDAR))
-            ),
-        )
-        strategy_started = perf_counter()
-        try:
-            intent = self._strategy.on_bar(ctx)
-        finally:
-            self._cycle_strategy_seconds += perf_counter() - strategy_started
-        if self._events_by_availability:
-            refuse_cross_grid_legs(intent, bars, self._positions, ts, primary_symbol=primary_symbol)
-        validate_strategy_decision(
-            intent,
-            set(self._symbols),
+            exit_before_roll=self._exit_before_roll({symbol: bar_ts[symbol] for symbol in bars}),
+            latest_bar_starts=latest_bar_starts,
             primary_symbol=primary_symbol,
-            bars=bars,
-            positions=self._positions,
-            broker_for=self._config.broker_for,
-            can_short=self._can_short,
         )
-        intent = self._without_halted_account(intent)
-        if self._margin_call_active and intent:
-            intent, refusals = refuse_entries_in_margin_call(
-                ts, intent, primary_symbol=primary_symbol
-            )
-            self._record_margin_call_refusals(refusals)
-        self._period_index += 1
         if self._executor.simulation:
-            self._validate_resting_sessions(intent, primary_symbol=primary_symbol)
             if decides_again:
                 self._drop_earlier_decision_on(ts, primary_symbol=primary_symbol)
             self._replace_resting_intents(intent, ts, primary_symbol=primary_symbol)
@@ -8565,10 +9214,12 @@ class LiveTrader:
             )
         }
         self._pending_decision = self._without_halted_account(self._pending_decision)
+        self._cancel_decisions_past_session(ts, primary_symbol=primary_symbol)
         self._expire_resting_day_intents(ts, bars, primary_symbol=primary_symbol)
         ready_decision, self._pending_decision = self._partition_pending(
             ts, bars, primary_symbol=primary_symbol
         )
+        self._forget_triggers(ready_decision, primary_symbol=primary_symbol)
         exposure_prices = dict(self._last_prices)
         exposure_prices.update(
             {

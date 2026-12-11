@@ -50,13 +50,13 @@ def _timestamps_from_dict(raw: dict, *, field: str) -> dict[str, datetime]:
 # Bump whenever this document or a persisted nested dataclass changes shape
 # or meaning. Old checkpoints are deliberately rejected instead of silently
 # defaulted.
-_STATE_SCHEMA_VERSION = 36
+_STATE_SCHEMA_VERSION = 37
 # The one exception: previous versions that lack only fields no build writing
 # them recorded, which load empty, as that build's own restart would. Each bump
-# decides afresh which of its previous versions are additive in the same way;
-# none of version 36's is, since their cash is net of the margin their open
-# positions locked rather than the wallet balance.
-_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS: tuple[int, ...] = ()
+# decides afresh which of its previous versions are additive in the same way.
+# Version 36 lacks ``pending_trigger_at`` and ``last_trigger_at``, which only a
+# run with ``decide_at`` writes, and no version 36 build ran one in sim or live.
+_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS: tuple[int, ...] = (36,)
 
 
 def normalize_runtime_revision(
@@ -364,6 +364,14 @@ class LiveRuntimeState:
     pending_decided_at: dict[str, datetime] = field(default_factory=dict)
     pending_decided_on: dict[str, datetime] = field(default_factory=dict)
     market_exit_decided_at: dict[str, datetime] = field(default_factory=dict)
+    # With ``decide_at``: the decision time each pending intent was decided
+    # at, keyed by symbol (a whole-book target under every symbol); one that
+    # has not reached the executor by the first bar starting at its session's
+    # close is cancelled, never filled in a later session. And the last
+    # decision time fired or passed over; a new run starts it at its first
+    # bar, so no earlier time fires.
+    pending_trigger_at: dict[str, datetime] = field(default_factory=dict)
+    last_trigger_at: datetime | None = None
     # Audit rows the runtime accepted but the database has not acknowledged.
     # Lands with the watermark it belongs to, so a crash between the two
     # replays the row rather than losing it.
@@ -491,6 +499,11 @@ class LiveRuntimeState:
                 symbol: timestamp.isoformat()
                 for symbol, timestamp in self.market_exit_decided_at.items()
             },
+            "pending_trigger_at": {
+                symbol: timestamp.isoformat()
+                for symbol, timestamp in self.pending_trigger_at.items()
+            },
+            "last_trigger_at": self.last_trigger_at.isoformat() if self.last_trigger_at else None,
             "active_orders": [order.to_dict() for order in self.active_orders],
             "live_rebalance": self.live_rebalance.to_dict() if self.live_rebalance else None,
             "equity_peak": self.equity_peak,
@@ -589,6 +602,14 @@ class LiveRuntimeState:
             ),
             market_exit_decided_at=_timestamps_from_dict(
                 raw["market_exit_decided_at"], field="market_exit_decided_at"
+            ),
+            pending_trigger_at=(
+                _timestamps_from_dict(raw["pending_trigger_at"], field="pending_trigger_at")
+                if schema_version == _STATE_SCHEMA_VERSION
+                else {}
+            ),
+            last_trigger_at=(
+                _to_utc(raw["last_trigger_at"]) if schema_version == _STATE_SCHEMA_VERSION else None
             ),
             active_orders=[TrackedOrder.from_dict(item) for item in raw["active_orders"]],
             live_rebalance=(

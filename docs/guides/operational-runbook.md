@@ -79,7 +79,7 @@ cites them.
 
 | Level | Push | Examples |
 |---|---|---|
-| 🔴 action | Rings in live; repeats every `REPEAT_INTERVAL` while it lasts; one silent ✅ when it clears, with how long it lasted | Halted, Broker Session Lost, Order Stuck, Reconciliation Drift, Flatten Refused, Waiting or Failed, Poll Failing |
+| 🔴 action | Rings in live; repeats every `REPEAT_INTERVAL` while it lasts; one silent ✅ when it clears, with how long it lasted | Halted, Broker Session Lost, Order Stuck, Reconciliation Drift, Flatten Refused, Waiting or Failed, Poll Failing, Decision Skipped |
 | 🟡 notice | Silent, once per problem; its end is not pushed | Stale Data, Fetch Failed, Market Data Not Ready, Entries Paused, Warm-Up Incomplete, Store Write Failing |
 | record | Never pushed: only logged | Run Started and Stopped, Catch-Up Bars Skipped, Bar Rejected, Halt Progress |
 
@@ -230,6 +230,8 @@ session lost restarts the run (rules in
 |---|---|---|
 | Stale Data | The symbol's next bar is overdue against its calendar plus the publication grace; its frames are skipped, and a `market_data_stale` runtime event is recorded | Check the feed; nothing to do if it recovers. If it stays stale with the market open, restart the deployment |
 | Fetch Failed | Three fetches failed since an answer not judged stale; a stale answer between them does not reset the count | Check the venue or the adapter's session |
+| Decision Bar Missing | The bar an `execution.decide_at` decision reads had not arrived by the staleness grace past its time; the strategy decided on the bars before it. Past that grace a live run skips the time instead (Decision Skipped) | Check the feed, as for Stale Data |
+| Decision Skipped | An `execution.decide_at` decision did not trade, so the position may differ from the strategy's intent until its next decision time: its session closed before it could be executed, so it was cancelled rather than filled in the next session; a live run reached the time more than the grace after it (down, halted, or behind working orders); or the bars cannot decide at that time (an unusual session). Each is a `decision_skipped` event, reason `decision_session_closed`, `decision_time_missed` or `decision_time_invalid` | Check the position against what the strategy meant to hold, and close or open it at the broker if it must not wait for the next decision time. For an invalid time, check `decide_at` against that session's hours |
 | Broker Session Lost | The adapter reported its session gone for good. A pending flatten became a halt, saying so, and pending halts were applied. The process exits without a clean stop, and the container's `--restart unless-stopped` starts a new one, which logs in again and recovers state ([Restart recovery](#restart-recovery)). If the message says the checkpoint is not written, the exit waits for the store up to the time it names; `exiting anyway` lists the orders the checkpoint lacks | None if the data resumes after the restart. Coming again every few minutes in session means the new login does not bring the session back: check the broker and the account's login. A new process that fails at login alerts nothing; `trade.sh inspect` then shows `phase=failed` and a rising `restart_count`. After a flatten became a halt, review the book and `reset_halt()`. After `exiting anyway`, check the listed orders at the broker against the restored state ([Halt not persisted](#halt-not-persisted)) |
 
 ### Lasting problems

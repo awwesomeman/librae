@@ -164,6 +164,16 @@ SAMPLES: dict[str, tuple[str, str | None]] = {
         "TXFR1",
     ),
     "halt_reset_refused": ("unresolved_broker_orders; nothing was reset.", None),
+    "decision_skipped": (
+        "the 13:44 decision for TXFR1 found no tradable bar before its session closed at "
+        "13:45; cancelled, not carried into the next session.",
+        None,
+    ),
+    "decision_bar_missing": (
+        "the 13:43 bar the 13:44 decision reads had not arrived by its staleness grace; "
+        "decided on the data at hand.",
+        None,
+    ),
     "run_started": ("run run-1 on TXFR1 M1", None),
     "run_stopped": ("run run-1: normal", None),
     "state_recovered": ("restored the checkpoint of run run-1", None),
@@ -203,6 +213,8 @@ KEYS: dict[str, str] = {
     "group_failed": "TXFR1 order rejected",
     "entry_unfunded": "TXFR1 insufficient free balance",
     "halt_reset_refused": "unresolved broker orders",
+    "decision_skipped": "no bar before the session closed",
+    "decision_bar_missing": "decided without its bar",
 }
 # Kinds with calls of their own rather than ``fire``.
 OWN_CALLS = frozenset({"strategy_summary", "ops_summary"})

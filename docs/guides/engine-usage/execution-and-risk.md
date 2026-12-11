@@ -197,7 +197,21 @@ tenth of the timeframe, at least 5 and at most 300 seconds (`default_poll_second
     drawdown checks and batch features; `period_index` counts strategy calls.
   - Entries are sorted and de-duplicated; a set value is part of
     `config_hash` and the strategy version.
-  - Sim and live refuse it.
+  - Sim and live wake at each T, between their usual polls, and decide once
+    T has passed and the decision bar has arrived, or before a later bar
+    when the decision bar had no trades. A decision bar still missing past
+    the staleness grace (two bars) after T, or after its availability when
+    later, is decided on the bars before it with a Decision Bar Missing alert.
+    Live sends a decision's orders at once, each priced on its symbol's last
+    close by T, and sends nothing late: a time it reaches more than the grace
+    after T, or once T's session has closed, is skipped with a Decision
+    Skipped alert and a `decision_skipped` event, reason
+    `decision_time_missed` or `decision_session_closed`. A restarted sim
+    decides each missed time in its catch-up, on the bars before it, as a
+    backtest does. A decision cancelled at its session close, and a later
+    time the bars cannot decide at (skipped as `decision_time_invalid`; the
+    coming week's are refused before the run starts), alert Decision Skipped
+    too.
 
 `OrderIntent.time_in_force` (`"day"` / `"gtc"` / `"ioc"` / `"fok"`) sets the
 order's lifetime. Leaving it unset (`None`) keeps the default one-event
