@@ -91,6 +91,7 @@ from .core.run_config import (
     RunMode,
     RuntimePolicy,
 )
+from .core.rolled_series import adjust_to_held_contract, roll_offset, splice_contract_bars
 from .core.taifex import taifex_final_settlement_day
 from .core.trading_calendar import (
     SIFMA_US_CALENDAR,
@@ -207,4 +208,7 @@ __all__ = [
     "sessions_in_range",
     "validate_session_mode",
     "taifex_final_settlement_day",
+    "splice_contract_bars",
+    "roll_offset",
+    "adjust_to_held_contract",
 ]
