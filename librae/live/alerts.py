@@ -179,6 +179,11 @@ EVENTS: Mapping[str, EventKind] = {
         Level.ACTION,
         action="Check the database and its schema",
     ),
+    "decision_skipped": EventKind(
+        "Decision Skipped",
+        Level.ACTION,
+        action="Check the position against the strategy's intent",
+    ),
     # Ops channel, worth knowing; trading continues or waits on its own.
     "stale_data": EventKind("Stale Data", Level.NOTICE, condition=True, data=True),
     "fetch_failed": EventKind("Fetch Failed", Level.NOTICE, condition=True, data=True),
@@ -195,6 +200,7 @@ EVENTS: Mapping[str, EventKind] = {
     "group_failed": EventKind("Order Group Failed", Level.NOTICE),
     "entry_unfunded": EventKind("Entry Not Funded", Level.NOTICE, broker=True),
     "halt_reset_refused": EventKind("Halt Reset Refused", Level.NOTICE),
+    "decision_bar_missing": EventKind("Decision Bar Missing", Level.NOTICE, data=True),
     # Records: only logged.
     "run_started": EventKind("Run Started", Level.RECORD),
     "run_stopped": EventKind("Run Stopped", Level.RECORD),
