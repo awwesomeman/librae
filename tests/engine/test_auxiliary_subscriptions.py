@@ -202,7 +202,7 @@ def test_the_strategy_config_file_reaches_run_config(tmp_path, monkeypatch) -> N
             """
         )
     )
-    monkeypatch.setattr(sys, "argv", ["test"])
+    monkeypatch.setattr(sys, "argv", ["test", "--no-db"])
 
     config, _ = build_run("test_strat", str(tmp_path / "run.py"))
 

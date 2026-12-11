@@ -249,7 +249,33 @@ def test_trade_sh_requires_the_schema_revision_and_protocol_of_the_librae_beside
     from librae.orchestration.live import DEPLOY_PROTOCOL
 
     assert check_script.required("REQUIRED_SCHEMA_REVISION") == CURRENT_SCHEMA_REVISION
-    assert check_script.required("REQUIRED_DEPLOY_PROTOCOL") == DEPLOY_PROTOCOL
+    # Each subcommand requires only the protocol it uses; the newest equals the
+    # Librae beside this script.
+    required = (
+        check_script.required("REQUIRED_DEPLOY_PROTOCOL"),
+        check_script.required("REQUIRED_BACKTEST_PROTOCOL"),
+    )
+    assert max(required) == DEPLOY_PROTOCOL
+
+
+def test_a_protocol_0_image_passes_the_sim_and_live_check_and_not_the_backtest_one(
+    tmp_path: Path,
+) -> None:
+    """Deployments already running protocol-0 images keep starting."""
+    path = _fake_librae(
+        tmp_path / "site", schema=check_script.required("REQUIRED_SCHEMA_REVISION"), protocol=None
+    )
+
+    start = _run_librae_check(
+        tmp_path, path, protocol=check_script.required("REQUIRED_DEPLOY_PROTOCOL")
+    )
+    backtest = _run_librae_check(
+        tmp_path, path, protocol=check_script.required("REQUIRED_BACKTEST_PROTOCOL")
+    )
+
+    assert start.returncode == 0, start.stderr
+    assert backtest.returncode == 1
+    assert "deploy protocol 0;" in backtest.stderr
 
 
 def _run_librae_check(
@@ -407,3 +433,220 @@ def test_an_incompatible_librae_fails_with_one_line_saying_what_to_rebuild_with(
         f"{required_protocol}. Rebuild the image with a librae commit that has schema revision "
         f"{required_schema} and deploy protocol >= {required_protocol}.\n"
     )
+
+
+# --- A backtest binds no account ---
+
+
+def test_a_backtest_needs_no_account_currency_or_description(tmp_path: Path) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text("strategy:\n  symbol: MU\n", encoding="utf-8")
+    environ = {
+        "TRADE_RUN_MODULE": "json",
+        "TRADE_CONFIG_PATH": str(config),
+        "TRADE_MODE": "backtest",
+    }
+
+    assert check(environ) == []
+    assert check({**environ, "TRADE_ACCOUNT_ID": "", "TRADE_CURRENCY": ""}) == []
+
+
+def test_a_backtest_ignores_an_account_the_config_names(tmp_path: Path) -> None:
+    environ = _env(_config(tmp_path, account_id="other", currency="TWD"), mode="backtest")
+
+    assert check(environ) == []
+
+
+@pytest.mark.parametrize("mode", ["sim", "live"])
+def test_sim_and_live_still_need_the_account(tmp_path: Path, mode: str) -> None:
+    environ = _env(_config(tmp_path), mode=mode)
+    del environ["TRADE_ACCOUNT_ID"]
+
+    assert check(environ) == ["missing environment variable: TRADE_ACCOUNT_ID"]
+
+
+def test_a_backtest_still_needs_its_strategy_module(tmp_path: Path) -> None:
+    environ = _env(_config(tmp_path), mode="backtest", module="strategies_absent.x.run")
+
+    assert check(environ) == ["missing strategy module: strategies_absent.x.run"]
+
+
+# --- The check after `trade.sh backtest`: the run saved what the platform reads ---
+
+
+@pytest.fixture()
+def backtest_strategy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """An importable ``strategies.window_probe.run`` with a two-symbol config."""
+    package = tmp_path / "image" / "strategies" / "window_probe"
+    package.mkdir(parents=True)
+    (package.parent / "__init__.py").write_text("", encoding="utf-8")
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "run.py").write_text("", encoding="utf-8")
+    (package / "config.yaml").write_text(
+        "strategy:\n  symbols: [TXFR1, MXFR1]\n  timeframe: 1d\n  params:\n    lookback: 5\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path / "image"))
+    for name in [name for name in sys.modules if name.split(".")[0] == "strategies"]:
+        monkeypatch.delitem(sys.modules, name)
+    return package
+
+
+_RUNNER_ARGS = [
+    "--mode",
+    "backtest",
+    "--start",
+    "2024-01-01",
+    "--end",
+    "2024-06-30",
+    "--backtest-revision",
+    "sha256:" + "0" * 64,
+]
+
+
+def _expected_key(package: Path, monkeypatch: pytest.MonkeyPatch, args: list[str]) -> str:
+    from librae.backtest.cache import build_backtest_cache_key
+    from librae.orchestration.cli import build_run
+
+    monkeypatch.setattr(sys, "argv", ["run", *args])
+    config, options = build_run("window_probe", str(package / "run.py"))
+    return build_backtest_cache_key(config.config_hash, options.backtest_revision)
+
+
+def _run(run_id: str = "run-1", **fields: str) -> dict[str, object]:
+    """A saved run as ``find_run`` returns it, inside the requested window."""
+    return {
+        "run_id": run_id,
+        "run_at": "2026-12-11T10:00:00+00:00",
+        "started_at": "2024-01-02T00:00:00+00:00",
+        "ended_at": "2024-06-28T00:00:00+00:00",
+        **fields,
+    }
+
+
+_BARS = {"TXFR1": 120, "MXFR1": 121}
+
+
+def _verify(**kwargs: object) -> tuple[list[str], str]:
+    arguments = {
+        "previous": "-",
+        "find_run": lambda key: _run(),
+        "count_bars": lambda run_id: _BARS,
+        **kwargs,
+    }
+    return check_script.load_backtest_verify().verify("window_probe", _RUNNER_ARGS, **arguments)
+
+
+def test_a_run_saved_under_the_rebuilt_key_with_bars_passes(
+    backtest_strategy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = _expected_key(backtest_strategy, monkeypatch, _RUNNER_ARGS)
+    asked: list[object] = []
+
+    def find_run(cache_key: str) -> dict[str, object] | None:
+        asked.append(cache_key)
+        return _run() if cache_key == key else None
+
+    def count_bars(run_id: str) -> dict[str, int]:
+        asked.append(run_id)
+        return _BARS
+
+    problems, summary = _verify(find_run=find_run, count_bars=count_bars)
+
+    assert problems == []
+    assert asked == [key, "run-1"]
+    assert summary == f"run_id=run-1 backtest_cache_key={key} run_bars: TXFR1=120, MXFR1=121"
+
+
+@pytest.mark.parametrize(
+    "saved_args",
+    [
+        # The runner ignored --start/--end and used its configured window.
+        [
+            arg
+            for arg in _RUNNER_ARGS
+            if arg not in ("--start", "2024-01-01", "--end", "2024-06-30")
+        ],
+        # The runner ignored --backtest-revision.
+        _RUNNER_ARGS[:-2],
+    ],
+)
+def test_a_run_saved_under_another_key_fails(
+    backtest_strategy: Path, monkeypatch: pytest.MonkeyPatch, saved_args: list[str]
+) -> None:
+    saved_key = _expected_key(backtest_strategy, monkeypatch, saved_args)
+
+    problems, _ = _verify(find_run=lambda key: _run() if key == saved_key else None)
+
+    assert len(problems) == 1
+    assert "backtest_runs has no row with backtest_cache_key" in problems[0]
+    assert "build_run('window_probe', __file__)" in problems[0]
+
+
+@pytest.mark.parametrize(
+    "ended_at",
+    [None, "2023-12-29T00:00:00+00:00", "2024-07-01T00:00:00+00:00", "2026-12-10T00:00:00+00:00"],
+)
+def test_a_run_that_ends_outside_the_window_fails(
+    backtest_strategy: Path, ended_at: str | None
+) -> None:
+    """A runner that saves under the right key but reads its own window."""
+    problems, _ = _verify(find_run=lambda key: _run(ended_at=ended_at))
+
+    assert len(problems) == 1
+    assert "outside the requested window 2024-01-01 to 2024-06-30" in problems[0]
+
+
+def test_the_last_day_of_the_window_counts(backtest_strategy: Path) -> None:
+    problems, _ = _verify(find_run=lambda key: _run(ended_at="2024-06-30T13:30:00+00:00"))
+
+    assert problems == []
+
+
+def test_a_forced_run_that_left_the_earlier_run_in_place_fails(backtest_strategy: Path) -> None:
+    """The runner exited 0 without replacing: a cache hit or an ignored --force."""
+    previous = "run-1|2026-12-11T10:00:00+00:00"
+
+    problems, _ = _verify(previous=previous)
+
+    assert len(problems) == 1
+    assert "--force was given, but run run-1 saved before this backtest" in problems[0]
+
+
+@pytest.mark.parametrize("saved", [_run(run_id="run-2"), _run(run_at="2026-12-11T10:05:00+00:00")])
+def test_a_forced_run_that_replaced_the_earlier_run_passes(
+    backtest_strategy: Path, saved: dict[str, object]
+) -> None:
+    problems, _ = _verify(previous="run-1|2026-12-11T10:00:00+00:00", find_run=lambda key: saved)
+
+    assert problems == []
+
+
+def test_a_run_without_bars_for_a_symbol_fails(backtest_strategy: Path) -> None:
+    problems, _ = _verify(count_bars=lambda run_id: {"TXFR1": 120})
+
+    assert problems == [
+        "run run-1 has no run_bars for ['MXFR1']; save it with "
+        "save_strategy_results(..., store_bars=True), and rerun with --force when an "
+        "earlier run under this key was saved without bars."
+    ]
+
+
+def test_a_missing_strategy_module_fails_the_verification(backtest_strategy: Path) -> None:
+    problems, _ = check_script.load_backtest_verify().verify(
+        "absent_probe",
+        _RUNNER_ARGS,
+        previous="-",
+        find_run=lambda key: pytest.fail("no lookup without a module"),
+        count_bars=lambda run_id: {},
+    )
+
+    assert problems == ["missing strategy module: strategies.absent_probe.run"]
+
+
+def test_the_verification_restores_argv(backtest_strategy: Path) -> None:
+    argv = list(sys.argv)
+
+    _verify(find_run=lambda key: None)
+
+    assert sys.argv == argv

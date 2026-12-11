@@ -181,16 +181,31 @@ changes no running host.
    new run. Independent review, as it changes what the engine writes.
 3. **Console.** Version code and the settings difference, with a preview first.
 4. **`trade.sh backtest`.** The runner accepts `--start` and `--end`, so
-   `DEPLOY_PROTOCOL` and `REQUIRED_DEPLOY_PROTOCOL` move to 1 together;
-   `check-image` accepts backtest; the write check above. Independent review,
-   as a `deploy/` change.
+   `DEPLOY_PROTOCOL` moves to 1 and `trade.sh backtest` alone requires it;
+   `start` and `check-image` keep their required protocol, so existing sim and
+   live images still deploy; the image check accepts backtest; the write check
+   above. Independent review, as a `deploy/` change.
 
 Outside librae: the data repo migrates existing databases (`ADD COLUMN`,
 constraints, index), which is DDL on a production database and needs the
 maintainer's approval; the migration is applied before the console of PR 3 is
 deployed, since its queries read the new columns. The deployment repo then pins
-the new librae and documents how to request a backtest, and strategy repos
-rebuild their images on it.
+the new librae and documents how to request a backtest; its sim and live
+images keep deploying, and a strategy repo rebuilds its image on the new
+librae before its first `trade.sh backtest`.
+
+Follow-up to step 4: `DEPLOY_PROTOCOL` moves to 1, but only `trade.sh
+backtest` requires it (`REQUIRED_BACKTEST_PROTOCOL`); `start` and
+`check-image` keep requiring 0, so pinning the new Librae in the deployment
+repo refuses none of the images sim and live already run, and only a backtest
+needs an image rebuilt on it. The write check also requires the run's last bar
+inside the window and, under `--force`, a run other than the one saved before.
+The runner's `--start` and `--end` also require each other and an increasing
+window; a backtest with auxiliary subscriptions is
+refused before it runs unless `--no-db`, and a frame without `entry_signal`
+saves no signals instead of failing. The `check-image` command keeps its sim
+and live arguments; `trade.sh backtest` runs the same checks with mode
+`backtest`. The write check also requires `run_bars` for every symbol.
 
 ## Alternatives considered (not adopted)
 

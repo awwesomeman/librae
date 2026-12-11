@@ -572,6 +572,118 @@ class TestBuildRun:
             build_run("test_strat", str(tmp_path / "run.py"))
 
 
+_WINDOW_CONFIG = """\
+strategy:
+  symbol: MU
+  timeframe: 1d
+  params:
+    start: "2020-01-01"
+    end: "2020-12-31"
+    periods: 30
+    lookback: 5
+"""
+
+
+class TestBacktestWindowFlags:
+    """--start/--end replace the config's backtest window, for backtest only."""
+
+    def _build(self, tmp_path, monkeypatch, *argv: str):
+        (tmp_path / "config.yaml").write_text(_WINDOW_CONFIG)
+        monkeypatch.setattr(sys, "argv", ["test", *argv])
+        return build_run("test_strat", str(tmp_path / "run.py"))
+
+    def test_flags_replace_the_configured_window_and_stay_out_of_params(
+        self, tmp_path, monkeypatch
+    ):
+        config, _ = self._build(
+            tmp_path, monkeypatch, "--start", "2024-01-01", "--end", "2024-06-30"
+        )
+
+        assert (config.start, config.end) == ("2024-01-01", "2024-06-30")
+        assert config.params == {"lookback": 5}
+
+    def test_the_window_changes_the_config_hash_but_not_the_version_settings(
+        self, tmp_path, monkeypatch
+    ):
+        from librae.core.run_config import version_settings
+
+        configured, _ = self._build(tmp_path, monkeypatch)
+        flagged, _ = self._build(
+            tmp_path, monkeypatch, "--start", "2024-01-01", "--end", "2024-06-30"
+        )
+
+        assert (configured.start, configured.end) == ("2020-01-01", "2020-12-31")
+        assert flagged.config_hash != configured.config_hash
+        assert version_settings(flagged) == version_settings(configured)
+
+    @pytest.mark.parametrize("mode", ["sim", "live"])
+    @pytest.mark.parametrize("flags", [("--start", "2024-01-01"), ("--end", "2024-06-30")])
+    def test_sim_and_live_refuse_the_flags(self, tmp_path, monkeypatch, mode, flags):
+        with pytest.raises(ValueError, match="apply to backtest only"):
+            self._build(
+                tmp_path,
+                monkeypatch,
+                "--mode",
+                mode,
+                "--poll-seconds",
+                "60",
+                "--runtime-revision",
+                "image-a",
+                *flags,
+            )
+
+    @pytest.mark.parametrize("flags", [("--start", "2024-01-01"), ("--end", "2024-06-30")])
+    def test_one_flag_without_the_other_is_refused(self, tmp_path, monkeypatch, flags):
+        with pytest.raises(ValueError, match="must be given together"):
+            self._build(tmp_path, monkeypatch, *flags)
+
+    def test_an_empty_or_reversed_window_is_refused(self, tmp_path, monkeypatch):
+        with pytest.raises(ValueError, match="must be before"):
+            self._build(tmp_path, monkeypatch, "--start", "2024-06-30", "--end", "2024-01-01")
+
+    def test_a_value_that_is_not_iso_8601_is_refused(self, tmp_path, monkeypatch, capsys):
+        with pytest.raises(SystemExit):
+            self._build(tmp_path, monkeypatch, "--start", "June 2024", "--end", "2024-06-30")
+
+        assert "not an ISO 8601 date or datetime" in capsys.readouterr().err
+
+
+class TestAuxiliarySubscriptionsAndTheDatabase:
+    """The backtest writer cannot store auxiliaries, so a saved backtest stops first."""
+
+    def _build(self, tmp_path, monkeypatch, *argv: str):
+        (tmp_path / "config.yaml").write_text(
+            textwrap.dedent(
+                """\
+                strategy:
+                  symbol: BTCUSDT
+                  timeframe: 1h
+                  auxiliary_subscriptions:
+                    - symbol: BTCUSDT
+                      timeframe: 1d
+                """
+            )
+        )
+        monkeypatch.setattr(sys, "argv", ["test", *argv])
+        return build_run("test_strat", str(tmp_path / "run.py"))
+
+    def test_a_saved_backtest_is_refused_before_it_runs(self, tmp_path, monkeypatch):
+        with pytest.raises(ValueError, match="pass --no-db"):
+            self._build(tmp_path, monkeypatch)
+
+    @pytest.mark.parametrize("flag", ["--no-db", "--dry-run"])
+    def test_an_unsaved_backtest_runs(self, tmp_path, monkeypatch, flag):
+        config, options = self._build(tmp_path, monkeypatch, flag)
+
+        assert config.auxiliary_subscriptions
+        assert options.database_enabled is False
+
+    def test_sim_is_not_affected(self, tmp_path, monkeypatch):
+        config, _ = self._build(tmp_path, monkeypatch, "--mode", "sim", "--poll-seconds", "60")
+
+        assert config.auxiliary_subscriptions
+
+
 def _make_cfg(**overrides) -> RunConfig:
     defaults = dict(
         strategy_name="test_strat",

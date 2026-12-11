@@ -358,6 +358,34 @@ if [[ "$1" == "run" && "$*" == *DEPLOY_PROTOCOL* ]]; then
         printf '%s\n' "${FAKE_LIBRAE_CHECK_FAILURE}" >&2
         exit 1
     fi
+    # The image's protocol against the one this call requires, its last
+    # argument.
+    if [[ -n "${FAKE_LIBRAE_PROTOCOL:-}" && "${FAKE_LIBRAE_PROTOCOL}" -lt "${@: -1}" ]]; then
+        printf 'Incompatible image: deploy protocol %s\n' "${FAKE_LIBRAE_PROTOCOL}" >&2
+        exit 1
+    fi
+    exit 0
+fi
+if [[ "$1" == "run" && "$*" == *build_backtest_cache_key* ]]; then
+    # The check after a backtest: logged on one line like the Librae check.
+    logged=()
+    for argument in "$@"; do
+        if [[ "${argument}" == *build_backtest_cache_key* ]]; then
+            printf '%s' "${argument}" > "${FAKE_DOCKER_STATE_FILE}.backtest-verify"
+            argument="<backtest-verify>"
+        fi
+        logged+=("${argument}")
+    done
+    printf 'envnote TIMESCALE_DSN=%s\n' "${TIMESCALE_DSN:-}" >> "${DOCKER_LOG}"
+    printf 'backtest-verify %s\n' "${logged[*]}" >> "${DOCKER_LOG}"
+    if [[ " $* " == *" lookup "* ]]; then
+        [[ -z "${FAKE_PREVIOUS_RUN:-}" ]] || printf '%s\n' "${FAKE_PREVIOUS_RUN}"
+        exit 0
+    fi
+    if [[ -n "${FAKE_VERIFY_FAILURE:-}" ]]; then
+        printf '%s\n' "${FAKE_VERIFY_FAILURE}" >&2
+        exit 1
+    fi
     exit 0
 fi
 if [[ "$1" == "run" ]]; then
@@ -423,6 +451,7 @@ elif [[ "$1" == "inspect" ]]; then
 elif [[ "$1" == "run" && "$2" == "--rm" ]]; then
     expected_account_id=""
     expected_currency=""
+    expected_mode=""
     is_check=""
     previous=""
     mount=""
@@ -441,10 +470,15 @@ elif [[ "$1" == "run" && "$2" == "--rm" ]]; then
                 expected_account_id="${argument#TRADE_ACCOUNT_ID=}"
             elif [[ "${argument}" == TRADE_CURRENCY=* ]]; then
                 expected_currency="${argument#TRADE_CURRENCY=}"
+            elif [[ "${argument}" == TRADE_MODE=* ]]; then
+                expected_mode="${argument#TRADE_MODE=}"
             fi
         fi
         previous="${argument}"
     done
+    if [[ "$*" == *"--name librae_backtest "* ]]; then
+        exit "${FAKE_BACKTEST_EXIT_CODE:-0}"
+    fi
     # Only the configuration check is streamed a script on stdin; the schema
     # check is not.
     if [[ -z "${is_check}" ]]; then
@@ -470,6 +504,8 @@ elif [[ "$1" == "run" && "$2" == "--rm" ]]; then
         printf '%s\n' "${FAKE_CHECK_FAILURE}" >&2
         exit 1
     fi
+    # A backtest binds no account.
+    [[ "${expected_mode}" != "backtest" ]] || exit 0
     if [[ "${expected_account_id}" != "${FAKE_IMAGE_ACCOUNT_ID}" ]]; then
         printf '%s\\n' \
             "strategy account_id mismatch: expected '${expected_account_id}', found '${FAKE_IMAGE_ACCOUNT_ID}'" \
@@ -1698,7 +1734,7 @@ def test_trade_container_uses_reachable_service_endpoints() -> None:
     # into trade.sh's own shell; per-account credential files are not — those
     # are only ever passed to Docker via --env-file, never sourced.
     assert 'source "${PROJECT_ROOT}/.env.secrets"' in script
-    assert 'credential_args+=(--env-file "${credentials_file}")' in script
+    assert 'CREDENTIAL_ARGS+=(--env-file "${credentials_file}")' in script
     assert '--filter "label=io.librae.managed=true"' in script
     # An empty "$@" is an unbound variable under `set -u` on Bash 3.2.
     assert '        ${@+"$@"} \\\n        -e TRADE_RUN_MODULE' in script
@@ -2387,3 +2423,322 @@ def test_trade_passes_each_notification_setting_from_the_host_env(name: str) -> 
     if name != "TELEGRAM_CHAT_ID":
         assert name not in check
     assert DECLARED[name].where is Where.ENV
+
+
+# --- trade.sh backtest: one saved, verified backtest in the deployed image ---
+
+_BACKTEST_IMAGE = f"registry.example/librae-trade@sha256:{'b' * 64}"
+_IMAGE_ID = "sha256:" + "0" * 64
+
+
+def _backtest_arguments(*extra: str) -> list[str]:
+    return ["backtest", "smoke", "--start", "2024-01-01", "--end", "2024-06-30", *extra]
+
+
+def _runner_arguments(*extra: str) -> str:
+    return (
+        f"--mode backtest --start 2024-01-01 --end 2024-06-30 --backtest-revision {_IMAGE_ID}"
+        + "".join(f" {argument}" for argument in extra)
+    )
+
+
+def test_backtest_runs_the_checks_then_the_backtest_then_verifies_the_write(
+    tmp_path: Path,
+) -> None:
+    result, calls = _run_trade_script(
+        tmp_path, image_reference=_BACKTEST_IMAGE, arguments=_backtest_arguments()
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "Backtest of smoke saved and verified." in result.stdout
+    runs = [
+        call for call in calls if call.startswith(("run ", "librae-check ", "backtest-verify "))
+    ]
+    assert len(runs) == 5
+    librae_check, configuration_check, schema_check, backtest, verify = runs
+    # A backtest requires the protocol that has its flags; start does not.
+    assert librae_check == _librae_check_call(_BACKTEST_IMAGE).replace(
+        f" {check_script.required('REQUIRED_DEPLOY_PROTOCOL')}",
+        f" {check_script.required('REQUIRED_BACKTEST_PROTOCOL')}",
+    )
+    # A backtest binds no account, and the check knows the mode.
+    assert configuration_check.startswith("run --rm -i --network none ")
+    assert "-e TRADE_MODE=backtest" in configuration_check
+    assert "-e TRADE_ACCOUNT_ID= " in configuration_check
+    assert "-e TRADE_CURRENCY= " in configuration_check
+    assert "--check-live-credentials" not in configuration_check
+    assert "require_current_schema" in "\n".join(calls[calls.index(schema_check) :])
+    assert backtest.startswith(
+        "run --rm --name librae_backtest --network quant_network --memory 2g --memory-swap 2g "
+    )
+    assert f"--label io.librae.backtest_revision={_IMAGE_ID}" in backtest
+    assert "io.librae.managed" not in backtest
+    assert "--restart" not in backtest
+    assert "LIBRAE_READY_FILE" not in backtest
+    assert "TELEGRAM" not in backtest
+    assert backtest.endswith(
+        f"{_BACKTEST_IMAGE} python -m strategies.smoke.run {_runner_arguments()}"
+    )
+    # The check rebuilds the run from the runner's own arguments.
+    assert verify == (
+        "backtest-verify run --rm --network quant_network -e TIMESCALE_DSN "
+        f"{_BACKTEST_IMAGE} python -c <backtest-verify> verify smoke - {_runner_arguments()}"
+    )
+    assert (tmp_path / "docker-state.backtest-verify").read_text(encoding="utf-8") == (
+        check_script.backtest_verify_source()
+    )
+
+
+def test_backtest_passes_the_database_login_by_name_only(tmp_path: Path) -> None:
+    result, calls = _run_trade_script(
+        tmp_path, image_reference=_BACKTEST_IMAGE, arguments=_backtest_arguments()
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert not any("secret" in call for call in calls if not call.startswith("envnote "))
+    notes = [call for call in calls if call.startswith("envnote ")]
+    # Schema check, backtest and verification each receive it.
+    assert len([note for note in notes if "quant_app:secret@" in note]) == 3
+
+
+def test_backtest_forwards_config_credentials_memory_and_force(tmp_path: Path) -> None:
+    config_file = tmp_path / "strategy.yaml"
+    config_file.write_text("strategy: {}\n", encoding="utf-8")
+    credentials_file = tmp_path / "market-db.env"
+    credentials_file.write_text("MARKET_DB_DSN=postgresql://reader@db/market\n", encoding="utf-8")
+
+    result, calls = _run_trade_script(
+        tmp_path,
+        image_reference=_BACKTEST_IMAGE,
+        arguments=_backtest_arguments(
+            "--config",
+            str(config_file),
+            "--credentials",
+            str(credentials_file),
+            "--memory",
+            "6g",
+            "--force",
+        ),
+    )
+
+    assert result.returncode == 0, result.stderr
+    configuration_check = next(call for call in calls if call.startswith("run --rm -i "))
+    backtest = next(call for call in calls if "--name librae_backtest" in call)
+    verify = next(
+        call for call in calls if call.startswith("backtest-verify ") and " verify " in call
+    )
+    mount = f"-v {config_file}:/app/deployment/config.yaml:ro"
+    runner = _runner_arguments("--config", "/app/deployment/config.yaml", "--force")
+    assert "--memory 6g --memory-swap 6g" in backtest
+    assert f"--env-file {credentials_file}" in backtest
+    assert mount in backtest
+    assert backtest.endswith(f"python -m strategies.smoke.run {runner}")
+    assert mount in verify
+    assert verify.endswith(f"verify smoke - {runner}")
+    # The configuration check needs no credentials.
+    assert "--env-file" not in configuration_check
+    # The verification reads the platform database only.
+    assert "--env-file" not in verify
+
+
+def test_a_failed_backtest_is_reported_and_not_verified(tmp_path: Path) -> None:
+    result, calls = _run_trade_script(
+        tmp_path,
+        image_reference=_BACKTEST_IMAGE,
+        arguments=_backtest_arguments(),
+        extra_env={"FAKE_BACKTEST_EXIT_CODE": "137"},
+    )
+
+    assert result.returncode != 0
+    assert "Backtest of smoke failed with exit code 137" in result.stderr
+    assert "larger --memory" in result.stderr
+    assert not any(call.startswith("backtest-verify ") for call in calls)
+    assert "saved and verified" not in result.stdout
+
+
+def test_a_backtest_whose_write_does_not_verify_fails(tmp_path: Path) -> None:
+    failure = "backtest_runs has no row with backtest_cache_key"
+
+    result, _ = _run_trade_script(
+        tmp_path,
+        image_reference=_BACKTEST_IMAGE,
+        arguments=_backtest_arguments(),
+        extra_env={"FAKE_VERIFY_FAILURE": failure},
+    )
+
+    assert result.returncode != 0
+    assert failure in result.stderr
+    assert "saved and verified" not in result.stdout
+
+
+def test_a_second_backtest_on_the_host_is_refused(tmp_path: Path) -> None:
+    result, calls = _run_trade_script(
+        tmp_path,
+        image_reference=_BACKTEST_IMAGE,
+        arguments=_backtest_arguments(),
+        all_containers="librae_backtest",
+    )
+
+    assert result.returncode != 0
+    assert "another backtest is running" in result.stderr
+    assert not any("--name librae_backtest" in call for call in calls)
+
+
+def test_an_incompatible_image_stops_a_backtest_before_it_runs(tmp_path: Path) -> None:
+    failure = "Incompatible image: its librae has schema revision 15 and deploy protocol 0"
+
+    result, calls = _run_trade_script(
+        tmp_path,
+        image_reference=_BACKTEST_IMAGE,
+        arguments=_backtest_arguments(),
+        extra_env={"FAKE_LIBRAE_CHECK_FAILURE": failure},
+    )
+
+    assert result.returncode != 0
+    assert failure in result.stderr
+    assert not any(call.startswith(("run ", "backtest-verify ")) for call in calls)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (["backtest", "smoke", "--start", "2024-01-01"], "Usage: trade.sh backtest"),
+        ([*_backtest_arguments()[:4], "--end", "2024-6-30"], "--end must be a date"),
+        (
+            [*_backtest_arguments()[:2], "--start", "2024-06-30", "--end", "2024-01-01"],
+            "must be before",
+        ),
+        (_backtest_arguments("--memory", "lots"), "--memory must be a Docker size"),
+        (
+            ["backtest", "smoke", "--start", "2023-02-29", "--end", "2024-06-30"],
+            "--start is not a calendar date",
+        ),
+        ([*_backtest_arguments()[:4], "--end", "2024-04-31"], "--end is not a calendar date"),
+        (_backtest_arguments("--mode", "sim"), "Unknown backtest option: --mode"),
+        (
+            ["backtest", "not-a-package", "--start", "2024-01-01", "--end", "2024-06-30"],
+            "strategy must be",
+        ),
+    ],
+)
+def test_backtest_refuses_bad_arguments_before_docker(
+    tmp_path: Path, arguments: list[str], message: str
+) -> None:
+    result, calls = _run_trade_script(
+        tmp_path, image_reference=_BACKTEST_IMAGE, arguments=arguments
+    )
+
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert calls == []
+
+
+def test_the_backtest_image_check_needs_no_account_or_description(tmp_path: Path) -> None:
+    """Runs the streamed check as the image would, on a config with neither."""
+    strategies = tmp_path / "image" / "strategies"
+    (strategies / "smoke").mkdir(parents=True)
+    for package in (strategies, strategies / "smoke"):
+        (package / "__init__.py").write_text("", encoding="utf-8")
+    (strategies / "smoke" / "run.py").write_text("", encoding="utf-8")
+    bare = tmp_path / "bare.yaml"
+    bare.write_text("strategy:\n  symbol: MU\n", encoding="utf-8")
+
+    result, calls = _run_trade_script(
+        tmp_path / "run",
+        image_reference=_BACKTEST_IMAGE,
+        arguments=_backtest_arguments("--config", str(bare)),
+        extra_env={
+            "FAKE_RUN_CHECK": "1",
+            "FAKE_PYTHON": sys.executable,
+            "FAKE_PYTHONPATH": str(tmp_path / "image"),
+        },
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert any(call.startswith("backtest-verify ") for call in calls)
+
+
+def test_a_leap_day_is_a_date(tmp_path: Path) -> None:
+    result, _ = _run_trade_script(
+        tmp_path,
+        image_reference=_BACKTEST_IMAGE,
+        arguments=["backtest", "smoke", "--start", "2024-02-29", "--end", "2024-06-30"],
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_protocol_0_image_still_starts_and_checks_but_does_not_backtest(
+    tmp_path: Path,
+) -> None:
+    """Deployments already running images without the backtest flags keep working."""
+    environment = {"FAKE_LIBRAE_PROTOCOL": "0"}
+
+    start, _ = _run_trade_script(
+        tmp_path / "start", image_reference=_BACKTEST_IMAGE, extra_env=environment
+    )
+    check, _ = _run_trade_script(
+        tmp_path / "check",
+        image_reference=_BACKTEST_IMAGE,
+        arguments=_check_image_arguments(),
+        extra_env=environment,
+    )
+    backtest, backtest_calls = _run_trade_script(
+        tmp_path / "backtest",
+        image_reference=_BACKTEST_IMAGE,
+        arguments=_backtest_arguments(),
+        extra_env=environment,
+    )
+
+    assert start.returncode == 0, start.stderr
+    assert check.returncode == 0, check.stderr
+    assert backtest.returncode != 0
+    assert "Incompatible image: deploy protocol 0" in backtest.stderr
+    assert not any(call.startswith(("run ", "backtest-verify ")) for call in backtest_calls)
+
+
+@pytest.mark.parametrize(
+    ("previous", "expected"), [("run-1|2026-12-11T10:00:00+00:00", None), ("", "-")]
+)
+def test_a_forced_backtest_hands_the_earlier_run_to_the_verification(
+    tmp_path: Path, previous: str, expected: str | None
+) -> None:
+    result, calls = _run_trade_script(
+        tmp_path,
+        image_reference=_BACKTEST_IMAGE,
+        arguments=_backtest_arguments("--force"),
+        extra_env={"FAKE_PREVIOUS_RUN": previous},
+    )
+
+    assert result.returncode == 0, result.stderr
+    verify_calls = [call for call in calls if call.startswith("backtest-verify ")]
+    assert len(verify_calls) == 2
+    lookup, verify = verify_calls
+    runner = _runner_arguments("--force")
+    assert lookup.endswith(f"<backtest-verify> lookup smoke - {runner}")
+    # The lookup runs before the backtest, the verification after it.
+    backtest = next(call for call in calls if "--name librae_backtest" in call)
+    assert calls.index(lookup) < calls.index(backtest) < calls.index(verify)
+    assert verify.endswith(f"<backtest-verify> verify smoke {expected or previous} {runner}")
+
+
+def test_a_backtest_without_force_looks_up_nothing(tmp_path: Path) -> None:
+    result, calls = _run_trade_script(
+        tmp_path, image_reference=_BACKTEST_IMAGE, arguments=_backtest_arguments()
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert not any(" lookup " in call for call in calls)
+
+
+def test_start_checks_the_database_after_the_image_and_before_replacing_the_container() -> None:
+    script = (DEPLOY / "trade.sh").read_text(encoding="utf-8")
+    start = script[script.index("cmd_start() {") : script.index("cmd_inspect() {")]
+
+    image_check = start.index('run_image_check "${image}"')
+    database_check = start.index(
+        'check_database_schema "${image}" "${network}" "${trade_timescale_dsn}"'
+    )
+    replacement = start.index('docker rm "${container}"')
+    launch = start.index("docker run -d")
+    assert image_check < database_check < replacement < launch
