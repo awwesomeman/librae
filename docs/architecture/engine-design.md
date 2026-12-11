@@ -153,6 +153,7 @@ document scoped to layering, boundaries, and naming conventions.
   top of that are not a librae feature. See `examples/trade_report.py` for the
   caller-owned pattern and
   [Product position and system boundaries](../../architecture.md#product-position-and-system-boundaries).
+- **Decision times** ([decision](../decisions/2026-12-10-scheduled-decisions.md)): `ExecutionPolicy.decide_at` sets when the strategy is called apart from the bar timeframe. The times come from `decision_times` in `librae/core/trading_calendar.py`, the bar a decision reads from `decision_bar_start`, and the startup check from `decision_time_problem`, so every mode shares them. The backtest calls the strategy after the decision bar and before the first bar starting at or after T; every other step runs bar by bar.
 - **PositionState in core**: backtest and live share the same mutable position type, tracking `total_entry_cost` to avoid float drift when scaling.
 - **Pre-computed bars**: `_precompute_bars()` converts the DataFrame to a dict-of-dicts once up front, avoiding a per-bar `to_dict()` call in the hot loop.
 - **Immutable engine output**: frozen result dataclasses use tuple collections in engine-produced `BacktestOutput`; `Context` and `PortfolioWeights.weights` expose read-only mappings. Mutable `PositionState` remains internal.

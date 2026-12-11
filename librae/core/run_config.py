@@ -17,13 +17,13 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from functools import cached_property
 from math import isfinite
 from numbers import Real
 from typing import Any, Literal, cast, get_args
 
-from librae.core.utils import to_canonical
+from librae.core.utils import interval_to_timedelta, to_canonical
 
 RunMode = Literal["backtest", "sim", "live"]
 LiveMode = Literal["sim", "live"]
@@ -32,7 +32,8 @@ LiveMode = Literal["sim", "live"]
 MarketDataSessionMode = Literal["regular", "extended", "overnight"]
 MARKET_DATA_SESSION_MODES: tuple[str, ...] = get_args(MarketDataSessionMode)
 RebalanceResidualPolicy = Literal["discard", "fail", "defer_all", "defer_symbols"]
-DEFAULT_POLL_SECONDS = 60
+DecisionAnchor = Literal["regular_open", "regular_close"]
+DECISION_ANCHORS: tuple[str, ...] = get_args(DecisionAnchor)
 # A runtime is stale after three missed poll-cycle heartbeats. Consumers use
 # the persisted poll_seconds rather than inferring cadence from the bar timeframe.
 HEARTBEAT_STALE_AFTER_POLLS = 3
@@ -60,6 +61,66 @@ class AuxiliarySubscription:
                 raise ValueError(f"AuxiliarySubscription.{field_name} must be a non-empty string")
         object.__setattr__(self, "symbol", self.symbol.strip())
         object.__setattr__(self, "timeframe", to_canonical(self.timeframe))
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class DecideAt:
+    """One decision time per session: a regular-session open or close plus an offset.
+
+    Why the decision time is set apart from the bar timeframe:
+    docs/decisions/2026-12-10-scheduled-decisions.md
+    """
+
+    anchor: DecisionAnchor
+    offset_minutes: int
+
+    def __post_init__(self) -> None:
+        if self.anchor not in DECISION_ANCHORS:
+            raise ValueError(
+                f"decide_at anchor must be one of {DECISION_ANCHORS}, got {self.anchor!r}"
+            )
+        if isinstance(self.offset_minutes, bool) or not isinstance(self.offset_minutes, int):
+            raise ValueError(
+                f"decide_at offset_minutes must be an integer, got {self.offset_minutes!r}"
+            )
+
+
+def _decide_at_entries(value: object) -> tuple[DecideAt, ...]:
+    """Validate ``ExecutionPolicy.decide_at`` items, sorted and de-duplicated:
+    neither their order nor a repeat changes when the strategy decides."""
+    if isinstance(value, (str, Mapping)) or not isinstance(value, (list, tuple)):
+        raise ValueError("decide_at must be a list of {anchor, offset_minutes} entries or None")
+    if not value:
+        raise ValueError("decide_at must not be empty; leave it unset to decide on every bar")
+    entries: list[DecideAt] = []
+    for position, entry in enumerate(value):
+        if isinstance(entry, Mapping):
+            keys = set(entry)
+            if keys != {"anchor", "offset_minutes"}:
+                raise ValueError(
+                    f"decide_at[{position}] must have exactly the keys anchor and "
+                    f"offset_minutes, got {sorted(map(str, keys))}"
+                )
+            entry = DecideAt(anchor=entry["anchor"], offset_minutes=entry["offset_minutes"])
+        if not isinstance(entry, DecideAt):
+            raise ValueError(
+                f"decide_at[{position}] must be a mapping or DecideAt, got {type(entry).__name__}"
+            )
+        entries.append(entry)
+    return tuple(sorted(set(entries)))
+
+
+def default_poll_seconds(timeframe: str) -> int:
+    """The check cadence a run without ``runtime.poll_seconds`` uses.
+
+    A tenth of a bar, so a bar is seen soon after it is available and the
+    next poll comes well before the following bar closes; at least 5 s to
+    bound request rates, at most 300 s to bound the Stalled window and keep
+    halt and order checks frequent. Reasons:
+    docs/decisions/2026-12-10-scheduled-decisions.md
+    """
+    seconds = int(interval_to_timedelta(timeframe).total_seconds())
+    return min(max(seconds // 10, 5), 300)
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +196,11 @@ class ExecutionPolicy:
     symbol has this many usable completed observations. It is explicit and
     validated here because too short a window changes engine behavior and can
     invalidate recursive features, ADV, or strategy inputs.
+
+    ``decide_at`` calls the strategy only at the given times of each session
+    instead of on every bar; ``None`` decides on every bar. Mappings with
+    ``anchor`` and ``offset_minutes`` are accepted as entries. The timeframe
+    still sets which bars are read and on which grid orders fill.
     """
 
     max_bar_volume_participation_rate: float | None = 0.1
@@ -144,8 +210,11 @@ class ExecutionPolicy:
     live_order_timeout_seconds: int | None = None
     warmup_periods: int = 720
     rebalance_residual_policy: RebalanceResidualPolicy = "discard"
+    decide_at: tuple[DecideAt, ...] | None = None
 
     def __post_init__(self) -> None:
+        if self.decide_at is not None:
+            object.__setattr__(self, "decide_at", _decide_at_entries(self.decide_at))
         for field_name in (
             "max_bar_volume_participation_rate",
             "max_adv_participation_rate",
@@ -216,19 +285,23 @@ class ExecutionPolicy:
 
 @dataclass(frozen=True, slots=True)
 class RuntimePolicy:
-    """Operational cadence and concurrency for sim/live polling."""
+    """Operational cadence and concurrency for sim/live polling.
 
-    poll_seconds: int = DEFAULT_POLL_SECONDS
+    ``poll_seconds`` left as ``None`` is resolved by ``RunConfig`` from the
+    timeframe (``default_poll_seconds``); a value overrides it.
+    """
+
+    poll_seconds: int | None = None
     reconciliation_interval_seconds: int = 300
     market_data_workers: int = 1
 
     def __post_init__(self) -> None:
-        if (
+        if self.poll_seconds is not None and (
             isinstance(self.poll_seconds, bool)
             or not isinstance(self.poll_seconds, int)
             or self.poll_seconds < 0
         ):
-            raise ValueError("poll_seconds must be a non-negative integer")
+            raise ValueError("poll_seconds must be a non-negative integer or None")
         if (
             isinstance(self.reconciliation_interval_seconds, bool)
             or not isinstance(self.reconciliation_interval_seconds, int)
@@ -501,6 +574,8 @@ class RunConfig:
             )
         if self.mode == "live" and self.execution.rebalance_residual_policy != "discard":
             raise ValueError("rebalance_residual_policy is supported only when mode='backtest'")
+        if self.mode != "backtest" and self.execution.decide_at is not None:
+            raise ValueError("execution.decide_at is supported only when mode='backtest'")
         if len(self.symbols) != len(set(self.symbols)):
             raise ValueError("symbols must not contain duplicates")
         if len(self.symbols) > 1 and "commission_per_contract" in (self.cost_overrides or {}):
@@ -572,6 +647,12 @@ class RunConfig:
             overrides=self.instrument_overrides or {},
         )
         object.__setattr__(self, "timeframe", to_canonical(self.timeframe))
+        if self.runtime.poll_seconds is None:
+            object.__setattr__(
+                self,
+                "runtime",
+                replace(self.runtime, poll_seconds=default_poll_seconds(self.timeframe)),
+            )
         for field_name in ("start", "end", "description"):
             value = getattr(self, field_name)
             if value is not None and not isinstance(value, str):
@@ -730,9 +811,22 @@ class RunConfig:
             "cost_overrides": self.cost_overrides,
             "symbol_cost_overrides": self.symbol_cost_overrides,
             "instrument_overrides": self.instrument_overrides,
-            "execution": asdict(self.execution),
+            "execution": execution_settings(self.execution),
             "risk": asdict(self.risk),
         }
+
+
+def execution_settings(execution: ExecutionPolicy) -> dict[str, object]:
+    """An execution policy as hashed and stored with the run.
+
+    An unset ``decide_at``, deciding on every bar, is left out, as the
+    default ``session_mode`` is from the hash: a run that never sets it keeps
+    one ``config_hash`` and stored policy.
+    """
+    settings = asdict(execution)
+    if execution.decide_at is None:
+        del settings["decide_at"]
+    return settings
 
 
 # The run's environment: where and with what account it ran, not what it is.

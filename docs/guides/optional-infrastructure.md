@@ -223,7 +223,8 @@ against the first equity point; the figures cover the latest
 `queries.HISTORY_ROWS` rows), then trade count, win rate and profit factor from
 the stored summary, which changes only when a trade closes. Settings groups the run's configuration, params and
 policies; Bar Sessions is the sessions the bars cover, not when the strategy
-trades.
+trades, which Decides shows: every bar, or the `decide_at` times as clock
+times of the calendar's time zone.
 The list's mode filter (Live, Sim, Backtest, each with its strategy count)
 limits one sideways-scrolled row of strategy cards to that mode, newest start
 first, and the heading counts the cards. A card shows the strategy's name in

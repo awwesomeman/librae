@@ -511,6 +511,7 @@ def test_run_info_rows_show_a_live_run_and_dash_what_is_missing() -> None:
         "Mode": "sim",
         "Symbols": "AAA, BBB",
         "Timeframe": "H1",
+        "Decides": "every bar",
         "Bar Sessions": "Regular hours only",
         "Data Source": queries.EMPTY,
         "Data Source By Symbol": "BBB: other",
@@ -528,6 +529,36 @@ def test_run_info_rows_show_a_live_run_and_dash_what_is_missing() -> None:
     assert "Data Source By Symbol" not in rows
     assert rows["Check Interval"] == queries.EMPTY
     assert rows["Ended"] == "2026-03-01 12:00:00 UTC"
+
+
+def test_run_info_rows_show_decide_at_as_clock_times_of_the_calendar() -> None:
+    row = pd.Series(
+        {
+            "run_id": "r1",
+            "mode": "backtest",
+            "symbols": ["TXFR1"],
+            "timeframe": "M1",
+            "session_mode": "extended",
+            "data_source": "x",
+            "data_source_by_symbol": {},
+            "primary_subscriptions": [{"symbol": "TXFR1", "calendar_id": "XTAIFEX"}],
+            "poll_seconds": None,
+            "started_at": pd.Timestamp("2026-03-03 00:00", tz="UTC"),
+            "ended_at": pd.NaT,
+            "execution_policy": {
+                "decide_at": [
+                    {"anchor": "regular_close", "offset_minutes": -1},
+                    {"anchor": "regular_open", "offset_minutes": 0},
+                ]
+            },
+        }
+    )
+
+    assert dict(queries.run_info_rows(row))["Decides"] == (
+        "13:44 and 08:45 Asia/Taipei, every session"
+    )
+    row["execution_policy"] = {"warmup_periods": 720}
+    assert dict(queries.run_info_rows(row))["Decides"] == "every bar"
 
 
 def test_run_info_rows_keep_the_values_of_subscription_objects() -> None:

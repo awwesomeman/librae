@@ -17,7 +17,7 @@ import pandas as pd
 from librae.config.symbols import resolve_symbol
 from librae.core.cost_model import CostModel
 from librae.core.market_data import BarTimestampError
-from librae.core.run_config import version_settings
+from librae.core.run_config import execution_settings, version_settings
 from librae.core.trading_calendar import bar_start_problem
 from librae.core.utils import make_event_id
 from librae.integrations import AdapterFactory
@@ -371,7 +371,7 @@ class _TimescaleCallbacks:
             poll_seconds=self._config.runtime.poll_seconds,
             params=self._config.params,
             description=self._config.description,
-            execution_policy=asdict(self._config.execution),
+            execution_policy=execution_settings(self._config.execution),
             risk_policy=asdict(self._config.risk),
             config_hash=self._config.config_hash,
             execution_identity=(

@@ -28,8 +28,9 @@ strategy:
     # close after broker tick-size normalization. Market orders are unaffected.
     max_limit_price_deviation_rate: 0.10
 # Operational runtime settings are top-level and do not change config_hash.
-# poll_seconds is required for sim/live; concurrent fetching is opt-in because
-# some vendor SDK clients are not thread-safe.
+# poll_seconds defaults to a tenth of the timeframe (5 to 300 seconds);
+# concurrent fetching is opt-in because some vendor SDK clients are not
+# thread-safe.
 # poll_seconds: 5
 # reconciliation_interval_seconds: 300
 # market_data_workers: 1

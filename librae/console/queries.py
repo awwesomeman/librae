@@ -25,9 +25,10 @@ from librae.core.metrics import (
     summarize_performance,
 )
 from librae.core.readiness import next_expected_close
-from librae.core.run_config import HEARTBEAT_STALE_AFTER_POLLS
+from librae.core.run_config import HEARTBEAT_STALE_AFTER_POLLS, DecideAt
 from librae.core.trading_calendar import (
     ALWAYS_OPEN_CALENDAR,
+    decision_clock_text,
     next_segment_open_after,
     segment_closes,
 )
@@ -513,8 +514,25 @@ RUN_INFO_HINTS = {
     "\u2022 Which data is used, not when the strategy trades",
     "Check Interval": "How often the run checks for a new bar\n"
     f"\u2022 Stalled: no report for {HEARTBEAT_STALE_AFTER_POLLS} intervals\n"
-    "\u2022 Set by: runtime.poll_seconds (--poll-seconds)",
+    "\u2022 Set by: runtime.poll_seconds (--poll-seconds), else a tenth of the "
+    "timeframe, 5 to 300 seconds",
+    "Decides": "When the strategy is called\n"
+    "\u2022 Set by: execution.decide_at; bars are still read at the timeframe",
 }
+
+
+def _decides(row: pd.Series) -> str:
+    """When a run's strategy is called: its decide_at times, else every bar."""
+    policy = row.get("execution_policy")
+    entries = policy.get("decide_at") if isinstance(policy, dict) else None
+    if not entries:
+        return "every bar"
+    started = row["started_at"]
+    return decision_clock_text(
+        [DecideAt(**entry) for entry in entries],
+        row["primary_subscriptions"][0]["calendar_id"],
+        (pd.Timestamp.now(tz="UTC") if pd.isna(started) else pd.Timestamp(started)).date(),
+    )
 
 
 def run_info_rows(row: pd.Series) -> list[tuple[str, str]]:
@@ -523,6 +541,7 @@ def run_info_rows(row: pd.Series) -> list[tuple[str, str]]:
         ("Mode", _text(row["mode"])),
         ("Symbols", _text(row["symbols"])),
         ("Timeframe", _text(row["timeframe"])),
+        ("Decides", _decides(row)),
         ("Bar Sessions", _BAR_SESSIONS.get(row["session_mode"], _text(row["session_mode"]))),
         ("Data Source", _text(row["data_source"])),
     ]

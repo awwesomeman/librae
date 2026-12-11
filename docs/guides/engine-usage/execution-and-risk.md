@@ -43,6 +43,12 @@ config = RunConfig(
         # Client-side backstop; see OrderIntent.time_in_force for the
         # broker-native day/gtc/ioc/fok instruction.
         live_order_timeout_seconds=120,
+        # Backtest only. Call the strategy one minute before each
+        # regular close and at each regular open instead of on every bar.
+        decide_at=[
+            {"anchor": "regular_close", "offset_minutes": -1},
+            {"anchor": "regular_open", "offset_minutes": 0},
+        ],
     ),
     risk=RiskPolicy(
         max_position_weight=0.3,  # 30% of latest known equity
@@ -76,7 +82,8 @@ by default because many vendor SDK
 clients are not thread-safe; a value above one opts into bounded per-cycle
 concurrency. `LiveTrader.last_cycle_diagnostics` reports per-symbol fetch time,
 strategy time, broker-order time, total cycle time, and whether the cycle
-exceeded `RunConfig.runtime.poll_seconds`.
+exceeded `RunConfig.runtime.poll_seconds`. Left unset, `poll_seconds` is a
+tenth of the timeframe, at least 5 and at most 300 seconds (`default_poll_seconds`).
 
 - `max_bar_volume_participation_rate`: one cumulative per-symbol volume budget per
   simulated data event across entries, additions, reductions, ordinary
@@ -162,6 +169,35 @@ exceeded `RunConfig.runtime.poll_seconds`.
   what the *exchange* does when an order can't immediately match; this
   timeout is the engine's own backstop for cancelling a still-resting
   `day`/`gtc` order after N seconds regardless of its time-in-force.
+- `decide_at`: optional list of `{anchor, offset_minutes}`, `anchor` being
+  `regular_open` or `regular_close`; each entry gives one decision time T per
+  session, the session's regular-hours open or close plus the offset. Unset,
+  the strategy decides on every bar. Set, it is called only at these times;
+  `timeframe` still sets which bars are read and on which grid orders fill
+  ([decision](../../decisions/2026-12-10-scheduled-decisions.md)).
+  - Every symbol must be on one calendar, and before the run starts every T
+    in it must be a bar start of the feed with a completed bar before it:
+    `regular_close` −1 on M15 bars is refused, as is `regular_close` with
+    offset 0 where the session ends at its close (on the 24/7 calendar that
+    time is the next day's first bar, so it is accepted). A calendar that does not describe the
+    feed's bars, an extended intraday feed on a regular-hours-only calendar,
+    is refused too; use `session_mode: regular` there.
+  - `ctx.ts` is the start of the calendar's last bar that closes by T, and
+    `ctx.decision_at` is T. At a TAIFEX day open that is the night's last
+    bar. A bar without trades leaves `ctx.bar` empty.
+  - The decision fills at the open of the first bar starting at or after T.
+    A decision with no bar before its session closes is cancelled, recorded
+    as `decision_skipped` with reason `decision_session_closed`, and never
+    fills in a later session.
+  - Several times can fall in one gap of the data; each is decided once, in
+    order, on the data at hand. Two of one session that both order the same
+    symbol before a bar fills either raise as duplicate pending intents, as
+    on every-bar runs when an intent still waits for its symbol's bar.
+  - Bars between decision times still move marks, stops, margin and
+    drawdown checks and batch features; `period_index` counts strategy calls.
+  - Entries are sorted and de-duplicated; a set value is part of
+    `config_hash` and the strategy version.
+  - Sim and live refuse it.
 
 `OrderIntent.time_in_force` (`"day"` / `"gtc"` / `"ioc"` / `"fok"`) sets the
 order's lifetime. Leaving it unset (`None`) keeps the default one-event

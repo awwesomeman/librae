@@ -43,7 +43,11 @@ from librae.core.market_data import (
     validate_bar_starts,
     validate_ohlcv_values,
 )
-from librae.core.run_config import MARKET_DATA_SESSION_MODES, version_from_settings
+from librae.core.run_config import (
+    MARKET_DATA_SESSION_MODES,
+    execution_settings,
+    version_from_settings,
+)
 from librae.core.strategy import SIGNAL_INPUTS_COLUMN, validate_signal_inputs
 from librae.core.utils import to_canonical
 from librae.db import _bounded_statements, _storable_text, get_conn
@@ -1509,7 +1513,7 @@ def save_signal_results(
                     backtest_cache_key=backtest_cache_key,
                     params=config.params if config else None,
                     description=config.description if config else None,
-                    execution_policy=asdict(config.execution) if config else None,
+                    execution_policy=execution_settings(config.execution) if config else None,
                     risk_policy=asdict(config.risk) if config else None,
                     version_settings=run_config.version_settings(config) if config else None,
                     code_revision=revision if config else None,
@@ -1640,7 +1644,7 @@ def save_strategy_results(
         signal_inputs_by_symbol=signal_inputs_by_symbol,
         params=config.params,
         description=config.description,
-        execution_policy=asdict(config.execution),
+        execution_policy=execution_settings(config.execution),
         risk_policy=asdict(config.risk),
         config_hash=config.config_hash,
         data_source_by_symbol=data_source_by_symbol,

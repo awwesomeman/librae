@@ -85,6 +85,8 @@ class Context:
             Jan 7 00:00. Calendar logic keyed on bar starts
             (``ctx.ts in rebalance_dates``) then reads each bar's own start,
             the last index of ``market_data.history``.
+            With ``ExecutionPolicy.decide_at``, the start of the calendar
+            bar the decision reads, whether or not it had trades.
         symbol: Primary symbol (single-asset convenience).
         symbols: All configured symbols.
         bar: Current data for the primary symbol, or an empty dict when that
@@ -98,7 +100,8 @@ class Context:
             arrival events can share a timestamp, so this is not a
             business-day index, and a retried event repeats its index rather
             than advancing it.
-        decision_at: Point-in-time information frontier for this callback.
+        decision_at: Point-in-time information frontier for this callback;
+            with ``ExecutionPolicy.decide_at``, the decision time.
             ``None`` preserves the legacy single-frame contract.
         market_data: Immutable, exact-subscription as-of history. ``None``
             preserves the legacy single-frame contract.
