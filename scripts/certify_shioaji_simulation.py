@@ -10,10 +10,11 @@ found again by a new login and cancelled; a price the venue should refuse; a
 one-lot market buy, the position read through both the R1/R2 alias and the
 contract it resolves to, the margin balance; every order and the position
 read again after another login; and a market sell back to the starting
-position. Each step records what the venue answered; the report is JSON.
+position. Each step records what the venue answered; the JSON report goes
+to stdout, progress to stderr.
 
 Orders go out only while the contract's market is in session with at least
-``--min-minutes-left`` before its segment closes. Outside that, or with
+``_MIN_LEFT`` before its segment closes. Outside that, or with
 ``--no-orders``, the run checks login, traffic, contract identity,
 positions and open orders before and after a logout and a new login, and
 records the order steps as not run.
@@ -22,31 +23,33 @@ Safety:
 
 - Simulation only. Every Shioaji client this process builds must be built
   with ``simulation=True`` (``simulation_only``), ``SHIOAJI_SANDBOX`` must
-  be ``true``, and each adapter must report the paper environment;
-  otherwise the run stops before any order.
+  be ``true``, and each adapter must report the paper environment and use a
+  client the guard built; otherwise the run stops before any order.
 - No real-order credentials. A simulation account takes orders without a
   CA ("If you use simulation account, you don't have to activate CA",
   https://sinotrade.github.io/tutor/order/CA/), so the run reads only
   SHIOAJI_API_KEY and SHIOAJI_SECRET_KEY and refuses to start while
   SHIOAJI_CA_PATH, SHIOAJI_CA_PASSWORD or SHIOAJI_PERSON_ID is set.
-- Smallest size: one lot per order. The resting buy is priced at the
-  contract's limit_down, where it fills only if the market falls to its
-  limit; the refused one is priced below it. The run sells what it bought.
+- One lot per order, every order through ``_submit``, which also refuses
+  one outside the session. The resting buy is priced at the contract's
+  limit_down, where it fills only if the market falls to its limit; the
+  refused one is priced below it.
 - No market data: prices come from the contract itself, so the run makes no
   kbars, ticks or snapshots query and spends none of the traffic or kbars
-  budget the data collection and the sim deployments share. Like the
-  collector's traffic guard, it reads ``usage()`` and refuses to start when
-  the day's traffic is spent.
-- Interrupting it (Ctrl-C, SIGTERM) or a failed step cancels the orders it
-  left open and, while the market is open, trades back what it holds; the
-  report lists anything left.
+  budget shared with data collection and other runs. It reads ``usage()``
+  and refuses to start when the day's traffic is spent.
+- However the run ends (finished, failed, Ctrl-C, SIGTERM), a fresh login
+  cancels this run's open orders and reads the position: if it differs
+  from the baseline and the market is open, one lot goes back toward the
+  baseline. The report lists anything left, and a cleanup that leaves
+  anything fails the run.
 
 The report never holds the key or the login's account identifiers: every
 string in it has them replaced.
 
 Usage::
 
-    python scripts/certify_shioaji_simulation.py [--symbol TXFR1] [--out report.json]
+    python scripts/certify_shioaji_simulation.py [--symbol TXFR1] [--no-orders] > report.json
 
 Exit status: 0 certified, 1 not certified, 2 refused before login.
 """
@@ -60,6 +63,7 @@ import os
 import signal
 import sys
 import time
+import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
@@ -91,12 +95,14 @@ _ACCOUNT_FIELDS = ("account_id", "person_id", "broker_id", "username")
 _REDACTED = "<redacted>"
 # Shorter values would blank out ordinary text along with them.
 _MIN_REDACTED_LENGTH = 4
+_LOTS = 1.0
+_MIN_LEFT = timedelta(minutes=15)
+_ANSWER_TIMEOUT = timedelta(seconds=30)
+_POLL_SECONDS = 1.0
 _OPEN = frozenset({"submitted", "accepted", "partial", "cancel_pending"})
 _FINAL = frozenset({"filled", "cancelled", "rejected"})
-_POLL_SECONDS = 1.0
 
-# Every step a certified run passes, in order, and whether certification
-# needs it. A step not run counts against certification.
+# Every step, in order, and whether certification needs it.
 PLAN: tuple[tuple[str, bool], ...] = (
     ("login_simulation", True),
     ("traffic", True),
@@ -115,25 +121,23 @@ PLAN: tuple[tuple[str, bool], ...] = (
     ("fill_close", True),
     ("amend", False),
     ("partial_fill", False),
-    ("cleanup", False),
+    ("cleanup", True),
 )
-_ORDER_STEPS = frozenset(
-    {
-        "submit_resting",
-        "ack",
-        "cancel",
-        "reject",
-        "fill_open",
-        "position_reconcile",
-        "margin_reconcile",
-        "restart_terminal",
-        "fill_close",
-    }
-)
+_NOT_EXERCISED = {
+    "amend": "ShioajiAdapter has no amend; the engine cancels and places a new order",
+    "partial_fill": "one-lot orders cannot fill in part",
+}
+
+# Clients ``simulation_only`` built, so an adapter can prove its own is one.
+_SIMULATION_CLIENTS: list[Any] = []
 
 
 class SimulationNotConfirmed(RuntimeError):
     """A Shioaji client or adapter would not have been the simulation venue's."""
+
+
+class _Refused(RuntimeError):
+    """An order ``_submit`` will not send."""
 
 
 class _Stopped(Exception):
@@ -163,13 +167,16 @@ def simulation_only(sdk: Any) -> Iterator[None]:
             raise SimulationNotConfirmed(
                 f"refused a Shioaji client built with simulation={kwargs.get('simulation')!r}"
             )
-        return original(**kwargs)
+        client = original(**kwargs)
+        _SIMULATION_CLIENTS.append(client)
+        return client
 
     sdk.Shioaji = build
     try:
         yield
     finally:
         sdk.Shioaji = original
+        _SIMULATION_CLIENTS.clear()
 
 
 class Redactor:
@@ -225,7 +232,8 @@ class SimulationOrderAdapter(ShioajiAdapter):
 
     ``trading_enabled`` demands a certificate, which a simulation account
     does not need, so the read-only switch is lifted here once the adapter
-    reports the paper environment.
+    reports the paper environment on a client ``simulation_only`` built. The
+    SDK client exposes no simulation flag of its own to read instead.
     """
 
     def __init__(self, api_key: str, secret_key: str) -> None:
@@ -233,12 +241,13 @@ class SimulationOrderAdapter(ShioajiAdapter):
         super().__init__(credentials, simulation=True)
         try:
             environment = self.execution_identity().environment
+            if environment != "paper":
+                raise SimulationNotConfirmed(f"adapter reports the {environment} environment")
+            if not any(client is self._api for client in _SIMULATION_CLIENTS):
+                raise SimulationNotConfirmed("adapter's client was not built as a simulation one")
         except Exception:
             self.close()
             raise
-        if environment != "paper":
-            self.close()
-            raise SimulationNotConfirmed(f"adapter reports the {environment} environment")
         self._read_only = False
 
 
@@ -260,30 +269,24 @@ class Step:
 def verdict(steps: Iterable[Step]) -> dict[str, Any]:
     """Certified when every required step ran and none failed."""
     steps = list(steps)
-    failed = [s.name for s in steps if s.status == "fail"]
     not_run = [s.name for s in steps if s.required and s.status == "not_run"]
     blocking = [s.name for s in steps if s.required and s.status == "fail"]
     return {
         "certified": not blocking and not not_run,
-        "failed": failed,
+        "failed": [s.name for s in steps if s.status == "fail"],
         "required_not_run": not_run,
         "not_exercised": [s.name for s in steps if s.status == "not_exercised"],
     }
-
-
-def _iso(value: object) -> str | None:
-    return None if value is None else pd.Timestamp(value).isoformat()
 
 
 def _summary(report: ExecutionReport) -> dict[str, Any]:
     return {
         "order_id": report.order_id,
         "status": report.status,
-        "requested": report.requested_quantity,
         "filled": report.filled_quantity,
         "average_price": report.average_price,
         "commission": report.commission,
-        "executed_at": _iso(report.executed_at),
+        "executed_at": None if report.executed_at is None else report.executed_at.isoformat(),
     }
 
 
@@ -298,8 +301,6 @@ class Certification:
         *,
         symbol: str,
         orders: bool,
-        min_left: timedelta,
-        answer_timeout: timedelta,
         now: Callable[[], pd.Timestamp],
         sleep: Callable[[float], None],
         log: Callable[[str], None],
@@ -309,19 +310,20 @@ class Certification:
         self._secret_key = secret_key
         self.symbol = symbol
         self._orders_requested = orders
-        self._min_left = min_left
-        self._answer_timeout = answer_timeout
         self._now = now
         self._sleep = sleep
         self._log = log
         self.redact = Redactor((api_key, secret_key))
         self.steps = {name: Step(name, required) for name, required in PLAN}
+        for name, note in _NOT_EXERCISED.items():
+            self.steps[name].status, self.steps[name].note = "not_exercised", note
         self.facts: dict[str, Any] = {}
         self.interrupted = False
         self._adapter: SimulationOrderAdapter | None = None
         self._placed: dict[str, OrderRequest] = {}
-        self._partials: list[dict[str, Any]] = []
-        self._run_id = "cert-" + now().strftime("%Y%m%dT%H%M%S")
+        # Unique per run, so a rerun within the same second cannot match
+        # another run's custom_field.
+        self._run_id = f"cert-{now():%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:8]}"
         self._baseline = 0.0
         self._alias_position: PositionRequest | None = None
         self._exact_position: PositionRequest | None = None
@@ -333,21 +335,19 @@ class Certification:
         started = self._now()
         close = segment_close(started, TAIFEX_INDEX_CALENDAR)
         left = None if close is None else close - started
-        orders = self._orders_requested and left is not None and left >= self._min_left
+        orders = self._orders_requested and left is not None and left >= _MIN_LEFT
+        if orders:
+            skipped = None
+        elif not self._orders_requested:
+            skipped = "--no-orders"
+        elif left is None:
+            skipped = "the market is closed"
+        else:
+            skipped = f"the segment closes in {left / pd.Timedelta(minutes=1):.0f} min"
         self.facts.update(
             started_at=started.isoformat(),
-            segment_close=_iso(close),
-            orders=orders,
-            orders_skipped_because=(
-                None
-                if orders
-                else "--no-orders"
-                if not self._orders_requested
-                else "the market is closed"
-                if close is None
-                else f"the segment closes in {left / pd.Timedelta(minutes=1):.0f} min, "
-                f"under the {self._min_left / pd.Timedelta(minutes=1):.0f} min asked"
-            ),
+            segment_close=None if close is None else close.isoformat(),
+            orders_skipped_because=skipped,
         )
         with simulation_only(self._sdk):
             try:
@@ -359,15 +359,10 @@ class Certification:
                 self._log("interrupted: cleaning up")
             finally:
                 self._cleanup()
-        for name in _ORDER_STEPS:
-            step = self.steps[name]
-            if step.status == "not_run" and not orders:
-                step.note = f"not run: {self.facts['orders_skipped_because']}"
         self.facts["finished_at"] = self._now().isoformat()
         return self.report()
 
     def report(self) -> dict[str, Any]:
-        steps = [asdict(step) for step in self.steps.values()]
         raw = {
             "script": "certify_shioaji_simulation",
             "shioaji_version": str(getattr(self._sdk, "__version__", "unknown")),
@@ -376,7 +371,7 @@ class Certification:
             **self.facts,
             "interrupted": self.interrupted,
             "verdict": verdict(self.steps.values()),
-            "steps": steps,
+            "steps": [asdict(step) for step in self.steps.values()],
         }
         # Through JSON first, so every value the redactor sees is a plain one.
         return self.redact(json.loads(json.dumps(raw, default=str)))
@@ -385,8 +380,8 @@ class Certification:
     def step(self, name: str, *, stop: bool = True) -> Iterator[Step]:
         """Record one step; a failure ends the run there when ``stop``.
 
-        Steps that only read, or whose order the cleanup finds by client id
-        anyway, pass ``stop=False`` so one failed check does not hide the rest.
+        Steps that only read, or whose order the cleanup finds anyway, pass
+        ``stop=False`` so one failed check does not hide the rest.
         """
         record = self.steps[name]
         try:
@@ -418,12 +413,8 @@ class Certification:
     def _run(self, orders: bool) -> None:
         with self.step("login_simulation") as s:
             adapter = self._login()
-            api = adapter._api
-            s.detail.update(
-                environment=adapter.execution_identity().environment,
-                futures_account=getattr(api, "futopt_account", None) is not None,
-            )
-            s.check(s.detail["futures_account"], "the login exposed no futures account")
+            s.detail["environment"] = adapter.execution_identity().environment
+            s.check(adapter._api.futopt_account is not None, "the login exposed no futures account")
 
         with self.step("traffic") as s:
             s.detail.update(self._usage(adapter))
@@ -461,7 +452,7 @@ class Certification:
         rest = self._request("rest", "buy", "limit", price=self._limit_down, time_in_force="day")
         with self.step("submit_resting") as s:
             report, raw = self._submit(adapter, rest)
-            s.detail.update(price=self._limit_down, placement=raw, normalized=_summary(report))
+            s.detail.update(price=self._limit_down, placement=raw)
             s.check(report.status in ("submitted", "accepted"), f"placement read {report.status}")
             s.check(bool(report.order_id), "the placement carried no order id")
         rest_id = report.order_id
@@ -470,7 +461,6 @@ class Certification:
             report = self._poll(adapter, rest, rest_id, {"accepted"} | _FINAL, s)
             s.check(report.status == "accepted", f"the order read {report.status}, not accepted")
             found = self._find(adapter, rest)
-            s.detail["find_order"] = None if found is None else _summary(found)
             s.check(found is not None and found.order_id == rest_id, "find_order missed it")
             s.check(rest_id in self._open_ids(adapter), "list_open_orders missed it")
 
@@ -483,16 +473,13 @@ class Certification:
             s.check(found is not None and found.order_id == rest_id, "find_order missed it")
             s.check(found is not None and found.status == "accepted", "it no longer reads open")
             got = self._normalize(adapter, rest, adapter.get_order(rest_id, self.symbol))
-            s.detail["get_order"] = _summary(got)
             s.check(got.status == "accepted", f"get_order read {got.status}")
             s.check(rest_id in self._open_ids(adapter), "list_open_orders missed it")
 
         with self.step("cancel") as s:
             raw = adapter.cancel_order(rest_id, self.symbol)
-            report = self._normalize(adapter, rest, raw)
             s.detail["cancel_answer"] = raw
-            if report.status not in _FINAL:
-                report = self._poll(adapter, rest, rest_id, _FINAL, s)
+            report = self._settled(adapter, rest, self._normalize(adapter, rest, raw), s)
             s.detail["final"] = _summary(report)
             s.check(report.status == "cancelled", f"the order read {report.status}")
             s.check(report.filled_quantity == 0, "the resting order filled")
@@ -506,14 +493,16 @@ class Certification:
             self._fill(adapter, opening, s)
 
         with self.step("position_reconcile", stop=False) as s:
-            self._expect_position(adapter, s, self._baseline + 1)
+            self._expect_position(adapter, s, self._baseline + _LOTS)
 
         with self.step("margin_reconcile", stop=False) as s:
             balance = adapter.get_balance("TWD")
             s.detail["balance"] = balance
-            total, free = float(balance["total"]), float(balance["free"])
-            s.check(isfinite(total) and total > 0, f"equity reads {total}")
-            s.check(isfinite(free) and free > 0, f"available margin reads {free}")
+            s.check(isfinite(balance["total"]) and balance["total"] > 0, "equity is not positive")
+            s.check(
+                isfinite(balance["free"]) and balance["free"] > 0,
+                "available margin is not positive",
+            )
 
         with self.step("restart_terminal", stop=False) as s:
             adapter = self._login()
@@ -523,13 +512,12 @@ class Certification:
                 s.detail[label] = None if found is None else _summary(found)
                 s.check(
                     found is not None and found.status == expected,
-                    f"the {label} order reads "
-                    f"{'nothing' if found is None else found.status}, not {expected}",
+                    f"the {label} order does not read {expected}",
                 )
-            self._expect_position(adapter, s, self._baseline + 1)
-            tags = {adapter.broker_client_order_id(client_id) for client_id in self._placed}
-            ours = {o["id"] for o in self._open_orders(adapter) if o.get("clientOrderId") in tags}
-            s.check(not ours, f"orders of this run still open: {sorted(ours)}")
+            self._expect_position(adapter, s, self._baseline + _LOTS)
+            tags = self._tags(adapter)
+            ours = [o["id"] for o in self._open_orders(adapter) if o["clientOrderId"] in tags]
+            s.check(not ours, f"orders of this run still open: {ours}")
 
         closing = self._request(
             "close", "sell", "market", time_in_force="ioc", position_effect="close"
@@ -562,37 +550,32 @@ class Certification:
             isfinite(self._limit_down) and 0 < self._limit_down < limit_up,
             f"invalid price limits {self._limit_down}..{limit_up}",
         )
-        self._alias_position = PositionRequest(
-            symbol=self.symbol,
-            venue_symbol=self.symbol,
-            currency="TWD",
-            multiplier=1.0,
-            security_type="FUT",
-            continuous_alias=True,
-        )
-        self._exact_position = PositionRequest(
-            symbol=target,
-            venue_symbol=target,
-            currency="TWD",
-            multiplier=1.0,
-            security_type="FUT",
-            contract_month=month,
-        )
+
+        def position(venue_symbol: str, **selector: Any) -> PositionRequest:
+            return PositionRequest(
+                symbol=venue_symbol,
+                venue_symbol=venue_symbol,
+                currency="TWD",
+                multiplier=1.0,
+                security_type="FUT",
+                **selector,
+            )
+
+        self._alias_position = position(self.symbol, continuous_alias=True)
+        self._exact_position = position(target, contract_month=month)
         s.detail.update(
-            alias=str(alias.code),
             target_code=target,
-            exact_code=str(exact.code),
             delivery_month=month,
             limit_down=self._limit_down,
             limit_up=limit_up,
         )
-        self.facts.update(target_code=target, delivery_month=month)
 
     def _session_loss(self, request: OrderRequest | None, order_id: str | None) -> None:
         with self.step("session_loss", stop=False) as s:
             s.note = "the session is ended by logout; a network loss cannot be produced here"
             lost = self._adapter
-            assert lost is not None
+            if lost is None:
+                raise RuntimeError("no session to end")
             lost.close()
             self._adapter = None
             reads: dict[str, Callable[[], object]] = {
@@ -620,15 +603,15 @@ class Certification:
             s.detail["prepare_order"] = f"refused: {exc}"
         else:
             s.check(False, "prepare_order let a price below limit_down through")
-        self._placed[request.client_order_id] = request
         report: ExecutionReport | None = None
         try:
-            raw = adapter.place_order(request.to_signal())
+            report, raw = self._submit(adapter, request, prepare=False)
+        except _Refused:
+            raise
         except Exception as exc:
             s.detail["place_order"] = f"raised {type(exc).__name__}: {exc}"
         else:
             s.detail["place_order"] = raw
-            report = self._normalize(adapter, request, raw)
             if report.status not in _FINAL:
                 report = self._poll(adapter, request, report.order_id, {"accepted"} | _FINAL, s)
         found = self._find(adapter, request)
@@ -639,11 +622,8 @@ class Certification:
         elif seen.status == "rejected":
             s.detail["engine"] = "rejected: the engine records the rejection"
         elif seen.status in _OPEN:
-            final = self._normalize(
-                adapter, request, adapter.cancel_order(seen.order_id, self.symbol)
-            )
-            if final.status not in _FINAL:
-                final = self._poll(adapter, request, seen.order_id, _FINAL, s)
+            raw = adapter.cancel_order(seen.order_id, self.symbol)
+            final = self._settled(adapter, request, self._normalize(adapter, request, raw), s)
             s.detail["cancelled"] = _summary(final)
             s.status = "fail" if s.problems else "not_exercised"
             s.note = "the venue accepted a price below limit_down; the order was cancelled"
@@ -653,8 +633,7 @@ class Certification:
     def _fill(self, adapter: SimulationOrderAdapter, request: OrderRequest, s: Step) -> None:
         report, raw = self._submit(adapter, request)
         s.detail["placement"] = raw
-        if report.status not in _FINAL:
-            report = self._poll(adapter, request, report.order_id, _FINAL, s)
+        report = self._settled(adapter, request, report, s)
         s.detail["final"] = _summary(report)
         s.check(report.status == "filled", f"the order read {report.status}, not filled")
         s.check(report.filled_quantity == request.quantity, "it did not fill whole")
@@ -662,7 +641,6 @@ class Certification:
     def _expect_position(self, adapter: SimulationOrderAdapter, s: Step, size: float) -> None:
         positions = self._positions(adapter)
         s.detail["positions"] = positions
-        s.detail["expected_size"] = size
         for route, held in positions.items():
             s.check(held == size, f"the {route} position reads {held}, not {size}")
 
@@ -685,7 +663,8 @@ class Certification:
         }
 
     def _positions(self, adapter: SimulationOrderAdapter) -> dict[str, float]:
-        assert self._alias_position is not None and self._exact_position is not None
+        if self._alias_position is None or self._exact_position is None:
+            raise RuntimeError("positions read before the contract was identified")
         return {
             "alias": float(adapter.get_position(self._alias_position)["size"]),
             "exact": float(adapter.get_position(self._exact_position)["size"]),
@@ -693,12 +672,16 @@ class Certification:
 
     def _open_orders(self, adapter: SimulationOrderAdapter) -> list[dict[str, Any]]:
         return [
-            {key: order.get(key) for key in ("id", "status", "clientOrderId", "side", "amount")}
+            {key: order.get(key) for key in ("id", "status", "clientOrderId", "side")}
             for order in adapter.list_open_orders(self.symbol)
         ]
 
     def _open_ids(self, adapter: SimulationOrderAdapter) -> set[str]:
         return {str(order["id"]) for order in self._open_orders(adapter)}
+
+    def _tags(self, adapter: SimulationOrderAdapter) -> dict[str, OrderRequest]:
+        """This run's orders by the custom_field the venue carries."""
+        return {adapter.broker_client_order_id(cid): req for cid, req in self._placed.items()}
 
     def _request(
         self,
@@ -709,14 +692,14 @@ class Certification:
         price: float | None = None,
         time_in_force: TimeInForce,
         position_effect: PositionEffect = "open",
-        quantity: float = 1.0,
     ) -> OrderRequest:
+        # OrderRequest refuses a limit order without a positive finite price.
         return OrderRequest(
             client_order_id=f"{self._run_id}-{label}",
             symbol=self.symbol,
             venue_symbol=self.symbol,
             side=side,
-            quantity=quantity,
+            quantity=_LOTS,
             order_type=order_type,
             limit_price=price,
             submitted_at=self._now().to_pydatetime(),
@@ -744,15 +727,36 @@ class Certification:
         return None if raw is None else self._normalize(adapter, request, raw)
 
     def _submit(
-        self, adapter: SimulationOrderAdapter, request: OrderRequest
+        self, adapter: SimulationOrderAdapter, request: OrderRequest, *, prepare: bool = True
     ) -> tuple[ExecutionReport, dict]:
+        """Place ``request``: the only path an order of this run leaves by.
+
+        ``prepare=False`` skips the adapter's own checks, to see what the
+        venue does with an order they would refuse.
+        """
+        if request.quantity != _LOTS:
+            raise _Refused(f"{request.client_order_id} is not one lot")
         if segment_close(self._now(), TAIFEX_INDEX_CALENDAR) is None:
-            raise RuntimeError("the market closed before this order")
-        signal = adapter.prepare_order(request.to_signal())
+            raise _Refused(f"the market is closed for {request.client_order_id}")
+        signal = request.to_signal()
+        if prepare:
+            signal = adapter.prepare_order(signal)
         # Recorded before it goes out: an interrupted placement is looked up too.
         self._placed[request.client_order_id] = request
         raw = adapter.place_order(signal)
         return self._normalize(adapter, request, raw), raw
+
+    def _settled(
+        self,
+        adapter: SimulationOrderAdapter,
+        request: OrderRequest,
+        report: ExecutionReport,
+        s: Step,
+    ) -> ExecutionReport:
+        """``report``, or once it is not final, the order read until it is."""
+        if report.status in _FINAL:
+            return report
+        return self._poll(adapter, request, report.order_id, _FINAL, s)
 
     def _poll(
         self,
@@ -767,26 +771,20 @@ class Certification:
         An answer the engine could not apply is kept in the trail and
         polled past, as LiveTrader polls past it, and counts as a problem.
         """
-        deadline = self._now() + self._answer_timeout
+        deadline = self._now() + _ANSWER_TIMEOUT
         trail: list[dict[str, Any]] = s.detail.setdefault("trail", [])
         while True:
             raw = adapter.get_order(order_id, self.symbol)
             try:
                 report = self._normalize(adapter, request, raw)
             except ValueError as exc:
-                trail.append({"at": self._now().isoformat(), "raw": raw, "unreadable": str(exc)})
+                trail.append({"raw": raw, "unreadable": str(exc)})
                 s.check(False, f"an answer did not apply: {exc}")
                 report = None
             else:
-                entry = {
-                    "status": raw.get("status"),
-                    "normalized": report.status,
-                    "filled": report.filled_quantity,
-                }
-                if not trail or {k: trail[-1].get(k) for k in entry} != entry:
-                    trail.append({"at": self._now().isoformat(), **entry})
-                if report.status == "partial":
-                    self._partials.append({"order": request.client_order_id, **entry})
+                entry = {"status": raw.get("status"), "filled": report.filled_quantity}
+                if not trail or trail[-1] != entry:
+                    trail.append(entry)
                 if report.status in until:
                     return report
             if self._now() >= deadline:
@@ -803,67 +801,58 @@ class Certification:
                 "raised": True,
                 "error": f"{type(exc).__name__}: {exc}",
                 "read_as_unavailable": isinstance(exc, BrokerUnavailableError),
-                "cause": type(exc.__cause__).__name__ if exc.__cause__ else None,
             }
         return {"raised": False, "answer": answer}
 
     # -- cleanup -------------------------------------------------------------
 
     def _cleanup(self) -> None:
-        """Cancel this run's open orders and trade back what it holds."""
-        partial = self.steps["partial_fill"]
-        if self._partials:
-            partial.status, partial.detail["seen"] = "pass", self._partials
-        else:
-            partial.status = "not_exercised"
-            partial.note = "one-lot orders cannot fill in part"
-        amend = self.steps["amend"]
-        amend.status = "not_exercised"
-        amend.note = "ShioajiAdapter has no amend; the engine cancels and places a new order"
+        """Leave the account as the run found it, or say what is left."""
         record = self.steps["cleanup"]
         try:
             if self._placed:
                 self._settle(record)
-            record.status = "fail" if record.problems else "pass"
         except BaseException as exc:
-            record.status = "fail"
             record.error = self.redact(f"{type(exc).__name__}: {exc}")
             if isinstance(exc, KeyboardInterrupt):
                 self.interrupted = True
         finally:
-            try:
-                if self._adapter is not None:
-                    self.facts["traffic_end"] = self._usage(self._adapter)
-            except Exception as exc:
-                self.facts["traffic_end"] = f"unread: {type(exc).__name__}"
+            record.status = "fail" if record.problems or record.error else "pass"
             if self._adapter is not None:
+                self.facts["traffic_end"] = self._attempt(lambda: self._usage(self._adapter))
                 self._adapter.close()
                 self._adapter = None
             self._report_step(record)
 
     def _settle(self, record: Step) -> None:
+        """Cancel this run's open orders, then bring the position back toward
+        the baseline by at most one lot, judged from what the venue holds."""
         # A fresh login: the run may have stopped on a session that is gone.
         adapter = self._login()
-        held = 0.0
-        for client_id, request in self._placed.items():
-            found = self._find(adapter, request)
-            if found is None:
-                continue
-            if found.status in _OPEN:
-                found = self._normalize(
-                    adapter, request, adapter.cancel_order(found.order_id, self.symbol)
+        tags = self._tags(adapter)
+        open_orders = self._guarded(record, "list_open_orders", lambda: self._open_orders(adapter))
+        for order in open_orders or []:
+            request = tags.get(order["clientOrderId"])
+            if request is not None:
+                self._guarded(
+                    record,
+                    f"cancel {order['id']}",
+                    lambda request=request, order_id=str(order["id"]): self._cancel(
+                        adapter, request, order_id, record
+                    ),
                 )
-                if found.status not in _FINAL:
-                    found = self._poll(adapter, request, found.order_id, _FINAL, record)
-                record.detail.setdefault("cancelled", []).append(client_id)
-            if found.status in _OPEN:
-                record.check(False, f"{client_id} is still open")
-            held += found.filled_quantity if request.side == "buy" else -found.filled_quantity
-        record.detail["held_by_run"] = held
+        positions = self._guarded(record, "positions", lambda: self._positions(adapter))
+        if positions is None:
+            return
+        record.detail["positions"] = positions
+        if positions["alias"] != positions["exact"]:
+            record.check(False, "alias and target positions differ; nothing traded back")
+            return
+        held = positions["exact"] - self._baseline
         if not held:
             return
         if segment_close(self._now(), TAIFEX_INDEX_CALENDAR) is None:
-            record.check(False, f"the run still holds {held} lots; the market is closed")
+            record.check(False, f"{held} lots beyond the baseline; the market is closed")
             return
         back = self._request(
             "back",
@@ -871,13 +860,28 @@ class Certification:
             "market",
             time_in_force="ioc",
             position_effect="close",
-            quantity=abs(held),
         )
         report, _ = self._submit(adapter, back)
-        if report.status not in _FINAL:
-            report = self._poll(adapter, back, report.order_id, _FINAL, record)
-        record.detail["traded_back"] = _summary(report)
-        record.check(report.status == "filled", f"trading back read {report.status}")
+        record.detail["traded_back"] = _summary(self._settled(adapter, back, report, record))
+        left = self._positions(adapter)["exact"] - self._baseline
+        record.check(not left, f"{left} lots beyond the baseline are left")
+
+    def _cancel(
+        self, adapter: SimulationOrderAdapter, request: OrderRequest, order_id: str, record: Step
+    ) -> None:
+        report = self._normalize(adapter, request, adapter.cancel_order(order_id, self.symbol))
+        report = self._settled(adapter, request, report, record)
+        record.detail.setdefault("cancelled", []).append(_summary(report))
+        record.check(report.status not in _OPEN, f"{order_id} is still open")
+
+    @staticmethod
+    def _guarded(record: Step, what: str, call: Callable[[], Any]) -> Any:
+        """``call()``, or None with the failure recorded, so cleanup goes on."""
+        try:
+            return call()
+        except Exception as exc:
+            record.check(False, f"{what} failed: {type(exc).__name__}: {exc}")
+            return None
 
 
 def _librae_version() -> str:
@@ -898,21 +902,8 @@ def run(
     """Run a certification; returns the exit status and the report."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--symbol", default="TXFR1", help="R1/R2 alias to trade (default TXFR1)")
-    parser.add_argument("--out", default="-", help="report path, '-' for stdout (default)")
     parser.add_argument(
         "--no-orders", action="store_true", help="run only the steps that place no order"
-    )
-    parser.add_argument(
-        "--min-minutes-left",
-        type=float,
-        default=15.0,
-        help="place orders only with this long left before the segment closes (default 15)",
-    )
-    parser.add_argument(
-        "--answer-timeout",
-        type=float,
-        default=30.0,
-        help="seconds to wait for each order to reach the expected status (default 30)",
     )
     args = parser.parse_args(argv)
 
@@ -921,31 +912,22 @@ def run(
         for problem in problems:
             log(f"refused: {problem}")
         return 2, None
-    certification = Certification(
+    report = Certification(
         _require_shioaji(),
         environ["SHIOAJI_API_KEY"],
         environ["SHIOAJI_SECRET_KEY"],
         symbol=args.symbol,
         orders=not args.no_orders,
-        min_left=timedelta(minutes=args.min_minutes_left),
-        answer_timeout=timedelta(seconds=args.answer_timeout),
         now=now,
         sleep=sleep,
         log=log,
-    )
-    report = certification.run()
-    text = json.dumps(report, indent=2, ensure_ascii=False)
-    if args.out == "-":
-        print(text)
-    else:
-        with open(args.out, "w", encoding="utf-8") as handle:
-            handle.write(text + "\n")
+    ).run()
+    print(json.dumps(report, indent=2, ensure_ascii=False))
     result = report["verdict"]
     log(
         "CERTIFIED"
         if result["certified"]
-        else "NOT CERTIFIED: failed "
-        f"{result['failed'] or 'none'}, not run {result['required_not_run'] or 'none'}"
+        else f"NOT CERTIFIED: failed {result['failed']}, not run {result['required_not_run']}"
     )
     return (0 if result["certified"] else 1), report
 

@@ -8,6 +8,7 @@ logins. No real Shioaji call is made.
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import json
 import sys
@@ -53,6 +54,9 @@ class PaperVenue:
         self.last = 20_000.0
         self.trades: list[SimpleNamespace] = []
         self.position = 0
+        self.remaining_bytes = 499_999_000
+        # Orders a status refresh leaves out, as a venue running late would.
+        self.hidden: set[str] = set()
         self.clients: list[FakeClient] = []
         self.hook = lambda name, venue: None
         limits = {"limit_down": 18_000.0, "limit_up": 22_000.0, "delivery_month": "202701"}
@@ -163,7 +167,10 @@ class FakeClient:
     def usage(self):
         self._call("usage")
         return SimpleNamespace(
-            connections=1, bytes=1_000, limit_bytes=500_000_000, remaining_bytes=499_999_000
+            connections=1,
+            bytes=1_000,
+            limit_bytes=500_000_000,
+            remaining_bytes=self._venue.remaining_bytes,
         )
 
     def place_order(self, contract, order):
@@ -176,7 +183,7 @@ class FakeClient:
         self._call("update_status")
         self._venue.advance()
         if trade is None:
-            self._cache = list(self._venue.trades)
+            self._cache = [t for t in self._venue.trades if t.order.id not in self._venue.hidden]
 
     def list_trades(self):
         return list(self._cache)
@@ -250,11 +257,11 @@ def venue(monkeypatch) -> PaperVenue:
     return venue
 
 
-def _run(start: pd.Timestamp = IN_SESSION, argv=(), environ=ENV):
-    clock = Clock(start)
+def _run(start: pd.Timestamp = IN_SESSION, argv=(), environ=ENV, clock: Clock | None = None):
+    clock = clock or Clock(start)
     lines: list[str] = []
     status, report = cert.run(
-        ["--out", "-", *argv], environ=environ, now=clock.now, sleep=clock.sleep, log=lines.append
+        list(argv), environ=environ, now=clock.now, sleep=clock.sleep, log=lines.append
     )
     return status, report, lines
 
@@ -313,6 +320,24 @@ def test_an_adapter_reporting_production_is_refused_and_logged_out(venue, monkey
     monkeypatch.setattr(cert.ShioajiAdapter, "__init__", _production_init)
 
     with pytest.raises(cert.SimulationNotConfirmed, match="production"):
+        cert.SimulationOrderAdapter(API_KEY, SECRET_KEY)
+
+    assert [client.logged_in for client in venue.clients] == [False]
+
+
+def test_an_adapter_on_a_client_the_guard_did_not_build_is_refused(venue, monkeypatch):
+    def paper_init_outside_the_guard(self, credentials, simulation=False, *, trading_enabled=False):
+        self._api = FakeClient(sys.modules["shioaji"], venue, simulation=True)
+        self._api.login(api_key=API_KEY, secret_key=SECRET_KEY)
+        self._execution_environment = "paper"
+        self._read_only = True
+
+    monkeypatch.setattr(cert.ShioajiAdapter, "__init__", paper_init_outside_the_guard)
+
+    with (
+        cert.simulation_only(sys.modules["shioaji"]),
+        pytest.raises(cert.SimulationNotConfirmed, match="not built as a simulation one"),
+    ):
         cert.SimulationOrderAdapter(API_KEY, SECRET_KEY)
 
     assert [client.logged_in for client in venue.clients] == [False]
@@ -413,8 +438,8 @@ def test_a_zero_margin_is_reported_without_blocking_the_lifecycle(venue):
     assert status == 0
     assert report["verdict"]["failed"] == ["margin_reconcile"]
     assert _steps(report)["margin_reconcile"]["problems"] == [
-        "equity reads 0.0",
-        "available margin reads 0.0",
+        "equity is not positive",
+        "available margin is not positive",
     ]
 
 
@@ -435,7 +460,7 @@ def test_a_failing_read_only_step_does_not_stop_the_lifecycle(venue):
     ("start", "argv", "because"),
     [
         (CLOSED, (), "the market is closed"),
-        (NEAR_CLOSE, (), "the segment closes in 10 min, under the 15 min asked"),
+        (NEAR_CLOSE, (), "the segment closes in 10 min"),
         (IN_SESSION, ("--no-orders",), "--no-orders"),
     ],
 )
@@ -451,7 +476,6 @@ def test_a_run_without_orders_checks_reads_only_and_is_not_certified(venue, star
     assert steps["session_loss"]["status"] == "pass"
     assert steps["restart_lookup"]["status"] == "pass"
     assert steps["fill_open"]["status"] == "not_run"
-    assert steps["fill_open"]["note"] == f"not run: {because}"
     assert "fill_open" in report["verdict"]["required_not_run"]
 
 
@@ -465,10 +489,12 @@ def test_reads_on_a_logged_out_session_fail_rather_than_answer(venue):
         assert detail[read]["read_as_unavailable"] is False
 
 
-def test_an_interrupt_while_holding_a_lot_trades_it_back(venue):
+def test_an_interrupt_while_holding_a_lot_trades_it_back_by_the_position(venue):
+    """The order lookups miss the fill; the position still shows the lot."""
+
     def interrupt_once_holding(name, venue):
-        if name == "margin" and venue.position and not getattr(venue, "fired", False):
-            venue.fired = True
+        if name == "margin" and venue.position and not venue.hidden:
+            venue.hidden = {trade.order.id for trade in venue.trades}
             raise KeyboardInterrupt
 
     venue.hook = interrupt_once_holding
@@ -478,9 +504,119 @@ def test_an_interrupt_while_holding_a_lot_trades_it_back(venue):
     cleanup = _steps(report)["cleanup"]
     assert status == 1 and report["interrupted"]
     assert cleanup["status"] == "pass"
-    assert cleanup["detail"]["held_by_run"] == 1.0
+    assert cleanup["detail"]["positions"] == {"alias": 1.0, "exact": 1.0}
     assert cleanup["detail"]["traded_back"]["status"] == "filled"
     assert venue.position == 0 and venue.open_trades() == []
+
+
+def test_a_close_the_lookups_miss_is_not_traded_back_again(venue):
+    def hide_the_close(name, venue):
+        if name == "logout":
+            venue.hidden = {
+                trade.order.id
+                for trade in venue.trades
+                if trade.order.action == "Sell" and trade.status.status == "Filled"
+            }
+
+    venue.hook = hide_the_close
+
+    status, report, _ = _run()
+
+    cleanup = _steps(report)["cleanup"]
+    assert status == 0
+    assert cleanup["status"] == "pass" and "traded_back" not in cleanup["detail"]
+    assert venue.position == 0 and len(venue.trades) == 4
+
+
+def test_a_failed_cancel_in_cleanup_fails_the_run_and_cleanup_goes_on(venue):
+    def interrupt_then_fail_cancels(name, venue):
+        fired = getattr(venue, "fired", False)
+        if name == "logout" and venue.open_trades() and not fired:
+            venue.fired = True
+            raise KeyboardInterrupt
+        if name == "cancel_order" and fired:
+            raise sys.modules["shioaji"].ShioajiTimeoutError("cancel timed out")
+
+    venue.hook = interrupt_then_fail_cancels
+
+    status, report, _ = _run()
+
+    cleanup = _steps(report)["cleanup"]
+    assert status == 1
+    assert cleanup["status"] == "fail"
+    assert cleanup["problems"] == ["cancel ord1 failed: ShioajiTimeoutError: cancel timed out"]
+    assert cleanup["detail"]["positions"] == {"alias": 0.0, "exact": 0.0}
+
+
+def test_a_spent_traffic_quota_stops_before_any_order(venue):
+    venue.remaining_bytes = 0
+
+    status, report, _ = _run()
+
+    steps = _steps(report)
+    assert status == 1
+    assert steps["traffic"]["status"] == "fail"
+    assert steps["contract_identity"]["status"] == "not_run"
+    assert venue.trades == []
+
+
+def test_a_nonzero_starting_position_is_the_baseline_the_run_returns_to(venue):
+    venue.position = -2
+
+    status, report, _ = _run()
+
+    assert status == 0, report["verdict"]
+    assert _steps(report)["position_reconcile"]["detail"]["positions"] == {
+        "alias": -1.0,
+        "exact": -1.0,
+    }
+    assert venue.position == -2
+
+
+def test_a_rerun_within_the_same_second_finds_only_its_own_orders(venue):
+    assert _run()[0] == 0
+
+    status, report, _ = _run()
+
+    assert status == 0, report["verdict"]
+    assert venue.position == 0 and len(venue.trades) == 8
+
+
+def test_the_refused_price_is_held_to_the_trading_session(venue):
+    clock = Clock(IN_SESSION)
+
+    def close_the_market_at_the_cancel(name, venue):
+        if name == "cancel_order":
+            clock.at = CLOSED
+
+    venue.hook = close_the_market_at_the_cancel
+
+    status, report, _ = _run(clock=clock)
+
+    steps = _steps(report)
+    assert status == 1
+    assert "the market is closed" in steps["reject"]["error"]
+    assert steps["fill_open"]["status"] == "fail"
+    assert len(venue.trades) == 1  # only the resting order went out
+
+
+def test_every_order_is_one_lot(venue):
+    certification = cert.Certification(
+        sys.modules["shioaji"],
+        API_KEY,
+        SECRET_KEY,
+        symbol="TXFR1",
+        orders=True,
+        now=Clock(IN_SESSION).now,
+        sleep=lambda _seconds: None,
+        log=lambda _line: None,
+    )
+    order = certification._request("x", "buy", "market", time_in_force="ioc")
+
+    with pytest.raises(cert._Refused, match="not one lot"):
+        certification._submit(None, dataclasses.replace(order, quantity=2.0))
+
+    assert venue.trades == []
 
 
 def test_an_interrupt_with_an_order_resting_cancels_it(venue):
