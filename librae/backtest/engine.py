@@ -536,53 +536,31 @@ def _primary_events(
     return events
 
 
-def _warmup_events(
+def _first_trading_event(
     events: Sequence[_PrimaryEvent],
     symbols: Sequence[str],
     *,
     start: pd.Timestamp,
     history_periods: int,
-) -> frozenset[int]:
-    """Positions of the events a run from ``start`` reads only as history.
+) -> int:
+    """Position of the first event a run from ``start`` decides on.
 
-    Warmup lasts until the first event whose bars all start at or after
-    ``start`` once every symbol has ``history_periods`` bars, counting its
-    own: the readiness a polling sim waits for. When it completes, a sim
-    decides every symbol's newest bar, so an earlier event that holds only
-    newest bars starting at or after ``start`` is decided too; off one bar
-    grid, another symbol's newest bar can complete before the event that
-    completes the warmup.
+    It is the first whose bars all start at or after ``start`` once every
+    symbol has ``history_periods`` bars, counting its own: the readiness a
+    polling sim waits for. The events before it are warmup.
     """
     counts = dict.fromkeys(symbols, 0)
-    ready: int | None = None
     for position, event in enumerate(events):
         for _, step_symbols in event.steps:
             for symbol in step_symbols:
                 counts[symbol] += 1
         if event.steps[0][0] >= start and min(counts.values()) >= history_periods:
-            ready = position
-            break
-    if ready is None:
-        raise ValueError(
-            f"no bar at or after start {start.isoformat()} has {history_periods} bars of "
-            f"warmup history for every symbol (bars per symbol: {counts}); supply at least "
-            "execution.history_periods bars before start"
-        )
-    newest: dict[str, int] = {}
-    for position in range(ready + 1):
-        for _, step_symbols in events[position].steps:
-            newest.update(dict.fromkeys(step_symbols, position))
-    decided = {
-        position
-        for position in set(newest.values())
-        if events[position].steps[0][0] >= start
-        and all(
-            newest[symbol] == position
-            for _, step_symbols in events[position].steps
-            for symbol in step_symbols
-        )
-    }
-    return frozenset(range(ready)) - decided
+            return position
+    raise ValueError(
+        f"no bar at or after start {start.isoformat()} has {history_periods} bars of "
+        f"warmup history for every symbol (bars per symbol: {counts}); supply at least "
+        "execution.history_periods bars before start"
+    )
 
 
 class _MarketDataReplay:
@@ -1626,8 +1604,8 @@ class Backtest:
         strategy: Strategy subclass.
         config: RunConfig — see "config=RunConfig" above. With
               ``config.start``, the bars before it are warmup: history only,
-              never decided, filled or valued on. The first decision is on
-              the first bar at or after it once every symbol has
+              never decided, filled or valued on. Trading starts on the
+              first bar at or after it once every symbol has
               ``execution.history_periods`` bars, as a sim waits for.
         initial_balance: Starting cash — direct-args style.
         strategy_name: Override strategy name (default: from config or snake_case of class name).
@@ -2320,22 +2298,28 @@ class Backtest:
         )
         triggers = self._decision_triggers(events) if self._decide_at is not None else None
         trigger_position = 0
-        warmup: frozenset[int] = frozenset()
+        first_trading_event = 0
         if self._start is not None:
-            warmup = _warmup_events(
+            first_trading_event = _first_trading_event(
                 events,
                 self._symbols,
                 start=self._start,
                 history_periods=self._history_periods,
             )
-            self._trading_start = next(
-                event.steps[0][0] for position, event in enumerate(events) if position not in warmup
+            self._trading_start = events[first_trading_event].steps[0][0]
+            # The first event at or after start may come well after it (a
+            # session's open after a midnight start); only a later first
+            # decision means the warmup was short.
+            first_event = next(
+                position
+                for position, event in enumerate(events)
+                if event.steps[0][0] >= self._start
             )
-            if self._trading_start > self._start:
+            if first_trading_event > first_event:
                 logger.warning(
                     "Backtest from %s first decides at %s, once every symbol has "
                     "%d bars of history",
-                    self._start,
+                    events[first_event].steps[0][0],
                     self._trading_start,
                     self._history_periods,
                 )
@@ -2352,7 +2336,7 @@ class Backtest:
                 )
             if market_data_replay is not None and decided_at is not None:
                 market_data_replay.advance_frontier(decided_at)
-            if event_position in warmup:
+            if event_position < first_trading_event:
                 # Warmup is history only, as the bars a sim fetches before its
                 # first decision: nothing is decided, filled or valued on it.
                 for ts, step_symbols in primary_event.steps:
@@ -3154,7 +3138,7 @@ class Backtest:
         All metadata is auto-derived from the engine state:
         - run_id: generated in run()
         - started_at/ended_at: from self._timeline; with config.start,
-          started_at is the first bar decided on
+          started_at is the first bar the run trades on
         - symbol: from self._symbols[0]
         - strategy_name: from type(strategy).__name__
         - timeframe: inferred from data index

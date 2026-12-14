@@ -171,6 +171,18 @@ def _calls(strategy: _Flip) -> list[tuple]:
             73,
             id="decide_at after a short warmup",
         ),
+        pytest.param(
+            2,
+            ExecutionPolicy(
+                max_bar_volume_participation_rate=None,
+                warmup_periods=11,
+                decide_at=(DecideAt(anchor="regular_open", offset_minutes=600),),
+            ),
+            "H1",
+            33,
+            73,
+            id="decide_at time at the ready bar's start, reading a warmup bar",
+        ),
     ],
 )
 def test_a_backtest_from_start_decides_and_fills_as_a_sim_started_there(
@@ -424,8 +436,8 @@ def _symbol_bars(symbol: str, index: pd.DatetimeIndex, base: float) -> pd.DataFr
 
 
 def _two_symbol_config(calendars: dict[str, str], execution: ExecutionPolicy, **fields):
+    fields.setdefault("mode", "sim")
     return make_test_cfg(
-        mode="sim",
         symbols=list(calendars),
         instrument_overrides={
             symbol: {"instrument_type": "spot", "currency": "USDT", "calendar_id": calendar}
@@ -463,44 +475,45 @@ def test_a_symbol_listed_later_holds_the_first_decision_until_it_is_warm(decide_
     assert min(pd.Timestamp(event.ts) for event in events) > b_index[5]
 
 
-@pytest.mark.parametrize(
-    "warmup_periods",
-    [
-        pytest.param(2, id="warmup full at start"),
-        pytest.param(4, id="warmup completes on B after start"),
-        pytest.param(5, id="warmup completes later still"),
-    ],
-)
-def test_symbols_on_different_calendars_decide_as_a_sim_from_start(warmup_periods: int) -> None:
+def test_symbols_on_different_calendars_decide_as_a_sim_from_start() -> None:
     """A on 24/7 days and B on XNYS sessions are off one grid, so events are
-    ordered by availability. When B's warmup completes, A's newest bar,
-    available before it, is decided too, as a sim decides every symbol's
-    newest bar once it is ready."""
-    pytest.importorskip("exchange_calendars")
-    days = pd.date_range("2026-01-01", "2026-01-31", freq="D", tz="UTC")
-    holidays = {"01-01", "01-19"}
-    sessions = pd.DatetimeIndex(
-        [
-            day + pd.Timedelta(hours=14, minutes=30)
-            for day in days
-            if day.dayofweek < 5 and day.strftime("%m-%d") not in holidays
-        ]
-    )
-    data = pd.concat([_symbol_bars("A", days, 100.0), _symbol_bars("B", sessions, 200.0)])
-    execution = ExecutionPolicy(
-        max_bar_volume_participation_rate=None, warmup_periods=warmup_periods
-    )
-    config = _two_symbol_config(
-        {"A": "24/7", "B": "XNYS"}, execution, timeframe="D1", session_mode="regular"
-    )
-
+    ordered by availability."""
     _assert_backtest_is_the_sim(
         lambda: _FlipEach(pd.Timestamp("2026-01-26", tz="UTC")),
-        data,
-        config,
+        _24_7_and_xnys(),
+        _calendars_config({"A": "24/7", "B": "XNYS"}, 2),
         pd.Timestamp("2026-01-06", tz="UTC"),
         CostModel.zero(),
     )
+
+
+def test_off_one_grid_a_sim_launched_before_readiness_also_decides_a_newest_bar() -> None:
+    """B's fourth bar completes on Jan 7 at 21:00. The backtest decides first
+    there. A sim launched before then decides, once ready, every symbol's
+    newest bar, so also A's Jan 6 bar, completed at midnight when B had
+    three: the strategy sees B missing from ``ctx.bars`` and handles it."""
+    data = _24_7_and_xnys()
+    config = _calendars_config({"A": "24/7", "B": "XNYS"}, 4)
+    backtest_strategy = _FlipEach(pd.Timestamp("2026-01-26", tz="UTC"))
+    Backtest(
+        data,
+        backtest_strategy,
+        config=replace(config, mode="backtest", start="2026-01-06"),
+        cost_model=CostModel.zero(),
+    ).run()
+    sim_strategy = _FlipEach(pd.Timestamp("2026-01-26", tz="UTC"))
+    sim = _Feed(sim_strategy, data, config, cost_model=CostModel.zero())
+    sim.poll_from(pd.Timestamp("2026-01-07", tz="UTC"))
+
+    assert _decisions(backtest_strategy)[0] == (
+        pd.Timestamp("2026-01-07 21:00", tz="UTC"),
+        0,
+        ("B",),
+    )
+    assert _decisions(sim_strategy)[:2] == [
+        (pd.Timestamp("2026-01-07", tz="UTC"), 0, ("A",)),
+        (pd.Timestamp("2026-01-07 21:00", tz="UTC"), 1, ("B",)),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -617,3 +630,271 @@ def test_a_rolled_minute_future_deciding_at_set_times_starts_as_a_sim() -> None:
         ("open", "roll", "TX202612"),
         ("close", "", "TX202612"),
     ]
+
+
+# ── Readiness, contiguity and ordering ────────────────────────────────────
+
+
+class _BuyAll(Strategy):
+    """Buys every symbol of the run, with a bar in the event or not, on its
+    first call or at ``buy_at``, and closes what it holds at ``close_at``."""
+
+    def __init__(self, close_at: pd.Timestamp, buy_at: pd.Timestamp | None = None) -> None:
+        self.buy_at = buy_at
+        self.close_at = close_at
+        self.calls: list[Context] = []
+
+    def on_bar(self, ctx: Context) -> list[OrderIntent]:
+        self.calls.append(ctx)
+        ts = pd.Timestamp(ctx.ts)
+        if ts == self.buy_at or (self.buy_at is None and len(self.calls) == 1):
+            return [
+                OrderIntent(symbol=symbol, action="long", quantity=1.0) for symbol in ctx.symbols
+            ]
+        if ts == self.close_at:
+            return [OrderIntent(symbol=symbol, action="close") for symbol in ctx.positions]
+        return []
+
+
+def _gapped_pair() -> tuple[pd.DataFrame, pd.DatetimeIndex]:
+    """A from 00:00 without its 12:00 bar; B listed at 07:00 without its
+    11:00 bar, so with five bars of warmup B is ready at 12:00, when A has
+    no bar."""
+    index = pd.date_range("2025-01-01", periods=40, freq="h", tz="UTC")
+    data = pd.concat(
+        [
+            _symbol_bars("A", index.delete(12), 100.0),
+            _symbol_bars("B", index[7:].delete(4), 200.0),
+        ]
+    )
+    return data, index
+
+
+def test_nothing_is_decided_or_filled_before_every_symbol_is_ready() -> None:
+    """A's 11:00 bar is A's newest when B becomes ready at 12:00; deciding on
+    it would let an order for B fill on B's 12:00 bar, before the run was
+    ready. The run decides first on B's 12:00 bar and trades every event
+    from there."""
+    data, index = _gapped_pair()
+    config = _two_symbol_config(
+        {"A": "24/7", "B": "24/7"},
+        ExecutionPolicy(max_bar_volume_participation_rate=None, warmup_periods=5),
+        mode="backtest",
+        start=index[9].isoformat(),
+    )
+    strategy = _BuyAll(close_at=index[20])
+    result = Backtest(data, strategy, config=config, cost_model=CostModel.zero()).run()
+
+    assert pd.Timestamp(strategy.calls[0].ts) == index[12]
+    assert min(pd.Timestamp(event.ts) for event in result.position_events) == index[13]
+    assert [point.ts for point in result.account.equity_curve] == list(index[12:])
+
+
+def test_orders_for_symbols_without_a_bar_fill_as_in_a_sim() -> None:
+    """After readiness, a decision on B's 20:00 bar, which A lacks, still
+    orders A; it fills on A's next bar in both runs."""
+    data, index = _gapped_pair()
+    data = data.drop(("A", index[20]))
+    config = _two_symbol_config(
+        {"A": "24/7", "B": "24/7"},
+        ExecutionPolicy(max_bar_volume_participation_rate=None, warmup_periods=3),
+    )
+
+    events = _assert_backtest_is_the_sim(
+        lambda: _BuyAll(close_at=index[25], buy_at=index[20]),
+        data,
+        config,
+        index[13],
+        CostModel.zero(),
+    )
+
+    assert ("A", pd.Timestamp(index[21])) in {
+        (event.symbol, pd.Timestamp(event.ts)) for event in events
+    }
+
+
+def _three_calendars() -> tuple[pd.DataFrame, dict[str, str]]:
+    """A on 24/7 days, B on XNYS and C on TAIFEX regular sessions: three bar
+    grids, each completing at its own time of day."""
+    pytest.importorskip("exchange_calendars")
+    from datetime import date
+
+    from librae.core.trading_calendar import _session_segments, sessions_in_range
+
+    def opens(calendar_id: str) -> pd.DatetimeIndex:
+        return pd.DatetimeIndex(
+            [
+                _session_segments(calendar_id, day, "regular")[0][0]
+                for day in sessions_in_range(date(2026, 1, 2), date(2026, 2, 6), calendar_id)
+            ]
+        )
+
+    days = pd.date_range("2026-01-01", "2026-02-06", freq="D", tz="UTC")
+    data = pd.concat(
+        [
+            _symbol_bars("A", days, 100.0),
+            _symbol_bars("B", opens("XNYS"), 200.0),
+            _symbol_bars("C", opens("XTAIFEX"), 300.0),
+        ]
+    )
+    return data, {"A": "24/7", "B": "XNYS", "C": "XTAIFEX"}
+
+
+def _calendars_config(calendars: dict[str, str], warmup_periods: int, **fields) -> RunConfig:
+    return _two_symbol_config(
+        calendars,
+        ExecutionPolicy(max_bar_volume_participation_rate=None, warmup_periods=warmup_periods),
+        timeframe="D1",
+        session_mode="regular",
+        **fields,
+    )
+
+
+def test_three_calendars_decide_as_a_sim_from_start() -> None:
+    data, calendars = _three_calendars()
+    warmup_periods = 2
+
+    _assert_backtest_is_the_sim(
+        lambda: _FlipEach(pd.Timestamp("2026-02-02", tz="UTC")),
+        data,
+        _calendars_config(calendars, warmup_periods),
+        pd.Timestamp("2026-01-06", tz="UTC"),
+        CostModel.zero(),
+    )
+
+
+@pytest.mark.parametrize("start", ["2026-01-06", "2026-01-07 03:00", "2026-01-08 12:00"])
+@pytest.mark.parametrize("warmup_periods", [2, 4, 5, 6])
+def test_three_calendars_trade_every_event_from_the_first_decision(
+    warmup_periods: int, start: str
+) -> None:
+    """The first decision is on the first event whose bars all start at or
+    after start once every symbol has its warmup; every later event is
+    valued, so no position goes unmarked between two decisions."""
+    data, calendars = _three_calendars()
+    at = pd.Timestamp(start, tz="UTC")
+    strategy = _FlipEach(pd.Timestamp("2026-02-02", tz="UTC"))
+    backtest = Backtest(
+        data,
+        strategy,
+        config=_calendars_config(calendars, warmup_periods, mode="backtest", start=start),
+        cost_model=CostModel.zero(),
+    )
+    result = backtest.run()
+
+    first = pd.Timestamp(strategy.calls[0].ts)
+    counts = dict.fromkeys(calendars, 0)
+    expected = None
+    available = {
+        symbol: [
+            pd.Timestamp(period_close(bar, "D1", calendars[symbol], session_mode="regular"))
+            for bar in data.xs(symbol, level="symbol").index
+        ]
+        for symbol in calendars
+    }
+    for instant in sorted({close for closes in available.values() for close in closes}):
+        bars = {
+            symbol: data.xs(symbol, level="symbol").index[closes.index(instant)]
+            for symbol, closes in available.items()
+            if instant in closes
+        }
+        for symbol in bars:
+            counts[symbol] += 1
+        if min(bars.values()) >= at and min(counts.values()) >= warmup_periods:
+            expected = instant
+            break
+    assert first == expected
+    curve = [point.ts for point in result.account.equity_curve]
+    assert curve == sorted(
+        {close for closes in available.values() for close in closes if close >= first}
+    )
+
+
+def _24_7_and_xnys() -> pd.DataFrame:
+    """A on 24/7 days and B on January's XNYS sessions."""
+    pytest.importorskip("exchange_calendars")
+    days = pd.date_range("2026-01-01", "2026-01-31", freq="D", tz="UTC")
+    holidays = {"01-01", "01-19"}
+    sessions = pd.DatetimeIndex(
+        [
+            day + pd.Timedelta(hours=14, minutes=30)
+            for day in days
+            if day.dayofweek < 5 and day.strftime("%m-%d") not in holidays
+        ]
+    )
+    return pd.concat([_symbol_bars("A", days, 100.0), _symbol_bars("B", sessions, 200.0)])
+
+
+def test_no_warning_when_start_falls_before_the_first_session_bar(caplog) -> None:
+    """Start at midnight; B's first bar at or after it opens at 14:30, and
+    the warmup is full there."""
+    data = _24_7_and_xnys()
+    config = _calendars_config({"A": "24/7", "B": "XNYS"}, 2, mode="backtest", start="2026-01-06")
+    Backtest(
+        data,
+        _FlipEach(pd.Timestamp("2026-01-26", tz="UTC")),
+        config=config,
+        cost_model=CostModel.zero(),
+    ).run()
+
+    assert "first decides at" not in caplog.text
+
+
+def test_a_short_warmup_is_warned_about(caplog) -> None:
+    data = _24_7_and_xnys()
+    config = _calendars_config({"A": "24/7", "B": "XNYS"}, 5, mode="backtest", start="2026-01-06")
+    Backtest(
+        data,
+        _FlipEach(pd.Timestamp("2026-01-26", tz="UTC")),
+        config=config,
+        cost_model=CostModel.zero(),
+    ).run()
+
+    assert "first decides at" in caplog.text
+
+
+def test_an_adv_cap_limits_fills_as_in_a_sim() -> None:
+    """ADV over four daily sessions of 1,000 at a 0.05% cap allows 0.5 a
+    session: an order for 1 fills half."""
+    execution = ExecutionPolicy(
+        max_bar_volume_participation_rate=None,
+        warmup_periods=2,
+        adv_lookback_sessions=4,
+        max_adv_participation_rate=0.0005,
+    )
+    data = _bars(16, "D1")
+    starts = data.index.get_level_values("datetime")
+
+    events = _assert_backtest_is_the_sim(
+        lambda: _FlipEach(starts[12]),
+        data.rename(index={SYMBOL: "A"}, level="symbol"),
+        _two_symbol_config({"A": "24/7"}, execution, timeframe="D1"),
+        starts[5],
+        CostModel.zero(),
+    )
+
+    assert {event.fill_quantity for event in events} == {0.5}
+
+
+def test_the_sim_feature_window_with_decide_at_is_warmup_periods() -> None:
+    """Decision times compute features again from the bar cache, through the
+    same window as every bar."""
+    windows: list[int] = []
+
+    def features(history: pd.DataFrame) -> pd.DataFrame:
+        windows.append(len(history))
+        return history
+
+    execution = ExecutionPolicy(
+        max_bar_volume_participation_rate=None,
+        warmup_periods=2,
+        adv_lookback_sessions=4,
+        max_adv_participation_rate=1.0,
+        decide_at=(DecideAt(anchor="regular_open", offset_minutes=600),),
+    )
+    strategy = _Flip()
+    sim = _Sim(strategy, _bars(24 * 3), execution, timeframe="H1", feature_fn=features)
+    sim.poll_from(30)
+
+    assert strategy.calls
+    assert set(windows) == {2}
