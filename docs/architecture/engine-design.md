@@ -110,7 +110,8 @@ document scoped to layering, boundaries, and naming conventions.
 
 | Type | Description |
 |------|------|
-| `BacktestOutput` | run metadata, one account's performance, currency-labelled order events, and optional position/allocation snapshots |
+| `BacktestOutput` | run metadata, one account's performance, currency-labelled order events, optional position/allocation snapshots, and the run's execution facts |
+| `ExecutionFacts` | counts and shares of a backtest's fills that rest on assumptions (same-bar fills, market-default costs, unborrowed shorts, several fills on one bar); logged with the run, not stored in the database |
 | `TabularArtifact` | versioned manifest plus logical DataFrames for caller-selected local serialization |
 | `AccountPerformance` | one account's currency, initial cash, final equity, net PnL, equity curve, and metrics |
 | `RunMetadata` | run_id, strategy, symbols, timeframe, mode, data source, and start/end/run timestamps |

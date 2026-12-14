@@ -86,6 +86,8 @@ class AccountBacktestResult:
     initial_cash: float
     final_equity: float
     exposed_periods: int = 0
+    # Symbol-bars a spot short was held with no borrow_rate on its bar.
+    unborrowed_short_bars: int = 0
 
 
 @dataclass(frozen=True)

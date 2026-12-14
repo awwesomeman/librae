@@ -19,9 +19,9 @@ All parameters are scalars for vectorbt compatibility in future param sweeps.
 from __future__ import annotations
 
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from math import isfinite
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from librae.config.market_config import MarketConfig
@@ -29,6 +29,9 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+# Where a symbol's costs came from, most specific first; see cost_source.
+CostSource = Literal["explicit", "symbol_override", "run_override", "product", "market_default"]
 
 
 @dataclass(frozen=True)
@@ -225,6 +228,35 @@ class CostModel:
             + self.calc_slippage(quantity, bar_volume=bar_volume)
             + self.calc_tax(price, quantity)
         )
+
+
+# The fields that price a fill; multiplier and tick_size describe the contract.
+_PRICING_FIELDS = frozenset(field.name for field in fields(CostModel)) - {"multiplier", "tick_size"}
+
+
+def cost_source(
+    config: RunConfig,
+    symbol: str | None = None,
+    override: CostModel | None = None,
+) -> CostSource:
+    """The most specific layer that set any of ``symbol``'s pricing fields.
+
+    Follows ``CostModel.from_config``'s priority. ``market_default`` means
+    only the market-level defaults price the symbol's fills: no override and
+    no product fee is specific to it.
+    """
+    if override is not None:
+        return "explicit"
+    symbol = symbol if symbol is not None else config.symbol
+    if _PRICING_FIELDS & set((config.symbol_cost_overrides or {}).get(symbol, {})):
+        return "symbol_override"
+    if _PRICING_FIELDS & set(config.cost_overrides or {}):
+        return "run_override"
+    from librae.config.symbols import product_of
+
+    if product_of(symbol, (config.instrument_overrides or {}).get(symbol, {})) is not None:
+        return "product"
+    return "market_default"
 
 
 def _cost_fields(
