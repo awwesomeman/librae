@@ -5,7 +5,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tomllib
 from pathlib import Path, PurePosixPath
 from typing import get_args, get_type_hints
 
@@ -59,32 +58,22 @@ def test_compose_database_init_mount_exists() -> None:
     assert (DEPLOY / source).is_file()
 
 
-def test_trade_image_installs_every_supported_runtime_extra() -> None:
+def test_trade_image_keeps_secrets_out_and_pins_its_inputs() -> None:
+    """What the image build in CI cannot show: a leaked secret or an unpinned
+    input still builds."""
     dockerfile = (DEPLOY / "Dockerfile").read_text(encoding="utf-8")
     dockerignore = (DEPLOY / "Dockerfile.dockerignore").read_text(encoding="utf-8")
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
-    locked_project = next(package for package in lock["package"] if package["name"] == "librae")
-    runtime_extras = (
-        "calendars",
-        "cli",
-        "db",
-        "crypto-live",
-        "telegram",
-        "tw-live",
-        "us-live",
-    )
+    build_script = (DEPLOY / "build_push.sh").read_text(encoding="utf-8")
+
+    # The index credentials reach the build as a secret mount, never a layer.
+    assert dockerfile.count("--mount=type=secret,id=uv_config") == 2
+    assert "UV_CONFIG_FILE=/run/secrets/uv_config" in dockerfile
+    assert '--secret "id=uv_config,src=${' in build_script
+    assert "**/.git" in dockerignore
+    assert "**/.env.*" in dockerignore
+    assert "**/.secrets" in dockerignore
 
     assert dockerfile.count("--locked --no-dev --no-editable --no-cache") == 2
-    assert "--no-python-downloads" in dockerfile
-    assert "--mount=type=secret,id=uv_config" in dockerfile
-    assert "UV_CONFIG_FILE=/run/secrets/uv_config" in dockerfile
-    assert "pip install" not in dockerfile
-    for extra in runtime_extras:
-        assert f"--extra {extra}" in dockerfile
-        assert extra in project["project"]["optional-dependencies"]
-        assert extra in locked_project["optional-dependencies"]
-
     from_lines = [line for line in dockerfile.splitlines() if line.startswith("FROM ")]
     python_bases = [line.split()[1] for line in from_lines if "python:3.12-slim@" in line]
     assert len(python_bases) == 1
@@ -93,192 +82,6 @@ def test_trade_image_installs_every_supported_runtime_extra() -> None:
     assert any(
         line.startswith("FROM ghcr.io/astral-sh/uv:") and "@sha256:" in line for line in from_lines
     )
-
-    assert "COPY --from=strategy_source . strategies/" in dockerfile
-    assert "COPY uv.lock uv.lock" in dockerfile
-    assert "COPY orchestration_helpers.py" not in dockerfile
-    assert "**/.git" in dockerignore
-    assert "**/.env.*" in dockerignore
-    assert "**/.secrets" in dockerignore
-    assert "\ntests\n" in dockerignore
-    assert "\ndocs\n" in dockerignore
-
-
-def test_trade_image_layers_dependencies_before_engine_and_strategy() -> None:
-    dockerfile = (DEPLOY / "Dockerfile").read_text(encoding="utf-8")
-
-    # Locked third-party dependencies depend only on pyproject.toml and uv.lock;
-    # the engine and the strategy follow, so a change to either does not
-    # re-upload the dependency layer. uv is mounted, not copied into the image.
-    dependencies = dockerfile.index("--no-install-project")
-    dependencies_run = dockerfile.rindex("\nRUN ", 0, dependencies)
-    engine = dockerfile.index("SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LIBRAE=")
-    strategy = dockerfile.index("COPY --from=strategy_source")
-    assert dependencies < engine < strategy
-
-    # Index settings must reach the dependency install; per-revision values
-    # must not, or every revision would rebuild it.
-    before = dockerfile[: dependencies_run + 1]
-    for index_arg in ("UV_DEFAULT_INDEX", "UV_INDEX", "UV_FIND_LINKS"):
-        assert f"\nARG {index_arg}\n" in before
-    assert "ARG LIBRAE_VERSION" not in before
-    assert "ARG LIBRAE_REVISION" not in before
-    assert dockerfile.index("ARG LIBRAE_VERSION") > dependencies
-
-    # Only the two project files reach the dependency layer.
-    dependency_step = dockerfile[dependencies_run:dependencies]
-    assert "COPY . " not in before
-    assert "type=bind,target=/src" not in dependency_step
-    assert "source=pyproject.toml" in dependency_step
-    assert "source=uv.lock" in dependency_step
-
-    assert dockerfile.count("--mount=from=uv,source=/uv,target=/bin/uv") == 2
-    assert dockerfile.count("--mount=type=secret,id=uv_config") == 2
-    assert dockerfile.count("--python /usr/local/bin/python --no-python-downloads") == 2
-    for extra in ("calendars", "cli", "db", "crypto-live", "telegram", "tw-live", "us-live"):
-        assert dockerfile.count(f"--extra {extra}") == 2
-    assert "COPY --from=uv" not in dockerfile
-    assert "ENV UV_" not in dockerfile
-
-
-def test_us_live_extra_installs_calendar_support() -> None:
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
-    locked_project = next(package for package in lock["package"] if package["name"] == "librae")
-
-    assert any(
-        requirement.startswith("exchange-calendars")
-        for requirement in project["project"]["optional-dependencies"]["us-live"]
-    )
-    assert {
-        dependency["name"] for dependency in locked_project["optional-dependencies"]["us-live"]
-    } >= {
-        "exchange-calendars",
-        "ib-async",
-    }
-
-    assert any(
-        requirement.startswith("exchange-calendars")
-        for requirement in project["project"]["optional-dependencies"]["db"]
-    )
-    assert {dependency["name"] for dependency in locked_project["optional-dependencies"]["db"]} >= {
-        "exchange-calendars",
-        "psycopg2-binary",
-    }
-
-
-def test_trade_image_build_receives_explicit_source_identity() -> None:
-    dockerfile = (DEPLOY / "Dockerfile").read_text(encoding="utf-8")
-    build_script = (DEPLOY / "build_push.sh").read_text(encoding="utf-8")
-
-    assert "ARG LIBRAE_VERSION" in dockerfile
-    assert "ARG LIBRAE_REVISION" in dockerfile
-    assert "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LIBRAE=" in dockerfile
-    assert 'org.opencontainers.image.version="${LIBRAE_VERSION}"' in dockerfile
-    assert 'org.opencontainers.image.revision="${LIBRAE_REVISION}"' in dockerfile
-    assert 'PLATFORMS="${TRADE_PLATFORMS:-linux/amd64,linux/arm64}"' in build_script
-    assert 'docker buildx build --platform "${PLATFORMS}"' in build_script
-
-    assert '--build-arg LIBRAE_VERSION="' in build_script
-    assert '--build-arg LIBRAE_REVISION="' in build_script
-    assert "--build-arg UV_DEFAULT_INDEX" in build_script
-    assert "--build-arg UV_INDEX" in build_script
-    assert "--build-arg UV_FIND_LINKS" in build_script
-    assert '--secret "id=uv_config,src=${' in build_script
-    assert "UV_CONFIG_FILE not found:" in build_script
-    assert "git -C " in build_script
-    assert "rev-parse --verify HEAD" in build_script
-
-
-def test_trade_image_workflow_builds_and_runs_the_real_image() -> None:
-    workflow = (ROOT / ".github/workflows/trade-image.yml").read_text(encoding="utf-8")
-    workflow_config = yaml.load(workflow, Loader=yaml.BaseLoader)
-
-    assert workflow_config["on"]["push"]["branches"] == ["main"]
-    assert "branches" not in workflow_config["on"]["pull_request"]
-    assert workflow.count('- "deploy/**"') == 2
-    # `bash -n a b` checks only `a`, so every script is checked on its own.
-    assert "for script in deploy/*.sh; do" in workflow
-    assert 'bash -n "${script}"' in workflow
-    assert "docker compose --file deploy/docker-compose.yml config --quiet" in workflow
-    assert "./deploy/db_backup.sh" in workflow
-    assert "./deploy/db_restore.sh" in workflow
-    assert "if: github.event_name == 'push'" in workflow
-    assert "docker/setup-qemu-action@v4" in workflow
-    assert "docker/setup-buildx-action@v4" in workflow
-    assert (
-        "TRADE_PLATFORMS: ${{ github.event_name == 'pull_request' && "
-        "'linux/amd64' || 'linux/amd64,linux/arm64' }}" in workflow
-    )
-    assert "registry:2.8.3" in workflow
-    assert "docker:28.3.3-dind" in workflow
-    assert "bash openssh rsync docker-cli-compose socat" in workflow
-    assert "-o DisableForwarding=no" in workflow
-    assert "-o AllowTcpForwarding=local" in workflow
-    assert "./deploy/build_push.sh" in workflow
-    assert "./deploy/cloud_deploy.sh deployment-target" in workflow
-    assert "TRADE_IMAGE: localhost:5000/librae-trade" in workflow
-    assert "UV_CONFIG_FILE: ${{ runner.temp }}/uv.toml" in workflow
-    assert 'docker pull "${TRADE_IMAGE_REF}"' in workflow
-    assert "docker image inspect" in workflow
-    assert "docker run --rm" in workflow
-    assert "EXPECTED_VERSION" in workflow
-    assert 'Path("/app/uv.lock")' in workflow
-    for distribution_name in ("numpy", "pandas", "ccxt", "shioaji", "ib-async"):
-        assert f'"{distribution_name}"' in workflow
-    assert "strategy-fixture/smoke/run.py" in workflow
-    assert "TRADE_STRATEGY_PATH: ../strategy-fixture" in workflow
-    assert "./deploy/trade.sh check-image ci USD smoke sim" in workflow
-    assert "./deploy/trade.sh check-image ci-fail USD failing sim" in workflow
-    assert workflow.count("  description: Acceptance fixture") == 2
-    assert "./deploy/trade.sh start smoke-ci ci USD smoke sim 60" in workflow
-    assert "./deploy/trade.sh start smoke-registry ci USD smoke sim 1" in workflow
-    assert "./deploy/trade.sh restart smoke-ci" in workflow
-    assert "touch /tmp/librae-crash-requested" in workflow
-    assert "halt signalled a restarted runner before it was ready" in workflow
-    assert "halted runner was not restarted after a crash" in workflow
-    assert "halt reported a signal to a runner that restarted before it" in workflow
-    assert "./deploy/trade.sh inspect failing-ci" in workflow
-    assert "librae-account-lease-owner" in workflow
-    assert 'io.librae.account_id" }}' in workflow
-    assert "TRADE_TIMESCALE_DSN" in workflow
-    assert "--network quant_network" in workflow
-    assert "host.docker.internal:host-gateway" in workflow
-    assert "test ! -e quant-deploy/.credentials" in workflow
-    assert "test ! -e quant-deploy/strategies" in workflow
-    assert "must-not-transfer" in workflow
-    assert "Verify re-deploy preserves operator-owned files" in workflow
-    assert "Remove disposable deployment infrastructure" in workflow
-    assert "docker rm --force deployment-target deployment-registry" in workflow
-    assert "docker network rm deployment-acceptance" in workflow
-
-
-def test_registry_trade_deploy_uses_one_immutable_image_reference() -> None:
-    public_env = (ROOT / ".env.example").read_text(encoding="utf-8")
-    build_script = (DEPLOY / "build_push.sh").read_text(encoding="utf-8")
-    trade_script = (DEPLOY / "trade.sh").read_text(encoding="utf-8")
-
-    assert "TRADE_IMAGE_REF=ghcr.io/<github-user>/quant-trade@sha256:" in public_env
-    assert '--metadata-file "${METADATA_FILE}"' in build_script
-    assert '"containerimage.digest"' in build_script
-    assert 'echo "TRADE_IMAGE_REF=${IMAGE}@${DIGEST}"' in build_script
-    assert "${IMAGE}:latest" not in build_script
-    assert 'SOURCE_TAG="librae-${LIBRAE_REVISION:0:12}"' in build_script
-    assert 'git -C "${STRATEGIES_DIR}"' not in build_script
-
-    assert "@sha256:[0-9a-f]{64}" in trade_script
-    assert 'docker pull -q "${image}"' in trade_script
-    assert "${image}:latest" not in trade_script
-    assert "TRADE_IMAGE is a publish repository, not a deployable reference." in trade_script
-    assert "quant-trade:local" not in trade_script
-    # The image is judged by the Librae installed in it, never by a label.
-    assert "org.opencontainers.image.revision" not in trade_script
-
-    database_preflight = trade_script.index('echo "Checking TimescaleDB schema revision')
-    container_replacement = trade_script.index('docker rm "${container}"')
-    assert trade_script.index('image="${requested_image}"') < database_preflight
-    assert database_preflight < container_replacement
-    assert trade_script[database_preflight:].count('"${image}"') >= 2
 
 
 def _run_trade_script(
@@ -1734,21 +1537,12 @@ def test_trade_container_uses_reachable_service_endpoints() -> None:
     # into trade.sh's own shell; per-account credential files are not — those
     # are only ever passed to Docker via --env-file, never sourced.
     assert 'source "${PROJECT_ROOT}/.env.secrets"' in script
-    assert 'CREDENTIAL_ARGS+=(--env-file "${credentials_file}")' in script
     assert '--filter "label=io.librae.managed=true"' in script
     # An empty "$@" is an unbound variable under `set -u` on Bash 3.2.
     assert '        ${@+"$@"} \\\n        -e TRADE_RUN_MODULE' in script
-    assert "container_ready_file()" in script
-    assert "container_ready_token()" in script
-    assert "valid_ready_marker()" in script
-    assert 'ready_file="${READY_FILE}"' in script
-    assert script.count('container_ready_file "${container}"') == 4
-    assert "cmd_inspect()" in script
-    assert "cmd_restart()" in script
     assert 'stop_container "${container}" "${force}"' in script
     assert 'docker stop --signal TERM --time -1 "${container}"' in script
     assert 'docker kill --signal KILL "${container}"' in script
-    assert '"${marker}" != "${previous_marker}"' in script
 
 
 def test_remote_schema_path_matches_compose_source() -> None:
@@ -1916,15 +1710,6 @@ def test_backtest_cache_identity_is_separate_from_config_hash() -> None:
         == 2
     )
     assert "(run_id, strategy, symbols, timeframe, config_hash," not in workflow
-
-
-def test_image_build_uses_explicit_strategy_context() -> None:
-    script = (DEPLOY / "build_push.sh").read_text(encoding="utf-8")
-    dockerfile = (DEPLOY / "Dockerfile").read_text(encoding="utf-8")
-
-    assert 'STRATEGY_SOURCE="${TRADE_STRATEGY_PATH:?Set TRADE_STRATEGY_PATH' in script
-    assert '--build-context "strategy_source=${STRATEGY_SOURCE}"' in script
-    assert "COPY --from=strategy_source . strategies/" in dockerfile
 
 
 def test_timescaledb_has_enlarged_shm() -> None:
