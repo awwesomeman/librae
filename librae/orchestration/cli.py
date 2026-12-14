@@ -755,27 +755,41 @@ def run_strategy(strategy_name: str, run_file: str, spec: StrategySpec) -> None:
 
 
 def _window_end(value: str) -> datetime:
-    """``config.end`` as the last bar start to include; a date covers its whole UTC day."""
+    """``config.end`` in UTC as the last bar start to include; a date covers its whole UTC day."""
     try:
         day = date.fromisoformat(value)
     except ValueError:
-        return _as_utc(value)
+        return _as_utc(value).astimezone(UTC)
     return datetime.combine(day, time.max, tzinfo=UTC)
 
 
-def _history_frame(frame: object, label: str, end: datetime) -> pd.DataFrame:
-    """One history frame indexed by bar start in UTC, cut at ``end``."""
+def _history_frame(
+    frame: object, label: str, start: datetime, end: datetime, *, primary: bool
+) -> pd.DataFrame:
+    """One history frame indexed by bar start in UTC, cut at ``end``.
+
+    A primary must have a bar in ``[start, end]``: without one the run would
+    trade nothing of it, or end before the window it is saved under.
+    """
     import pandas as pd
 
     if not isinstance(frame, pd.DataFrame) or "ts" not in frame.columns:
         raise ValueError(f"history for {label} must be a DataFrame with a ts column")
+    if frame.empty:
+        raise ValueError(f"history for {label} has no bar up to {end.isoformat()}")
     starts = pd.DatetimeIndex(frame["ts"])
+    if starts.hasnans:
+        raise ValueError(f"history for {label} has a ts that is NaT")
     if starts.tz is None:
         raise ValueError(f"history for {label} must have timezone-aware ts")
     bars = frame.drop(columns="ts").set_axis(starts.tz_convert("UTC").rename("datetime"))
     bars = bars[bars.index <= end]
     if bars.empty:
         raise ValueError(f"history for {label} has no bar up to {end.isoformat()}")
+    if primary and not (bars.index >= start).any():
+        raise ValueError(
+            f"history for {label} has no bar from {start.isoformat()} to {end.isoformat()}"
+        )
     return bars
 
 
@@ -802,10 +816,12 @@ def _run_backtest(config: RunConfig, options: RunOptions, spec: StrategySpec) ->
     history = spec.history
     assert history is not None  # run_strategy refuses a backtest without one
     parts = spec.build(config)
-    start = _as_utc(config.start)
+    start = _as_utc(config.start).astimezone(UTC)
     end = _window_end(config.end)
+    if start > end:
+        raise ValueError(f"backtest start {config.start} is after its end {config.end}")
 
-    def fetch(symbol: str, timeframe: str) -> pd.DataFrame:
+    def fetch(symbol: str, timeframe: str, *, primary: bool = True) -> pd.DataFrame:
         frame = history(
             symbol,
             timeframe,
@@ -814,7 +830,7 @@ def _run_backtest(config: RunConfig, options: RunOptions, spec: StrategySpec) ->
             history_periods=config.execution.history_periods,
             session_mode=config.session_mode,
         )
-        return _history_frame(frame, f"{symbol} {timeframe}", end)
+        return _history_frame(frame, f"{symbol} {timeframe}", start, end, primary=primary)
 
     data = pd.concat(
         {symbol: fetch(symbol, config.timeframe) for symbol in config.symbols},
@@ -830,7 +846,7 @@ def _run_backtest(config: RunConfig, options: RunOptions, spec: StrategySpec) ->
         subscription = subscription_from_instrument(
             instrument, timeframe=auxiliary.timeframe, session_mode=config.session_mode
         )
-        auxiliary_data[subscription] = fetch(auxiliary.symbol, auxiliary.timeframe)
+        auxiliary_data[subscription] = fetch(auxiliary.symbol, auxiliary.timeframe, primary=False)
 
     backtest = Backtest(
         data=data,

@@ -290,7 +290,8 @@ if __name__ == "__main__":
 - `history` is a `librae.integrations.HistorySource`: the caller's bars for
   one subscription, from `ExecutionPolicy.history_periods` bars before
   `config.start` through `config.end`, with funding and borrow already
-  attached. Without it the strategy runs only in sim and live.
+  attached. Without it the strategy runs only in sim and live. A run whose
+  history has no bar of a symbol in the window is refused.
 - A backtest needs `--start` and `--end` (or `start`/`end`/`periods` in
   `strategy.params`). It is skipped when a run is saved under the same
   configuration and `--backtest-revision`, unless `--force`. It then runs

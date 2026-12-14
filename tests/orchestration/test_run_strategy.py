@@ -392,3 +392,168 @@ def test_a_perpetual_with_funding_runs() -> None:
 
     output = save.call_args.args[0]
     assert output.financing_cash_flows
+
+
+def _ema_signal(bars: pd.DataFrame) -> pd.DataFrame:
+    """A feature with unbounded memory, so its value depends on the window."""
+    out = bars.copy()
+    out["entry_signal"] = (out["close"] > out["close"].ewm(span=10).mean()).astype(float)
+    return out
+
+
+def test_a_backtest_reads_each_feature_from_the_window_sim_reads() -> None:
+    history = _History()
+    strategy = _EnterOnSignal()
+    _, save = _run(
+        StrategySpec(
+            build=lambda config: StrategyParts(strategy=strategy, features=_ema_signal),
+            history=history,
+        ),
+        _config(),
+        RunOptions(backtest_revision=_REVISION),
+    )
+
+    _, _, start, end, history_periods, _ = history.calls[0]
+    bars = history("BTCUSDT", "H1", start, end, history_periods=history_periods, session_mode="x")
+    bars = bars.set_index("ts")
+    windowed = {
+        ts: _ema_signal(bars.loc[:ts].iloc[-5:])["entry_signal"].iloc[-1] for ts in strategy.calls
+    }
+    whole = _ema_signal(bars)["entry_signal"]
+    stored = save.call_args.args[1].xs("BTCUSDT", level="symbol")["entry_signal"].fillna(0.0)
+
+    assert {ts: stored.loc[ts] for ts in strategy.calls} == windowed
+    assert windowed != {ts: whole.loc[ts] for ts in strategy.calls}
+
+
+def test_a_backtest_runs_a_batch_feature_callback_on_the_same_window() -> None:
+    windows: list[int] = []
+
+    def batch_features(batch):
+        out = {}
+        for subscription in batch.active_primary_subscriptions:
+            window = batch.market_data.history(subscription)
+            windows.append(len(window))
+            out[subscription] = _ema_signal(window)
+        return out
+
+    strategy = _EnterOnSignal()
+    _, save = _run(
+        StrategySpec(
+            build=lambda config: StrategyParts(strategy=strategy, batch_features=batch_features),
+            history=_History(),
+        ),
+        _config(),
+        RunOptions(backtest_revision=_REVISION),
+    )
+
+    assert strategy.calls
+    assert set(windows) == {5}
+    assert (save.call_args.args[1]["entry_signal"].fillna(0) != 0).any()
+
+
+def test_bars_of_a_symbol_not_yet_ready_are_saved_as_given() -> None:
+    """Bars with no signal row keep their OHLCV; only signal columns are added."""
+
+    class _ListedLater(_History):
+        def __call__(self, symbol, timeframe, start, end, **kwargs):  # type: ignore[override]
+            bars = super().__call__(symbol, timeframe, start, end, **kwargs)
+            return bars.iloc[10:] if symbol == "LATE" else bars
+
+    history = _ListedLater()
+    config = _config(
+        symbols=["BTCUSDT", "LATE"],
+        instrument_overrides={
+            "LATE": {
+                "market": "crypto",
+                "data_source": "binance_spot",
+                "instrument_type": "spot",
+                "data_adapter": "crypto",
+                "currency": "USDT",
+                "calendar_id": "24/7",
+            }
+        },
+        symbol_cost_overrides={"LATE": {"multiplier": 1.0}},
+    )
+    strategy = _EnterOnSignal()
+
+    _, save = _run(
+        _spec(history, strategy=strategy), config, RunOptions(backtest_revision=_REVISION)
+    )
+
+    stored = save.call_args.args[1]
+    start = pd.Timestamp("2024-01-02T00:00Z")
+    assert min(strategy.calls) > start  # LATE was not ready at start
+    for symbol in ("BTCUSDT", "LATE"):
+        given = history(
+            symbol, "H1", start, history.calls[0][3], history_periods=5, session_mode="x"
+        ).set_index("ts")
+        given = given[(given.index >= start) & (given.index <= history.calls[0][3])]
+        saved = stored.xs(symbol, level="symbol")
+        pd.testing.assert_frame_equal(
+            saved[["open", "high", "low", "close", "volume"]],
+            given[["open", "high", "low", "close", "volume"]],
+            check_names=False,
+            check_freq=False,
+        )
+
+
+def test_an_end_with_a_time_is_the_last_bar_start() -> None:
+    history = _History()
+    strategy = _EnterOnSignal()
+
+    _run(
+        _spec(history, strategy=strategy),
+        _config(end="2024-01-02T13:00:00+08:00"),
+        RunOptions(database_enabled=False),
+    )
+
+    assert history.calls[0][3] == datetime(2024, 1, 2, 5, tzinfo=UTC)
+    assert max(strategy.calls) == pd.Timestamp("2024-01-02T05:00Z")
+
+
+def test_a_start_after_the_end_is_refused_before_any_fetch() -> None:
+    history = _History()
+
+    with pytest.raises(ValueError, match="is after its end"):
+        _run(
+            _spec(history),
+            _config(start="2024-01-05", end="2024-01-03"),
+            RunOptions(database_enabled=False),
+        )
+
+    assert history.calls == []
+
+
+@pytest.mark.parametrize(
+    "returned,message",
+    [
+        (lambda bars, start: bars[bars["ts"] < start], "has no bar from 2024-01-02"),
+        (lambda bars, start: bars.iloc[:0], "has no bar up to"),
+        (lambda bars, start: bars.iloc[:0].astype({"ts": object}), "has no bar up to"),
+        (lambda bars, start: bars.assign(ts=bars["ts"].where(bars.index != 3)), "NaT"),
+    ],
+    ids=["only-warmup", "empty", "empty-untyped", "nat"],
+)
+def test_history_without_a_usable_bar_in_the_window_is_refused(returned, message) -> None:
+    def history(symbol, timeframe, start, end, **kwargs) -> pd.DataFrame:
+        return returned(_History()(symbol, timeframe, start, end, **kwargs), pd.Timestamp(start))
+
+    with pytest.raises(ValueError, match=message):
+        _run(
+            StrategySpec(
+                build=lambda config: StrategyParts(
+                    strategy=_EnterOnSignal(), features=_RecordingFeatures()
+                ),
+                history=history,
+            ),
+            _config(),
+            RunOptions(database_enabled=False),
+        )
+
+
+def test_a_saved_backtest_without_a_revision_runs_without_a_cache_lookup() -> None:
+    lookup, save = _run(_spec(_History()), _config(), RunOptions(database_enabled=True))
+
+    lookup.assert_not_called()
+    assert save.call_args.kwargs["backtest_revision"] is None
