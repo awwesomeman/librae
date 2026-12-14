@@ -257,8 +257,7 @@ since brackets, maximum leverage and maintenance rates differ per symbol.
 - **TAIFEX**: terms are the customer initial and maintenance amounts of
   each revision, `effective_at` the end of the regular session on the
   effective date the notice gives. TAIFEX offers no history download, so the
-  table is compiled from its notices, one entry per notice, and lands in the
-  same PR that enforces it. Day-trade margin reductions and concentration
+  table is compiled from its notices, one entry per notice. Day-trade margin reductions and concentration
   add-ons are not modelled.
 - **Bracket cap**: an entry that would take a rate-basis position past
   `max_notional` is refused (`margin_bracket_exceeded`). A position that
@@ -394,10 +393,8 @@ fund [11]. Either way the account is finished.
   `total_return` is `final / initial - 1` and maximum drawdown is
   `min((v - peak) / peak)` over the raw curve with its running peak, so
   both can pass -100%. `StrategyMetrics` gains `bankrupt: bool`.
-- **Storage** (PR 1): `strategy_performance` gains `bankrupt BOOLEAN NOT NULL
-  DEFAULT false`; `write_strategy_performance`, `load_performance` and
-  `row_to_strategy_metrics` carry it, so `load_backtest_output` reads it
-  back.
+- **Storage**: `strategy_performance.bankrupt` carries the flag, so a saved
+  backtest reads it back.
 - **Console**: `with_drawdown` and `period_risk` follow the same rule:
   drawdown and its amount from the raw running peak (`v - peak`,
   `(v - peak) / peak`) instead of through `values / (1 + drawdown)`, and
@@ -455,120 +452,14 @@ with a `leverage` setting. `MarginMode`, the `*_margin_mode` fields, and
 the `position_events.margin_mode` column and CHECK go. The console reads none
 of them.
 
-### What moves where
+### Records
 
-| Today | After |
-|---|---|
-| `MarketConfig.long/short_margin_rate`, `maintenance_margin_rate`, `*_margin_mode` | contracts: `ProductInfo` / `SymbolInfo` / `instrument_overrides[...]["margin"]`; spot short: `MarketConfig.short_sale_margin` |
-| `CostModel` margin fields, `margin_rate()`, `liquidation_price()` | removed; `CostModel` is costs and multiplier only |
-| margin keys in `cost_overrides` / `symbol_cost_overrides` | refused with an error naming the replacement |
-| per-position liquidation in `resolve_stop_exit` | account margin call (section 5) |
-| `insufficient_cash`, `rebalance_constrained_by_cash` | `insufficient_margin`, `rebalance_constrained_by_margin` |
-| `AccountSnapshot(cash, equity)` | adds `available_margin` |
-| `INSTRUMENT_OVERRIDE_FIELDS` | adds `margin`, `leverage` |
-
-### Database and console
-
-The `equity_curve` table and the `on_bar` callback stay as they are: the
-account's margin numbers travel in `margin_call` events and per position in
-`position_events`, which is all the console needs today. Changes, in the
-PRs below:
-
-- `runtime_events`: add `margin_call` to the `event_type` CHECK (PR 1).
-- `strategy_performance`: add `bankrupt` (PR 1, section 6).
-- `position_events` (PR 3): `margin_locked` becomes `initial_margin` (the
-  requirement of the position left after the fill, at the fill's mark and
-  terms); `leverage` is that position's notional over it; drop
-  `liquidation_price`, `margin_mode` and its CHECK, and `margin_roi` (it
-  needs the requirement at entry of each closed lot; `net_return` already
-  gives the trade's return).
-- Readers in the same PR: `librae/backtest/schema.py`,
-  `timescale_writer.py`, `console/queries.py`, `console/views/positions.py`
-  (liquidation column and buffer, `cash_flow` help text),
-  `console/views/performance.py`, `console/views/events.py` (event type
-  help), and `seed_fake_data.sql`.
-
-Each schema change bumps the reference revision; the deployment migrates
-existing databases. Rows already written keep their values under the runs
-that wrote them, which section 7 keeps on one side of its change. They are
-not rewritten: a formula over history written under another model is more
-likely to corrupt it than fix it.
-
-### Migration of existing configs and results
-
-- Margin keys in `cost_overrides` / `symbol_cost_overrides` fail at
-  `RunConfig` construction with a message naming the replacement. A
-  perpetual configured with rate 0.2 becomes `leverage: 5` plus its declared
-  `margin` spec.
-- Downstream application configs that set these keys change in the same
-  release window as the PR that refuses them.
-- Cached backtests: the cache key is `config_hash` plus the caller's
-  `backtest_revision` (`librae/backtest/cache.py`), and librae does not
-  inspect its own version. Every PR here changes results without changing
-  `config_hash`, so its release note tells callers to change their revision
-  (a caller whose revision already covers the librae version gets this for
-  free); stale cached results are otherwise served.
-
-## Phasing
-
-Each PR ships on its own and needs independent review (it changes what the
-engine writes).
-
-1. **Account margin on today's parameters.** Account-state function;
-   admission and sizing on available margin (live free-balance check
-   included); margin call through the drawdown path (queue quantity,
-   checkpoint version, the in-margin-call state, end-of-run rule); a bankrupt
-   account with the `compute_all`, `strategy_performance.bankrupt` and console
-   rule;
-   `margin_call` runtime event (schema revision); remove isolated liquidation; maintenance read as a rate of
-   mark notional, with an interim `tw_futures` maintenance rate in TAIFEX's
-   maintenance-to-initial proportion (538,000 / 701,000 of the initial rate);
-   refuse a spot long rate below 1; `AccountSnapshot.available_margin`.
-   Fixes defects 1, 2, 4, 6, 7.
-2. **Cash is the wallet balance.** Section 7, with `calc_equity`'s new
-   signature; equity curves of the existing suite unchanged; `cash_flow`
-   assertions updated; checkpoint version bumped with no loadable previous
-   version, and no schema revision. Lands after PR 1, which already moved
-   every check off cash.
-3. **Instrument margin spec, with TAIFEX history.** `MarginSpec` on products
-   and symbols and in `instrument_overrides`; the TX/MTX/TMF table compiled
-   back to the start of the bars backtests use, each entry citing its
-   notice; `BTCUSDT_QUARTERLY` terms; market short-sale terms; perpetual
-   `leverage` and the live venue check; removal of margin fields from
-   `MarketConfig` / `CostModel` / overrides and of `margin_mode`;
-   `position_events` columns (schema revision) and console. Fixes defects 3
-   and 5. The history lands with the enforcement, so no TAIFEX backtest
-   breaks in between.
-
-## Testing
-
-Each counter-example becomes a test that fails on the code before its PR,
-for the behavioural reason, not for a missing name:
-
-| Test | Fails before because |
-|---|---|
-| TX-like scale-in: the add of 2 at 19,000 with equity below five contracts' initial margin is skipped with `insufficient_margin` | the add fills |
-| The same run sliding to 16,000 queues a margin call at the first equity point below maintenance and reduces at the next open, restoring initial margin after exit costs | no call; equity reaches -2,100,000 |
-| A gap that takes equity below zero ends in a bankrupt account whose output builds, saves and loads back, with `bankrupt` set and total return and drawdown below -100% | `build_output` raises |
-| One position with maintenance set and ample free cash is not liquidated at a 2.5% adverse move | isolated liquidation fires |
-| A gap through the call level: equity after the forced fill equals equity before less the loss at the fill price and costs, with no margin refunded | settlement refunds maintenance margin |
-| Perp at 5x with a declared spec is reduced once equity falls below maintenance | never liquidated |
-| Spot long plus perp short, price up: the perp is reduced first; spot is sold only for the cash deficit left; the next equity point is not in call | legs share all cash; no call |
-| A call on the bar that also carries a pending decision, a resting limit, or a `PortfolioWeights` residual: the decision and residual are skipped with `margin_call`, no `AmbiguousBarOrderingError` | no call |
-| A reduction capped by participation keeps the account in call, with decisions skipped, until the remainder fills; the state then clears | no call |
-| Two spot longs and a perp: the perp's projected loss and exit costs decide whether spot is sold, worst unrealized PnL first | no call |
-| A position with a queued full stop is not shrunk by a call | no call |
-| A call on the final bar, or a remainder still queued at the end, is recorded and the run completes | no call |
-| A call queued on a non-aligned grid fills no earlier than its `decided_at` | no call |
-| A sim restored from a checkpoint in margin call keeps the state and fills the queued reduction; no halt file is written | no state |
-| Live group `[close A, open B, open C]` needs B's and C's requirement less A's release; `[open A, open B]` counts both entries | (PR 2) proceeds no longer include margin |
-| A spot long configured with a rate below 1 is refused | it runs levered, interest-free |
-| Per-contract terms switch at their effective instant; a bar before coverage raises; an unregistered contract without `margin` is refused | no schedule |
-| Backtest and sim produce the same `margin_call` events and liquidation fills on the same bars | new path |
-| Grouped decision whose summed initial requirement exceeds available margin fails whole; one whose exit leg frees the margin succeeds | admission uses cash |
-
-The backtest/sim equivalence test follows the pattern in
-`tests/engine/test_time_in_force.py`.
+`position_events.initial_margin` is the requirement of the position left
+after the fill, at the fill's mark and terms; `leverage` is that position's
+notional over it. The account's margin numbers travel in `margin_call`
+runtime events, not in `equity_curve`. Rows already written keep their values
+under the runs that wrote them: a formula over history written under another
+model is more likely to corrupt it than fix it.
 
 ## Alternatives considered (not adopted)
 
@@ -837,33 +728,6 @@ Decision:
 Contract expiry itself, a position still held once its contract's bars
 end, is not handled by this amendment: neither runtime settles or rolls a
 contract, and the strategy exits by the last bar, as the roll above does.
-
-Tests, each failing on the code before for the behavioural reason:
-
-| Test | Fails before because |
-|---|---|
-| A strategy close on the call's bar of one, two, or all of three contracts, two queued: the position ends at one, one, zero, never below | the close is skipped and the reduction takes two |
-| A roll in call on the expiring month's next-to-last bar closes it on its last bar and refuses the new month's leg; an entry is admitted once the call is resolved | the roll is skipped; one contract is left with no bar to close on |
-| Backtest and sim run that roll alike | as above |
-| A continuous series in call exits on `exit_before_roll` before its contract changes | the exit is skipped and the roll guard raises |
-| A limit close reached inside the bar after the reduction at its open closes only what the reduction left | `AmbiguousBarOrderingError` |
-| A carried market exit fills at the open before a limit inside the bar | `AmbiguousBarOrderingError` |
-| A limit opened inside the bar after the open closed the old position gets no same-bar target | `AmbiguousBarOrderingError` |
-| A buy limit inside the bar where selling is closed and a target the open crossed, or a carried stop, cannot fill, raises | (holds before; keeps the open from reading trigger prices) |
-| A strategy close that would leave less than the minimum stops at the smallest executable remainder | it leaves dust no order can close |
-| A whole-book target below the minimum is planned to the smallest executable remainder, under every residual policy | its residual cannot fill; the fail policy aborts |
-| A target of zero sold over two bars, 0.085 then 0.014 of 0.099, closes the whole position | the residual is left at 0.013999999999999999 and never fills |
-| Random adds, partial closes and queued exits on steps 1, 0.25, 0.001, 0.003 and 100 keep every quantity on its grid, and a full close reaches zero | (new invariant) |
-| A volume-capped end-of-run close leaves a remainder an order could close | it leaves 0.005 below the 0.01 minimum |
-| A venue fill of 9.9999995 of 10 on a 1.0 step closes the position; one of 9.5 raises and books nothing | 0.0000005 is left held; 9.5 is booked |
-| Quantities 1.0 less 0.99999 on a 0.00001 step and 5000 less 4999.97 on a 0.001 step snap onto the grid | the residue is kept, and a full exit rounds it down a step |
-| A checkpoint keeps no step, refuses a stored boolean, non-finite or zero-tolerance quantity before snapping it, and a restored position without an instrument, off its step or snapped to zero is refused | a quantity within the zero tolerance or off the step is restored |
-| A position below the minimum is skipped as `quantity_not_executable`, not closed | (holds before; keeps whole exits under the size rules) |
-| A grouped close in call meeting a bar with volume for part of it closes that part | the one-leg group rolls back to nothing |
-| A whole-book target in call closes its reductions and refuses its additions, under the discard and deferring residual policies | the target is skipped whole |
-| A strategy close leaving 0.006 owed, below the 0.01 minimum, closes 0.01 instead | the close is skipped |
-| A full reduction after partial closes takes the whole position | it rounds down and leaves dust that keeps the call open |
-| A simulation refuses an entry still resting when the call starts | (coverage) removing that refusal fails it |
 
 ## Sources
 

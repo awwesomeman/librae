@@ -64,8 +64,7 @@ uv run pytest -q -m sdk_contract tests/
 
 ## Writing docs and comments
 
-Applies to every doc except `docs/plans/`, `docs/research/`, and
-`docs/spikes/`, which are historical by design:
+Applies to every doc:
 
 1. **No drift-prone specifics.** Don't restate counts, names, or field lists
    that live in code — link to the file/symbol and describe the invariant

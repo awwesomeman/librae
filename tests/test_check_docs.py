@@ -74,7 +74,7 @@ def test_long_file_needs_a_table_of_contents() -> None:
 
 
 def test_historical_directories_are_out_of_scope(tmp_path: Path) -> None:
-    for rel in ("docs/plans/a.md", "docs/decisions/b.md", "docs/guides/c.md"):
+    for rel in ("docs/decisions/b.md", "docs/guides/c.md"):
         path = tmp_path / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("see #1234\n", encoding="utf-8")

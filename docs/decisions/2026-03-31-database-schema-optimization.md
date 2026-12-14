@@ -8,7 +8,6 @@
 > - P2 OHLCV 去重：已落地（unique key 改為 `(ts, symbol, timeframe, source)`）
 > - P2/P3 規模化項目：ThreadedConnectionPool、Alembic、retention policy 暫不需要
 > - 額外清理：schema_version、sample 欄位已移除（YAGNI）
-> - 後續演進見 [enhance_db_schema](../plans/enhance_db_schema.md)
 
 ## 現況概覽
 

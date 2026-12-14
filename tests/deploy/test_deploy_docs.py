@@ -15,7 +15,7 @@ DEPLOY = ROOT / "deploy"
 GUIDE = ROOT / "docs/guides/optional-infrastructure.md"
 
 # Historical by design (CONTRIBUTING.md, "Writing docs and comments").
-HISTORICAL = ("docs/plans/", "docs/research/", "docs/spikes/", "docs/decisions/", "docs/learnings/")
+HISTORICAL = ("docs/decisions/",)
 
 DEPLOY_PATH = re.compile(r"(?:(?<=\./)|(?<![\w/-]))deploy/([A-Za-z0-9_][A-Za-z0-9_.-]*)")
 BARE_SCRIPT = re.compile(r"(?<![\w./-])([a-z][a-z_]*\.sh)\b")

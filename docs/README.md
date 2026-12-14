@@ -3,9 +3,7 @@
 The root [README](../README.md) is the project entry point; this directory
 holds task-oriented guides and engineering history. Read the docs that
 describe current behavior first — go into [`decisions/`](decisions/README.md)
-only when you need the reasoning behind a decision. `plans/`, `research/` and
-`spikes/` are history: they may be in Chinese, are not maintained, and are
-excluded from the documentation checks.
+only when you need the reasoning behind a decision.
 
 ## Start here
 
@@ -31,9 +29,6 @@ excluded from the documentation checks.
 | [`../architecture.md`](../architecture.md), [`architecture/`](architecture/data-ownership.md) | Current system state and design contract; the root file holds the policies and boundary, `architecture/` the topic pages | Updated alongside the code whenever behavior or structure changes |
 | `guides/` | Task-oriented guides for users and operators | Commands must stay runnable; deep detail links out to a reference |
 | [`decisions/`](decisions/README.md) | Architecture decision records (ADRs), indexed by topic | Preserve the view at the time; supersede rather than rewrite history |
-| `plans/` | Implementation plans and working notes | History; not maintained |
-| `research/` | Research notes and technical investigations | History; not maintained |
-| `spikes/` | Time-boxed experiments and framework evaluations | History; promote conclusions with lasting impact into `decisions/` |
 
 ## When docs disagree, what wins?
 
@@ -42,8 +37,6 @@ excluded from the documentation checks.
    state.
 3. `guides/` describe how to accomplish a task under that state.
 4. `decisions/` explain why a choice was made at a point in time.
-5. `plans/`, `research/`, and `spikes/` are historical input, not an API
-   guarantee.
 
 Operational experience (bugs, root causes, fixes) goes into the guide that
 owns the procedure, or into a commit message, not into a separate log.
