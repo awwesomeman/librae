@@ -1059,8 +1059,11 @@ class TestWarmupFetcher:
             return merge(*args, **kwargs)
 
         monkeypatch.setattr(trader, "_merge_runtime_rows", refuse_once)
-        while not refusals:
+        for _ in range(trader.WARMUP_REPROBE_MAX_INTERVAL_POLLS + 1):
             trader._poll_cycle()
+            if refusals:
+                break
+        assert refusals, "no re-probe reached the merge"
 
         assert "BTCUSDT" in trader._replay_holes
         assert "BTCUSDT" in trader._warmup_exhausted
@@ -1068,6 +1071,15 @@ class TestWarmupFetcher:
             trader._warmup_gap("BTCUSDT", trader._ohlcv_cache["BTCUSDT"])
             == "warmup_replay_history_incomplete"
         )
+        # The refused probe backed off, so the next poll waits rather than probing again.
+        fetches = []
+        fetch = trader._fetchers["BTCUSDT"]
+        trader._fetchers["BTCUSDT"] = lambda *args, **kwargs: (
+            fetches.append(args) or fetch(*args, **kwargs)
+        )
+        trader._poll_cycle()
+        assert not fetches
+        strategy.on_bar.assert_called_once()
         for _ in range(trader.WARMUP_REPROBE_MAX_INTERVAL_POLLS + 1):
             trader._poll_cycle()
         decided = [call.args[0].ts for call in strategy.on_bar.call_args_list]

@@ -1348,7 +1348,11 @@ def test_events_closed_trades_refuse_show_the_reason_and_leave_the_page_readable
     assert not app.exception
     [error] = app.error
     assert queries.TRADES_UNREADABLE in error.value and "entry_at" in error.value
-    if section == "Positions":
+    if section == "Performance":
+        # The equity and exposure charts still draw beside the refused trades.
+        assert len(app.get("component_instance")) >= 2
+        assert app.metric
+    else:
         assert "event_type" in app.dataframe[-1].value.columns
 
 

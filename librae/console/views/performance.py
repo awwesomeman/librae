@@ -236,11 +236,11 @@ def _account_charts(
             returns = queries.trade_returns(events, financing)
         except ValueError as exc:
             st.error(queries.trades_refused(exc))
-            return
-        if returns.empty:
-            st.info("No closed trades yet.")
         else:
-            st.plotly_chart(
-                charts.histogram(returns, "Net return on entry notional, per trade"),
-                key=f"trade_returns_{run_id}_{account_id}",
-            )
+            if returns.empty:
+                st.info("No closed trades yet.")
+            else:
+                st.plotly_chart(
+                    charts.histogram(returns, "Net return on entry notional, per trade"),
+                    key=f"trade_returns_{run_id}_{account_id}",
+                )
