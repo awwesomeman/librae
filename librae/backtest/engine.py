@@ -536,6 +536,33 @@ def _primary_events(
     return events
 
 
+def _first_trading_event(
+    events: Sequence[_PrimaryEvent],
+    symbols: Sequence[str],
+    *,
+    start: pd.Timestamp,
+    history_periods: int,
+) -> int:
+    """Position of the first event a run from ``start`` decides on.
+
+    It is the first whose bars all start at or after ``start`` once every
+    symbol has ``history_periods`` bars, counting its own: the readiness a
+    polling sim waits for. The events before it are warmup.
+    """
+    counts = dict.fromkeys(symbols, 0)
+    for position, event in enumerate(events):
+        for _, step_symbols in event.steps:
+            for symbol in step_symbols:
+                counts[symbol] += 1
+        if event.steps[0][0] >= start and min(counts.values()) >= history_periods:
+            return position
+    raise ValueError(
+        f"no bar at or after start {start.isoformat()} has {history_periods} bars of "
+        f"warmup history for every symbol (bars per symbol: {counts}); supply at least "
+        "execution.history_periods bars before start"
+    )
+
+
 class _MarketDataReplay:
     """Run-local point-in-time visibility state for primary and auxiliary bars."""
 
@@ -1019,6 +1046,15 @@ def _validate_backtest_data(
             raise ValueError(f"data timestamps must be increasing within symbol {symbol!r}")
 
     validate_ohlcv_values(data)
+
+
+def _as_utc_timestamp(value: str) -> pd.Timestamp:
+    """``config.start`` as a UTC instant; a value without an offset is UTC, as the CLI reads it."""
+    try:
+        parsed = pd.Timestamp(value)
+    except ValueError as exc:
+        raise ValueError(f"config.start must be an ISO 8601 time, got {value!r}") from exc
+    return parsed.tz_localize("UTC") if parsed.tzinfo is None else parsed.tz_convert("UTC")
 
 
 def _canonicalize_backtest_timestamps(data: pd.DataFrame) -> pd.DataFrame:
@@ -1566,7 +1602,11 @@ class Backtest:
         data: MultiIndex DataFrame (symbol, datetime) with OHLCV + features.
               For single-asset, wrap with: pd.MultiIndex.from_arrays([["SYM"]*len(df), df.index])
         strategy: Strategy subclass.
-        config: RunConfig — see "config=RunConfig" above.
+        config: RunConfig — see "config=RunConfig" above. With
+              ``config.start``, the bars before it are warmup: history only,
+              never decided, filled or valued on. Trading starts on the
+              first bar at or after it once every symbol has
+              ``execution.history_periods`` bars, as a sim waits for.
         initial_balance: Starting cash — direct-args style.
         strategy_name: Override strategy name (default: from config or snake_case of class name).
         cost_model: CostModel directly (for tests or custom cost models).
@@ -1877,6 +1917,10 @@ class Backtest:
         self._max_rebalance_delay_bars = resolved_execution.max_rebalance_delay_bars
         self._rebalance_residual_policy = resolved_execution.rebalance_residual_policy
         self._batch_history_limit = resolved_execution.warmup_periods
+        self._history_periods = resolved_execution.history_periods
+        self._start = _as_utc_timestamp(config.start) if config and config.start else None
+        # The first bar a run from config.start decides on, set by run().
+        self._trading_start: pd.Timestamp | None = None
         self._decide_at = resolved_execution.decide_at
         self._risk_policy = config.risk if config else risk or RiskPolicy()
 
@@ -2254,6 +2298,31 @@ class Backtest:
         )
         triggers = self._decision_triggers(events) if self._decide_at is not None else None
         trigger_position = 0
+        first_trading_event = 0
+        if self._start is not None:
+            first_trading_event = _first_trading_event(
+                events,
+                self._symbols,
+                start=self._start,
+                history_periods=self._history_periods,
+            )
+            self._trading_start = events[first_trading_event].steps[0][0]
+            # The first event at or after start may come well after it (a
+            # session's open after a midnight start); only a later first
+            # decision means the warmup was short.
+            first_event = next(
+                position
+                for position, event in enumerate(events)
+                if event.steps[0][0] >= self._start
+            )
+            if first_trading_event > first_event:
+                logger.warning(
+                    "Backtest from %s first decides at %s, once every symbol has "
+                    "%d bars of history",
+                    events[first_event].steps[0][0],
+                    self._trading_start,
+                    self._history_periods,
+                )
         decided_at: pd.Timestamp | None = None
         event_start_index = 0
         for event_position, primary_event in enumerate(events):
@@ -2267,6 +2336,34 @@ class Backtest:
                 )
             if market_data_replay is not None and decided_at is not None:
                 market_data_replay.advance_frontier(decided_at)
+            if event_position < first_trading_event:
+                # Warmup is history only, as the bars a sim fetches before its
+                # first decision: nothing is decided, filled or valued on it.
+                for ts, step_symbols in primary_event.steps:
+                    bars = {symbol: all_bars[ts][symbol] for symbol in step_symbols}
+                    latest_bar_starts.update(dict.fromkeys(bars, ts))
+                    roll_guard.before_fills(ts, bars, positions)
+                    for symbol, bar in bars.items():
+                        close = bar.get("close")
+                        if close is not None and np.isfinite(close) and close > 0:
+                            last_prices[symbol] = float(close)
+                    previous_volumes.update(
+                        {
+                            symbol: float(bar["volume"])
+                            for symbol, bar in bars.items()
+                            if bar.get("volume") is not None
+                        }
+                    )
+                if market_data_replay is not None:
+                    market_data_replay.commit_primary(primary_event)
+                following = events[event_position + 1].key
+                while (
+                    triggers is not None
+                    and trigger_position < len(triggers)
+                    and triggers[trigger_position].at <= following
+                ):
+                    trigger_position += 1
+                continue
             event_start_index = len(all_events)
             step_bars: list[dict[str, dict[str, float]]] = []
             bar_ts_by_symbol: dict[str, pd.Timestamp] = {}
@@ -3040,7 +3137,8 @@ class Backtest:
 
         All metadata is auto-derived from the engine state:
         - run_id: generated in run()
-        - started_at/ended_at: from self._timeline
+        - started_at/ended_at: from self._timeline; with config.start,
+          started_at is the first bar the run trades on
         - symbol: from self._symbols[0]
         - strategy_name: from type(strategy).__name__
         - timeframe: inferred from data index
@@ -3061,9 +3159,8 @@ class Backtest:
         run_id = self._run_id
 
         timeline = self._timeline
-        started_at = (
-            timeline[0].to_pydatetime() if hasattr(timeline[0], "to_pydatetime") else timeline[0]
-        )
+        first = timeline[0] if self._trading_start is None else self._trading_start
+        started_at = first.to_pydatetime() if hasattr(first, "to_pydatetime") else first
         ended_at = (
             timeline[-1].to_pydatetime() if hasattr(timeline[-1], "to_pydatetime") else timeline[-1]
         )

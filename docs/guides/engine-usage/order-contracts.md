@@ -492,8 +492,9 @@ carries it. A breach halts the account, also for a grouped leg whose failure
 would otherwise cancel only its group; a flatten submitting its exits is not
 interrupted by one, and a halted account's cancels are not checked.
 
-The engine treats `ExecutionPolicy.warmup_periods` (default 720) as both the
-retained feature-history window and an all-symbol startup readiness condition.
+The engine gives feature functions the last `ExecutionPolicy.warmup_periods`
+(default 720) bars, and keeps `ExecutionPolicy.history_periods` bars, longer
+only for the ADV lookback, as an all-symbol startup readiness condition.
 Initial responses are counted after timestamp de-duplication and source-declared
 `available_at` filtering. If fewer usable completed bars arrive, the engine
 retries the selected adapter or `warmup_fetcher` with bounded 1x/2x/4x history

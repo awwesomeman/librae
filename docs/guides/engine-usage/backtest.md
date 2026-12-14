@@ -94,6 +94,24 @@ Callers must not pre-shift prices or signals to model that delay; doing so
 delays execution twice. Feature construction remains the caller's
 responsibility and must not use information unavailable at T.
 
+**Warmup before `start`**: with `config.start` set, the bars that start
+before it are warmup, the history a sim fetches before its first decision.
+They feed `ctx.market_data`, the batch feature window, and the previous-bar
+volume a fill reads, but nothing is decided, filled or valued on them, and
+`decide_at` times that read them are skipped. The first decision is on the
+first bar at or after `start` once every symbol has
+`ExecutionPolicy.history_periods` bars, counting that bar, as sim waits for,
+and every later event is traded. A shorter warmup delays it with a warning,
+and a run that never gets there raises. Pass `start` and at least that many
+bars before it; the result, `run_metadata.started_at` included, begins at
+that bar, and with `decide_at` the first decision is at the first decision
+time that reads that bar or a later one. A sim launched before readiness also decides, once ready, each
+symbol's newest bar; off one bar grid one can complete while another symbol
+is short of history, which the strategy handles through
+`ctx.available_symbols` or its own checks. Without
+`start`, every bar given is traded. `config.end` is not read: the data's last
+bar ends the run. ([decision](../../decisions/2026-12-14-backtest-warmup-segment.md))
+
 **Execution facts**: `output.execution_facts` counts how much of the result
 rests on cost and financing assumptions: the share of traded value priced with
 any market-default cost field, and the bars a spot short was held without a

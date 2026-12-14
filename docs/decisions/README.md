@@ -29,6 +29,7 @@ read them as history.
 - [Intrabar ambiguity defers the fill](2026-09-07-intrabar-ambiguity-defers-rather-than-aborts.md)
 - [Financing cost has no off switch](2026-08-24-financing-cost-has-no-off-switch.md)
 - [Account-level margin](2026-12-05-account-level-margin.md)
+- [A backtest reads the bars before its start as warmup](2026-12-14-backtest-warmup-segment.md)
 
 ## Execution, rebalancing and groups
 

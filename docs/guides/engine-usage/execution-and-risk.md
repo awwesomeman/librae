@@ -150,8 +150,12 @@ tenth of the timeframe, at least 5 and at most 300 seconds (`default_poll_second
   `(timestamp, event type, symbol)` identity. Margin-scaled tails are final only
   after all possible reductions complete, and a protective exit cancels the
   same symbol's remaining target.
-- `warmup_periods`: positive batch feature-history retention across backtest
-  and live/sim, and the live/sim all-symbol startup readiness count. A request
+- `warmup_periods`: positive feature-history window across backtest and
+  live/sim: feature functions get each symbol's last `warmup_periods` bars.
+  `history_periods`, the same or `adv_lookback_sessions + 1` when longer, is
+  the all-symbol readiness count both engines wait for before deciding (a
+  backtest from `start` counts the bars before it) and the history live/sim
+  keeps for ADV. A request
   for N periods is not assumed to contain N completed observations: bounded
   backfill expands the requested span, and the strategy remains disabled if
   the usable de-duplicated count is still short. It is typed engine
