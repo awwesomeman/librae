@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 from librae.config.symbols import (
     ALLOWED_INSTRUMENT_TYPES,
-    AvailableSymbol,
     SymbolInfo,
     _build_registry,
     canonicalize_price_to_increment,
@@ -57,55 +56,6 @@ class TestLoadSymbolRegistry:
     def test_symbol_info_is_frozen(self, registry):
         with pytest.raises(AttributeError):
             registry["BTCUSDT"].market = "tw_futures"
-
-
-class TestAvailableSymbol:
-    def test_exact_future_exposes_fetch_and_run_config_routing(self):
-        symbol = AvailableSymbol(
-            broker="ibkr",
-            canonical_symbol="MNQ_202609",
-            venue_symbol="MNQ",
-            native_symbol="MNQU6",
-            name="Micro E-mini Nasdaq-100",
-            kind="future",
-            asset_class="index",
-            currency="USD",
-            instrument_type="contract_quarterly",
-            security_type="FUT",
-            exchange="CME",
-            contract_month="202609",
-            delivery_month="202609",
-            contract_rank=0,
-            multiplier=2.0,
-            tick_size=0.25,
-            price_increment=0.25,
-            min_notional=5.0,
-        )
-
-        assert symbol.market_data_kwargs() == {
-            "continuous_alias": False,
-            "contract_month": "202609",
-            "security_type": "FUT",
-            "exchange": "CME",
-            "currency": "USD",
-        }
-        assert symbol.instrument_override() == {
-            "broker": "ibkr",
-            "data_adapter": "ibkr",
-            "venue_symbol": "MNQ",
-            "currency": "USD",
-            "instrument_type": "contract_quarterly",
-            "continuous_alias": False,
-            "security_type": "FUT",
-            "exchange": "CME",
-            "contract_month": "202609",
-            "price_increment": 0.25,
-            "min_notional": 5.0,
-        }
-        assert symbol.cost_override() == {
-            "multiplier": 2.0,
-            "tick_size": 0.25,
-        }
 
 
 class TestInstrumentTypeValidation:
@@ -253,48 +203,6 @@ class TestFuturesSelectorAtRegistration:
                 continuous_alias=True,
             )
 
-    def test_registered_stock_overridden_to_a_future_is_refused(self):
-        config = RunConfig(
-            strategy_name="x",
-            symbols=["MU"],
-            timeframe="1d",
-            market="us_equity",
-            data_source="ibkr",
-            mode="backtest",
-            account=AccountConfig(currency="USD", initial_cash=100_000.0),
-            instrument_overrides={
-                "MU": {"security_type": "FUT", "exchange": "CME", "continuous_alias": True}
-            },
-        )
-
-        with pytest.raises(ValueError, match="security_type='FUT' contradicts"):
-            resolve_symbol(config, "MU")
-
-    def test_registered_stock_overridden_to_a_perpetual_says_to_use_another_key(self):
-        config = RunConfig(
-            strategy_name="x",
-            symbols=["MU"],
-            timeframe="1d",
-            market="crypto",
-            data_source="binance_perp",
-            mode="backtest",
-            account=AccountConfig(currency="USD", initial_cash=100_000.0),
-            instrument_overrides={
-                "MU": {
-                    "data_source": "binance_perp",
-                    "data_adapter": "crypto",
-                    "instrument_type": "contract_perpetual",
-                    "venue_symbol": "MUUSDT",
-                }
-            },
-            symbol_cost_overrides={"MU": {"multiplier": 1.0}},
-        )
-
-        # The override cannot clear the registered security_type, so the error
-        # must point at the workable fix rather than "set both".
-        with pytest.raises(ValueError, match="key that product under its own symbol"):
-            resolve_symbol(config, "MU")
-
     def test_run_configuration_refuses_the_route_before_any_fetch(self):
         config = RunConfig(
             strategy_name="x",
@@ -336,7 +244,6 @@ class TestFuturesSelectorAtRegistration:
 
         assert perpetual.continuous_alias is False
         assert perpetual.contract_month is None
-        assert registry["MU"].security_type == "STK"  # equity: not a futures route
         assert registry["TXFR1"].continuous_alias is True  # TAIFEX alias, no security_type
 
 
@@ -643,6 +550,7 @@ class TestResolveSymbol:
             self._cfg(
                 instrument_overrides={
                     "AAPL": {
+                        "data_adapter": "local_bars",
                         "instrument_type": "spot",
                         "currency": "USD",
                         "security_type": "STK",
@@ -659,7 +567,7 @@ class TestResolveSymbol:
         assert info.price_increment == 0.25
         assert info.min_notional == 100.0
 
-    def test_exact_ibkr_future_keeps_canonical_symbol_and_explicit_month(self):
+    def test_exact_future_keeps_canonical_symbol_and_explicit_month(self):
         info = resolve_symbol(
             self._cfg(
                 symbols=["ES_202609"],
@@ -716,33 +624,6 @@ class TestResolveSymbol:
                     instrument_overrides={"AAPL": {"instrument_type": "spot"}},
                 ),
                 "AAPL",
-            )
-
-    def test_ibkr_route_requires_security_type(self):
-        with pytest.raises(ValueError, match="security_type"):
-            resolve_symbol(
-                self._cfg(
-                    symbol_cost_overrides={"AAPL": {"multiplier": 1.0}},
-                    instrument_overrides={
-                        "AAPL": {
-                            "instrument_type": "spot",
-                            "currency": "USD",
-                        }
-                    },
-                ),
-                "AAPL",
-            )
-
-    def test_ibkr_execution_route_requires_security_type_from_non_ibkr_data(self):
-        with pytest.raises(ValueError, match="security_type"):
-            resolve_symbol(
-                self._cfg(
-                    symbols=["BTCUSDT"],
-                    market="crypto",
-                    data_source="binance_spot",
-                    broker="ibkr",
-                ),
-                "BTCUSDT",
             )
 
 

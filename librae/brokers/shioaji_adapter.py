@@ -176,8 +176,7 @@ class ShioajiAdapter:
         market data needs no certificate, so a stale ``ca_path`` cannot
         break a data-only caller. If True, the certificate is activated
         during ``__init__`` and an unusable one fails the run at startup
-        rather than at its first order. Mirrors IBKRAdapter's flag of the
-        same name.
+        rather than at its first order.
 
     Unlike CryptoAdapter, Shioaji **requires** login for all operations
     including market data. The adapter logs in during ``__init__``.

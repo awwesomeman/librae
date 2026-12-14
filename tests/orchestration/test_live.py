@@ -613,7 +613,7 @@ def test_factory_rejects_different_live_brokers_before_building_adapters() -> No
         instrument_overrides={
             "BTCUSDT": {"broker": "binance"},
             "ETHUSDT": {
-                "broker": "ibkr",
+                "broker": "shioaji",
                 "data_adapter": "crypto",
                 "instrument_type": "spot",
                 "currency": "USDT",

@@ -13,7 +13,7 @@ uv sync --extra test --extra dev --extra db --extra crypto-live
 git config core.hooksPath .githooks
 ```
 
-Add `--extra tw-live` or `--extra us-live` only when needed.
+Add `--extra tw-live` only when needed.
 Standard editable installation also works when the caller does not use the
 repository's `uv` environment: `python -m pip install --editable .`
 
@@ -38,7 +38,7 @@ lists: a marked test anywhere else needs its directory added there. To run
 them locally, sync every SDK extra (`uv sync` removes extras left out):
 
 ```bash
-uv sync --extra test --extra dev --extra db --extra crypto-live --extra tw-live --extra us-live
+uv sync --extra test --extra dev --extra db --extra crypto-live --extra tw-live
 uv run pytest -q -m sdk_contract tests/
 ```
 

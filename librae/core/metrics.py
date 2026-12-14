@@ -72,20 +72,6 @@ DEFAULT_SUMMARY_METRICS: tuple[SummaryMetric, ...] = _AVAILABLE_SUMMARY_METRICS
 DEFAULT_SERIES_METRICS: tuple[SeriesMetric, ...] = _AVAILABLE_SERIES_METRICS
 
 
-def available_metrics(
-    *,
-    kind: Literal["summary", "series"] | None = None,
-) -> tuple[SummaryMetric | SeriesMetric, ...]:
-    """Return supported metric names without computing data or loading plugins."""
-    if kind is None:
-        return (*_AVAILABLE_SUMMARY_METRICS, *_AVAILABLE_SERIES_METRICS)
-    if kind == "summary":
-        return _AVAILABLE_SUMMARY_METRICS
-    if kind == "series":
-        return _AVAILABLE_SERIES_METRICS
-    raise ValueError(f"unsupported metric kind: {kind!r}")
-
-
 def _validated_period_returns(period_returns: pd.DataFrame) -> pd.DataFrame:
     """Return a strict float64 period-return frame without changing alignment."""
     if not isinstance(period_returns, pd.DataFrame):

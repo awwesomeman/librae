@@ -30,8 +30,6 @@ def test_synthetic_exchange_bars_start_on_real_sessions() -> None:
     [
         ("examples.simple_sma.run", ("--mode", "backtest", "--no-db"), "trades="),
         ("examples.target_weights.run", ("--mode", "backtest", "--no-db"), "trades="),
-        ("examples.topk_selection.run", ("--mode", "backtest", "--no-db"), "trades="),
-        ("examples.minimum_variance.run", ("--mode", "backtest", "--no-db"), "trades="),
         ("examples.multi_leg_spread.run", ("--mode", "backtest", "--no-db"), "trades="),
         ("examples.custom_data_provider", (), "backtest_trades="),
         ("examples.trade_report", (), "wrote trade_report.csv"),

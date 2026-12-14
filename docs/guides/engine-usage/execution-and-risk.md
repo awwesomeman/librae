@@ -553,10 +553,3 @@ selection, attribution, and independent-run aggregation remain caller or
 optional-reporting policy. This avoids engine APIs that name a benchmark while
 leaving its economically important policies implicit. Examples are in the
 [performance analysis guide](../performance-analysis.md).
-
-`available_metrics()` returns the static metric names supported by those two
-APIs, optionally filtered with `kind="summary"` or `kind="series"`. It performs
-no calculation, network discovery, plugin scan, or import of an optional
-reporting package. The `DEFAULT_*_METRICS` tuples remain selection defaults,
-not the capability boundary, so defaults may later become a supported subset
-without making other metrics invalid.

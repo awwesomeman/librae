@@ -37,7 +37,7 @@ backtest = Backtest(
 Broker adapters and credential types are public:
 
 ```python
-from librae.brokers import CryptoAdapter, IBKRAdapter, ShioajiAdapter
+from librae.brokers import CryptoAdapter, ShioajiAdapter
 
 adapter = CryptoAdapter(exchange_id="binance")
 bars = adapter.fetch_ohlcv("BTC/USDT", "1h", limit=500)
@@ -45,9 +45,6 @@ bars = adapter.fetch_ohlcv("BTC/USDT", "1h", limit=500)
 
 Install the extra for the adapter you use — see the broker extras table in
 [Optional infrastructure](optional-infrastructure.md#brokers).
-`BinanceStocksAdapter` uses the separate `stocks-data` extra and currently
-provides catalog/latest-quote access only; it does not fabricate historical
-OHLCV.
 
 For sim/live, `LiveTrader(adapter=...)` accepts either:
 
@@ -58,7 +55,7 @@ For sim/live, `LiveTrader(adapter=...)` accepts either:
 
 An injected source owns its actual market-data route; Librae does not assume
 that `SymbolInfo.data_adapter` is still in use. A concrete source can declare
-`market_data_route = "ibkr"` (or another native route name) when it wants that
+`market_data_route = "shioaji"` (or another native route name) when it wants that
 adapter's argument binding and route-specific startup checks. A source used for
 an instrument without `calendar_id` must instead declare an exact
 `market_data_calendar_id` such as `"XNYS"`; this keeps the six-field
