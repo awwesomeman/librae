@@ -17,6 +17,8 @@ on:
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/optional-sdk-tests.yml"
+  schedule:
+    - cron: "0 3 * * 1"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -29,7 +31,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.12", "3.13", "3.14"]
+        # Pull requests run 3.12, the deployed image's version; main and the weekly
+        # run add 3.13 and 3.14 so a compatibility break shows without slowing PRs.
+        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.12", "3.13", "3.14"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
