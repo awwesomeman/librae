@@ -710,26 +710,15 @@ the position's entry. Two more halts concern it:
 
 ## DB backup and restore
 
-**Scripts:** `deploy/db_backup.sh` and `deploy/db_restore.sh`, against the
-reference `quant_timescaledb` Compose container.
-
-```bash
-cd deploy && docker compose up -d timescaledb   # if not already running
-./deploy/db_backup.sh                            # -> ./backups/quant_<UTC timestamp>.dump
-./deploy/db_restore.sh ./backups/quant_<timestamp>.dump
-```
-
-`db_restore.sh` drops and recreates the entire `quant` database before
-restoring into it — exercise it against a scratch container or a
-deliberately chosen target, never blind against a live one. It does *not*
-restore in place with `pg_restore --clean`: TimescaleDB rejects the `ALTER
-TABLE ONLY ... DROP CONSTRAINT` statements `pg_dump`/`pg_restore` generate
-around a hypertable's foreign keys (`ONLY option not supported on
+Backup and restore belong to the deployment that runs the database; Librae
+ships no scripts for them. Restore a `pg_dump` into an empty, newly created
+database, never in place with `pg_restore --clean`: TimescaleDB rejects the
+`ALTER TABLE ONLY ... DROP CONSTRAINT` statements `pg_dump`/`pg_restore`
+generate around a hypertable's foreign keys (`ONLY option not supported on
 hypertable operations`), even though the same dump replays cleanly into an
-empty database — this is TimescaleDB's own restore guidance, not a
-workaround. An untested backup is not a disaster-recovery procedure; run
-this pair at least once before relying on it, and re-run it after any
-schema change to `librae/db/timescale_init.sql`.
+empty database. An untested backup is not a disaster-recovery procedure:
+restore one into a scratch database before relying on it, and again after
+any schema change to `librae/db/timescale_init.sql`.
 
 If a `quant_timescaledb` container's data volume was initialized under an
 older checkout's schema, `librae/db/timescale_init.sql` only applies safely

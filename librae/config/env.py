@@ -106,8 +106,8 @@ class CredentialConfig:
 class Where(Enum):
     """Which file a variable belongs in."""
 
-    ENV = ".env"  # synced to every host by cloud_deploy.sh
-    SECRETS = ".env.secrets"  # written by hand on each host, never synced
+    ENV = ".env"  # holds no secret, so it may be copied between hosts
+    SECRETS = ".env.secrets"  # written by hand on each host, never copied
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,11 +159,9 @@ SECRET_NAMES: frozenset[str] = frozenset(v.name for v in ENV_VARS if v.secret)
 
 # Name suffixes that mark a credential. The registry is the authority for
 # declared names; this is the fallback for names librae does not know (another
-# tool's key parked in the synced .env). deploy/cloud_deploy.sh carries the
-# same alternation because a shell cannot import this module — a test keeps
-# the two identical.
-SECRET_NAME_SUFFIXES: tuple[str, ...] = ("PASSWORD", "SECRET", "TOKEN", "DSN", "KEY", "PERSON_ID")
-SECRET_NAME_PATTERN = re.compile(rf"^[A-Za-z_][A-Za-z0-9_]*({'|'.join(SECRET_NAME_SUFFIXES)})$")
+# tool's key parked in .env).
+_SECRET_NAME_SUFFIXES: tuple[str, ...] = ("PASSWORD", "SECRET", "TOKEN", "DSN", "KEY", "PERSON_ID")
+_SECRET_NAME_PATTERN = re.compile(rf"^[A-Za-z_][A-Za-z0-9_]*({'|'.join(_SECRET_NAME_SUFFIXES)})$")
 
 # Halves of an authentication pair: one without the other is a typo'd name.
 PAIRED_NAMES: tuple[tuple[str, str], ...] = (
@@ -251,8 +249,8 @@ def doctor(project_root: Path) -> list[Finding]:
             Finding(
                 "warning",
                 f"{Where.SECRETS.value} not found: treating {Where.ENV.value} as the whole "
-                "configuration (fine on one machine; create it before syncing with "
-                "deploy/cloud_deploy.sh, which refuses a .env that assigns a secret)",
+                "configuration (fine on one machine; create it before copying "
+                f"{Where.ENV.value} to another host)",
             )
         )
 
@@ -275,7 +273,7 @@ def doctor(project_root: Path) -> list[Finding]:
                     split_in_use
                     and where is Where.ENV
                     and values[name]
-                    and SECRET_NAME_PATTERN.match(name)
+                    and _SECRET_NAME_PATTERN.match(name)
                 ):
                     findings.append(
                         Finding(
