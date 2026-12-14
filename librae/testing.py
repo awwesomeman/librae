@@ -58,43 +58,58 @@ def validate_feature_warmup(
 
     A backtest is given features computed once over the whole history; sim
     and live compute each bar's features from that bar's last
-    ``warmup_periods`` bars. At ``cuts`` bars spread from the first with a
-    full window to the last, ``feature_fn`` on the window ending there must
-    reproduce the full-history row. Fixed windows pass once they fit in
-    ``warmup_periods``; features with unbounded memory (EMA, Wilder
-    smoothing, cumulative or expanding statistics) pass only when the window
-    covers their convergence within the tolerance. ``bars`` is a
-    ``DatetimeIndex`` frame or a ``(symbol, datetime)`` panel, windowed per
-    symbol. Passing is evidence on this sample, not proof.
+    ``warmup_periods`` bars. At ``cuts`` bars spread over those where some
+    symbol has more than ``warmup_periods`` earlier-or-equal bars,
+    ``feature_fn`` on the window ending there must reproduce the
+    full-history rows at that bar, and must return a row for it. Fixed
+    windows pass once they fit in ``warmup_periods``; features with
+    unbounded memory (EMA, Wilder smoothing, cumulative or expanding
+    statistics) pass only when the window covers their convergence within
+    the tolerance. ``bars`` is a ``DatetimeIndex`` frame or a ``(symbol,
+    datetime)`` panel, sorted by index and windowed per symbol. Run it after
+    ``validate_feature_causality``: a feature that reads later bars can pass
+    here. Passing is evidence on these sampled bars, not proof.
     """
-    if (
-        isinstance(warmup_periods, bool)
-        or not isinstance(warmup_periods, int)
-        or warmup_periods < 1
-    ):
-        raise ValueError("warmup_periods must be a positive integer")
-    if cuts < 1:
-        raise ValueError("cuts must be positive")
+    for name, value in (("warmup_periods", warmup_periods), ("cuts", cuts)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"{name} must be a positive integer")
+    bars = bars.sort_index()
     timestamps = _row_timestamps(bars, "bars")
     if not bars.index.is_unique:
         raise ValueError("bars index must be unique")
-    distinct = timestamps.unique().sort_values()
-    if len(distinct) <= warmup_periods:
-        raise ValueError(f"bars need more than warmup_periods={warmup_periods} timestamps")
+    symbol_levels = (
+        [level for level, name in enumerate(bars.index.names) if name != "datetime"]
+        if isinstance(bars.index, pd.MultiIndex)
+        else []
+    )
+
+    def last_bars(frame: pd.DataFrame) -> pd.DataFrame:
+        if not symbol_levels:
+            return frame.tail(warmup_periods)
+        return frame.groupby(level=symbol_levels, group_keys=False).tail(warmup_periods)
+
+    position = (
+        bars.groupby(level=symbol_levels).cumcount().to_numpy()
+        if symbol_levels
+        else np.arange(len(bars))
+    )
+    candidates = timestamps[position >= warmup_periods].unique().sort_values()
+    if candidates.empty:
+        raise ValueError(f"no symbol in bars has more than warmup_periods={warmup_periods} bars")
 
     full = _features(feature_fn, bars)
     full_timestamps = _row_timestamps(full, "feature_fn output")
-    positions = np.unique(np.linspace(len(distinct) - 1, warmup_periods, cuts).round().astype(int))
-    for cut in distinct[positions]:
-        prefix = bars[timestamps <= cut]
-        if isinstance(prefix.index, pd.MultiIndex):
-            symbol_levels = [name for name in prefix.index.names if name != "datetime"]
-            window = prefix.groupby(level=symbol_levels, group_keys=False).tail(warmup_periods)
-        else:
-            window = prefix.tail(warmup_periods)
+    positions = np.unique(np.linspace(len(candidates) - 1, 0, cuts).round().astype(int))
+    for cut in candidates[positions]:
+        window = last_bars(bars[timestamps <= cut])
         windowed = _features(feature_fn, window)
         windowed = windowed[_row_timestamps(windowed, "feature_fn output") == cut]
         expected = full[full_timestamps == cut]
+        if windowed.empty:
+            raise ValueError(
+                f"feature_fn returns no row at {cut}; sim/live reads a bar's features "
+                "from the row at that bar"
+            )
         if extra_columns := sorted(set(windowed.columns) ^ set(expected.columns), key=str):
             raise ValueError(
                 f"feature_fn columns {extra_columns} at {cut} differ between the full "

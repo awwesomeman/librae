@@ -266,10 +266,11 @@ def test_validate_feature_warmup_windows_panel_symbols_separately() -> None:
     [
         (_bars(20), 20, 5, "more than warmup_periods=20"),
         (_bars(), 0, 5, "warmup_periods must be a positive integer"),
-        (_bars(), 20, 0, "cuts must be positive"),
+        (_bars(), 20, 0, "cuts must be a positive integer"),
+        (_bars(), 20, True, "cuts must be a positive integer"),
         (pd.concat([_bars(), _bars()]), 20, 5, "unique"),
     ],
-    ids=["too_short", "no_warmup", "no_cuts", "duplicates"],
+    ids=["too_short", "no_warmup", "no_cuts", "bool_cuts", "duplicates"],
 )
 def test_validate_feature_warmup_rejects_unusable_input(
     bars: pd.DataFrame,
@@ -279,3 +280,82 @@ def test_validate_feature_warmup_rejects_unusable_input(
 ) -> None:
     with pytest.raises(ValueError, match=match):
         validate_feature_warmup(_with(lambda close: close), bars, warmup_periods, cuts=cuts)
+
+
+def _cumsum_per_symbol(df: pd.DataFrame) -> pd.DataFrame:
+    return df.assign(feature=df.groupby(level=0)["close"].cumsum())
+
+
+def test_validate_feature_warmup_refuses_a_panel_where_no_symbol_outlasts_the_window() -> None:
+    """Staggered symbols span more timestamps than the window together, but
+    none has a bar with a full window behind it, so nothing would be tested."""
+    bars = _bars(800)
+    staggered = pd.concat(
+        {"AAA": bars.iloc[:400], "BBB": bars.iloc[400:]},
+        names=["symbol", "datetime"],
+    )
+
+    with pytest.raises(ValueError, match="no symbol in bars has more than warmup_periods=500"):
+        validate_feature_warmup(_cumsum_per_symbol, staggered, 500)
+
+
+def test_validate_feature_warmup_cuts_where_a_staggered_symbol_outlasts_the_window() -> None:
+    bars = _bars(300)
+    staggered = pd.concat(
+        {"AAA": bars.iloc[:150], "BBB": bars.iloc[100:]},
+        names=["symbol", "datetime"],
+    )
+
+    with pytest.raises(ValueError, match=r"\('BBB', Timestamp.*last 180 bars"):
+        validate_feature_warmup(_cumsum_per_symbol, staggered, 180)
+
+
+def test_validate_feature_warmup_windows_bars_by_time_not_row_order() -> None:
+    reversed_bars = _bars().iloc[::-1]
+
+    validate_feature_warmup(_with(lambda close: close.rolling(5).mean()), reversed_bars, 20)
+    with pytest.raises(ValueError, match=r"'feature'.*last 20 bars"):
+        validate_feature_warmup(_with(lambda close: close.cumsum()), reversed_bars, 20)
+
+
+@pytest.mark.parametrize(
+    "names",
+    [[None, "datetime"], ["datetime"]],
+    ids=["unnamed_symbol_level", "datetime_level_only"],
+)
+def test_validate_feature_warmup_accepts_any_symbol_levels(names: list[str | None]) -> None:
+    bars = _bars()
+    if len(names) == 1:
+        bars.index = pd.MultiIndex.from_arrays([bars.index], names=names)
+    else:
+        bars = pd.concat({"AAA": bars, "BBB": bars * 2}, names=names)
+
+    def rolling(df: pd.DataFrame) -> pd.DataFrame:
+        keys = df.index.get_level_values(0) if len(names) > 1 else np.zeros(len(df))
+        return df.assign(feature=df["close"].groupby(keys).transform(lambda c: c.rolling(5).mean()))
+
+    def running(df: pd.DataFrame) -> pd.DataFrame:
+        keys = df.index.get_level_values(0) if len(names) > 1 else np.zeros(len(df))
+        return df.assign(feature=df["close"].groupby(keys).cumsum())
+
+    validate_feature_warmup(rolling, bars, 20)
+    with pytest.raises(ValueError, match=r"'feature'.*last 20 bars"):
+        validate_feature_warmup(running, bars, 20)
+
+
+@pytest.mark.parametrize(
+    "drop",
+    [
+        lambda out: out.iloc[0:0],
+        lambda out: out.set_axis(out.index + pd.Timedelta("30min")),
+    ],
+    ids=["no_rows", "off_grid_rows"],
+)
+def test_validate_feature_warmup_requires_a_row_at_each_cut(
+    drop: Callable[[pd.DataFrame], pd.DataFrame],
+) -> None:
+    def feature_fn(df: pd.DataFrame) -> pd.DataFrame:
+        return drop(df.assign(feature=df["close"].cumsum()))
+
+    with pytest.raises(ValueError, match="returns no row at"):
+        validate_feature_warmup(feature_fn, _bars(), 20)
