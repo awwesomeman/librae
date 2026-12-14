@@ -94,6 +94,14 @@ Callers must not pre-shift prices or signals to model that delay; doing so
 delays execution twice. Feature construction remains the caller's
 responsibility and must not use information unavailable at T.
 
+**Execution facts**: `output.execution_facts` counts how much of the result
+rests on cost and financing assumptions: the share of traded value priced with
+any market-default cost field, and the bars a spot short was held without a
+`borrow_rate`. Definitions are on `librae.ExecutionFacts`. `run()` logs them
+once, as a warning when any is non-zero; a non-zero fact never fails the run.
+They are part of the result but not yet stored in the database; the next
+schema revision stores them with the run.
+
 ## Backtest data contract
 
 **Unshifted is a timing contract, not a price-adjustment flag.** The engine

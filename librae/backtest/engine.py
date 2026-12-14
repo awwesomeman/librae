@@ -34,6 +34,7 @@ from librae.backtest.result import (
     AllocationSnapshot,
     BacktestResult,
     EquitySnapshot,
+    ExecutionFacts,
     PortfolioSnapshot,
     PositionSnapshot,
 )
@@ -52,7 +53,7 @@ if TYPE_CHECKING:
     from librae.config.symbols import SymbolInfo
     from librae.core.run_config import RunConfig
 
-from librae.core.cost_model import CostModel
+from librae.core.cost_model import CostModel, market_default_cost_fields
 from librae.core.executor import (
     REASON_DRAWDOWN_BREACH,
     REASON_FORCE_CLOSE,
@@ -1747,6 +1748,14 @@ class Backtest:
             self._data_source = config.data_source
             resolved_name = config.strategy_name
             resolved_cm = CostModel.from_config(config, override=cost_model)
+            self._market_default_cost_fields: dict[str, frozenset[str]] = {
+                symbol: (
+                    frozenset()
+                    if cost_model is not None
+                    else market_default_cost_fields(config, symbol)
+                )
+                for symbol in self._symbols
+            }
         else:
             if cost_model is None:
                 # A run with no costs overstates every result; make it a choice.
@@ -1794,6 +1803,7 @@ class Backtest:
             self._data_source = data_source
             resolved_name = None
             resolved_cm = cost_model
+            self._market_default_cost_fields = dict.fromkeys(self._symbols, frozenset())
         if config is not None:
             resolved_subscriptions = tuple(
                 subscription_from_instrument(
@@ -2179,6 +2189,7 @@ class Backtest:
         all_events: list[PositionEvent] = []
         equity_curve: list[EquitySnapshot] = []
         exposed_periods = 0
+        unborrowed_short_bars = 0
         primary_symbol = self._symbols[0]
         universe = set(self._symbols)
         pending_envelopes: list[_DecisionEnvelope] = []
@@ -2502,11 +2513,19 @@ class Backtest:
                     positions,
                     get_cost_model=self._get_cost_model,
                 )
-                _, event_borrow_cash_flows = calculate_borrow_cash_flows(
+                borrow_symbols, event_borrow_cash_flows = calculate_borrow_cash_flows(
                     ts,
                     bars,
                     positions,
                     get_cost_model=self._get_cost_model,
+                )
+                unborrowed_short_bars += sum(
+                    1
+                    for symbol, position in positions.items()
+                    if symbol in bars
+                    and position.side == "short"
+                    and self._is_spot(symbol)
+                    and symbol not in borrow_symbols
                 )
                 event_financing_cash_flows.extend(event_borrow_cash_flows)
                 for cash_flow in event_financing_cash_flows:
@@ -2992,6 +3011,7 @@ class Backtest:
                     )
                 )
 
+        execution_facts = self._execution_facts(all_events, unborrowed_short_bars)
         self._result = BacktestResult(
             trades=trades,
             position_events=all_events,
@@ -2999,6 +3019,7 @@ class Backtest:
             allocation_snapshots=allocation_snapshots,
             financing_cash_flows=financing_cash_flows,
             runtime_events=coalesce_runtime_events(runtime_events),
+            execution_facts=execution_facts,
             account=AccountBacktestResult(
                 account_id=self._account_id,
                 currency=self._currency,
@@ -3112,7 +3133,43 @@ class Backtest:
             allocation_snapshots=tuple(allocation_snapshot_points),
             financing_cash_flows=tuple(financing_cash_flow_records),
             runtime_events=tuple(result.runtime_events),
+            execution_facts=result.execution_facts,
         )
+
+    def _execution_facts(
+        self, events: Sequence[PositionEvent], unborrowed_short_bars: int
+    ) -> ExecutionFacts:
+        """Count the run's execution facts and log them once, as a warning when any is non-zero."""
+        traded = sum(abs(event.notional) for event in events)
+        defaulted_notional: dict[str, float] = {}
+        for event in events:
+            if self._market_default_cost_fields[event.symbol]:
+                defaulted_notional[event.symbol] = defaulted_notional.get(event.symbol, 0.0) + abs(
+                    event.notional
+                )
+        facts = ExecutionFacts(
+            # A non-finite notional stays visible as NaN rather than reading as no trades.
+            default_cost_share=(None if traded == 0 else sum(defaulted_notional.values()) / traded),
+            unborrowed_short_bars=unborrowed_short_bars,
+        )
+        line = (
+            f"default_cost_share={facts.default_cost_share} "
+            f"unborrowed_short_bars={facts.unborrowed_short_bars}"
+        )
+        if not facts.default_cost_share and not facts.unborrowed_short_bars:
+            logger.info("Execution facts for %s: %s", self._run_id, line)
+            return facts
+        defaulted_fields = {
+            symbol: sorted(self._market_default_cost_fields[symbol])
+            for symbol in sorted(defaulted_notional)
+        }
+        logger.warning(
+            "Execution facts for %s: %s; non-zero facts rest on assumptions%s",
+            self._run_id,
+            line,
+            f" (market-default cost fields: {defaulted_fields})" if defaulted_fields else "",
+        )
+        return facts
 
     @property
     def metrics(self) -> StrategyMetrics:

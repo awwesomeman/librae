@@ -131,16 +131,9 @@ class CostModel:
         """
         if override is not None:
             return override
-        symbol = symbol if symbol is not None else config.symbol
-
-        from librae.config.symbols import default_commission_per_contract, product_of
-
-        fields, symbol_market = _cost_fields(config, symbol, markets)
-        if "commission_per_contract" not in fields:
-            route = (config.instrument_overrides or {}).get(symbol, {})
-            fields["commission_per_contract"] = default_commission_per_contract(
-                symbol, symbol_market, product_of(symbol, route)
-            )
+        fields, _ = _resolve_cost_fields(
+            config, symbol if symbol is not None else config.symbol, markets
+        )
         return cls(**fields)
 
     @classmethod
@@ -227,16 +220,36 @@ class CostModel:
         )
 
 
-def _cost_fields(
+def market_default_cost_fields(
+    config: RunConfig,
+    symbol: str | None = None,
+    markets: dict[str, MarketConfig] | None = None,
+) -> frozenset[str]:
+    """The CostModel fields ``CostModel.from_config`` takes from market-level defaults.
+
+    Empty when the symbol's overrides, registry entry or product set every
+    field; any name here means the symbol's fills are priced partly by an
+    approximation shared by its whole market.
+    """
+    _, defaulted = _resolve_cost_fields(
+        config, symbol if symbol is not None else config.symbol, markets
+    )
+    return defaulted
+
+
+def _resolve_cost_fields(
     config: RunConfig,
     symbol: str,
     markets: dict[str, MarketConfig] | None = None,
-) -> tuple[dict[str, object], str]:
-    """CostModel fields for one symbol and its market, in from_config's
-    priority, except a per-contract commission no override sets: that one is
-    left out for the caller to take from default_commission_per_contract."""
+) -> tuple[dict[str, object], frozenset[str]]:
+    """CostModel fields for one symbol in from_config's priority, and the
+    names among them whose value is the market-level default."""
     from librae.config.market_config import get_market
-    from librae.config.symbols import declared_specs
+    from librae.config.symbols import (
+        declared_specs,
+        default_commission_per_contract,
+        product_of,
+    )
 
     route = (config.instrument_overrides or {}).get(symbol, {})
     specs = declared_specs(symbol, route)
@@ -264,7 +277,18 @@ def _cost_fields(
             "instrument_overrides[symbol]['product'] (spot instruments default to "
             "1.0 automatically; contract_* instruments need it explicit)."
         )
-    fields = asdict(CostModel.from_market(mc, multiplier=multiplier, tick_size=tick_size))
-    del fields["commission_per_contract"]
+    handed = {"multiplier": multiplier, "tick_size": tick_size}
+    fields = asdict(CostModel.from_market(mc, **handed))
+    # from_market fills from the market whatever it was not handed.
+    defaulted = {name for name in fields if handed.get(name) is None and name not in overrides}
+    if "commission_per_contract" not in overrides:
+        # Per-contract commission is per product; without a product it is the
+        # market's rate-only default (or refused, for tw_futures).
+        product = product_of(symbol, route)
+        fields["commission_per_contract"] = default_commission_per_contract(
+            symbol, symbol_market, product
+        )
+        if product is not None:
+            defaulted.discard("commission_per_contract")
     fields.update(overrides)
-    return fields, symbol_market
+    return fields, frozenset(defaulted)

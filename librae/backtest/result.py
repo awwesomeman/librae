@@ -16,6 +16,7 @@ PositionSnapshot             PositionSnapshotPoint
 AllocationSnapshot           AllocationSnapshotPoint
 FinancingCashFlow (core)     FinancingCashFlowRecord
 RuntimeEvent (core)          RuntimeEvent (reused as-is)
+ExecutionFacts               ExecutionFacts (reused as-is)
 TradeResult (core)           -- folded into StrategyMetrics
 ===========================  ==================================
 """
@@ -76,6 +77,32 @@ class PortfolioSnapshot:
 
 
 @dataclass(frozen=True)
+class ExecutionFacts:
+    """How much of a run rests on cost and financing assumptions.
+
+    Counted from the run's own fills and cost resolution. A non-zero value
+    is a warning to read the result with, never a failure.
+
+    - default_cost_share: share of traded notional in symbols with any cost
+      field taken from market-level defaults
+      (``librae.core.cost_model.market_default_cost_fields``); None when
+      nothing traded.
+    - unborrowed_short_bars: symbol-bars over which a spot short was held
+      while its bar carried no ``borrow_rate``, so it paid no borrow cost.
+
+    A fill on its decision's own bar, and several fills of one symbol in one
+    bar in an order OHLCV cannot establish, are not counted because the
+    engine does not produce them: every strategy, risk and margin decision
+    fills on a later bar (the end-of-run close marks the window's edge), and
+    the executor defers or refuses a same-bar ordering it cannot establish
+    (``AmbiguousBarOrderingError``).
+    """
+
+    default_cost_share: float | None
+    unborrowed_short_bars: int
+
+
+@dataclass(frozen=True)
 class AccountBacktestResult:
     """Raw facts for one isolated account ledger."""
 
@@ -99,6 +126,7 @@ class BacktestResult:
     financing_cash_flows: Sequence[FinancingCashFlow]
     runtime_events: Sequence[RuntimeEvent]
     account: AccountBacktestResult
+    execution_facts: ExecutionFacts
 
     @property
     def equity_curve(self) -> Sequence[EquitySnapshot]:

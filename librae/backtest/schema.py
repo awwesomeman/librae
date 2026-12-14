@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
 
+from librae.backtest.result import ExecutionFacts
 from librae.core.executor import RuntimeEvent
 from librae.core.financing import FinancingKind
 from librae.core.market_data import MarketDataSubscription
@@ -269,6 +270,8 @@ class BacktestOutput:
 
     This is the canonical output object produced after a backtest run. Callers
     may persist it through the reference DB writer or a tabular artifact.
+    The database does not store ``execution_facts`` yet, so a run read back
+    from it has None.
     """
 
     run_metadata: RunMetadata
@@ -278,6 +281,7 @@ class BacktestOutput:
     allocation_snapshots: Sequence[AllocationSnapshotPoint]
     financing_cash_flows: Sequence[FinancingCashFlowRecord] = ()
     runtime_events: Sequence[RuntimeEvent] = ()
+    execution_facts: ExecutionFacts | None = None
 
     @property
     def equity_curve(self) -> Sequence[EquityCurvePoint]:

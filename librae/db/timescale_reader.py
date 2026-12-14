@@ -316,8 +316,8 @@ def load_backtest_output(run_id: str) -> BacktestOutput:
 
     Metrics are the stored ``strategy_performance`` row, not recomputed, so a
     report agrees with every other reader of that row. A sim or live run still
-    going ends at its last equity point. Position and allocation snapshots and
-    runtime events are not part of the result.
+    going ends at its last equity point. Position and allocation snapshots,
+    runtime events and execution facts are not part of the result.
 
     Raises ``ValueError`` for an unknown run, one with no performance row yet
     (a sim or live run gets one at its first close or settlement), or one
