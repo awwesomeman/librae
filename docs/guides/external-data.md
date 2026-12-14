@@ -95,8 +95,8 @@ and its final row must represent that event exactly. A violation prevents
 strategy evaluation and leaves the data watermark uncommitted for retry.
 
 Sim/live calls `feature_fn` on each symbol's last
-`ExecutionPolicy.warmup_periods` bars (more only when `adv_lookback_sessions`
-needs them), while a backtest is given features computed once over the whole
+`ExecutionPolicy.warmup_periods` bars, however long the history the ADV limit
+keeps, while a backtest is given features computed once over the whole
 history. The two agree only when every feature
 forgets bars older than the window: a fixed window must fit in it, and an
 unbounded one (EMA, Wilder smoothing, cumulative or expanding statistics) must

@@ -190,14 +190,16 @@ class ExecutionPolicy:
     lifetime to the broker; an order still working a bar after placement then
     alerts instead.
 
-    ``warmup_periods`` is the retained batch feature-history window in both
-    backtest and live/sim, as well as the polling runtime's startup readiness
-    requirement. The polling engine does not evaluate a strategy until every
-    symbol has this many usable completed observations. It is explicit and
-    validated here because too short a window changes engine behavior and can
-    invalidate recursive features, ADV, or strategy inputs.
-    ``librae.testing.validate_feature_warmup`` checks that a feature function
-    gives on this window the values a full-history backtest is given.
+    ``warmup_periods`` is the feature-history window in both backtest and
+    live/sim: a feature function is given each symbol's last
+    ``warmup_periods`` bars. Neither engine decides until every symbol has
+    ``history_periods`` bars, which is longer only when the ADV lookback
+    needs it; a backtest with ``start`` reads the bars before it as that
+    history. It is explicit and validated here because too short a window
+    changes engine behavior and can invalidate recursive features, ADV, or
+    strategy inputs. ``librae.testing.validate_feature_warmup`` checks that a
+    feature function gives on this window the values a full-history backtest
+    is given.
 
     ``decide_at`` calls the strategy only at the given times of each session
     instead of on every bar; ``None`` decides on every bar. Mappings with
@@ -283,6 +285,13 @@ class ExecutionPolicy:
             raise ValueError(
                 f"warmup_periods must be a positive integer, got {self.warmup_periods}"
             )
+
+    @property
+    def history_periods(self) -> int:
+        """Bars each symbol needs before the first decision: ``warmup_periods``,
+        or ``adv_lookback_sessions + 1`` when that is longer. The longer ADV
+        history is fetched and kept, but never lengthens the feature window."""
+        return max(self.warmup_periods, (self.adv_lookback_sessions or 0) + 1)
 
 
 @dataclass(frozen=True, slots=True)

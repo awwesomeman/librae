@@ -1327,10 +1327,10 @@ class LiveTrader:
             if restored is not None:
                 self._restore_state(restored, on_run_registered)
 
-        configured_warmup = config.execution.warmup_periods
-        self._feature_history_limit = configured_warmup
-        adv_warmup = (config.execution.adv_lookback_sessions or 0) + 1
-        self._warmup_periods = max(configured_warmup, adv_warmup)
+        # Features read the last warmup_periods bars; the cache keeps, and
+        # readiness waits for, the longer history the ADV limit may need.
+        self._feature_history_limit = config.execution.warmup_periods
+        self._warmup_periods = config.execution.history_periods
 
         self._on_bar = on_bar
         self._on_position_event = on_position_event
@@ -8715,14 +8715,15 @@ class LiveTrader:
         bar_ts: Mapping[str, datetime],
         ts: datetime,
     ) -> dict[str, tuple[dict[str, float], float]]:
-        """Each symbol's featured bar and close from ``feature_fn`` on its history."""
+        """Each symbol's featured bar and close from ``feature_fn`` on the
+        last ``warmup_periods`` bars of its history."""
         if self._feature_fn is None:  # pragma: no cover - constructor invariant
             raise RuntimeError("missing feature callback")
         evaluated_bars: dict[str, tuple[dict[str, float], float]] = {}
         for symbol, history in histories.items():
             try:
                 featured = _validate_feature_output(
-                    self._feature_fn(history),
+                    self._feature_fn(history.iloc[-self._feature_history_limit :]),
                     symbol=symbol,
                     event_ts=bar_ts[symbol],
                 )
