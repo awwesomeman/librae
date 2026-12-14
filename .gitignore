@@ -29,5 +29,5 @@ dist/
 *.log
 logs/
 
-# DB backups (deploy/db_backup.sh output — contains trading/account data)
+# DB backups (contain trading/account data)
 backups/

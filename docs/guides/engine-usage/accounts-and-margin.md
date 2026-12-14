@@ -44,10 +44,10 @@ These identities have deliberately separate meanings:
 
 The repository's deployment acceptance path remains outside the engine. It
 publishes the real combined-source image through `build_push.sh` to a
-disposable OCI registry, transfers the documented infrastructure subset
-through `cloud_deploy.sh` to a clean disposable SSH host, and starts a
-digest-pinned broker-free process with `trade.sh`. This certifies packaging,
-transfer, Compose, schema, service-network, and process-lifecycle wiring. It
+disposable OCI registry, pulls it back by digest, and starts broker-free
+processes from it with `trade.sh` against the reference Compose database.
+This certifies packaging, Compose, schema, service-network, and
+process-lifecycle wiring. It
 does not certify registry authentication, cloud security policy, broker
 credentials, market data, or order execution.
 

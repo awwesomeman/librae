@@ -3,7 +3,7 @@
 # this file has no way to point them at a specific disk. On a host with
 # more than one disk, make sure Docker's data-root is the one with room for
 # the DB's growth (set via /etc/docker/daemon.json's "data-root") *before*
-# running this compose file — see cloud_deploy.sh's host requirements.
+# running this compose file.
 services:
   timescaledb:
     image: timescale/timescaledb:2.28.3-pg16

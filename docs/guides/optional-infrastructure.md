@@ -425,9 +425,7 @@ else:
 | `Dockerfile`, `Dockerfile.dockerignore` | Image with the engine at the locked versions plus the caller's strategy source |
 | `build_push.sh` | Builds the image, pushes it, and prints the digest-qualified `TRADE_IMAGE_REF` |
 | `docker-compose.yml` | The reference TimescaleDB service |
-| `cloud_deploy.sh` | Copies the compose file and schema to a host and starts TimescaleDB there |
 | `trade.sh` | Starts, inspects, halts, and stops one container per deployment; `check-image` runs the database-free Librae and configuration checks; `backtest` saves one verified backtest from a deployed image |
-| `db_backup.sh`, `db_restore.sh` | Backup and restore of that TimescaleDB ([runbook](operational-runbook.md#db-backup-and-restore)) |
 
 CI builds the image and runs each script against the compose service. A test
 fails when a file in `deploy/` is missing from this table, or when a document
@@ -526,10 +524,6 @@ non-secret mirror or link settings. For an authenticated index, set
 version control. The repository does not embed an index URL, credentials, or
 TLS exceptions.
 
-Infrastructure-only deployment via `cloud_deploy.sh` does not copy either
-application repository; it syncs the compose file, the schema bootstrap under
-`librae/db/`, and `.env`.
-
 This combined-source builder is optional. A caller-owned image may instead
 install a pinned Librae distribution that meets the compatibility condition
 above and copy its own strategy package, as long as it provides the
@@ -570,35 +564,29 @@ or flat-account reset procedure below.
 
 ### Reference VM flow
 
-The target must provide Bash, rsync, and Docker Compose with `up --wait`. The
-deployment fails when any required capability is unavailable.
-
-The steps below reach TimescaleDB over an SSH tunnel. On a VPS
-with Tailscale, `TSDB_BIND` can instead be set to the VPS's
-Tailscale IP for direct access without a tunnel; avoid `0.0.0.0`, which has
+The target needs Bash and Docker, a Librae checkout for `deploy/trade.sh`,
+and a TimescaleDB that `trade.sh` reaches as `quant_timescaledb` on its
+network. How the database is provisioned, backed up and restored belongs to
+the deployment; the reference Compose service is one way to run it. Bind
+TimescaleDB to a private address (`TSDB_BIND`), never `0.0.0.0`, which has
 been used as an intrusion entry point before.
 
 1. On the build machine, set `TRADE_STRATEGY_PATH` and `TRADE_IMAGE` in the
-   Librae checkout's `.env`.
-2. Run `deploy/build_push.sh` and copy its printed `TRADE_IMAGE_REF` into the
-   `.env` that `cloud_deploy.sh` will sync.
-3. Before the first deploy to a new VM, create `.env.secrets` directly on the
-   VM and fill in every value the template asks for — `cloud_deploy.sh`
-   never syncs this file, and `trade.sh` (used in step 6) requires it:
+   Librae checkout's `.env`, run `deploy/build_push.sh`, and put its printed
+   `TRADE_IMAGE_REF` in the target's `.env`.
+2. Create `.env.secrets` directly on the target from `.env.secrets.example`
+   and fill in every value it asks for; `trade.sh` requires it. Run
+   `librae doctor` in the checkout first
+   ([Getting started → Environment variables](../getting-started.md#environment-variables)).
+   `.env` holds no secret; `.env.secrets` is never copied between hosts.
+3. Start the database, for example the reference Compose service:
 
    ```bash
-   scp .env.secrets.example <user>@<host>:quant-deploy/.env.secrets
-   ssh <user>@<host> "vi quant-deploy/.env.secrets"   # fill in real values
+   docker compose --env-file .env --env-file .env.secrets \
+       --file deploy/docker-compose.yml up --wait
    ```
 
-   On the build machine, run `librae doctor` in the checkout first
-   ([Getting started → Environment variables](../getting-started.md#environment-variables)).
-   `cloud_deploy.sh` independently refuses to sync a `.env` that assigns a
-   secret.
-
-4. Run `deploy/cloud_deploy.sh <user>@<host>` to sync infrastructure files and
-   start TimescaleDB. It does not start a strategy.
-5. Create account configuration files and copy `.env.credentials.example` to one
+4. Create account configuration files and copy `.env.credentials.example` to one
    `.credentials/<account>.env` file per live account directly on the VM.
    Deployment scripts never sync broker credentials.
 
@@ -608,7 +596,7 @@ been used as an intrusion entry point before.
    chmod 600 .credentials/shioaji-main.env
    ```
 
-6. On the VM, start each deployment with a stable id, the account id and
+5. On the target, start each deployment with a stable id, the account id and
    currency declared by its selected configuration, and a strategy name:
 
    ```bash
@@ -717,14 +705,9 @@ container. A failed new launch remains failed for diagnosis; the script does
 not blindly reactivate the old revision. `trade.sh stop --all` applies the same
 graceful behavior to all containers carrying the Librae managed label.
 Repository CI validates the multi-platform image, digest-only handoff,
-infrastructure deployment and repeat deployment, strategy lifecycle, and
-durable account lease against disposable Linux targets. It does not certify
+strategy lifecycle, and durable account lease on a disposable Linux runner. It does not certify
 registry authentication, image signing, cloud hardening, broker APIs, or real
 credentials.
-
-`cloud_deploy.sh` reports file transfer, Compose startup, TimescaleDB
-readiness, and schema loading as separate stages. Readiness waits are bounded to 180 seconds by default; set
-`CLOUD_DEPLOY_TIMEOUT_SECONDS` to another positive integer for a slower host.
 
 `trade.sh` rejects a live container that lacks the account label, such as one
 created under the `quant_live_<strategy>` naming, because it cannot prove which
