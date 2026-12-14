@@ -232,7 +232,11 @@ def _account_charts(
             "One value per exit, financing included; legs sharing a group_id and entry "
             "time count as one trade",
         )
-        returns = queries.trade_returns(events, financing)
+        try:
+            returns = queries.trade_returns(events, financing)
+        except ValueError as exc:
+            st.error(queries.trades_refused(exc))
+            return
         if returns.empty:
             st.info("No closed trades yet.")
         else:

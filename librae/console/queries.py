@@ -613,6 +613,16 @@ def oldest_first(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.iloc[::-1].reset_index(drop=True)
 
 
+TRADES_UNREADABLE = "Closed trades cannot be built from this account's stored events"
+
+
+def trades_refused(error: ValueError) -> str:
+    """Log why ``closed_trades`` refused a page's rows and return what the page
+    shows in place of its trades, so the rest of the page stays readable."""
+    logger.warning("console: %s: %s", TRADES_UNREADABLE, error)
+    return f"{TRADES_UNREADABLE}: {error}"
+
+
 def trade_list(events: pd.DataFrame, financing: pd.DataFrame) -> pd.DataFrame:
     """Closed trades, financing included, as ``strategy_performance`` counts them.
 

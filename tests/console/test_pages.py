@@ -1332,6 +1332,26 @@ def test_position_events_show_returns_as_percent(monkeypatch) -> None:
     assert labels["cash_flow"]["help"]
 
 
+@pytest.mark.parametrize("section", ["Performance", "Positions"])
+def test_events_closed_trades_refuse_show_the_reason_and_leave_the_page_readable(
+    section, monkeypatch
+) -> None:
+    from tests.console.sample_data import query
+
+    def without_entry_times(sql, params=()):
+        frame = query(sql, params)
+        return frame.assign(entry_at=pd.NaT) if sql == queries.POSITION_EVENTS else frame
+
+    monkeypatch.setattr(db, "query", without_entry_times)
+    app = _strategy_app(section).run()
+
+    assert not app.exception
+    [error] = app.error
+    assert queries.TRADES_UNREADABLE in error.value and "entry_at" in error.value
+    if section == "Positions":
+        assert "event_type" in app.dataframe[-1].value.columns
+
+
 def test_bars_held_is_blank_on_fills_that_open_or_add(monkeypatch) -> None:
     def held_everywhere(sql, frame):
         return frame.assign(periods_held=3) if sql == queries.POSITION_EVENTS else frame
