@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 import importlib.util
 import json
+import signal
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,6 +56,8 @@ class PaperVenue:
         self.trades: list[SimpleNamespace] = []
         self.position = 0
         self.remaining_bytes = 499_999_000
+        # Positions reported under the alias code alone, so the routes disagree.
+        self.alias_only = False
         # Orders a status refresh leaves out, as a venue running late would.
         self.hidden: set[str] = set()
         self.clients: list[FakeClient] = []
@@ -200,7 +203,7 @@ class FakeClient:
             return []
         return [
             SimpleNamespace(
-                code="TXFA7",
+                code="TXFR1" if self._venue.alias_only else "TXFA7",
                 direction="Buy" if held > 0 else "Sell",
                 quantity=abs(held),
                 price=self._venue.last,
@@ -546,6 +549,131 @@ def test_a_failed_cancel_in_cleanup_fails_the_run_and_cleanup_goes_on(venue):
     assert cleanup["status"] == "fail"
     assert cleanup["problems"] == ["cancel ord1 failed: ShioajiTimeoutError: cancel timed out"]
     assert cleanup["detail"]["positions"] == {"alias": 0.0, "exact": 0.0}
+
+
+def _opened(venue: PaperVenue) -> bool:
+    """The run's market buy has filled."""
+    return any(
+        t.order.price_type == "MKT" and t.order.action == "Buy" and t.status.status == "Filled"
+        for t in venue.trades
+    )
+
+
+def _interrupt_once_opened(change=lambda venue: None):
+    """Interrupt at the margin read after the market buy, once ``change`` is applied."""
+
+    def hook(name, venue):
+        if name == "margin" and _opened(venue) and not getattr(venue, "fired", False):
+            venue.fired = True
+            change(venue)
+            raise KeyboardInterrupt
+
+    return hook
+
+
+def test_a_failed_cancel_step_stops_the_run_before_any_other_order(venue):
+    def fail_the_first_cancel(name, venue):
+        if name == "cancel_order" and not getattr(venue, "fired", False):
+            venue.fired = True
+            raise sys.modules["shioaji"].ShioajiTimeoutError("cancel timed out")
+
+    venue.hook = fail_the_first_cancel
+
+    status, report, _ = _run()
+
+    assert status == 1
+    assert _steps(report)["reject"]["status"] == "not_run"
+    assert len(venue.trades) == 1  # the resting order, which the cleanup cancelled
+    assert venue.open_trades() == [] and venue.position == 0
+
+
+def test_cleanup_cancels_only_this_runs_orders(venue):
+    other = SimpleNamespace(
+        contract=SimpleNamespace(code="TXFA7"),
+        order=SimpleNamespace(
+            id="other1",
+            quantity=1,
+            custom_field="OTHER1",
+            action="Buy",
+            price=18_500.0,
+            price_type="LMT",
+            order_type="ROD",
+        ),
+        status=SimpleNamespace(
+            id="other1", status="Submitted", order_quantity=1, deal_quantity=0, deals=[]
+        ),
+        cancel_requested=False,
+    )
+    venue.trades.append(other)
+    venue.hook = _interrupt_once_opened()
+
+    status, report, _ = _run()
+
+    assert status == 1 and report["interrupted"]
+    assert other.cancel_requested is False and other.status.status == "Submitted"
+    assert venue.position == 0
+
+
+def test_an_order_interrupted_once_the_venue_took_it_is_still_cancelled(venue):
+    place = venue.place
+
+    def interrupt_after_the_first_placement(sdk, contract, order):
+        trade = place(sdk, contract, order)
+        if not getattr(venue, "fired", False):
+            venue.fired = True
+            raise KeyboardInterrupt
+        return trade
+
+    venue.place = interrupt_after_the_first_placement
+
+    status, report, _ = _run()
+
+    assert status == 1 and report["interrupted"]
+    assert len(venue.trades) == 1 and venue.open_trades() == []
+
+
+def test_two_lots_beyond_the_baseline_trade_back_one_and_fail_the_run(venue):
+    def add_a_lot(venue):
+        venue.position += 1
+
+    venue.hook = _interrupt_once_opened(add_a_lot)
+
+    status, report, _ = _run()
+
+    cleanup = _steps(report)["cleanup"]
+    assert status == 1
+    assert cleanup["status"] == "fail"
+    assert cleanup["detail"]["positions_after"] == {"alias": 1.0, "exact": 1.0}
+    assert len(venue.trades) == 4  # rest, reject, open, and one lot back
+    assert venue.position == 1
+
+
+def test_alias_and_target_disagreeing_at_cleanup_trade_nothing_back(venue):
+    def report_by_alias(venue):
+        venue.alias_only = True
+
+    venue.hook = _interrupt_once_opened(report_by_alias)
+
+    status, report, _ = _run()
+
+    cleanup = _steps(report)["cleanup"]
+    assert status == 1
+    assert cleanup["problems"] == ["alias and target positions differ; nothing traded back"]
+    assert len(venue.trades) == 3 and venue.position == 1
+
+
+def test_main_turns_sigterm_into_the_interrupt_cleanup_handles(monkeypatch):
+    previous = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(cert, "run", lambda: (0, None))
+    monkeypatch.setattr(cert.logging, "basicConfig", lambda **_kwargs: None)
+    try:
+        assert cert.main() == 0
+        handler = signal.getsignal(signal.SIGTERM)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    with pytest.raises(KeyboardInterrupt):
+        handler(signal.SIGTERM, None)
 
 
 def test_a_spent_traffic_quota_stops_before_any_order(venue):

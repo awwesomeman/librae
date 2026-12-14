@@ -863,8 +863,14 @@ class Certification:
         )
         report, _ = self._submit(adapter, back)
         record.detail["traded_back"] = _summary(self._settled(adapter, back, report, record))
-        left = self._positions(adapter)["exact"] - self._baseline
-        record.check(not left, f"{left} lots beyond the baseline are left")
+        # Read again through both routes: the run passes only on the baseline.
+        after = self._positions(adapter)
+        record.detail["positions_after"] = after
+        for route, size in after.items():
+            record.check(
+                size == self._baseline,
+                f"the {route} position reads {size} after trading back, not {self._baseline}",
+            )
 
     def _cancel(
         self, adapter: SimulationOrderAdapter, request: OrderRequest, order_id: str, record: Step
