@@ -147,8 +147,9 @@ notifier, or state store. An unused integration therefore cannot break
 stays at the composition boundary.
 
 Static integration contracts live in `librae.integrations`; the offline
-feature look-ahead check lives in `librae.testing`. Reference
-implementations live in the regular `librae.brokers`, `librae.db`,
+feature checks (look-ahead, and warmup parity between backtest and sim/live)
+live in `librae.testing`. Reference implementations live in the regular
+`librae.brokers`, `librae.db`,
 `librae.notifications`, `librae.orchestration`, and `librae.console` packages.
 The distribution exposes only the `librae` top-level namespace. The former
 repository-level imports are intentionally unsupported and have no

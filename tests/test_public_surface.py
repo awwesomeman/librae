@@ -58,7 +58,7 @@ DOWNSTREAM_IMPORTS = {
         "to_ccxt",
         "validate_session_mode",
     ),
-    "librae.testing": ("validate_feature_causality",),
+    "librae.testing": ("validate_feature_causality", "validate_feature_warmup"),
     "librae.config.env": ("RedactSecrets", "SECRET_NAMES", "doctor"),
     "librae.brokers.shioaji_time": ("fold_closing_minutes", "shioaji_kbar_starts"),
     "librae.db": ("get_conn",),

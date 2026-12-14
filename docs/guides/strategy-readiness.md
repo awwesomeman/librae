@@ -31,6 +31,9 @@ account and therefore follows the broker-confirmed execution path.
       bar T (checked offline by `librae.testing.validate_feature_causality`),
       and are not pre-shifted to imitate execution. Librae owns the simulated
       T to T+1 delay.
+- [ ] Features computed on the last `warmup_periods` bars, as sim/live
+      computes them, match the full-history values the backtest used
+      (checked offline by `librae.testing.validate_feature_warmup`).
 - [ ] Missing bars, duplicate timestamps, stale data, volume units, currency,
       multiplier, tick size, and trading calendar behavior are explicitly
       tested.

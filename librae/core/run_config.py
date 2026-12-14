@@ -196,6 +196,8 @@ class ExecutionPolicy:
     symbol has this many usable completed observations. It is explicit and
     validated here because too short a window changes engine behavior and can
     invalidate recursive features, ADV, or strategy inputs.
+    ``librae.testing.validate_feature_warmup`` checks that a feature function
+    gives on this window the values a full-history backtest is given.
 
     ``decide_at`` calls the strategy only at the given times of each session
     instead of on every bar; ``None`` decides on every bar. Mappings with

@@ -94,6 +94,20 @@ warm-up rows, but it must not add observations later than the current event,
 and its final row must represent that event exactly. A violation prevents
 strategy evaluation and leaves the data watermark uncommitted for retry.
 
+Sim/live calls `feature_fn` on each symbol's last
+`ExecutionPolicy.warmup_periods` bars (more only when `adv_lookback_sessions`
+needs them), while a backtest is given features computed once over the whole
+history. The two agree only when every feature
+forgets bars older than the window: a fixed window must fit in it, and an
+unbounded one (EMA, Wilder smoothing, cumulative or expanding statistics) must
+converge within it. `librae.testing.validate_feature_warmup(feature_fn, bars,
+warmup_periods)` compares the two at sampled bars of the caller's history and
+raises at the first bar where any column differs, naming every differing
+column; run it after `validate_feature_causality`, since a feature that reads
+later bars can pass it. A feature that cannot pass (a running sum) is
+rewritten to a bounded window. `batch_feature_fn` needs no such check: both
+modes give it the same bounded window.
+
 Cross-asset features opt in explicitly with `batch_feature_fn`; do not pass a
 legacy `feature_fn` at the same time. The callback receives an immutable
 `FeatureBatch` with the event timestamp, causal `as_of` frontier, configured
