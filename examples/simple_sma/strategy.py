@@ -1,8 +1,8 @@
 """Minimal SMA-crossover strategy — long-only, one signal in, one signal out.
 
-prepare_signals() is called by both backtest (on the full history) and live
-(on each new bar) via run.py, so the two can never compute the signal
-differently — the same lesson as librae's own look-ahead-bias fix.
+prepare_signals() is the feature function of every mode: backtest, sim and
+live each call it on a bar's last warmup_periods bars, so they cannot compute
+the signal differently.
 """
 
 from __future__ import annotations

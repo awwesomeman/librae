@@ -650,3 +650,72 @@ def test_the_verification_restores_argv(backtest_strategy: Path) -> None:
     _verify(find_run=lambda key: None)
 
     assert sys.argv == argv
+
+
+@pytest.mark.parametrize("force", [False, True], ids=["new", "force"])
+def test_the_run_strategy_example_saves_what_the_check_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, force: bool
+) -> None:
+    """examples/simple_sma, deployed as ``strategies.simple_sma``, passes ``verify``.
+
+    The run's save is captured instead of written; ``find_run`` and
+    ``count_bars`` answer from what it was given, as the database would.
+    """
+    import runpy
+    import shutil
+    from unittest.mock import patch
+
+    from librae.backtest.cache import build_backtest_cache_key
+
+    image = tmp_path / "image"
+    shutil.copytree(
+        Path(__file__).resolve().parents[2] / "examples" / "simple_sma",
+        image / "strategies" / "simple_sma",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    (image / "strategies" / "__init__.py").write_text("", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(image))
+    for name in [name for name in sys.modules if name.split(".")[0] == "strategies"]:
+        monkeypatch.delitem(sys.modules, name)
+    runner_args = [
+        "--mode",
+        "backtest",
+        "--start",
+        "2024-02-01",
+        "--end",
+        "2024-02-07",
+        "--backtest-revision",
+        "sha256:" + "1" * 64,
+        *(["--force"] if force else []),
+    ]
+    monkeypatch.setattr(sys, "argv", ["run", *runner_args])
+
+    with (
+        patch("librae.orchestration.cli.check_existing_run", return_value=None),
+        patch("librae.db.timescale_writer.save_strategy_results") as save,
+    ):
+        runpy.run_module("strategies.simple_sma.run", run_name="__main__")
+
+    output, stored, config = save.call_args.args
+    saved = save.call_args.kwargs
+    assert saved["replace_existing"] is force
+    assert saved["store_bars"] is True
+    saved_key = build_backtest_cache_key(config.config_hash, saved["backtest_revision"])
+    run = {
+        "run_id": output.run_metadata.run_id,
+        "run_at": "2026-12-11T10:05:00+00:00",
+        "started_at": output.run_metadata.started_at,
+        "ended_at": output.run_metadata.ended_at,
+    }
+    bars = stored.groupby(level="symbol").size().to_dict()
+
+    problems, summary = check_script.load_backtest_verify().verify(
+        "simple_sma",
+        runner_args,
+        previous="run-0|2026-12-11T10:00:00+00:00" if force else "-",
+        find_run=lambda key: run if key == saved_key else None,
+        count_bars=lambda run_id: bars if run_id == run["run_id"] else {},
+    )
+
+    assert problems == []
+    assert summary.startswith(f"run_id={run['run_id']} ")

@@ -1,8 +1,8 @@
 """Runnable example: the "run.py" a strategy repo is expected to write —
-librae itself doesn't ship one (see architecture.md). Wires SmaCrossover
-through librae's backtest and sim/live modes via librae/orchestration/cli.py.
+librae itself doesn't ship one (see architecture.md). Declares SmaCrossover
+once as a StrategySpec; run_strategy runs it in backtest, sim and live.
 
-    uv run python -m examples.simple_sma.run --mode backtest
+    uv run python -m examples.simple_sma.run --mode backtest --no-db
     uv run python -m examples.simple_sma.run --mode sim --poll-seconds 5
 
 See examples/README.md for what's librae's job vs yours in this file.
@@ -10,50 +10,57 @@ See examples/README.md for what's librae's job vs yours in this file.
 
 from __future__ import annotations
 
+from datetime import datetime
+from functools import partial
+
 import numpy as np
 import pandas as pd
-from librae import Backtest, RunConfig
-from librae.orchestration.cli import RunOptions, run_dispatch, run_realtime_generic
+from librae import RunConfig, interval_to_timedelta
+from librae.orchestration.cli import StrategyParts, StrategySpec, run_strategy
 
 from .strategy import SmaCrossover, prepare_signals
 
 
-def _fetch_ohlcv(n: int = 500) -> pd.DataFrame:
-    """Stand-in for a real fetch (exchange API / DB read) — swap this out.
-    librae only cares about the output shape: columns
-    [open, high, low, close, volume], indexed by a UTC datetime."""
+def synthetic_history(
+    symbol: str,
+    timeframe: str,
+    start: datetime,
+    end: datetime,
+    *,
+    history_periods: int,
+    session_mode: str,
+) -> pd.DataFrame:
+    """Stand-in for a real history source (a database or an exchange API) —
+    swap this out. It returns the bars from ``history_periods`` before
+    ``start`` through ``end``: a ``ts`` column of bar starts plus
+    [open, high, low, close, volume]."""
+    del symbol, session_mode
+    step = interval_to_timedelta(timeframe)
+    ts = pd.date_range(pd.Timestamp(start) - step * history_periods, end, freq=step)
     rng = np.random.default_rng(0)
-    ts = pd.date_range("2024-01-01", periods=n, freq="h", tz="UTC")
-    close = 100 * np.cumprod(1 + rng.normal(0, 0.01, n))
+    close = 100 * np.cumprod(1 + rng.normal(0, 0.01, len(ts)))
     return pd.DataFrame(
         {
+            "ts": ts,
             "open": close,
             "high": close * 1.005,
             "low": close * 0.995,
             "close": close,
-            "volume": rng.uniform(100, 1000, n),
-        },
-        index=ts,
+            "volume": rng.uniform(100, 1000, len(ts)),
+        }
     )
 
 
-def run_backtest(config: RunConfig, _options: RunOptions) -> None:
-    df = prepare_signals(_fetch_ohlcv())
-    # Backtest requires a MultiIndex(symbol, datetime) — see examples/README.md.
-    df.index = pd.MultiIndex.from_arrays(
-        [[config.symbol] * len(df), df.index], names=["symbol", "datetime"]
+def build(config: RunConfig) -> StrategyParts:
+    params = config.params or {}
+    return StrategyParts(
+        strategy=SmaCrossover(),
+        features=partial(prepare_signals, fast=params["fast"], slow=params["slow"]),
     )
-    bt = Backtest(data=df, strategy=SmaCrossover(), config=config)
-    bt.run()
-    output = bt.build_output()
-    print(
-        output.metrics
-    )  # swap for librae.db.timescale_writer.save_strategy_results(...), a file, etc.
 
 
-def run_realtime(config: RunConfig, options: RunOptions) -> None:
-    run_realtime_generic(config, options, SmaCrossover(), prepare_signals)
+SPEC = StrategySpec(build=build, history=synthetic_history)
 
 
 if __name__ == "__main__":
-    run_dispatch("sma_crossover_example", __file__, run_backtest, run_realtime)
+    run_strategy("simple_sma", __file__, SPEC)

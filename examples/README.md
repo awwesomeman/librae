@@ -50,12 +50,16 @@ leg sizing without claiming atomic execution.
 example_name/
 ├── config.yaml    run-level inputs
 ├── strategy.py    feature preparation and strategy decisions
-└── run.py         data retrieval, RunConfig, and engine wiring
+└── run.py         data retrieval and engine wiring
 ```
 
-The `run.py` module is intentionally part of each example. Librae provides
-orchestration helpers, but your strategy project owns its data source,
-configuration, output destination, and process lifecycle.
+The `run.py` module is intentionally part of each example; your strategy
+project owns its data source and configuration. `simple_sma/run.py` declares
+its strategy once as a `StrategySpec` (the strategy, its feature function and
+a history source) and `run_strategy` runs it in every mode
+([run_strategy](../docs/architecture/run-configuration.md#run_strategy-one-strategy-definition-for-every-mode)).
+The portfolio examples build their `RunConfig` with `build_run` and call
+`Backtest` directly on a synthetic panel.
 
 ## Data contract
 
@@ -65,19 +69,15 @@ configuration, output destination, and process lifecycle.
 - numeric `open`, `high`, `low`, `close`, and `volume` columns; and
 - feature columns computed only from information available at that timestamp.
 
-The SMA example builds the index directly. Portfolio examples concatenate one
-frame per symbol:
+`run_strategy` builds that frame from the history source and adds the
+features bar by bar. Portfolio examples concatenate one frame per symbol:
 
 ```python
-df.index = pd.MultiIndex.from_arrays(
-    [[symbol] * len(df), df.index],
-    names=["symbol", "datetime"],
-)
+data = pd.concat(frames, names=["symbol", "datetime"])  # frames: {symbol: bars}
 ```
 
-Live mode receives a plain per-symbol OHLCV frame and calls the strategy's
-`prepare_signals(df)`. Reusing the same feature function across backtest and
-live paths helps prevent research/production skew;
+In `simple_sma`, every mode calls `prepare_signals(df)` on each bar's last
+`warmup_periods` bars, so backtest and sim read the same signal;
 `librae.testing.validate_feature_causality` checks that it reads no later bars.
 
 For exact validation, T → T+1 execution, incomplete baskets, and fill rules,
@@ -129,9 +129,9 @@ three decide on bar T and fill on T+1.
 
 The portfolio and multi-leg demos stay backtest-only because their bundled inputs are
 synthetic and date-specific, not because `LiveTrader` rejects portfolio
-or multi-leg decisions. A backtest-only runner rejects `--mode sim` or
-`--mode live` before strategy execution and directs the developer to add real
-market-data, broker, and state wiring. In real-time use, `PortfolioWeights`
+or multi-leg decisions. Their runners reject `--mode sim` or `--mode live`
+before strategy execution and direct the developer to add real market-data,
+broker, and state wiring. In real-time use, `PortfolioWeights`
 must be returned only once the required basket is already complete — the
 strategy checks `ctx.available_symbols` itself, since the engine rejects a
 grouped decision missing a required bar rather than waiting for it; per-symbol

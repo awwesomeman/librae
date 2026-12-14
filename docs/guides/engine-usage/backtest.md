@@ -113,7 +113,9 @@ symbol's newest bar; off one bar grid one can complete while another symbol
 is short of history, which the strategy handles through
 `ctx.available_symbols` or its own checks. Without
 `start`, every bar given is traded. `config.end` is not read: the data's last
-bar ends the run. ([decision](../../decisions/2026-12-14-backtest-warmup-segment.md))
+bar ends the run. A runner built with
+[`run_strategy`](../../architecture/run-configuration.md#run_strategy-one-strategy-definition-for-every-mode)
+fetches the warmup and the window for it. ([decision](../../decisions/2026-12-14-backtest-warmup-segment.md))
 
 **Execution facts**: `output.execution_facts` counts how much of the result
 rests on cost and financing assumptions: the share of traded value priced with

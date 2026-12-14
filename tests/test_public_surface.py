@@ -76,7 +76,14 @@ DOWNSTREAM_IMPORTS = {
         "save_signal_results",
         "save_strategy_results",
     ),
-    "librae.orchestration.cli": ("RunOptions", "build_run", "run_dispatch", "run_realtime_generic"),
+    "librae.integrations": ("HistorySource",),
+    "librae.orchestration.cli": (
+        "RunOptions",
+        "StrategyParts",
+        "StrategySpec",
+        "build_run",
+        "run_strategy",
+    ),
 }
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import UTC, datetime
 from functools import partial
 
 import pandas as pd
@@ -21,7 +22,17 @@ from librae.testing import validate_feature_causality
 @pytest.mark.parametrize(
     "feature_fn,make_bars",
     [
-        (prepare_sma, simple_sma._fetch_ohlcv),
+        (
+            prepare_sma,
+            lambda: simple_sma.synthetic_history(
+                "BTCUSDT",
+                "H1",
+                datetime(2024, 1, 1, tzinfo=UTC),
+                datetime(2024, 1, 21, tzinfo=UTC),
+                history_periods=60,
+                session_mode="extended",
+            ).set_index("ts"),
+        ),
         (
             prepare_minimum_variance,
             lambda: minimum_variance._make_panel(["LOW_VOL", "MID_VOL", "HIGH_VOL"], "XNYS"),

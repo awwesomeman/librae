@@ -146,6 +146,10 @@ notifier, or state store. An unused integration therefore cannot break
 `import librae`, and a selected integration's import or construction failure
 stays at the composition boundary.
 
+A strategy declares itself once as a `StrategySpec`; the reference
+`run_strategy` runs it in backtest, sim and live, assembling the backtest from
+the caller's `HistorySource`
+([decision](docs/decisions/2026-12-14-one-strategy-spec-for-every-mode.md)).
 Static integration contracts live in `librae.integrations`; the offline
 feature checks (look-ahead, and warmup parity between backtest and sim/live)
 live in `librae.testing`. Reference implementations live in the regular
