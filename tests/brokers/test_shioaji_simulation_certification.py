@@ -58,6 +58,8 @@ class PaperVenue:
         self.remaining_bytes = 499_999_000
         # Positions reported under the alias code alone, so the routes disagree.
         self.alias_only = False
+        # What a position read reports, when it is not the position itself.
+        self.view = None
         # Orders a status refresh leaves out, as a venue running late would.
         self.hidden: set[str] = set()
         self.clients: list[FakeClient] = []
@@ -198,7 +200,7 @@ class FakeClient:
 
     def list_positions(self, account=None):
         self._call("list_positions")
-        held = self._venue.position
+        held = self._venue.position if self._venue.view is None else self._venue.view(self._venue)
         if not held:
             return []
         return [
@@ -660,6 +662,32 @@ def test_alias_and_target_disagreeing_at_cleanup_trade_nothing_back(venue):
     assert status == 1
     assert cleanup["problems"] == ["alias and target positions differ; nothing traded back"]
     assert len(venue.trades) == 3 and venue.position == 1
+
+
+@pytest.mark.parametrize("stale_route", ["alias", "exact"])
+def test_each_route_must_read_the_baseline_after_trading_back(venue, stale_route):
+    """One route still reads the lot after the trade-back filled."""
+    reads = {"after_back": 0}
+
+    def view(venue):
+        traded_back = len(venue.trades) == 4 and venue.trades[-1].status.status == "Filled"
+        if traded_back:
+            reads["after_back"] += 1
+            # _positions reads the alias, then the target.
+            if reads["after_back"] == (1 if stale_route == "alias" else 2):
+                return venue.position + 1
+        return venue.position
+
+    venue.view = view
+    venue.hook = _interrupt_once_opened()
+
+    status, report, _ = _run()
+
+    cleanup = _steps(report)["cleanup"]
+    assert status == 1
+    assert venue.position == 0 and len(venue.trades) == 4
+    assert cleanup["detail"]["positions_after"][stale_route] == 1.0
+    assert cleanup["status"] == "fail"
 
 
 def test_main_turns_sigterm_into_the_interrupt_cleanup_handles(monkeypatch):
