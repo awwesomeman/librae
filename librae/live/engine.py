@@ -5445,8 +5445,6 @@ class LiveTrader:
                     # As after a plateau of the largest warmup request.
                     self._warmup_exhausted[symbol] = (2, 2)
                 return cached
-            self._replay_holes.discard(symbol)
-            self._warmup_exhausted.pop(symbol, None)
             merged = self._merge_runtime_rows(
                 symbol,
                 cached,
@@ -5455,6 +5453,10 @@ class LiveTrader:
                 correction_sink=correction_sink,
                 first_fill=first_fill,
             )
+            # Only a merged answer closes the hole: one the merge refuses keeps
+            # the symbol waiting, its re-probe backed off.
+            self._replay_holes.discard(symbol)
+            self._warmup_exhausted.pop(symbol, None)
 
         return self._store_runtime_cache(symbol, merged)
 

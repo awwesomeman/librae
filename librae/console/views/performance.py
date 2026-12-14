@@ -232,11 +232,15 @@ def _account_charts(
             "One value per exit, financing included; legs sharing a group_id and entry "
             "time count as one trade",
         )
-        returns = queries.trade_returns(events, financing)
-        if returns.empty:
-            st.info("No closed trades yet.")
+        try:
+            returns = queries.trade_returns(events, financing)
+        except ValueError as exc:
+            st.error(queries.trades_refused(exc))
         else:
-            st.plotly_chart(
-                charts.histogram(returns, "Net return on entry notional, per trade"),
-                key=f"trade_returns_{run_id}_{account_id}",
-            )
+            if returns.empty:
+                st.info("No closed trades yet.")
+            else:
+                st.plotly_chart(
+                    charts.histogram(returns, "Net return on entry notional, per trade"),
+                    key=f"trade_returns_{run_id}_{account_id}",
+                )

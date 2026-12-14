@@ -1036,6 +1036,56 @@ class TestWarmupFetcher:
         decided = [call.args[0].ts for call in strategy.on_bar.call_args_list]
         assert decided == list(history["ts"].iloc[5:10])
 
+    def test_a_hole_stays_open_when_the_answer_that_bridges_it_fails_to_merge(self, monkeypatch):
+        """Only a merged answer closes a hole: until one is, the symbol keeps
+        waiting and its re-probe stays backed off."""
+        latest, oldest = [6], [0]
+        now = [datetime(2025, 1, 1, 6, tzinfo=UTC)]
+        trader, strategy, history = self._replaying_trader(5, latest, now, oldest)
+        trader._poll_cycle()
+        latest[0], oldest[0] = 10, 8
+        now[0] += timedelta(hours=4)
+        trader._poll_cycle()
+        assert "BTCUSDT" in trader._replay_holes
+
+        oldest[0] = 0
+        merge = trader._merge_runtime_rows
+        refusals = []
+
+        def refuse_once(*args, **kwargs):
+            if not refusals:
+                refusals.append(args)
+                raise ValueError("bar revision refused")
+            return merge(*args, **kwargs)
+
+        monkeypatch.setattr(trader, "_merge_runtime_rows", refuse_once)
+        for _ in range(trader.WARMUP_REPROBE_MAX_INTERVAL_POLLS + 1):
+            trader._poll_cycle()
+            if refusals:
+                break
+        assert refusals, "no re-probe reached the merge"
+
+        assert "BTCUSDT" in trader._replay_holes
+        assert "BTCUSDT" in trader._warmup_exhausted
+        assert (
+            trader._warmup_gap("BTCUSDT", trader._ohlcv_cache["BTCUSDT"])
+            == "warmup_replay_history_incomplete"
+        )
+        # The refused probe backed off, so the next poll waits rather than probing again.
+        fetches = []
+        fetch = trader._fetchers["BTCUSDT"]
+        trader._fetchers["BTCUSDT"] = lambda *args, **kwargs: (
+            fetches.append(args) or fetch(*args, **kwargs)
+        )
+        trader._poll_cycle()
+        assert not fetches
+        strategy.on_bar.assert_called_once()
+        for _ in range(trader.WARMUP_REPROBE_MAX_INTERVAL_POLLS + 1):
+            trader._poll_cycle()
+        decided = [call.args[0].ts for call in strategy.on_bar.call_args_list]
+        assert decided == list(history["ts"].iloc[5:10])
+        assert "BTCUSDT" not in trader._replay_holes
+
     def test_a_sim_keeps_the_bars_it_holds_across_a_hole(self):
         """Bars already cached stay, decided or not, so a source that later
         serves only the bars from the hole on still lets the sim replay every

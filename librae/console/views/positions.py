@@ -225,7 +225,10 @@ def _fills(selected: common.Selection) -> None:
     run_id, account_id = selected.run["run_id"], selected.account_id
     events = common.history(queries.POSITION_EVENTS, (run_id, account_id))
     financing = common.history(queries.FINANCING_CASH_FLOWS, (run_id, account_id))
-    trades = queries.trade_list(events, financing)
+    try:
+        trades, refused = queries.trade_list(events, financing), None
+    except ValueError as exc:
+        trades, refused = queries.trade_list(events.iloc[:0], financing.iloc[:0]), exc
 
     # One read names the symbols with bars and their newest bar, so the two cannot disagree.
     marks = db.query(queries.LATEST_MARKS, (run_id,))
@@ -302,7 +305,9 @@ def _fills(selected: common.Selection) -> None:
         "Closed Trades",
         f"{symbol + ' · ' if symbol else ''}Newest first; select a row to chart that trade",
     )
-    if table.empty:
+    if refused is not None:
+        st.error(queries.trades_refused(refused))
+    elif table.empty:
         st.info("No closed trades yet.")
     else:
         st.dataframe(
