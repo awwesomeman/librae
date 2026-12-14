@@ -56,10 +56,12 @@ def validate_feature_warmup(
 ) -> None:
     """Raise when a bar's features differ between full history and its warmup window.
 
-    A backtest is given features computed once over the whole history; sim
-    and live compute each bar's features from that bar's last
-    ``warmup_periods`` bars. At ``cuts`` bars spread over those where some
-    symbol has more than ``warmup_periods`` earlier-or-equal bars,
+    A backtest given features computed once over the whole history can read
+    values other than those of sim and live, which compute each bar's
+    features from that bar's last ``warmup_periods`` bars;
+    ``Backtest(feature_fn=...)`` computes them as sim does and needs no such
+    check. At ``cuts`` bars spread over those where some symbol has more than
+    ``warmup_periods`` earlier-or-equal bars,
     ``feature_fn`` on the window ending there must reproduce the
     full-history rows at that bar, and must return a row for it. Fixed
     windows pass once they fit in ``warmup_periods``; features with

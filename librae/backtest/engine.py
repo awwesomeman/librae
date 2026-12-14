@@ -113,6 +113,7 @@ from librae.core.market_data import (
     normalize_bar_times,
     subscription_from_instrument,
     validate_bar_cadence,
+    validate_feature_frame,
     validate_ohlcv_values,
 )
 from librae.core.resting_orders import (
@@ -1057,6 +1058,32 @@ def _as_utc_timestamp(value: str) -> pd.Timestamp:
     return parsed.tz_localize("UTC") if parsed.tzinfo is None else parsed.tz_convert("UTC")
 
 
+def _evaluate_symbol_features(
+    feature_fn: Callable[[pd.DataFrame], pd.DataFrame],
+    batch: FeatureBatch,
+) -> dict[MarketDataSubscription, pd.DataFrame]:
+    """Each active primary's ``feature_fn`` output on its bounded history.
+
+    The history is the frame sim/live hands ``feature_fn``: the subscription's
+    last ``warmup_periods`` bars indexed by ``ts``, without ``available_at``,
+    and the output is checked as sim/live checks it.
+    """
+    featured: dict[MarketDataSubscription, pd.DataFrame] = {}
+    for subscription in batch.active_primary_subscriptions:
+        history = batch.market_data.history(subscription).drop(
+            columns=[AVAILABLE_AT_COLUMN], errors="ignore"
+        )
+        history.index.name = "ts"
+        featured[subscription] = _detach_object_features(
+            validate_feature_frame(
+                feature_fn(history),
+                label=subscription.symbol,
+                event_ts=history.index[-1].to_pydatetime(),
+            )
+        )
+    return featured
+
+
 def _canonicalize_backtest_timestamps(data: pd.DataFrame) -> pd.DataFrame:
     """Return canonical-index data without changing the caller-owned frame."""
     if not isinstance(data.index, pd.MultiIndex) or data.index.nlevels != 2:
@@ -1623,9 +1650,14 @@ class Backtest:
         auxiliary_data: Optional observation-only frames keyed by their exact
             market-data subscription. Auxiliary bars advance by ``available_at``
             but never create execution/equity events.
+        feature_fn: Optional per-symbol callback, the one sim/live calls:
+            at each event it gets each active symbol's last
+            ``warmup_periods`` bars and returns them with feature columns,
+            whose last row is the strategy's bar. ``data`` then holds raw
+            bars. Needs ``config`` or ``primary_subscriptions``.
         batch_feature_fn: Optional explicit cross-asset callback evaluated
-            once for each committed primary cohort. Pre-featured input remains
-            the default when this is ``None``.
+            once for each committed primary cohort on the same window. With
+            neither callback, ``data`` already carries the features.
         record_position_snapshots: Record per-symbol end-of-event positions,
             realized weights, and target-versus-achieved allocations. Off by
             default to avoid O(events × configured symbols) memory growth.
@@ -1651,13 +1683,20 @@ class Backtest:
         session_mode: MarketDataSessionMode | None = None,
         primary_subscriptions: Sequence[MarketDataSubscription] | None = None,
         auxiliary_data: Mapping[MarketDataSubscription, pd.DataFrame] | None = None,
+        feature_fn: Callable[[pd.DataFrame], pd.DataFrame] | None = None,
         batch_feature_fn: BatchFeatureFn | None = None,
         record_position_snapshots: bool = False,
         execution: ExecutionPolicy | None = None,
         risk: RiskPolicy | None = None,
     ) -> None:
+        if feature_fn is not None and not callable(feature_fn):
+            raise TypeError("feature_fn must be callable or None")
         if batch_feature_fn is not None and not callable(batch_feature_fn):
             raise TypeError("batch_feature_fn must be callable or None")
+        if feature_fn is not None and batch_feature_fn is not None:
+            raise ValueError("pass at most one of feature_fn and batch_feature_fn")
+        feature_callback = "feature_fn" if feature_fn is not None else "batch_feature_fn"
+        computes_features = feature_fn is not None or batch_feature_fn is not None
         data = _canonicalize_backtest_timestamps(data)
         normalized_auxiliary_data = _normalize_auxiliary_data(auxiliary_data)
         if config is not None:
@@ -1687,12 +1726,12 @@ class Backtest:
             raise TypeError(
                 "primary_subscriptions must be a sequence of MarketDataSubscription values"
             ) from exc
-        if batch_feature_fn is not None and config is None and not supplied_subscriptions:
+        if computes_features and config is None and not supplied_subscriptions:
             raise ValueError(
-                "direct Backtest batch_feature_fn requires primary_subscriptions "
+                f"direct Backtest {feature_callback} requires primary_subscriptions "
                 "covering every primary symbol"
             )
-        if normalized_auxiliary_data or batch_feature_fn is not None:
+        if normalized_auxiliary_data or computes_features:
             if supplied_subscriptions:
                 _index_primary_subscriptions(data, supplied_subscriptions)
             declared_symbol_order = (
@@ -1747,7 +1786,9 @@ class Backtest:
             raise ValueError("currency must be a non-empty string")
 
         self._strategy = strategy
+        self._feature_fn = feature_fn
         self._batch_feature_fn = batch_feature_fn
+        self._feature_rows: list[tuple[str, pd.Timestamp, dict[str, object]]] | None = None
         self._config = config
         self._session_mode: MarketDataSessionMode = resolved_session_mode
         self._run_id: str | None = None
@@ -1943,6 +1984,31 @@ class Backtest:
         if self._result is None:
             raise RuntimeError("Call run() before accessing result")
         return self._result
+
+    @property
+    def features(self) -> pd.DataFrame:
+        """The feature row each event computed, by ``(symbol, datetime)``.
+
+        Recorded when ``feature_fn`` or ``batch_feature_fn`` computes the
+        features, it is the frame ``save_strategy_results`` stores signals
+        from: the rows the strategy read, not a recomputation over the whole
+        history. Without either callback the input ``data`` is that frame.
+        """
+        if self._result is None:
+            raise RuntimeError("Call run() before accessing features")
+        if self._feature_rows is None:
+            raise ValueError(
+                "features are recorded only when feature_fn or batch_feature_fn computes "
+                "them; the input data carries this run's features"
+            )
+        index = pd.MultiIndex.from_arrays(
+            [
+                [symbol for symbol, _, _ in self._feature_rows],
+                pd.DatetimeIndex([ts for _, ts, _ in self._feature_rows], tz="UTC"),
+            ],
+            names=["symbol", "datetime"],
+        )
+        return pd.DataFrame([row for _, _, row in self._feature_rows], index=index)
 
     @property
     def primary_subscriptions(self) -> tuple[MarketDataSubscription, ...]:
@@ -2150,9 +2216,8 @@ class Backtest:
 
     def run(self) -> BacktestResult:
         """Execute the backtest. Generates run_id at start. Returns BacktestResult."""
-        direct_mixed = self._config is None and bool(
-            self._auxiliary_data or self._batch_feature_fn is not None
-        )
+        computes_features = self._feature_fn is not None or self._batch_feature_fn is not None
+        direct_mixed = self._config is None and bool(self._auxiliary_data or computes_features)
         configured_timeframe = (
             self._config.timeframe
             if self._config is not None
@@ -2197,11 +2262,21 @@ class Backtest:
             )
             # Off one grid, the history is where a strategy reads each bar's
             # own start: Context.ts is the instant the event became available.
-            if self._auxiliary_data
-            or self._batch_feature_fn is not None
-            or self._events_by_availability
+            if self._auxiliary_data or computes_features or self._events_by_availability
             else None
         )
+        # Sim/live give a per-symbol feature_fn strategy no market-data view or
+        # decision time unless auxiliary inputs or off-grid bars need them;
+        # replaying only to window the features must not add them here.
+        context_replay = (
+            None
+            if self._feature_fn is not None
+            and not self._auxiliary_data
+            and not self._events_by_availability
+            else market_data_replay
+        )
+        feature_rows: list[tuple[str, pd.Timestamp, dict[str, object]]] = []
+        self._feature_rows = feature_rows if computes_features else None
         if self._adv_lookback_sessions is not None and self._timeframe != "D1":
             missing_calendars = sorted(
                 symbol for symbol, calendar_id in self._calendar_ids.items() if calendar_id is None
@@ -2788,9 +2863,9 @@ class Backtest:
                 else None
             )
             strategy_bars = bars
-            if self._batch_feature_fn is not None:
+            if computes_features:
                 if market_data_view is None or decided_at is None:
-                    raise RuntimeError("batch features require a committed market-data frontier")
+                    raise RuntimeError("features require a committed market-data frontier")
                 market_data_view = market_data_view._with_history_limit(self._batch_history_limit)
                 feature_batch = FeatureBatch(
                     event_ts=ts.to_pydatetime(),
@@ -2803,14 +2878,16 @@ class Backtest:
                     ),
                     market_data=market_data_view,
                 )
-                featured = evaluate_batch_features(self._batch_feature_fn, feature_batch)
+                featured = (
+                    _evaluate_symbol_features(self._feature_fn, feature_batch)
+                    if self._feature_fn is not None
+                    else evaluate_batch_features(self._batch_feature_fn, feature_batch)
+                )
                 evaluated_bars: dict[str, dict[str, float]] = {}
                 for subscription in feature_batch.active_primary_subscriptions:
+                    frame = featured[subscription]
                     bar = (
-                        featured[subscription]
-                        .iloc[-1]
-                        .drop(labels=[AVAILABLE_AT_COLUMN], errors="ignore")
-                        .to_dict()
+                        frame.iloc[-1].drop(labels=[AVAILABLE_AT_COLUMN], errors="ignore").to_dict()
                     )
                     price = float(bar.get("close", float("nan")))
                     if not np.isfinite(price) or price <= 0:
@@ -2819,7 +2896,10 @@ class Backtest:
                             f"at {ts}: {price}"
                         )
                     evaluated_bars[subscription.symbol] = bar
+                    feature_rows.append((subscription.symbol, frame.index[-1], dict(bar)))
                 strategy_bars = evaluated_bars
+                if context_replay is None:
+                    market_data_view = None
             if rolled_contracts:
                 strategy_bars = {
                     symbol: (
@@ -2837,7 +2917,7 @@ class Backtest:
                     _StrategyCall(
                         ts=ts,
                         bars=strategy_bars,
-                        decision_at=decided_at if market_data_replay is not None else None,
+                        decision_at=decided_at if context_replay is not None else None,
                         fills_from=decided_at,
                         cancel_at=None,
                     )
