@@ -3,13 +3,16 @@ only, as the bars a sim fetches before its first decision."""
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pandas as pd
 import pytest
 from librae.backtest.engine import Backtest
 from librae.core.cost_model import CostModel
-from librae.core.run_config import DecideAt, ExecutionPolicy, RunConfig
+from librae.core.run_config import DecideAt, ExecutionPolicy, RunConfig, RuntimePolicy
 from librae.core.strategy import Context, OrderIntent, Strategy
+from librae.core.trading_calendar import period_close
 from librae.live.engine import LiveTrader
 
 from tests.conftest import make_test_cfg
@@ -254,3 +257,363 @@ def test_the_sim_feature_window_is_warmup_periods_however_long_the_adv_history()
 
     assert windows
     assert set(windows) == {3}
+
+
+# ── Several symbols, calendars and a rolled future ────────────────────────
+
+
+class _Feed:
+    """A sim under ``config`` over ``data``, polled just after each bar of
+    any symbol closes; each poll sees the bars closed by then."""
+
+    def __init__(
+        self,
+        strategy: Strategy,
+        data: pd.DataFrame,
+        config: RunConfig,
+        *,
+        cost_model: CostModel,
+    ) -> None:
+        frames = {
+            symbol: data.xs(symbol, level="symbol").reset_index().rename(columns={"datetime": "ts"})
+            for symbol in config.symbols
+        }
+        self.now = pd.Timestamp(data.index.get_level_values("datetime").min())
+        self.position_events: list = []
+        self.equity: list[tuple[pd.Timestamp, float]] = []
+        self._closes: dict[str, list[pd.Timestamp]] = {}
+
+        def serve(symbol: str, *_args, **_kwargs) -> pd.DataFrame:
+            frame = frames[symbol]
+            return frame.loc[[close <= self.now for close in self._closes[symbol]]].copy()
+
+        self.trader = LiveTrader(
+            strategy,
+            lambda history: history,
+            config=config,
+            adapter={symbol: serve for symbol in config.symbols},
+            cost_model=cost_model,
+            clock=lambda: self.now.to_pydatetime(),
+        )
+        for symbol, frame in frames.items():
+            subscription = self.trader._market_data_subscriptions[symbol]
+            self._closes[symbol] = [
+                pd.Timestamp(
+                    period_close(
+                        start,
+                        subscription.timeframe,
+                        subscription.calendar_id,
+                        session_mode=subscription.session_mode,
+                    )
+                )
+                for start in frame["ts"]
+            ]
+        self.trader._on_position_event = lambda event, _sequence: self.position_events.append(event)
+        self.trader._on_bar = lambda _run_id, ts, _account, _currency, equity, *_rest: (
+            self.equity.append((pd.Timestamp(ts), equity))
+        )
+
+    def poll_from(self, first: pd.Timestamp, polls=None) -> None:
+        """Poll just after ``first``, then after every later close, or at ``polls``."""
+        after = pd.Timedelta(seconds=5)
+        if polls is None:
+            closes = {close for each in self._closes.values() for close in each}
+            polls = [close + after for close in sorted(closes) if close > first]
+        for now in [first + after, *polls]:
+            self.now = now
+            self.trader._last_reconciliation_at = self.now.to_pydatetime()
+            self.trader._poll_cycle()
+
+
+class _FlipEach(Strategy):
+    """Opens each symbol with a bar when flat and closes it when held; from
+    ``until`` on only closes. Keeps no state of its own."""
+
+    def __init__(self, until: pd.Timestamp) -> None:
+        self.until = until
+        self.calls: list[Context] = []
+
+    def on_bar(self, ctx: Context) -> list[OrderIntent]:
+        self.calls.append(ctx)
+        closing = pd.Timestamp(ctx.ts) >= self.until
+        return [
+            OrderIntent(symbol=symbol, action="close")
+            if symbol in ctx.positions
+            else OrderIntent(symbol=symbol, action="long", quantity=1.0)
+            for symbol in sorted(ctx.bars)
+            if symbol in ctx.positions or not closing
+        ]
+
+
+def _decisions(strategy) -> list[tuple]:
+    return [
+        (pd.Timestamp(ctx.ts), ctx.period_index, tuple(sorted(ctx.bars))) for ctx in strategy.calls
+    ]
+
+
+def _symbol_fills(events) -> list[tuple]:
+    return sorted(
+        (
+            pd.Timestamp(event.ts),
+            event.symbol,
+            event.event_type,
+            event.reason,
+            event.contract,
+            event.fill_quantity,
+            event.price,
+            event.realized_pnl,
+        )
+        for event in events
+    )
+
+
+def _assert_backtest_is_the_sim(
+    strategy_of, data, sim_config, start, cost_model, polls=None
+) -> list:
+    """Backtest from ``start`` and a sim started once each symbol's first bar
+    at or after it has closed make the same decisions, fills and equity
+    points; returns the fills."""
+    backtest_strategy = strategy_of()
+    result = Backtest(
+        data,
+        backtest_strategy,
+        config=replace(sim_config, mode="backtest", start=start.isoformat()),
+        cost_model=cost_model,
+    ).run()
+    sim_strategy = strategy_of()
+    sim = _Feed(sim_strategy, data, sim_config, cost_model=cost_model)
+    starts = data.index.get_level_values("datetime")
+    sim.poll_from(
+        max(
+            min(
+                close
+                for bar_start, close in zip(
+                    starts[data.index.get_level_values("symbol") == symbol], closes, strict=True
+                )
+                if bar_start >= start
+            )
+            for symbol, closes in sim._closes.items()
+        ),
+        polls,
+    )
+
+    assert _decisions(backtest_strategy)
+    assert _decisions(backtest_strategy) == _decisions(sim_strategy)
+    assert result.position_events
+    assert _symbol_fills(result.position_events) == _symbol_fills(sim.position_events)
+    assert [(pd.Timestamp(point.ts), point.equity) for point in result.account.equity_curve] == (
+        sim.equity
+    )
+    return result.position_events
+
+
+def _symbol_bars(symbol: str, index: pd.DatetimeIndex, base: float) -> pd.DataFrame:
+    prices = base + np.arange(len(index), dtype=np.float64)
+    return pd.DataFrame(
+        {
+            "open": prices,
+            "high": prices + 0.5,
+            "low": prices - 0.5,
+            "close": prices + 0.25,
+            "volume": np.full(len(index), 1_000.0),
+        },
+        index=pd.MultiIndex.from_arrays(
+            [[symbol] * len(index), index], names=["symbol", "datetime"]
+        ),
+    )
+
+
+def _two_symbol_config(calendars: dict[str, str], execution: ExecutionPolicy, **fields):
+    return make_test_cfg(
+        mode="sim",
+        symbols=list(calendars),
+        instrument_overrides={
+            symbol: {"instrument_type": "spot", "currency": "USDT", "calendar_id": calendar}
+            for symbol, calendar in calendars.items()
+        },
+        symbol_cost_overrides={symbol: {"multiplier": 1.0} for symbol in calendars},
+        execution=execution,
+        **fields,
+    )
+
+
+@pytest.mark.parametrize(
+    "decide_at",
+    [
+        pytest.param(None, id="every bar"),
+        pytest.param((DecideAt(anchor="regular_open", offset_minutes=600),), id="decide_at"),
+    ],
+)
+def test_a_symbol_listed_later_holds_the_first_decision_until_it_is_warm(decide_at) -> None:
+    """B's bars start a day after A's, so the run waits for B's warmup
+    though A's is full at start."""
+    a_index = pd.date_range("2025-01-01", periods=24 * 5, freq="h", tz="UTC")
+    b_index = a_index[24:]
+    data = pd.concat([_symbol_bars("A", a_index, 100.0), _symbol_bars("B", b_index, 200.0)])
+    execution = ExecutionPolicy(
+        max_bar_volume_participation_rate=None, warmup_periods=6, decide_at=decide_at
+    )
+    config = _two_symbol_config({"A": "24/7", "B": "24/7"}, execution)
+    until = a_index[24 * 4]
+
+    events = _assert_backtest_is_the_sim(
+        lambda: _FlipEach(until), data, config, a_index[10], CostModel.zero()
+    )
+
+    assert min(pd.Timestamp(event.ts) for event in events) > b_index[5]
+
+
+@pytest.mark.parametrize(
+    "warmup_periods",
+    [
+        pytest.param(2, id="warmup full at start"),
+        pytest.param(4, id="warmup completes on B after start"),
+        pytest.param(5, id="warmup completes later still"),
+    ],
+)
+def test_symbols_on_different_calendars_decide_as_a_sim_from_start(warmup_periods: int) -> None:
+    """A on 24/7 days and B on XNYS sessions are off one grid, so events are
+    ordered by availability. When B's warmup completes, A's newest bar,
+    available before it, is decided too, as a sim decides every symbol's
+    newest bar once it is ready."""
+    pytest.importorskip("exchange_calendars")
+    days = pd.date_range("2026-01-01", "2026-01-31", freq="D", tz="UTC")
+    holidays = {"01-01", "01-19"}
+    sessions = pd.DatetimeIndex(
+        [
+            day + pd.Timedelta(hours=14, minutes=30)
+            for day in days
+            if day.dayofweek < 5 and day.strftime("%m-%d") not in holidays
+        ]
+    )
+    data = pd.concat([_symbol_bars("A", days, 100.0), _symbol_bars("B", sessions, 200.0)])
+    execution = ExecutionPolicy(
+        max_bar_volume_participation_rate=None, warmup_periods=warmup_periods
+    )
+    config = _two_symbol_config(
+        {"A": "24/7", "B": "XNYS"}, execution, timeframe="D1", session_mode="regular"
+    )
+
+    _assert_backtest_is_the_sim(
+        lambda: _FlipEach(pd.Timestamp("2026-01-26", tz="UTC")),
+        data,
+        config,
+        pd.Timestamp("2026-01-06", tz="UTC"),
+        CostModel.zero(),
+    )
+
+
+@pytest.mark.parametrize(
+    ("warmup_periods", "bars_before_switch"),
+    [
+        pytest.param(3, 2, id="start two bars before the roll"),
+        pytest.param(15, 2, id="warmup spans an earlier roll"),
+    ],
+)
+def test_a_rolled_future_started_just_before_its_roll_rolls_as_in_a_sim(
+    warmup_periods: int, bars_before_switch: int
+) -> None:
+    pytest.importorskip("exchange_calendars")
+    from tests.engine.test_futures_roll import (
+        AUTUMN,
+        AUTUMN_ROLLED,
+        COSTS,
+        SWITCH,
+        Scripted,
+        _close,
+        _long,
+    )
+    from tests.engine.test_futures_roll import _config as rolled_config
+    from tests.engine.test_futures_roll import _data as rolled_data
+
+    switch = AUTUMN.get_loc(SWITCH)
+    start = AUTUMN[switch - bars_before_switch]
+    script = {start: [_long()], AUTUMN[switch + 3]: [_close()]}
+    config = rolled_config(
+        mode="sim",
+        runtime=RuntimePolicy(poll_seconds=0),
+        execution=ExecutionPolicy(
+            max_bar_volume_participation_rate=None, warmup_periods=warmup_periods
+        ),
+    )
+
+    events = _assert_backtest_is_the_sim(
+        lambda: _ScriptedCalls(Scripted(script)), rolled_data(AUTUMN_ROLLED), config, start, COSTS
+    )
+
+    assert [(event.event_type, event.reason, pd.Timestamp(event.ts)) for event in events][:3] == [
+        ("open", "", AUTUMN[switch - bars_before_switch + 1]),
+        ("close", "roll", SWITCH),
+        ("open", "roll", SWITCH),
+    ]
+
+
+class _ScriptedCalls(Strategy):
+    """A scripted strategy whose calls read as ``calls``."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+
+    @property
+    def calls(self) -> list[Context]:
+        return self._inner.contexts
+
+    def on_bar(self, ctx: Context):
+        return self._inner.on_bar(ctx)
+
+
+def test_a_rolled_minute_future_deciding_at_set_times_starts_as_a_sim() -> None:
+    """The overnight hold bought before the 16th's day close rolls at the
+    night open and is sold at the 17th's open, from a start that morning."""
+    pytest.importorskip("exchange_calendars")
+    from datetime import date
+
+    from tests.engine.test_futures_roll import (
+        CLOSE_MINUS_ONE,
+        COSTS,
+        OPEN,
+        TAIPEI,
+        _minutes,
+        _OvernightHold,
+        _spliced,
+    )
+    from tests.engine.test_futures_roll import _config as rolled_config
+    from tests.engine.test_futures_roll import _data as rolled_data
+
+    minutes = _minutes((date(2026, 11, 16), date(2026, 11, 17)))
+    rolled = _spliced(minutes[:-1], {"TX202611": 20_000.0, "TX202612": 19_850.0})
+    config = rolled_config(
+        mode="sim",
+        timeframe="M1",
+        runtime=RuntimePolicy(poll_seconds=0),
+        execution=ExecutionPolicy(
+            max_bar_volume_participation_rate=None,
+            warmup_periods=60,
+            decide_at=(CLOSE_MINUS_ONE, OPEN),
+        ),
+    )
+    start = pd.Timestamp("2026-11-16 10:00", tz=TAIPEI).tz_convert("UTC")
+
+    # Polled at each decision time and after the day close, as the decide_at
+    # tests poll; each poll catches up on the bars since the last.
+    polls = sorted(
+        (pd.Timestamp(label, tz=TAIPEI) + offset).tz_convert("UTC")
+        for label in ("2026-11-16", "2026-11-17")
+        for offset in (
+            pd.Timedelta(hours=8, minutes=46, seconds=30),
+            pd.Timedelta(hours=13, minutes=44, seconds=30),
+            pd.Timedelta(hours=13, minutes=45, seconds=30),
+        )
+        if (pd.Timestamp(label, tz=TAIPEI) + offset) > start
+    )
+
+    events = _assert_backtest_is_the_sim(
+        _OvernightHold, rolled_data(rolled), config, start, COSTS, polls
+    )
+
+    assert [(event.event_type, event.reason, event.contract) for event in events] == [
+        ("open", "", "TX202611"),
+        ("close", "roll", "TX202611"),
+        ("open", "roll", "TX202612"),
+        ("close", "", "TX202612"),
+    ]

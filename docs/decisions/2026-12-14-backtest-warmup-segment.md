@@ -42,9 +42,13 @@ deployment and fast forwards through your strategy up to the present day."
    A `decide_at` time reached during warmup is skipped.
 2. **Readiness.** Trading starts at the first event whose bars start at or
    after `start` once every symbol has `ExecutionPolicy.history_periods` bars,
-   counting the event's own: the condition a sim waits for. A short warmup
-   delays the first decision with a warning; a run that never reaches it
-   raises. `run_metadata.started_at` is that event's first bar.
+   counting the event's own: the condition a sim waits for. Once ready, a
+   sim decides every symbol's newest bar, so an earlier event made only of
+   newest bars starting at or after `start` is decided too; off one bar
+   grid, another symbol's newest bar can complete before the event that
+   completes the warmup. A short warmup delays the first decision with a
+   warning; a run that never reaches it raises. `run_metadata.started_at` is
+   the first decided event's first bar.
 3. **One feature window.** `history_periods` is `warmup_periods`, or
    `adv_lookback_sessions + 1` when longer. Sim/live keeps and waits for that
    history so ADV can be computed, but its feature functions, per symbol or
@@ -76,7 +80,9 @@ deployment and fast forwards through your strategy up to the present day."
 - A sim or live run with an ADV limit longer than `warmup_periods` gives its
   per-symbol `feature_fn` fewer bars than before.
 - Backtest and sim parity is tested by
-  `tests/engine/test_backtest_warmup.py`, including ADV and `decide_at` runs.
+  `tests/engine/test_backtest_warmup.py`: ADV, `decide_at`, a symbol listed
+  later, symbols on different calendars, and a TAIFEX series rolled by the
+  engine on D1 and M1 bars.
 
 ## Sources
 

@@ -101,8 +101,9 @@ volume a fill reads, but nothing is decided, filled or valued on them, and
 `decide_at` times that read them are skipped. The first decision is on the
 first bar at or after `start` once every symbol has
 `ExecutionPolicy.history_periods` bars, counting that bar, as sim waits for;
-a shorter warmup delays it with a warning, and a run that never gets there
-raises. Pass `start` and at least that many bars before it; the result,
+other symbols' newest bars at that point are decided too, as a sim decides
+them once ready. A shorter warmup delays the first decision with a warning,
+and a run that never gets there raises. Pass `start` and at least that many bars before it; the result,
 `run_metadata.started_at` included, begins at the first decision. Without
 `start`, every bar given is traded. `config.end` is not read: the data's last
 bar ends the run. ([decision](../../decisions/2026-12-14-backtest-warmup-segment.md))

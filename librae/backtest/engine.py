@@ -536,31 +536,53 @@ def _primary_events(
     return events
 
 
-def _first_trading_event(
+def _warmup_events(
     events: Sequence[_PrimaryEvent],
     symbols: Sequence[str],
     *,
     start: pd.Timestamp,
     history_periods: int,
-) -> int:
-    """Position of the first event a run from ``start`` decides on.
+) -> frozenset[int]:
+    """Positions of the events a run from ``start`` reads only as history.
 
-    It is the first whose bars all start at or after ``start`` once every
-    symbol has ``history_periods`` bars, counting its own: the readiness a
-    polling sim waits for. The events before it are warmup.
+    Warmup lasts until the first event whose bars all start at or after
+    ``start`` once every symbol has ``history_periods`` bars, counting its
+    own: the readiness a polling sim waits for. When it completes, a sim
+    decides every symbol's newest bar, so an earlier event that holds only
+    newest bars starting at or after ``start`` is decided too; off one bar
+    grid, another symbol's newest bar can complete before the event that
+    completes the warmup.
     """
     counts = dict.fromkeys(symbols, 0)
+    ready: int | None = None
     for position, event in enumerate(events):
         for _, step_symbols in event.steps:
             for symbol in step_symbols:
                 counts[symbol] += 1
         if event.steps[0][0] >= start and min(counts.values()) >= history_periods:
-            return position
-    raise ValueError(
-        f"no bar at or after start {start.isoformat()} has {history_periods} bars of "
-        f"warmup history for every symbol (bars per symbol: {counts}); supply at least "
-        "execution.history_periods bars before start"
-    )
+            ready = position
+            break
+    if ready is None:
+        raise ValueError(
+            f"no bar at or after start {start.isoformat()} has {history_periods} bars of "
+            f"warmup history for every symbol (bars per symbol: {counts}); supply at least "
+            "execution.history_periods bars before start"
+        )
+    newest: dict[str, int] = {}
+    for position in range(ready + 1):
+        for _, step_symbols in events[position].steps:
+            newest.update(dict.fromkeys(step_symbols, position))
+    decided = {
+        position
+        for position in set(newest.values())
+        if events[position].steps[0][0] >= start
+        and all(
+            newest[symbol] == position
+            for _, step_symbols in events[position].steps
+            for symbol in step_symbols
+        )
+    }
+    return frozenset(range(ready)) - decided
 
 
 class _MarketDataReplay:
@@ -2298,15 +2320,17 @@ class Backtest:
         )
         triggers = self._decision_triggers(events) if self._decide_at is not None else None
         trigger_position = 0
-        first_trading_event = 0
+        warmup: frozenset[int] = frozenset()
         if self._start is not None:
-            first_trading_event = _first_trading_event(
+            warmup = _warmup_events(
                 events,
                 self._symbols,
                 start=self._start,
                 history_periods=self._history_periods,
             )
-            self._trading_start = events[first_trading_event].steps[0][0]
+            self._trading_start = next(
+                event.steps[0][0] for position, event in enumerate(events) if position not in warmup
+            )
             if self._trading_start > self._start:
                 logger.warning(
                     "Backtest from %s first decides at %s, once every symbol has "
@@ -2328,7 +2352,7 @@ class Backtest:
                 )
             if market_data_replay is not None and decided_at is not None:
                 market_data_replay.advance_frontier(decided_at)
-            if event_position < first_trading_event:
+            if event_position in warmup:
                 # Warmup is history only, as the bars a sim fetches before its
                 # first decision: nothing is decided, filled or valued on it.
                 for ts, step_symbols in primary_event.steps:
