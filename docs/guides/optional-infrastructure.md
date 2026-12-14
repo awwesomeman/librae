@@ -74,7 +74,7 @@ Normal integrations call the high-level functions in
 `librae.db.timescale_writer` and `librae.db.timescale_reader`; upper layers should not issue
 ad hoc SQL. `timescale_reader.load_backtest_output(run_id)` rebuilds a stored run as the
 `BacktestOutput` it was saved from, without the execution facts, which the database does not
-store. The repository runner skips database writes when
+store yet. The repository runner skips database writes when
 `RunOptions.database_enabled` is false.
 
 `instrument_type` values are validated in Python against

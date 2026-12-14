@@ -95,12 +95,12 @@ delays execution twice. Feature construction remains the caller's
 responsibility and must not use information unavailable at T.
 
 **Execution facts**: `output.execution_facts` counts how much of the result
-rests on assumptions rather than modelled fills: fills on a bar their decision
-had already seen, traded value priced only with market-default costs, spot
-shorts held without a `borrow_rate`, and bars with several fills of one
-symbol. Definitions are on `librae.ExecutionFacts`. `build_output()` logs
-them, as a warning when any is non-zero; a non-zero fact never fails the run.
-They belong to the backtest output and are not written to the database.
+rests on cost and financing assumptions: the share of traded value priced with
+any market-default cost field, and the bars a spot short was held without a
+`borrow_rate`. Definitions are on `librae.ExecutionFacts`. `run()` logs them
+once, as a warning when any is non-zero; a non-zero fact never fails the run.
+They are part of the result but not yet stored in the database; the next
+schema revision stores them with the run.
 
 ## Backtest data contract
 

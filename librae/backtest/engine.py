@@ -34,6 +34,7 @@ from librae.backtest.result import (
     AllocationSnapshot,
     BacktestResult,
     EquitySnapshot,
+    ExecutionFacts,
     PortfolioSnapshot,
     PositionSnapshot,
 )
@@ -44,7 +45,6 @@ if TYPE_CHECKING:
         AllocationSnapshotPoint,
         BacktestOutput,
         EquityCurvePoint,
-        ExecutionFacts,
         FinancingCashFlowRecord,
         PositionEventRecord,
         PositionSnapshotPoint,
@@ -53,11 +53,10 @@ if TYPE_CHECKING:
     from librae.config.symbols import SymbolInfo
     from librae.core.run_config import RunConfig
 
-from librae.core.cost_model import CostModel, CostSource, cost_source
+from librae.core.cost_model import CostModel, market_default_cost_fields
 from librae.core.executor import (
     REASON_DRAWDOWN_BREACH,
     REASON_FORCE_CLOSE,
-    REASON_ROLL,
     ContractSwitch,
     ExecutionResult,
     ExecutionUnavailableError,
@@ -1749,8 +1748,13 @@ class Backtest:
             self._data_source = config.data_source
             resolved_name = config.strategy_name
             resolved_cm = CostModel.from_config(config, override=cost_model)
-            self._cost_sources: dict[str, CostSource] = {
-                symbol: cost_source(config, symbol, override=cost_model) for symbol in self._symbols
+            self._market_default_cost_fields: dict[str, frozenset[str]] = {
+                symbol: (
+                    frozenset()
+                    if cost_model is not None
+                    else market_default_cost_fields(config, symbol)
+                )
+                for symbol in self._symbols
             }
         else:
             if cost_model is None:
@@ -1799,7 +1803,7 @@ class Backtest:
             self._data_source = data_source
             resolved_name = None
             resolved_cm = cost_model
-            self._cost_sources = dict.fromkeys(self._symbols, "explicit")
+            self._market_default_cost_fields = dict.fromkeys(self._symbols, frozenset())
         if config is not None:
             resolved_subscriptions = tuple(
                 subscription_from_instrument(
@@ -3007,6 +3011,7 @@ class Backtest:
                     )
                 )
 
+        execution_facts = self._execution_facts(all_events, unborrowed_short_bars)
         self._result = BacktestResult(
             trades=trades,
             position_events=all_events,
@@ -3014,6 +3019,7 @@ class Backtest:
             allocation_snapshots=allocation_snapshots,
             financing_cash_flows=financing_cash_flows,
             runtime_events=coalesce_runtime_events(runtime_events),
+            execution_facts=execution_facts,
             account=AccountBacktestResult(
                 account_id=self._account_id,
                 currency=self._currency,
@@ -3025,7 +3031,6 @@ class Backtest:
                 # equity curve and metrics already do.
                 final_equity=equity_curve[-1].equity,
                 exposed_periods=exposed_periods,
-                unborrowed_short_bars=unborrowed_short_bars,
             ),
         )
         return self._result
@@ -3119,8 +3124,6 @@ class Backtest:
 
         position_snapshot_points = self._build_position_snapshot_records(result)
         allocation_snapshot_points = self._build_allocation_snapshot_records(result)
-        execution_facts = self._execution_facts(result)
-        self._log_execution_facts(execution_facts)
 
         return BacktestOutput(
             run_metadata=run_metadata,
@@ -3130,57 +3133,43 @@ class Backtest:
             allocation_snapshots=tuple(allocation_snapshot_points),
             financing_cash_flows=tuple(financing_cash_flow_records),
             runtime_events=tuple(result.runtime_events),
-            execution_facts=execution_facts,
+            execution_facts=result.execution_facts,
         )
 
-    def _execution_facts(self, result: BacktestResult) -> ExecutionFacts:
-        from librae.backtest.schema import ExecutionFacts
-
-        events = result.position_events
+    def _execution_facts(
+        self, events: Sequence[PositionEvent], unborrowed_short_bars: int
+    ) -> ExecutionFacts:
+        """Count the run's execution facts and log them once, as a warning when any is non-zero."""
         traded = sum(abs(event.notional) for event in events)
-        default_priced = sum(
-            abs(event.notional)
-            for event in events
-            if self._cost_sources[event.symbol] == "market_default"
-        )
-        fills_per_bar: dict[tuple[str, datetime], int] = {}
+        defaulted_notional: dict[str, float] = {}
         for event in events:
-            if event.reason != REASON_ROLL:
-                key = (event.symbol, event.ts)
-                fills_per_bar[key] = fills_per_bar.get(key, 0) + 1
-        return ExecutionFacts(
-            same_bar_fills=sum(1 for event in events if event.reason == REASON_FORCE_CLOSE),
-            default_cost_share=default_priced / traded if traded > 0 else None,
-            unborrowed_short_bars=result.account.unborrowed_short_bars,
-            multi_fill_bars=sum(1 for count in fills_per_bar.values() if count > 1),
+            if self._market_default_cost_fields[event.symbol]:
+                defaulted_notional[event.symbol] = defaulted_notional.get(event.symbol, 0.0) + abs(
+                    event.notional
+                )
+        facts = ExecutionFacts(
+            # A non-finite notional stays visible as NaN rather than reading as no trades.
+            default_cost_share=(None if traded == 0 else sum(defaulted_notional.values()) / traded),
+            unborrowed_short_bars=unborrowed_short_bars,
         )
-
-    def _log_execution_facts(self, facts: ExecutionFacts) -> None:
-        values = {
-            "same_bar_fills": facts.same_bar_fills,
-            "default_cost_share": facts.default_cost_share,
-            "unborrowed_short_bars": facts.unborrowed_short_bars,
-            "multi_fill_bars": facts.multi_fill_bars,
-        }
-        flagged = [name for name, value in values.items() if value]
-        line = " ".join(f"{name}={value}" for name, value in values.items())
-        if not flagged:
+        line = (
+            f"default_cost_share={facts.default_cost_share} "
+            f"unborrowed_short_bars={facts.unborrowed_short_bars}"
+        )
+        if not facts.default_cost_share and not facts.unborrowed_short_bars:
             logger.info("Execution facts for %s: %s", self._run_id, line)
-            return
-        default_cost_symbols = sorted(
-            symbol for symbol, source in self._cost_sources.items() if source == "market_default"
-        )
+            return facts
+        defaulted_fields = {
+            symbol: sorted(self._market_default_cost_fields[symbol])
+            for symbol in sorted(defaulted_notional)
+        }
         logger.warning(
-            "Execution facts for %s: %s; non-zero facts rest on assumptions: %s%s",
+            "Execution facts for %s: %s; non-zero facts rest on assumptions%s",
             self._run_id,
             line,
-            flagged,
-            (
-                f" (market-default costs for {default_cost_symbols})"
-                if "default_cost_share" in flagged
-                else ""
-            ),
+            f" (market-default cost fields: {defaulted_fields})" if defaulted_fields else "",
         )
+        return facts
 
     @property
     def metrics(self) -> StrategyMetrics:

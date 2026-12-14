@@ -13,7 +13,7 @@ import pandas as pd
 import pytest
 from librae.backtest.engine import Backtest
 from librae.backtest.schema import ExecutionFacts
-from librae.core.cost_model import CostModel, cost_source
+from librae.core.cost_model import CostModel
 from librae.core.strategy import OrderIntent, Strategy
 
 from tests.conftest import make_test_cfg
@@ -69,6 +69,23 @@ def _run(strategy, data, **kwargs):
     return backtest.build_output()
 
 
+# Every pricing field set for the symbol itself: nothing left to market defaults.
+OWN_COSTS = {
+    "multiplier": 1.0,
+    "commission_rate": 0.0,
+    "min_commission": 0.0,
+    "commission_per_contract": 0.0,
+    "tax_rate": 0.0,
+    "slippage_ticks": 0.0,
+    "tick_size": 0.01,
+    "volume_impact_ticks": 0.0,
+}
+
+
+def _facts_logs(caplog) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if "Execution facts" in record.message]
+
+
 def _long_then_close(symbol: str = "AAA") -> _Script:
     return _Script(
         {
@@ -79,39 +96,59 @@ def _long_then_close(symbol: str = "AAA") -> _Script:
 
 
 def test_a_round_trip_with_its_own_costs_has_no_warnings(caplog) -> None:
-    data = _frame(("AAA",))
     with caplog.at_level(logging.INFO, logger="librae.backtest.engine"):
         output = _run(
             _long_then_close(),
-            data,
+            _frame(("AAA",)),
             config=_equity_config(("AAA",)),
             cost_model=CostModel.zero(),
         )
 
     assert output.execution_facts == ExecutionFacts(
-        same_bar_fills=0,
         default_cost_share=0.0,
         unborrowed_short_bars=0,
-        multi_fill_bars=0,
     )
-    facts_logs = [record for record in caplog.records if "Execution facts" in record.message]
-    assert [record.levelno for record in facts_logs] == [logging.INFO]
+    assert [record.levelno for record in _facts_logs(caplog)] == [logging.INFO]
 
 
-def test_a_position_closed_by_the_end_of_the_run_fills_on_the_bar_it_was_decided() -> None:
-    data = _frame(("AAA",))
+def test_a_run_ending_with_an_open_position_has_no_warnings(caplog) -> None:
+    """Closing at the end of the data is the backtest window, not an assumption."""
     strategy = _Script({HOURS[2]: [OrderIntent(action="long", symbol="AAA", quantity=1.0)]})
 
-    output = _run(strategy, data, config=_equity_config(("AAA",)), cost_model=CostModel.zero())
+    with caplog.at_level(logging.INFO, logger="librae.backtest.engine"):
+        _run(
+            strategy, _frame(("AAA",)), config=_equity_config(("AAA",)), cost_model=CostModel.zero()
+        )
 
-    assert output.execution_facts.same_bar_fills == 1
+    assert [record.levelno for record in _facts_logs(caplog)] == [logging.INFO]
+
+
+def test_a_reversal_at_the_open_has_no_warnings(caplog) -> None:
+    """Both legs fill at one open in a known order, so nothing is assumed."""
+    strategy = _Script(
+        {
+            HOURS[2]: [OrderIntent(action="long", symbol="AAA", quantity=1.0)],
+            HOURS[4]: [
+                OrderIntent(action="close", symbol="AAA"),
+                OrderIntent(action="short", symbol="AAA", quantity=1.0),
+            ],
+            HOURS[5]: [OrderIntent(action="close", symbol="AAA")],
+        }
+    )
+
+    with caplog.at_level(logging.INFO, logger="librae.backtest.engine"):
+        _run(
+            strategy, _frame(("AAA",)), config=_equity_config(("AAA",)), cost_model=CostModel.zero()
+        )
+
+    # The short is held over HOURS[5] without a borrow rate; nothing else warns.
+    (record,) = _facts_logs(caplog)
+    assert "unborrowed_short_bars=1" in record.message
+    assert "multi_fill" not in record.message and "same_bar" not in record.message
 
 
 def test_default_cost_share_weights_fills_by_traded_value() -> None:
-    """AAA sets its own commission; BBB's costs are all the market's defaults.
-
-    A multiplier override is not a cost, so BBB still counts as default-priced.
-    """
+    """AAA sets every pricing field; BBB sets one fee and leaves the rest to the market."""
     data = _frame(("AAA", "BBB"))
     strategy = _Script(
         {
@@ -123,10 +160,7 @@ def test_default_cost_share_weights_fills_by_traded_value() -> None:
     )
     config = _equity_config(
         ("AAA", "BBB"),
-        symbol_cost_overrides={
-            "AAA": {"multiplier": 1.0, "commission_rate": 0.0},
-            "BBB": {"multiplier": 1.0},
-        },
+        symbol_cost_overrides={"AAA": OWN_COSTS, "BBB": {"multiplier": 1.0, "tax_rate": 0.0}},
     )
 
     output = _run(strategy, data, config=config)
@@ -135,45 +169,72 @@ def test_default_cost_share_weights_fills_by_traded_value() -> None:
 
 
 def test_default_cost_share_is_none_when_nothing_traded() -> None:
-    output = _run(
-        _Script({}),
-        _frame(("AAA",)),
-        config=_equity_config(("AAA",)),
-    )
+    output = _run(_Script({}), _frame(("AAA",)), config=_equity_config(("AAA",)))
 
     assert output.execution_facts.default_cost_share is None
 
 
-def test_cost_source_names_the_layer_that_set_a_cost() -> None:
-    config = make_test_cfg(symbols=["BTCUSDT"])
+def test_market_default_cost_fields_follow_the_cost_resolution() -> None:
+    from librae.core.cost_model import market_default_cost_fields
 
-    assert cost_source(config, "BTCUSDT") == "market_default"
-    assert cost_source(config, "BTCUSDT", override=CostModel.zero()) == "explicit"
-    assert (
-        cost_source(
-            make_test_cfg(symbols=["BTCUSDT"], cost_overrides={"slippage_ticks": 2.0}),
-            "BTCUSDT",
-        )
-        == "run_override"
+    plain = market_default_cost_fields(make_test_cfg(symbols=["BTCUSDT"]), "BTCUSDT")
+    assert "multiplier" not in plain
+    assert {"commission_rate", "slippage_ticks", "tick_size", "commission_per_contract"} <= plain
+
+    one_fee = market_default_cost_fields(
+        make_test_cfg(symbols=["BTCUSDT"], symbol_cost_overrides={"BTCUSDT": {"tax_rate": 0.0}}),
+        "BTCUSDT",
     )
-    assert (
-        cost_source(
-            make_test_cfg(
-                symbols=["BTCUSDT"],
-                cost_overrides={"slippage_ticks": 2.0},
-                symbol_cost_overrides={"BTCUSDT": {"tax_rate": 0.0}},
-            ),
-            "BTCUSDT",
-        )
-        == "symbol_override"
+    assert one_fee == plain - {"tax_rate"}
+
+    run_wide = market_default_cost_fields(
+        make_test_cfg(symbols=["BTCUSDT"], cost_overrides={"tick_size": 0.1}), "BTCUSDT"
     )
-    assert (
-        cost_source(
-            make_test_cfg(symbols=["BTCUSDT"], cost_overrides={"tick_size": 0.1}),
-            "BTCUSDT",
-        )
-        == "market_default"
+    assert run_wide == plain - {"tick_size"}
+
+    own = market_default_cost_fields(
+        make_test_cfg(symbols=["BTCUSDT"], symbol_cost_overrides={"BTCUSDT": OWN_COSTS}),
+        "BTCUSDT",
     )
+    assert own == frozenset()
+
+
+def test_a_product_fee_is_not_a_market_default() -> None:
+    from librae.core.cost_model import market_default_cost_fields
+
+    from tests.engine.test_futures_roll import _config
+
+    fields = market_default_cost_fields(_config(), "TXR1")
+
+    assert "commission_per_contract" not in fields
+    assert "slippage_ticks" in fields
+
+
+def test_the_warning_names_only_default_priced_symbols_that_traded(caplog) -> None:
+    strategy = _Script({HOURS[2]: [OrderIntent(action="long", symbol="AAA", quantity=1.0)]})
+
+    with caplog.at_level(logging.INFO, logger="librae.backtest.engine"):
+        _run(strategy, _frame(("AAA", "BBB")), config=_equity_config(("AAA", "BBB")))
+
+    (record,) = _facts_logs(caplog)
+    assert record.levelno == logging.WARNING
+    assert "'AAA'" in record.message
+    assert "'BBB'" not in record.message
+
+
+def test_the_facts_are_logged_once_per_run(caplog) -> None:
+    backtest = Backtest(
+        _frame(("AAA",)),
+        _long_then_close(),
+        config=_equity_config(("AAA",)),
+    )
+    with caplog.at_level(logging.INFO, logger="librae.backtest.engine"):
+        backtest.run()
+        first = backtest.build_output()
+        second = backtest.build_output()
+
+    assert len(_facts_logs(caplog)) == 1
+    assert first.execution_facts == second.execution_facts
 
 
 def test_a_spot_short_held_without_a_borrow_rate_is_counted_per_bar(caplog) -> None:
@@ -191,9 +252,9 @@ def test_a_spot_short_held_without_a_borrow_rate_is_counted_per_bar(caplog) -> N
 
     # Opened at HOURS[3]'s open, closed at HOURS[6]'s: held over HOURS[3..5].
     assert output.execution_facts.unborrowed_short_bars == 3
-    facts_logs = [record for record in caplog.records if "Execution facts" in record.message]
-    assert [record.levelno for record in facts_logs] == [logging.WARNING]
-    assert "unborrowed_short_bars=3" in facts_logs[0].message
+    (record,) = _facts_logs(caplog)
+    assert record.levelno == logging.WARNING
+    assert "unborrowed_short_bars=3" in record.message
 
 
 def test_a_short_whose_bars_carry_a_borrow_rate_is_not_counted() -> None:
@@ -210,23 +271,15 @@ def test_a_short_whose_bars_carry_a_borrow_rate_is_not_counted() -> None:
     assert output.execution_facts.unborrowed_short_bars == 0
 
 
-def test_a_reversal_fills_twice_on_one_bar() -> None:
-    strategy = _Script(
-        {
-            HOURS[2]: [OrderIntent(action="long", symbol="AAA", quantity=1.0)],
-            HOURS[4]: [
-                OrderIntent(action="close", symbol="AAA"),
-                OrderIntent(action="short", symbol="AAA", quantity=1.0),
-            ],
-            HOURS[6]: [OrderIntent(action="close", symbol="AAA")],
-        }
+def test_a_futures_short_borrows_nothing_and_is_not_counted() -> None:
+    from tests.engine.test_futures_roll import NOV, SYMBOL, _backtest, _spliced
+
+    short = OrderIntent(action="short", symbol=SYMBOL, quantity=2.0)
+    backtest, _, _ = _backtest(
+        _spliced(NOV, {"TX202611": 20_000.0, "TX202612": 19_850.0}), {NOV[0]: [short]}
     )
 
-    output = _run(
-        strategy, _frame(("AAA",)), config=_equity_config(("AAA",)), cost_model=CostModel.zero()
-    )
-
-    assert output.execution_facts.multi_fill_bars == 1
+    assert backtest.build_output().execution_facts.unborrowed_short_bars == 0
 
 
 def test_execution_facts_are_serialized_with_the_output() -> None:
@@ -238,30 +291,6 @@ def test_execution_facts_are_serialized_with_the_output() -> None:
     )
 
     assert output.to_dict()["execution_facts"] == {
-        "same_bar_fills": 0,
         "default_cost_share": 0.0,
         "unborrowed_short_bars": 0,
-        "multi_fill_bars": 0,
     }
-
-
-def test_a_contract_roll_is_not_counted_as_several_fills_on_one_bar() -> None:
-    from tests.engine.test_futures_roll import HOLD, NOV, _backtest, _spliced
-
-    backtest, result, _ = _backtest(
-        _spliced(NOV, {"TX202611": 20_000.0, "TX202612": 19_850.0}), HOLD
-    )
-
-    assert [event.reason for event in result.position_events].count("roll") == 2
-    assert backtest.build_output().execution_facts.multi_fill_bars == 0
-
-
-def test_a_futures_short_borrows_nothing_and_is_not_counted() -> None:
-    from tests.engine.test_futures_roll import NOV, SYMBOL, _backtest, _spliced
-
-    short = OrderIntent(action="short", symbol=SYMBOL, quantity=2.0)
-    backtest, _, _ = _backtest(
-        _spliced(NOV, {"TX202611": 20_000.0, "TX202612": 19_850.0}), {NOV[0]: [short]}
-    )
-
-    assert backtest.build_output().execution_facts.unborrowed_short_bars == 0

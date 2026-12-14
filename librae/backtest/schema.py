@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
 
+from librae.backtest.result import ExecutionFacts
 from librae.core.executor import RuntimeEvent
 from librae.core.financing import FinancingKind
 from librae.core.market_data import MarketDataSubscription
@@ -245,32 +246,6 @@ class StrategyMetrics:
 
 
 @dataclass(frozen=True)
-class ExecutionFacts:
-    """How much of a run rests on execution assumptions rather than modelled fills.
-
-    Counted from the run's own fills and cost resolution. A non-zero value
-    is a warning to read the result with, never a failure.
-
-    - same_bar_fills: fills priced from a bar their decision had already
-      seen. Every strategy decision fills on a later bar, so these are the
-      forced end-of-run exits at the final close.
-    - default_cost_share: share of traded notional in symbols whose pricing
-      fields all came from market-level defaults (``cost_source`` in
-      ``librae.core.cost_model``); None when nothing traded.
-    - unborrowed_short_bars: symbol-bars over which a spot short was held
-      while its bar carried no ``borrow_rate``, so it paid no borrow cost.
-    - multi_fill_bars: symbol-bars with more than one fill, contract rolls
-      excluded. An OHLC bar cannot tell in which order those fills happened.
-      Counted from fills, so an order that did not fill is not counted.
-    """
-
-    same_bar_fills: int
-    default_cost_share: float | None
-    unborrowed_short_bars: int
-    multi_fill_bars: int
-
-
-@dataclass(frozen=True)
 class AccountPerformance:
     """Equity, PnL, and metrics for one non-netted account."""
 
@@ -295,8 +270,8 @@ class BacktestOutput:
 
     This is the canonical output object produced after a backtest run. Callers
     may persist it through the reference DB writer or a tabular artifact.
-    ``execution_facts`` is set by ``Backtest.build_output`` and is not
-    written to the database, so a run read back from it has None.
+    The database does not store ``execution_facts`` yet, so a run read back
+    from it has None.
     """
 
     run_metadata: RunMetadata
