@@ -52,5 +52,6 @@ general industry practice and these docs disagree, these docs win.
 - Maintainer only, never an agent: anything that can place a real order, and live broker credentials.
 - Independent review before merge (a reviewer who did not write it, at least as strong a model):
   order placement, halt and concurrency paths (two reviewers near live); DB schema; timestamp
-  semantics; anything that changes what the engine writes; `deploy/`. Everything else relies on CI.
+  semantics; anything that changes what the engine writes; `deploy/` (except version, tag, digest or text-only
+  changes). Everything else relies on CI.
 - Only the maintainer's session merges, after the latest head is green and required review passed.
