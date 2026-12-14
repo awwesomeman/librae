@@ -2265,15 +2265,14 @@ class Backtest:
             if self._auxiliary_data or computes_features or self._events_by_availability
             else None
         )
-        # Sim/live give a per-symbol feature_fn strategy no market-data view or
-        # decision time unless auxiliary inputs or off-grid bars need them;
-        # replaying only to window the features must not add them here.
-        context_replay = (
-            None
-            if self._feature_fn is not None
-            and not self._auxiliary_data
-            and not self._events_by_availability
-            else market_data_replay
+        # Sim/live give a per-symbol feature_fn strategy a market-data view
+        # only for auxiliary inputs or off-grid bars, and a decision time only
+        # off-grid; replaying to window the features must not add them here.
+        context_view = self._feature_fn is None or bool(
+            self._auxiliary_data or self._events_by_availability
+        )
+        context_decision_at = market_data_replay is not None and (
+            self._feature_fn is None or self._events_by_availability
         )
         feature_rows: list[tuple[str, pd.Timestamp, dict[str, object]]] = []
         self._feature_rows = feature_rows if computes_features else None
@@ -2898,7 +2897,7 @@ class Backtest:
                     evaluated_bars[subscription.symbol] = bar
                     feature_rows.append((subscription.symbol, frame.index[-1], dict(bar)))
                 strategy_bars = evaluated_bars
-                if context_replay is None:
+                if not context_view:
                     market_data_view = None
             if rolled_contracts:
                 strategy_bars = {
@@ -2917,7 +2916,7 @@ class Backtest:
                     _StrategyCall(
                         ts=ts,
                         bars=strategy_bars,
-                        decision_at=decided_at if context_replay is not None else None,
+                        decision_at=decided_at if context_decision_at else None,
                         fills_from=decided_at,
                         cancel_at=None,
                     )

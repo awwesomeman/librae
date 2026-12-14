@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import date
+
 import numpy as np
 import pandas as pd
 import pytest
-from librae import Backtest
+from librae import Backtest, MarketDataSubscription, adjust_to_held_contract
+from librae.config.symbols import resolve_symbol
 from librae.core.cost_model import CostModel
-from librae.core.run_config import ExecutionPolicy
+from librae.core.market_data import subscription_from_instrument
+from librae.core.run_config import AuxiliarySubscription, DecideAt, ExecutionPolicy
 from librae.core.strategy import Context, OrderIntent, Strategy
+from librae.core.trading_calendar import period_close
+from librae.core.utils import to_canonical
 from librae.db.timescale_writer import _extract_signals
 from librae.live.engine import LiveTrader
 from librae.testing import validate_feature_warmup
@@ -63,9 +70,12 @@ class _Record(Strategy):
     def on_bar(self, ctx: Context) -> list[OrderIntent]:
         self.calls.append(ctx)
         held = bool(ctx.positions)
-        if ctx.bar["entry_signal"] and not held:
+        signal = ctx.bar.get("entry_signal")
+        if signal is None:
+            return []
+        if signal and not held:
             return [OrderIntent(action="long", quantity=1.0)]
-        if not ctx.bar["entry_signal"] and held:
+        if not signal and held:
             return [OrderIntent(action="close")]
         return []
 
@@ -168,3 +178,206 @@ def test_feature_fn_refuses_a_second_feature_source_or_no_subscriptions() -> Non
         Backtest(data, _Record(), cost_model=CostModel.zero(), feature_fn=_ema)
     with pytest.raises(TypeError, match="feature_fn must be callable"):
         Backtest(data, _Record(), cost_model=CostModel.zero(), feature_fn=1)
+
+
+# ── The same equality on other event shapes ───────────────────────────────
+
+
+def _seen(strategy: _Record) -> dict[pd.Timestamp, tuple]:
+    """What each call read: its decision time, its market-data windows, and
+    every symbol's features."""
+
+    def windows(view) -> dict | None:
+        if view is None:
+            return None
+        return {item: tuple(view.history(item).index) for item in view.subscriptions}
+
+    return {
+        pd.Timestamp(ctx.ts): (
+            None if ctx.decision_at is None else pd.Timestamp(ctx.decision_at),
+            windows(ctx.market_data),
+            {symbol: bar["ema"] for symbol, bar in ctx.bars.items()},
+        )
+        for ctx in strategy.calls
+    }
+
+
+def _equal_where_sim_decides(
+    data: pd.DataFrame,
+    config,
+    feature_fn,
+    *,
+    cost_model: CostModel | None = None,
+    auxiliary: tuple | None = None,
+) -> dict[pd.Timestamp, tuple]:
+    """Sim polled a minute after each bar's close, each poll serving the bars
+    closed by then, against ``Backtest(feature_fn=...)`` of the same bars.
+
+    Asserts both read the same at every call sim makes and returns those.
+    ``auxiliary`` is ``(subscription, frame)``, served by its ``available_at``.
+    """
+    cost_model = cost_model or CostModel.zero()
+    backtest_strategy = _Record()
+    Backtest(
+        data,
+        backtest_strategy,
+        config=config,
+        cost_model=cost_model,
+        feature_fn=feature_fn,
+        **({"auxiliary_data": {auxiliary[0]: auxiliary[1]}} if auxiliary else {}),
+    ).run()
+
+    sim_config = replace(config, mode="sim")
+    subscriptions = {
+        symbol: subscription_from_instrument(
+            resolve_symbol(sim_config, symbol),
+            timeframe=sim_config.timeframe,
+            session_mode=sim_config.session_mode,
+        )
+        for symbol in sim_config.symbols
+    }
+    frames = {
+        symbol: data.xs(symbol, level="symbol").reset_index(names="ts")
+        for symbol in sim_config.symbols
+    }
+    closes = {
+        symbol: pd.Series(
+            [
+                period_close(
+                    start,
+                    item.timeframe,
+                    item.calendar_id,
+                    session_mode=item.session_mode,
+                )
+                for start in frames[symbol]["ts"]
+            ]
+        )
+        for symbol, item in subscriptions.items()
+    }
+    clock = {"now": pd.Timestamp(min(frame["ts"].iloc[0] for frame in frames.values()))}
+
+    def serve(symbol, timeframe, _limit, **_kwargs) -> pd.DataFrame:
+        if auxiliary is not None and to_canonical(timeframe) == auxiliary[0].timeframe:
+            frame = auxiliary[1].reset_index(names="ts")
+            return frame.loc[frame["available_at"] <= clock["now"]].copy()
+        return frames[symbol].loc[closes[symbol] <= clock["now"]].copy()
+
+    sim_strategy = _Record()
+    trader = LiveTrader(
+        sim_strategy,
+        feature_fn,
+        config=sim_config,
+        adapter=serve,
+        cost_model=cost_model,
+        clock=lambda: clock["now"].to_pydatetime(),
+    )
+    for close in sorted({close for series in closes.values() for close in series}):
+        clock["now"] = close + pd.Timedelta(minutes=1)
+        trader._last_reconciliation_at = clock["now"].to_pydatetime()
+        trader._poll_cycle()
+
+    sim = _seen(sim_strategy)
+    backtest = _seen(backtest_strategy)
+    assert sim, "sim must decide"
+    assert {ts: backtest.get(ts) for ts in sim} == sim
+    return sim
+
+
+def _h1(symbol: str, start: str, count: int, seed: int) -> pd.DataFrame:
+    index = pd.date_range(start, periods=count, freq="h", name="datetime")
+    closes = 100.0 + np.cumsum(np.random.default_rng(seed).normal(0.0, 1.0, count))
+    frame = pd.DataFrame(
+        {
+            "open": closes - 0.1,
+            "high": closes + 0.5,
+            "low": closes - 0.5,
+            "close": closes,
+            "volume": 1_000.0,
+        },
+        index=index,
+    )
+    return pd.concat({symbol: frame}, names=["symbol", "datetime"])
+
+
+def _h1_config(symbols: list[str], *, decide_at=None, auxiliary=(), adv_lookback_sessions=None):
+    return make_test_cfg(
+        mode="backtest",
+        symbols=symbols,
+        instrument_overrides={
+            symbol: {"instrument_type": "spot", "currency": "USDT", "calendar_id": "24/7"}
+            for symbol in symbols
+        },
+        symbol_cost_overrides={symbol: {"multiplier": 1.0} for symbol in symbols},
+        execution=ExecutionPolicy(
+            max_bar_volume_participation_rate=None,
+            warmup_periods=WARMUP,
+            decide_at=decide_at,
+            adv_lookback_sessions=adv_lookback_sessions,
+            max_adv_participation_rate=None if adv_lookback_sessions is None else 1.0,
+        ),
+        auxiliary_subscriptions=auxiliary,
+    )
+
+
+def test_two_symbols_with_staggered_starts_read_the_same_features() -> None:
+    data = pd.concat([_h1("A", "2026-01-01T00:00Z", 60, 1), _h1("B", "2026-01-01T10:00Z", 50, 2)])
+    sim = _equal_where_sim_decides(data, _h1_config(["A", "B"]), _ema)
+    assert any(set(bars) == {"A", "B"} for _, _, bars in sim.values())
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="sim widens a per-symbol feature window to adv_lookback_sessions + 1 bars "
+    "while the backtest uses warmup_periods; passes once both use warmup_periods",
+)
+def test_an_adv_limit_does_not_widen_the_feature_window() -> None:
+    data = _h1(SYMBOL, "2026-01-01T00:00Z", 60, 5)
+    _equal_where_sim_decides(data, _h1_config([SYMBOL], adv_lookback_sessions=WARMUP * 2), _ema)
+
+
+def test_decide_at_reads_the_same_features() -> None:
+    data = _h1(SYMBOL, "2026-01-01T00:00Z", 24 * 4, 3)
+    sim = _equal_where_sim_decides(
+        data, _h1_config([SYMBOL], decide_at=(DecideAt("regular_open", 600),)), _ema
+    )
+    assert len(sim) >= 3
+
+
+def test_an_auxiliary_series_reads_the_same_features_and_window() -> None:
+    data = _h1(SYMBOL, "2026-01-01T00:00Z", 24 * 4, 4)
+    daily = data.xs(SYMBOL, level="symbol")["close"].resample("D").ohlc()
+    daily["volume"] = 1.0
+    daily["available_at"] = daily.index + pd.Timedelta(days=1)
+    auxiliary = MarketDataSubscription(
+        symbol=SYMBOL,
+        timeframe="D1",
+        calendar_id="24/7",
+        session_mode="extended",
+        data_source="binance_spot",
+        instrument_type="spot",
+    )
+    config = _h1_config([SYMBOL], auxiliary=(AuxiliarySubscription(symbol=SYMBOL, timeframe="D1"),))
+    sim = _equal_where_sim_decides(data, config, _ema, auxiliary=(auxiliary, daily))
+    assert all(windows is not None for _, windows, _ in sim.values())
+
+
+def _held_contract_ema(history: pd.DataFrame) -> pd.DataFrame:
+    """An EMA of the series as the contract held at the window's last bar sees it."""
+    featured = history.copy()
+    adjusted = adjust_to_held_contract(history)
+    featured["ema"] = adjusted["close"].ewm(span=40, adjust=False).mean()
+    return featured
+
+
+def test_a_rolled_taifex_series_reads_the_same_features_across_the_roll() -> None:
+    from tests.engine.test_futures_roll import COSTS, SWITCH, _config, _data, _spliced, _stamps
+
+    stamps = _stamps(date(2026, 10, 26), date(2026, 11, 27))
+    rolled = _spliced(stamps, {"TX202611": 20_000.0, "TX202612": 19_850.0}, step=10.0)
+    config = replace(
+        _config(),
+        execution=ExecutionPolicy(max_bar_volume_participation_rate=None, warmup_periods=WARMUP),
+    )
+    sim = _equal_where_sim_decides(_data(rolled), config, _held_contract_ema, cost_model=COSTS)
+    assert min(sim) < SWITCH < max(sim)
