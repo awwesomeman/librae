@@ -45,6 +45,75 @@ def validate_feature_causality(
         _require_same_rows(prefix, full[full_timestamps <= cut], cut, rtol=rtol, atol=atol)
 
 
+def validate_feature_warmup(
+    feature_fn: Callable[[pd.DataFrame], pd.DataFrame],
+    bars: pd.DataFrame,
+    warmup_periods: int,
+    *,
+    cuts: int = 5,
+    rtol: float = 1e-9,
+    atol: float = 1e-12,
+) -> None:
+    """Raise when a bar's features differ between full history and its warmup window.
+
+    A backtest is given features computed once over the whole history; sim
+    and live compute each bar's features from that bar's last
+    ``warmup_periods`` bars. At ``cuts`` bars spread from the first with a
+    full window to the last, ``feature_fn`` on the window ending there must
+    reproduce the full-history row. Fixed windows pass once they fit in
+    ``warmup_periods``; features with unbounded memory (EMA, Wilder
+    smoothing, cumulative or expanding statistics) pass only when the window
+    covers their convergence within the tolerance. ``bars`` is a
+    ``DatetimeIndex`` frame or a ``(symbol, datetime)`` panel, windowed per
+    symbol. Passing is evidence on this sample, not proof.
+    """
+    if (
+        isinstance(warmup_periods, bool)
+        or not isinstance(warmup_periods, int)
+        or warmup_periods < 1
+    ):
+        raise ValueError("warmup_periods must be a positive integer")
+    if cuts < 1:
+        raise ValueError("cuts must be positive")
+    timestamps = _row_timestamps(bars, "bars")
+    if not bars.index.is_unique:
+        raise ValueError("bars index must be unique")
+    distinct = timestamps.unique().sort_values()
+    if len(distinct) <= warmup_periods:
+        raise ValueError(f"bars need more than warmup_periods={warmup_periods} timestamps")
+
+    full = _features(feature_fn, bars)
+    full_timestamps = _row_timestamps(full, "feature_fn output")
+    positions = np.unique(np.linspace(len(distinct) - 1, warmup_periods, cuts).round().astype(int))
+    for cut in distinct[positions]:
+        prefix = bars[timestamps <= cut]
+        if isinstance(prefix.index, pd.MultiIndex):
+            symbol_levels = [name for name in prefix.index.names if name != "datetime"]
+            window = prefix.groupby(level=symbol_levels, group_keys=False).tail(warmup_periods)
+        else:
+            window = prefix.tail(warmup_periods)
+        windowed = _features(feature_fn, window)
+        windowed = windowed[_row_timestamps(windowed, "feature_fn output") == cut]
+        expected = full[full_timestamps == cut]
+        if extra_columns := sorted(set(windowed.columns) ^ set(expected.columns), key=str):
+            raise ValueError(
+                f"feature_fn columns {extra_columns} at {cut} differ between the full "
+                f"history and its last {warmup_periods} bars"
+            )
+        if len(windowed.index.symmetric_difference(expected.index)):
+            raise ValueError(
+                f"feature_fn rows at {cut} differ between the full history and its last "
+                f"{warmup_periods} bars"
+            )
+        if difference := _first_difference(windowed, expected, rtol=rtol, atol=atol):
+            columns, first = difference
+            raise ValueError(
+                f"feature_fn columns {columns} at {first} differ between the full history "
+                f"and its last {warmup_periods} bars; raise warmup_periods to cover their "
+                "memory or bound it in the feature"
+            )
+
+
 def _row_timestamps(frame: pd.DataFrame, label: str) -> pd.DatetimeIndex:
     index = frame.index
     if isinstance(index, pd.MultiIndex) and "datetime" in index.names:
@@ -80,23 +149,36 @@ def _require_same_rows(
     if len(prefix.index.symmetric_difference(expected.index)):
         raise ValueError(f"feature_fn rows depend on bars after cut at {cut}")
 
-    expected = expected.reindex(prefix.index)
-    differs = pd.DataFrame(
-        {
-            column: _differs(prefix[column], expected[column], rtol=rtol, atol=atol)
-            for column in prefix.columns
-        },
-        index=prefix.index,
-    )
-    rows = differs.any(axis=1).to_numpy()
-    if rows.any():
-        columns = [column for column in prefix.columns if differs[column].any()]
-        timestamps = _row_timestamps(prefix, "feature_fn output")[rows]
-        first = prefix.index[rows][timestamps.argmin()]
+    if difference := _first_difference(prefix, expected, rtol=rtol, atol=atol):
+        columns, first = difference
         raise ValueError(
             f"feature_fn columns {columns} at {first} differ from the full-history "
             f"output when bars are cut at {cut}"
         )
+
+
+def _first_difference(
+    actual: pd.DataFrame,
+    expected: pd.DataFrame,
+    *,
+    rtol: float,
+    atol: float,
+) -> tuple[list[object], object] | None:
+    """The columns that differ and the earliest differing row, or None."""
+    expected = expected.reindex(actual.index)
+    differs = pd.DataFrame(
+        {
+            column: _differs(actual[column], expected[column], rtol=rtol, atol=atol)
+            for column in actual.columns
+        },
+        index=actual.index,
+    )
+    rows = differs.any(axis=1).to_numpy()
+    if not rows.any():
+        return None
+    columns = [column for column in actual.columns if differs[column].any()]
+    timestamps = _row_timestamps(actual, "feature_fn output")[rows]
+    return columns, actual.index[rows][timestamps.argmin()]
 
 
 def _differs(actual: pd.Series, expected: pd.Series, *, rtol: float, atol: float) -> np.ndarray:

@@ -7,7 +7,7 @@ from collections.abc import Callable
 import numpy as np
 import pandas as pd
 import pytest
-from librae.testing import validate_feature_causality
+from librae.testing import validate_feature_causality, validate_feature_warmup
 
 
 def _bars(periods: int = 120) -> pd.DataFrame:
@@ -185,3 +185,97 @@ def test_validate_feature_causality_requires_unique_output_columns() -> None:
 
     with pytest.raises(ValueError, match=r"unique.*\['close'\]"):
         validate_feature_causality(feature_fn, _bars())
+
+
+def _wilder_rsi(close: pd.Series, periods: int = 14) -> pd.Series:
+    change = close.diff()
+    gain = change.clip(lower=0).ewm(alpha=1 / periods, adjust=False).mean()
+    loss = (-change.clip(upper=0)).ewm(alpha=1 / periods, adjust=False).mean()
+    return 100 - 100 / (1 + gain / loss)
+
+
+@pytest.mark.parametrize(
+    "column,warmup_periods",
+    [
+        (lambda close: close.rolling(10).mean(), 10),
+        (lambda close: close.pct_change(), 2),
+        (lambda close: close.ewm(span=10).mean(), 400),
+        (_wilder_rsi, 720),
+    ],
+    ids=["rolling_fits", "pct_change", "ewm_converged", "wilder_rsi_converged"],
+)
+def test_validate_feature_warmup_accepts_features_the_window_reproduces(
+    column: Callable[[pd.Series], pd.Series],
+    warmup_periods: int,
+) -> None:
+    validate_feature_warmup(_with(column), _bars(800), warmup_periods)
+
+
+@pytest.mark.parametrize(
+    "column,warmup_periods",
+    [
+        (lambda close: close.rolling(30).mean(), 20),
+        (lambda close: close.ewm(span=50).mean(), 60),
+        (_wilder_rsi, 30),
+        (lambda close: close.pct_change().cumsum(), 720),
+        (lambda close: close.expanding().mean(), 720),
+    ],
+    ids=["rolling_too_long", "ewm_short_warmup", "wilder_rsi_short_warmup", "cumsum", "expanding"],
+)
+def test_validate_feature_warmup_rejects_features_that_need_older_bars(
+    column: Callable[[pd.Series], pd.Series],
+    warmup_periods: int,
+) -> None:
+    with pytest.raises(ValueError, match=rf"'feature'.*last {warmup_periods} bars"):
+        validate_feature_warmup(_with(column), _bars(800), warmup_periods)
+
+
+def test_validate_feature_warmup_names_only_the_columns_that_differ() -> None:
+    def feature_fn(df: pd.DataFrame) -> pd.DataFrame:
+        out = df.copy()
+        out["window"] = out["close"].rolling(5).mean()
+        out["running"] = out["close"].cumsum()
+        return out
+
+    with pytest.raises(ValueError) as caught:
+        validate_feature_warmup(feature_fn, _bars(), 20)
+
+    message = str(caught.value)
+    assert "['running']" in message
+    assert "window" not in message.split("differ")[0]
+
+
+def test_validate_feature_warmup_windows_panel_symbols_separately() -> None:
+    def per_symbol(window: int) -> Callable[[pd.DataFrame], pd.DataFrame]:
+        def feature_fn(df: pd.DataFrame) -> pd.DataFrame:
+            out = df.copy()
+            out["feature"] = out.groupby(level="symbol")["close"].transform(
+                lambda close: close.rolling(window).mean()
+            )
+            return out
+
+        return feature_fn
+
+    validate_feature_warmup(per_symbol(20), _panel(), 20)
+    with pytest.raises(ValueError, match=r"\('AAA', Timestamp"):
+        validate_feature_warmup(per_symbol(21), _panel(), 20)
+
+
+@pytest.mark.parametrize(
+    "bars,warmup_periods,cuts,match",
+    [
+        (_bars(20), 20, 5, "more than warmup_periods=20"),
+        (_bars(), 0, 5, "warmup_periods must be a positive integer"),
+        (_bars(), 20, 0, "cuts must be positive"),
+        (pd.concat([_bars(), _bars()]), 20, 5, "unique"),
+    ],
+    ids=["too_short", "no_warmup", "no_cuts", "duplicates"],
+)
+def test_validate_feature_warmup_rejects_unusable_input(
+    bars: pd.DataFrame,
+    warmup_periods: int,
+    cuts: int,
+    match: str,
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        validate_feature_warmup(_with(lambda close: close), bars, warmup_periods, cuts=cuts)
