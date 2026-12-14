@@ -10,6 +10,7 @@ Part of the [architecture](../../architecture.md).
 - [TelegramAdapter (notifications)](#telegramadapter-notifications)
 - [LiveTrader callback signatures (writing your own db sink or notifier)](#livetrader-callback-signatures-writing-your-own-db-sink-or-notifier)
 - [parse_with_config (CLI + YAML merging)](#parse_with_config-cli--yaml-merging)
+- [run_strategy (one strategy definition for every mode)](#run_strategy-one-strategy-definition-for-every-mode)
 
 > For installation extras and environment-loading behavior, see [Getting started](../getting-started.md). This section is the internal code-level Config API.
 
@@ -249,7 +250,7 @@ place that selects the repository's built-in implementations.
 
 ## parse_with_config (CLI + YAML merging)
 
-A strategy's `run.py` uses this set of functions to merge CLI args with config.yaml.
+`build_run` uses this set of functions to merge CLI args with config.yaml.
 Nested blocks like `telegram` are automatically split off as a dict, bypassing argparse.
 
 ```python
@@ -261,3 +262,48 @@ args = parse_with_config(p, config_path=Path(__file__).parent / "config.yaml")
 # args.strategy                ← dict from config.yaml's strategy: block
 # args.telegram                ← dict from config.yaml's telegram: block
 ```
+
+## run_strategy (one strategy definition for every mode)
+
+A strategy's `run.py` declares the strategy once and hands it to
+`run_strategy`, which builds the run with `build_run` and runs the mode the
+command line selects:
+
+```python
+from librae.orchestration.cli import StrategyParts, StrategySpec, run_strategy
+
+
+def build(config):
+    params = config.params or {}
+    return StrategyParts(strategy=MyStrategy(), features=partial(prepare, **params))
+
+
+SPEC = StrategySpec(build=build, history=my_history_source)
+
+if __name__ == "__main__":
+    run_strategy("my_strategy", __file__, SPEC)
+```
+
+- `build(config)` returns the strategy and exactly one feature callback,
+  `features` (per symbol) or `batch_features` (cross-asset); it is the one
+  place `config.params` is read, so every mode runs the same parameters.
+- `history` is a `librae.integrations.HistorySource`: the caller's bars for
+  one subscription, from `ExecutionPolicy.history_periods` bars before
+  `config.start` through `config.end`, with funding and borrow already
+  attached. Without it the strategy runs only in sim and live. A run whose
+  history has no bar of a symbol in the window is refused.
+- A backtest needs `--start` and `--end` (or `start`/`end`/`periods` in
+  `strategy.params`). It is skipped when a run is saved under the same
+  configuration and `--backtest-revision`, unless `--force`. It then runs
+  `Backtest` with the feature callback, so each bar's features come from the
+  window sim reads
+  ([feature callbacks](../guides/external-data.md#broker-ohlcv-outside-the-engine)),
+  prints the metrics and, unless `--no-db`, saves the result, its signals and
+  its bars from `start` on, the run `trade.sh backtest` verifies.
+- Sim and live go through `build_live_trader`, with the spec's
+  `adapter_factories` and the `data_adapter_overrides` it builds from the
+  config.
+
+`examples/simple_sma/run.py` is a complete runner. A research script that
+needs another assembly uses `build_run` and `Backtest` directly.
+([decision](../decisions/2026-12-14-one-strategy-spec-for-every-mode.md))

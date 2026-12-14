@@ -1,5 +1,5 @@
 strategy:
-  name: sma_crossover_example
+  name: simple_sma
   symbol: BTCUSDT  # registered in librae/config/symbols.py (spot, multiplier=1.0 auto)
   timeframe: H1
   initial_cash: 100000
@@ -17,6 +17,9 @@ strategy:
     # the broker state, cancel any remainder, retain partial fills, and halt.
     # This is not broker-native IOC/FOK/GTD; null leaves lifetime to the broker.
     live_order_timeout_seconds: 120
+    # Each bar's features are computed from its last 60 bars, in every mode;
+    # the slow SMA needs 31.
+    warmup_periods: 60
   risk:
     # Rate/weight values are ratios, not percentages. Omit/null to disable.
     max_position_weight: 0.30
@@ -27,6 +30,12 @@ strategy:
     # Live numeric limit orders must remain within 10% of the latest completed
     # close after broker tick-size normalization. Market orders are unaffected.
     max_limit_price_deviation_rate: 0.10
+  params:
+    fast: 10
+    slow: 30
+    # The backtest window; --start and --end override it.
+    start: "2024-01-01"
+    end: "2024-01-21"
 # Operational runtime settings are top-level and do not change config_hash.
 # poll_seconds defaults to a tenth of the timeframe (5 to 300 seconds);
 # concurrent fetching is opt-in because some vendor SDK clients are not

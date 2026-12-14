@@ -8,9 +8,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 from librae import Backtest, RunConfig
-from librae.orchestration.cli import RunOptions, run_dispatch
 
-from examples._synthetic import session_opens
+from examples._synthetic import backtest_config, session_opens
 
 from .strategy import MultiLegSpreadStrategy, prepare_signals
 
@@ -47,7 +46,7 @@ def _make_panel(
     return pd.concat(frames, names=["symbol", "datetime"])
 
 
-def run_backtest(config: RunConfig, _options: RunOptions) -> None:
+def run_backtest(config: RunConfig) -> None:
     params = config.params or {}
     if config.calendar_id is None:
         raise ValueError("multi-leg spread example requires calendar_id")
@@ -73,4 +72,4 @@ def run_backtest(config: RunConfig, _options: RunOptions) -> None:
 
 
 if __name__ == "__main__":
-    run_dispatch("multi_leg_spread_example", __file__, run_backtest)
+    run_backtest(backtest_config("multi_leg_spread_example", __file__))

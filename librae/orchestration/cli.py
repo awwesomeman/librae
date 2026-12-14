@@ -4,8 +4,7 @@ Provides:
 - base_parser(): common CLI arguments
 - parse_with_config(): merge config.yaml + CLI args
 - build_run(): canonical CLI factory for RunConfig + RunOptions
-- run_dispatch(): shared main() for all strategy runners
-- with_dedup_check(): opt-in revision-aware dedup wrapper for backtest
+- run_strategy(): shared main() for all strategy runners, from one StrategySpec
 - setup_logging(): root logger config
 
 Config merge priority (low -> high):
@@ -16,13 +15,12 @@ Dict-valued YAML keys (e.g. telegram, strategy) bypass argparse -> attached as d
 from __future__ import annotations
 
 import argparse
-import functools
 import logging
 import os
 import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -48,8 +46,9 @@ from librae.live.state import normalize_runtime_revision
 if TYPE_CHECKING:
     import pandas as pd
 
+    from librae.core.market_data import BatchFeatureFn
     from librae.core.strategy import Strategy
-    from librae.integrations import AdapterFactory
+    from librae.integrations import AdapterFactory, HistorySource
 
 logger = logging.getLogger(__name__)
 
@@ -536,32 +535,8 @@ def build_run(strategy_name: str, run_file: str) -> tuple[RunConfig, RunOptions]
 
 
 # ---------------------------------------------------------------------------
-# with_dedup_check() — opt-in revision-aware dedup for backtest
+# check_existing_run() — revision-aware dedup for backtest
 # ---------------------------------------------------------------------------
-
-
-def with_dedup_check(
-    fn: Callable[[RunConfig, RunOptions], None],
-    options: RunOptions,
-) -> Callable[[RunConfig], None]:
-    """Wrap run_backtest to check its explicit cache identity before running.
-
-    Only for backtest mode. Sim/live paths don't use this.
-    """
-
-    @functools.wraps(fn)
-    def wrapper(config: RunConfig) -> None:
-        if (
-            options.database_enabled
-            and options.backtest_revision is not None
-            and not options.replace_existing
-        ):
-            existing = check_existing_run(config, options.backtest_revision)
-            if existing:
-                return
-        fn(config, options)
-
-    return wrapper
 
 
 def check_existing_run(
@@ -694,74 +669,212 @@ def reset_realtime_state(config: RunConfig) -> None:
 
 
 # ---------------------------------------------------------------------------
-# run_dispatch() — shared main() for all strategy runners
+# run_strategy() — shared main() for all strategy runners
 # ---------------------------------------------------------------------------
 
 
-def run_dispatch(
-    strategy_name: str,
-    run_file: str,
-    run_backtest: Callable[[RunConfig, RunOptions], None],
-    run_realtime: Callable[[RunConfig, RunOptions], None] | None = None,
-) -> None:
-    """Run a strategy through its declared mode handlers.
+@dataclass(frozen=True, slots=True)
+class StrategyParts:
+    """The strategy object and its one feature callback, used by every mode.
 
-    A runner that omits ``run_realtime`` is explicitly backtest-only. This
-    fails before strategy execution with an actionable mode error instead of
-    relying on a placeholder callback to raise ``NotImplementedError``.
+    ``features`` is the per-symbol ``feature_fn`` and ``batch_features`` the
+    cross-asset ``batch_feature_fn``; exactly one is given.
+    """
+
+    strategy: Strategy
+    features: Callable[[pd.DataFrame], pd.DataFrame] | None = None
+    batch_features: BatchFeatureFn | None = None
+
+    def __post_init__(self) -> None:
+        if (self.features is None) == (self.batch_features is None):
+            raise ValueError("StrategyParts takes exactly one of features and batch_features")
+
+
+@dataclass(frozen=True, slots=True)
+class StrategySpec:
+    """One strategy definition that ``run_strategy`` runs in backtest, sim and live.
+
+    ``build`` is the one place ``config.params`` is read. ``history`` supplies
+    a backtest's bars; without it the strategy runs sim and live only.
+    ``adapter_factories`` and ``data_adapter_overrides`` reach
+    ``build_live_trader`` unchanged, the overrides built from the run's config.
+    """
+
+    build: Callable[[RunConfig], StrategyParts]
+    history: HistorySource | None = None
+    adapter_factories: Mapping[str, AdapterFactory] | None = None
+    data_adapter_overrides: Callable[[RunConfig], Mapping[str, object]] | None = None
+
+
+def run_strategy(strategy_name: str, run_file: str, spec: StrategySpec) -> None:
+    """Run a strategy in the mode its command line selects.
+
+    ``strategy_name`` and ``run_file`` go to ``build_run``. A backtest is
+    skipped when the database already holds one under the same
+    configuration and ``--backtest-revision``, unless ``--force``. Otherwise
+    it fetches every subscription through ``spec.history`` from the
+    ``history_periods`` bars before ``config.start`` through ``config.end``,
+    runs ``Backtest`` with the spec's feature callback, so each bar's
+    features come from the window sim reads, prints the metrics, and unless
+    ``--no-db`` saves the result, its signals and its bars from
+    ``config.start`` on.
     """
     setup_logging()
     config, options = build_run(strategy_name, run_file)
     if options.reset_state:
         reset_realtime_state(config)
         return
-    if config.mode == "backtest":
-        log_run_summary(config, options)
-        with_dedup_check(run_backtest, options)(config)
-        return
-    if run_realtime is None:
+    if config.mode == "backtest" and spec.history is None:
         raise ValueError(
-            f"{strategy_name!r} does not support mode={config.mode!r}; "
-            "supported modes: ['backtest']. Use --mode backtest, or provide "
-            "a real-time runner with market-data, broker, and state wiring."
+            f"{strategy_name!r} has no history source, so it runs only in sim and live; "
+            "give its StrategySpec a history to backtest it"
         )
     log_run_summary(config, options)
-    run_realtime(config, options)
+    if config.mode == "backtest":
+        _run_backtest(config, options, spec)
+        return
 
-
-# ---------------------------------------------------------------------------
-# run_realtime_generic() — the sim/live half of a strategy's run.py.
-# The backtest half (fetch -> prepare_signals -> MultiIndex -> Backtest ->
-# save) depends on a data-access layer that lives outside librae, so it
-# doesn't belong here — this one doesn't, since LiveTrader takes config + a
-# feature_fn directly and does its own fetching via config.market.
-# ---------------------------------------------------------------------------
-
-
-def run_realtime_generic(
-    config: RunConfig,
-    options: RunOptions,
-    strategy: Strategy,
-    prepare_signals: Callable[[pd.DataFrame], pd.DataFrame],
-    *,
-    adapter_factories: Mapping[str, AdapterFactory] | None = None,
-    data_adapter_overrides: Mapping[str, object] | None = None,
-) -> None:
-    """Run the repository's default sim/live deployment wiring."""
     from librae.orchestration.live import build_live_trader
 
+    parts = spec.build(config)
     trader = build_live_trader(
-        strategy,
-        prepare_signals,
+        parts.strategy,
+        parts.features,
         config=config,
+        batch_feature_fn=parts.batch_features,
         database_enabled=options.database_enabled,
         telegram_config=options.telegram_config,
         notify=not options.dry_run,
         runtime_revision=options.runtime_revision,
-        adapter_factories=adapter_factories,
-        data_adapter_overrides=data_adapter_overrides,
+        adapter_factories=spec.adapter_factories,
+        data_adapter_overrides=(
+            spec.data_adapter_overrides(config) if spec.data_adapter_overrides else None
+        ),
     )
     trader.run()
+
+
+def _window_end(value: str) -> datetime:
+    """``config.end`` in UTC as the last bar start to include; a date covers its whole UTC day."""
+    try:
+        day = date.fromisoformat(value)
+    except ValueError:
+        return _as_utc(value).astimezone(UTC)
+    return datetime.combine(day, time.max, tzinfo=UTC)
+
+
+def _history_frame(
+    frame: object, label: str, start: datetime, end: datetime, *, primary: bool
+) -> pd.DataFrame:
+    """One history frame indexed by bar start in UTC, cut at ``end``.
+
+    A primary must have a bar in ``[start, end]``: without one the run would
+    trade nothing of it, or end before the window it is saved under.
+    """
+    import pandas as pd
+
+    if not isinstance(frame, pd.DataFrame) or "ts" not in frame.columns:
+        raise ValueError(f"history for {label} must be a DataFrame with a ts column")
+    if frame.empty:
+        raise ValueError(f"history for {label} has no bar up to {end.isoformat()}")
+    starts = pd.DatetimeIndex(frame["ts"])
+    if starts.hasnans:
+        raise ValueError(f"history for {label} has a ts that is NaT")
+    if starts.tz is None:
+        raise ValueError(f"history for {label} must have timezone-aware ts")
+    bars = frame.drop(columns="ts").set_axis(starts.tz_convert("UTC").rename("datetime"))
+    bars = bars[bars.index <= end]
+    if bars.empty:
+        raise ValueError(f"history for {label} has no bar up to {end.isoformat()}")
+    if primary and not (bars.index >= start).any():
+        raise ValueError(
+            f"history for {label} has no bar from {start.isoformat()} to {end.isoformat()}"
+        )
+    return bars
+
+
+def _run_backtest(config: RunConfig, options: RunOptions, spec: StrategySpec) -> None:
+    import pandas as pd
+
+    from librae.backtest.engine import Backtest
+    from librae.config.symbols import resolve_symbol
+    from librae.core.cost_model import CostModel
+    from librae.core.market_data import subscription_from_instrument
+
+    if config.start is None or config.end is None:
+        raise ValueError(
+            "a backtest needs its window: pass --start and --end, or set start and end "
+            "(or periods) in strategy.params"
+        )
+    if (
+        options.database_enabled
+        and options.backtest_revision is not None
+        and not options.replace_existing
+        and check_existing_run(config, options.backtest_revision) is not None
+    ):
+        return
+    history = spec.history
+    assert history is not None  # run_strategy refuses a backtest without one
+    parts = spec.build(config)
+    start = _as_utc(config.start).astimezone(UTC)
+    end = _window_end(config.end)
+    if start > end:
+        raise ValueError(f"backtest start {config.start} is after its end {config.end}")
+
+    def fetch(symbol: str, timeframe: str, *, primary: bool = True) -> pd.DataFrame:
+        frame = history(
+            symbol,
+            timeframe,
+            start,
+            end,
+            history_periods=config.execution.history_periods,
+            session_mode=config.session_mode,
+        )
+        return _history_frame(frame, f"{symbol} {timeframe}", start, end, primary=primary)
+
+    data = pd.concat(
+        {symbol: fetch(symbol, config.timeframe) for symbol in config.symbols},
+        names=["symbol", "datetime"],
+    )
+    auxiliary_data = {}
+    for auxiliary in config.auxiliary_subscriptions:
+        instrument = resolve_symbol(
+            config,
+            auxiliary.symbol,
+            multiplier=CostModel.from_config(config, symbol=auxiliary.symbol).multiplier,
+        )
+        subscription = subscription_from_instrument(
+            instrument, timeframe=auxiliary.timeframe, session_mode=config.session_mode
+        )
+        auxiliary_data[subscription] = fetch(auxiliary.symbol, auxiliary.timeframe, primary=False)
+
+    backtest = Backtest(
+        data=data,
+        strategy=parts.strategy,
+        config=config,
+        auxiliary_data=auxiliary_data or None,
+        feature_fn=parts.features,
+        batch_feature_fn=parts.batch_features,
+    )
+    backtest.run()
+    output = backtest.build_output()
+    print(output.metrics)
+    if not options.database_enabled:
+        return
+
+    from librae.db.timescale_writer import save_strategy_results
+
+    bars = data[data.index.get_level_values("datetime") >= start]
+    signals = backtest.signals
+    save_strategy_results(
+        output,
+        bars.drop(columns=[column for column in signals.columns if column in bars]).join(signals),
+        config,
+        replace_existing=options.replace_existing,
+        backtest_revision=options.backtest_revision,
+        store_bars=True,
+    )
+    logger.info("Saved backtest run_id=%s", output.run_metadata.run_id)
 
 
 def _mask_token(token: str) -> str:

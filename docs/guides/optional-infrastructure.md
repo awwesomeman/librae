@@ -467,7 +467,10 @@ package. Each deployable name has one explicit entry contract:
     └── config.yaml
 ```
 
-`trade.sh` runs `python -m strategies.my_strategy.run`. The packaged
+`trade.sh` runs `python -m strategies.my_strategy.run`, which calls
+[`run_strategy`](../architecture/run-configuration.md#run_strategy-one-strategy-definition-for-every-mode)
+with `my_strategy` as the strategy name, the name `trade.sh backtest`
+rebuilds the configuration under. The packaged
 `config.yaml` is the default, while `--config <path>` mounts an
 operator-selected configuration read-only and passes it through the runner's
 existing `--config` option. Strategy helpers may live beside the required

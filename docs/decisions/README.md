@@ -18,6 +18,7 @@ read them as history.
 - [One run owns one account and one execution venue](2026-09-09-one-run-owns-one-execution-venue.md)
 - [A strategy version is the image plus the strategy's settings](2026-12-10-strategy-version.md)
 - [Keep strategy instances outside the runtime checkpoint](2026-09-08-strategy-instances-are-not-checkpointed.md)
+- [One strategy definition runs backtest, sim and live](2026-12-14-one-strategy-spec-for-every-mode.md)
 
 ## Backtest engine and metrics
 
