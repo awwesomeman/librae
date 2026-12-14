@@ -130,6 +130,7 @@ from librae.core.run_config import (
     RiskPolicy,
 )
 from librae.core.strategy import (
+    SIGNAL_INPUTS_COLUMN,
     AccountSnapshot,
     Context,
     OrderIntent,
@@ -1070,18 +1071,34 @@ def _evaluate_symbol_features(
     """
     featured: dict[MarketDataSubscription, pd.DataFrame] = {}
     for subscription in batch.active_primary_subscriptions:
-        history = batch.market_data.history(subscription).drop(
-            columns=[AVAILABLE_AT_COLUMN], errors="ignore"
+        history = (
+            batch.market_data.history(subscription)
+            .drop(columns=[AVAILABLE_AT_COLUMN], errors="ignore")
+            .rename_axis("ts")
         )
-        history.index.name = "ts"
-        featured[subscription] = _detach_object_features(
-            validate_feature_frame(
-                feature_fn(history),
-                label=subscription.symbol,
-                event_ts=history.index[-1].to_pydatetime(),
-            )
+        featured[subscription] = validate_feature_frame(
+            feature_fn(history),
+            label=subscription.symbol,
+            event_ts=history.index[-1].to_pydatetime(),
         )
     return featured
+
+
+def _signal_row(bar: Mapping[str, object]) -> dict[str, object] | None:
+    """The columns signal storage reads from a featured bar, when it carries a
+    non-zero entry or exit signal: the bars sim records a signal for."""
+
+    def fires(column: str) -> bool:
+        value = bar.get(column)
+        return value is not None and not pd.isna(value) and float(value) != 0
+
+    if not (fires("entry_signal") or fires("exit_signal")):
+        return None
+    return {
+        column: bar[column]
+        for column in ("entry_signal", "exit_signal", SIGNAL_INPUTS_COLUMN)
+        if column in bar
+    }
 
 
 def _canonicalize_backtest_timestamps(data: pd.DataFrame) -> pd.DataFrame:
@@ -1788,7 +1805,8 @@ class Backtest:
         self._strategy = strategy
         self._feature_fn = feature_fn
         self._batch_feature_fn = batch_feature_fn
-        self._feature_rows: list[tuple[str, pd.Timestamp, dict[str, object]]] | None = None
+        self._signal_rows: list[tuple[str, pd.Timestamp, dict[str, object]]] | None = None
+        self._signals: pd.DataFrame | None = None
         self._config = config
         self._session_mode: MarketDataSessionMode = resolved_session_mode
         self._run_id: str | None = None
@@ -1986,30 +2004,36 @@ class Backtest:
         return self._result
 
     @property
-    def features(self) -> pd.DataFrame:
-        """The feature row each trading event computed, by ``(symbol, datetime)``.
+    def signals(self) -> pd.DataFrame:
+        """The signals the strategy read, by sorted ``(symbol, datetime)``.
 
         Recorded when ``feature_fn`` or ``batch_feature_fn`` computes the
-        features, it is the frame ``save_strategy_results`` stores signals
-        from: the rows the strategy read, not a recomputation over the whole
-        history, and none from the warmup before ``config.start``. Without
-        either callback the input ``data`` is that frame.
+        features: one row for each trading bar whose featured row carries a
+        non-zero ``entry_signal`` or ``exit_signal``, with those columns and
+        ``signal_inputs``, as sim records them. It is the frame
+        ``save_strategy_results`` stores signals from; the warmup before
+        ``config.start`` and bars after a halt have none. Without either
+        callback the input ``data`` is that frame.
         """
         if self._result is None:
-            raise RuntimeError("Call run() before accessing features")
-        if self._feature_rows is None:
+            raise RuntimeError("Call run() before accessing signals")
+        if self._signal_rows is None:
             raise ValueError(
-                "features are recorded only when feature_fn or batch_feature_fn computes "
-                "them; the input data carries this run's features"
+                "signals are recorded only when feature_fn or batch_feature_fn computes "
+                "the features; the input data carries this run's signals"
             )
-        index = pd.MultiIndex.from_arrays(
-            [
-                [symbol for symbol, _, _ in self._feature_rows],
-                pd.DatetimeIndex([ts for _, ts, _ in self._feature_rows], tz="UTC"),
-            ],
-            names=["symbol", "datetime"],
-        )
-        return pd.DataFrame([row for _, _, row in self._feature_rows], index=index)
+        if self._signals is None:
+            index = pd.MultiIndex.from_arrays(
+                [
+                    [symbol for symbol, _, _ in self._signal_rows],
+                    pd.DatetimeIndex([ts for _, ts, _ in self._signal_rows], tz="UTC"),
+                ],
+                names=["symbol", "datetime"],
+            )
+            self._signals = pd.DataFrame(
+                [row for _, _, row in self._signal_rows], index=index
+            ).sort_index()
+        return self._signals
 
     @property
     def primary_subscriptions(self) -> tuple[MarketDataSubscription, ...]:
@@ -2275,8 +2299,9 @@ class Backtest:
         context_decision_at = market_data_replay is not None and (
             self._feature_fn is None or self._events_by_availability
         )
-        feature_rows: list[tuple[str, pd.Timestamp, dict[str, object]]] = []
-        self._feature_rows = feature_rows if computes_features else None
+        signal_rows: list[tuple[str, pd.Timestamp, dict[str, object]]] = []
+        self._signal_rows = signal_rows if computes_features else None
+        self._signals = None
         if self._adv_lookback_sessions is not None and self._timeframe != "D1":
             missing_calendars = sorted(
                 symbol for symbol, calendar_id in self._calendar_ids.items() if calendar_id is None
@@ -2863,7 +2888,9 @@ class Backtest:
                 else None
             )
             strategy_bars = bars
-            if computes_features:
+            # Halted, sim neither evaluates a per-symbol feature_fn nor records
+            # a signal; its batch callback is still evaluated.
+            if computes_features and not (halted and self._feature_fn is not None):
                 if market_data_view is None or decided_at is None:
                     raise RuntimeError("features require a committed market-data frontier")
                 market_data_view = market_data_view._with_history_limit(self._batch_history_limit)
@@ -2896,7 +2923,8 @@ class Backtest:
                             f"at {ts}: {price}"
                         )
                     evaluated_bars[subscription.symbol] = bar
-                    feature_rows.append((subscription.symbol, frame.index[-1], dict(bar)))
+                    if not halted and (signal := _signal_row(bar)) is not None:
+                        signal_rows.append((subscription.symbol, frame.index[-1], signal))
                 strategy_bars = evaluated_bars
                 if not context_view:
                     market_data_view = None

@@ -100,8 +100,9 @@ keeps. `Backtest(feature_fn=...)` calls the same function at each event on the
 same window, so a backtest of raw bars reads the values sim reads, including
 EMA, Wilder smoothing and other features with unbounded memory. The cost is one
 feature call on a full window per bar and symbol, which makes such a run many
-times slower than a pre-featured one. `Backtest.features` holds the row each
-trading event computed, the frame to store signals from.
+times slower than a pre-featured one. `Backtest.signals` holds the
+signal rows sim would record (non-zero `entry_signal` or `exit_signal`, with
+`signal_inputs`), the frame to store signals from.
 
 A backtest given features computed once over the whole history agrees with
 sim only when every feature forgets bars older than the window: a fixed window
