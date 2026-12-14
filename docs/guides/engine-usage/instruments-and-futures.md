@@ -27,18 +27,15 @@ in `config.yaml`, resolved from three separate sources:
    metadata is defined by `SymbolInfo`; the
    broker request boundary is
    `PositionRequest`/`OrderRequest` in
-   [`librae/live/executor.py`](../../../librae/live/executor.py), and both are walked
-   through with worked IBKR stock and futures examples in the "Per-symbol
-   overrides" section of
+   [`librae/live/executor.py`](../../../librae/live/executor.py), and a worked
+   route is in the "Per-symbol overrides" section of
    [`run-configuration.md`](../../architecture/run-configuration.md#per-symbol-overrides-runconfigsymbol_cost_overrides).
 2. **Broker-specific rules** — which fields a given broker actually needs
-   (for example, IBKR SMART-routes stocks by symbol alone and needs
-   `exchange` only for futures) are documented in that adapter's module
-   docstring: `librae/brokers/{shioaji,crypto,ibkr}_adapter.py`.
+   are documented in that adapter's module docstring:
+   `librae/brokers/{shioaji,crypto}_adapter.py`.
 3. **The real-world value** (which `exchange` code, which `security_type`) —
    this is the broker's own contract data, not something Librae can look up
-   for you. Check the broker's contract search (IBKR TWS/Gateway, Shioaji's
-   `api.Contracts`, or `exchange.load_markets()` for a CCXT venue).
+   for you. Check the broker's contract search (Shioaji's `api.Contracts`, or `exchange.load_markets()` for a CCXT venue).
 
 A registered symbol can still override select routing fields per run via
 `instrument_overrides`; execution broker selection never falls back from

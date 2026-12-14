@@ -71,8 +71,6 @@ Install only the integration you use:
 | `db` | TimescaleDB persistence and durable live state |
 | `crypto-live` | CCXT crypto adapter |
 | `tw-live` | Shioaji Taiwan futures adapter; stock account routing is not currently supported |
-| `us-live` | IBKR US stocks and futures adapter |
-| `stocks-data` | Binance Stocks catalog and latest quotes |
 | `telegram` | Telegram notifications |
 | `console` | Read-only Streamlit monitoring console over the database |
 
@@ -212,8 +210,8 @@ POSIX shell:
 cp .env.example .env
 cp .env.secrets.example .env.secrets && chmod 600 .env.secrets
 mkdir -p .credentials
-cp .env.credentials.example .credentials/ibkr-main.env
-chmod 600 .credentials/ibkr-main.env
+cp .env.credentials.example .credentials/shioaji-main.env
+chmod 600 .credentials/shioaji-main.env
 ```
 
 PowerShell:
@@ -222,7 +220,7 @@ PowerShell:
 Copy-Item .env.example .env
 Copy-Item .env.secrets.example .env.secrets
 New-Item -ItemType Directory -Force .credentials
-Copy-Item .env.credentials.example .credentials/ibkr-main.env
+Copy-Item .env.credentials.example .credentials/shioaji-main.env
 ```
 
 Windows has no POSIX `chmod`. Replace inherited permissions with your own
@@ -230,7 +228,7 @@ account, for each file you just created:
 
 ```powershell
 icacls .env.secrets /inheritance:r /grant:r "${env:USERNAME}:(R,W)"
-icacls .credentials/ibkr-main.env /inheritance:r /grant:r "${env:USERNAME}:(R,W)"
+icacls .credentials/shioaji-main.env /inheritance:r /grant:r "${env:USERNAME}:(R,W)"
 ```
 
 Use whatever ACL your organization requires instead, where it specifies one.

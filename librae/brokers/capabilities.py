@@ -15,7 +15,6 @@ from collections.abc import Mapping
 
 from .base import validate_time_in_force
 from .crypto_adapter import SUPPORTED_TIME_IN_FORCE as _CRYPTO_TIME_IN_FORCE
-from .ibkr_adapter import SUPPORTED_TIME_IN_FORCE as _IBKR_TIME_IN_FORCE
 from .shioaji_adapter import SUPPORTED_TIME_IN_FORCE as _SHIOAJI_TIME_IN_FORCE
 
 # Keys are the broker names librae.orchestration.live resolves to an adapter.
@@ -26,7 +25,6 @@ from .shioaji_adapter import SUPPORTED_TIME_IN_FORCE as _SHIOAJI_TIME_IN_FORCE
 BROKER_TIME_IN_FORCE: Mapping[str, Mapping[str, frozenset[str]]] = {
     "binance": _CRYPTO_TIME_IN_FORCE,
     "crypto": _CRYPTO_TIME_IN_FORCE,
-    "ibkr": _IBKR_TIME_IN_FORCE,
     "shioaji": _SHIOAJI_TIME_IN_FORCE,
 }
 

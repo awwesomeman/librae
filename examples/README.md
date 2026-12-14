@@ -19,8 +19,6 @@ uv sync --extra test --extra dev
 |---|---|---|---|
 | [`simple_sma/`](simple_sma/) | Single-asset entry and exit timing | `list[OrderIntent]` | backtest, shadow sim; live with explicit broker setup |
 | [`target_weights/`](target_weights/) | Execute an externally prepared allocation schedule | `PortfolioWeights` | backtest |
-| [`topk_selection/`](topk_selection/) | Rank a cross-sectional universe and select Top K | `PortfolioWeights` | backtest |
-| [`minimum_variance/`](minimum_variance/) | Keep a diagonal risk model and optimizer inside the strategy | `PortfolioWeights` | backtest |
 | [`multi_leg_spread/`](multi_leg_spread/) | Open and close an explicitly sized relative-value spread | `list[OrderIntent]` (shared `group_id`) | backtest |
 | [`custom_data_provider.py`](custom_data_provider.py) | Point-in-time third-party factor enrichment | data-provider callable | sim/live adapter boundary |
 | [`trade_report.py`](trade_report.py) | Tabular report on `BacktestOutput` | CSV | compute → report boundary |
@@ -30,18 +28,13 @@ Run the backtests from the repository root:
 ```bash
 uv run python -m examples.simple_sma.run --mode backtest --no-db
 uv run python -m examples.target_weights.run --mode backtest --no-db
-uv run python -m examples.topk_selection.run --mode backtest --no-db
-uv run python -m examples.minimum_variance.run --mode backtest --no-db
 uv run python -m examples.multi_leg_spread.run --mode backtest --no-db
 uv run python -m examples.custom_data_provider
 uv run python -m examples.trade_report
 ```
 
 Start with `simple_sma` to learn the basic contract. Use `target_weights` when
-allocations are produced by another research process, and `topk_selection`
-when ranking and portfolio selection happen inside the strategy.
-`minimum_variance` shows that covariance assumptions, objectives, and
-constraints remain strategy-owned. `multi_leg_spread` demonstrates explicit
+allocations are produced by another research process. `multi_leg_spread` demonstrates explicit
 leg sizing without claiming atomic execution.
 
 ## Shared layout
@@ -120,12 +113,8 @@ priority is documented under the
 
 ## Portfolio example behavior
 
-`target_weights` rotates through a precomputed schedule. `topk_selection`
-computes trailing-return scores, ranks symbols at the same timestamp, selects
-the highest-ranked names, and omits dropped names so the engine closes them.
-`minimum_variance` estimates trailing per-symbol variance through bar T and
-solves the diagonal-covariance minimum-variance weights in strategy code. All
-three decide on bar T and fill on T+1.
+`target_weights` rotates through a precomputed schedule, omits dropped names
+so the engine closes them, decides on bar T and fills on T+1.
 
 The portfolio and multi-leg demos stay backtest-only because their bundled inputs are
 synthetic and date-specific, not because `LiveTrader` rejects portfolio

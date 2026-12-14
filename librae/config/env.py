@@ -139,6 +139,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("SHIOAJI_CA_PATH", Where.SECRETS),
     EnvVar("SHIOAJI_CA_PASSWORD", Where.SECRETS, secret=True),
     EnvVar("SHIOAJI_SANDBOX", Where.SECRETS),
+    # No adapter reads these; deploy/trade.sh still validates IBKR_HOST.
     EnvVar("IBKR_HOST", Where.SECRETS),
     EnvVar("IBKR_PORT", Where.SECRETS),
     EnvVar("IBKR_CLIENT_ID", Where.SECRETS),

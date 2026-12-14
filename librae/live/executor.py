@@ -375,10 +375,8 @@ class BrokerUnavailableError(Exception):
     including authentication and permission errors, must propagate
     unchanged: periodic reconciliation and the order poll tolerate this type
     for a bounded time, and both fail closed on every other exception.
-    ``cancel_order`` raises it only when it sent no cancel, as
-    ``IBKRAdapter`` does by reading an order that is no longer open instead;
-    a read after a cancel went out keeps its SDK error, since that call had
-    an effect.
+    ``cancel_order`` raises it only when it sent no cancel; a read after a
+    cancel went out keeps its SDK error, since that call had an effect.
     """
 
 

@@ -732,77 +732,6 @@ class TestLiveTrader:
             )
         ]
 
-    def test_ibkr_adapter_receives_generic_session_and_calendar_contract(self):
-        calls: list[tuple[tuple, dict]] = []
-        frame = _make_ohlcv_df()
-        frame["ts"] = pd.date_range(
-            "2025-01-02T14:30:00Z",
-            periods=5,
-            freq="h",
-        )
-
-        class Adapter:
-            market_data_route = "ibkr"
-
-            def fetch_ohlcv(self, *args, **kwargs):
-                calls.append((args, kwargs))
-                return frame
-
-        config = _test_cfg(
-            symbols=["AAPL"],
-            market="us_equity",
-            data_source="ibkr",
-            session_mode="regular",
-            account=AccountConfig(currency="USD", initial_cash=100_000.0),
-            instrument_overrides={
-                "AAPL": {
-                    "data_adapter": "ibkr",
-                    "instrument_type": "spot",
-                    "currency": "USD",
-                    "security_type": "STK",
-                    "exchange": "SMART",
-                    "calendar_id": "XNYS",
-                }
-            },
-            symbol_cost_overrides={"AAPL": {"multiplier": 1.0}},
-        )
-        runner = make_live_runner(
-            fetcher=Adapter(),
-            config=config,
-            clock=lambda: datetime(2025, 1, 3, tzinfo=UTC),
-        )
-
-        frame = runner._fetch_with_cache("AAPL")
-
-        assert frame is not None
-        assert calls[0][1]["session_mode"] == "regular"
-        assert calls[0][1]["calendar_id"] == "XNYS"
-
-    def test_daily_ibkr_without_calendar_fails_at_construction(self):
-        config = _test_cfg(
-            symbols=["AAPL"],
-            timeframe="D1",
-            market="us_equity",
-            data_source="ibkr",
-            account=AccountConfig(currency="USD", initial_cash=100_000.0),
-            instrument_overrides={
-                "AAPL": {
-                    "data_adapter": "ibkr",
-                    "instrument_type": "spot",
-                    "currency": "USD",
-                    "security_type": "STK",
-                    "exchange": "SMART",
-                }
-            },
-            symbol_cost_overrides={"AAPL": {"multiplier": 1.0}},
-        )
-
-        adapter = MagicMock()
-        adapter.market_data_route = "ibkr"
-
-        with pytest.raises(ValueError, match=r"daily IBKR.*calendar_id.*AAPL"):
-            make_live_runner(fetcher=adapter, config=config)
-
     def test_daily_caller_owned_fetcher_supplies_calendar_outside_instrument_route(self):
         config = _test_cfg(
             symbols=["AAPL"],
@@ -868,41 +797,6 @@ class TestLiveTrader:
 
         assert runner._market_data_subscriptions["AAPL"].calendar_id == "XNYS"
         assert runner._adv_session_labels == {"AAPL": "2025-01-03"}
-
-    def test_daily_native_route_uses_source_supplied_effective_calendar(self):
-        calls: list[dict[str, object]] = []
-
-        class Adapter:
-            market_data_route = "ibkr"
-            market_data_calendar_id = "XNYS"
-
-            def fetch_ohlcv(self, *_args, **kwargs):
-                calls.append(kwargs)
-                return _make_ohlcv_df()
-
-        config = _test_cfg(
-            symbols=["AAPL"],
-            timeframe="D1",
-            market="us_equity",
-            data_source="ibkr",
-            account=AccountConfig(currency="USD", initial_cash=100_000.0),
-            instrument_overrides={
-                "AAPL": {
-                    "data_adapter": "ibkr",
-                    "instrument_type": "spot",
-                    "currency": "USD",
-                    "security_type": "STK",
-                    "exchange": "SMART",
-                }
-            },
-            symbol_cost_overrides={"AAPL": {"multiplier": 1.0}},
-        )
-
-        runner = make_live_runner(fetcher=Adapter(), config=config)
-        runner._fetchers["AAPL"]("AAPL", "1d", 10)
-
-        assert runner._market_data_subscriptions["AAPL"].calendar_id == "XNYS"
-        assert calls[0]["calendar_id"] == "XNYS"
 
     def test_market_data_capabilities_support_properties_and_slots(self):
         class PropertySource:
@@ -1166,38 +1060,6 @@ class TestLiveTrader:
         assert set(strategy.on_bar.call_args.args[0].bars) == {"AAA", "BBB"}
         assert runner._market_data_fetch_failures == {}
 
-    def test_factory_rejects_daily_ibkr_before_building_adapter(self):
-        config = _test_cfg(
-            symbols=["AAPL"],
-            timeframe="D1",
-            market="us_equity",
-            data_source="ibkr",
-            account=AccountConfig(currency="USD", initial_cash=100_000.0),
-            instrument_overrides={
-                "AAPL": {
-                    "data_adapter": "ibkr",
-                    "instrument_type": "spot",
-                    "currency": "USD",
-                    "security_type": "STK",
-                    "exchange": "SMART",
-                }
-            },
-            symbol_cost_overrides={"AAPL": {"multiplier": 1.0}},
-        )
-
-        with (
-            patch("librae.orchestration.live._build_adapter") as build_adapter,
-            pytest.raises(ValueError, match=r"daily IBKR.*calendar_id.*AAPL"),
-        ):
-            build_live_trader(
-                _HoldStrategy(),
-                _simple_feature_fn,
-                config=config,
-                database_enabled=False,
-            )
-
-        build_adapter.assert_not_called()
-
     def test_factory_daily_override_supplies_calendar_outside_instrument_route(self):
         config = _test_cfg(
             symbols=["AAPL"],
@@ -1262,7 +1124,7 @@ class TestLiveTrader:
             @property
             def market_data_route(self) -> str:
                 self.route_reads += 1
-                return "ibkr" if self.route_reads == 1 else "caller-owned"
+                return "vendor_native" if self.route_reads == 1 else "shioaji"
 
             @property
             def market_data_calendar_id(self) -> str:
@@ -1294,7 +1156,6 @@ class TestLiveTrader:
         assert adapter.calendar_reads == 1
         assert persisted_subscription == runtime_subscription
         assert runtime_subscription.calendar_id == "XNYS"
-        assert adapter.fetch_kwargs[0]["calendar_id"] == "XNYS"
 
     def test_registered_factory_product_owns_final_route_and_subscription_snapshot(self):
         config = make_test_cfg(
@@ -1316,7 +1177,7 @@ class TestLiveTrader:
             symbol_cost_overrides={"AAPL": {"multiplier": 1.0}},
         )
 
-        class RegisteredIBKRSource:
+        class RegisteredNativeSource:
             def __init__(self) -> None:
                 self.route_reads = 0
                 self.calendar_reads = 0
@@ -1325,7 +1186,7 @@ class TestLiveTrader:
             @property
             def market_data_route(self) -> str:
                 self.route_reads += 1
-                return "ibkr" if self.route_reads == 1 else "caller-owned"
+                return "vendor_native" if self.route_reads == 1 else "shioaji"
 
             @property
             def market_data_calendar_id(self) -> str:
@@ -1336,7 +1197,7 @@ class TestLiveTrader:
                 self.fetch_calls.append((args, kwargs))
                 return _make_ohlcv_df()
 
-        adapter = RegisteredIBKRSource()
+        adapter = RegisteredNativeSource()
         factory = MagicMock(return_value=adapter)
         callbacks = MagicMock()
         with patch(
@@ -1364,13 +1225,8 @@ class TestLiveTrader:
                 ("AAPL", "1d"),
                 {
                     "limit": 10,
-                    "security_type": "STK",
-                    "exchange": "SMART",
-                    "currency": "USD",
                     "continuous_alias": False,
                     "contract_month": None,
-                    "calendar_id": "XNYS",
-                    "session_mode": "extended",
                     "drop_incomplete": True,
                 },
             )
@@ -1395,13 +1251,14 @@ class TestLiveTrader:
             },
             symbol_cost_overrides={"AAPL": {"multiplier": 1.0}},
         )
-        adapter = MagicMock(market_data_route="ibkr")
+        adapter = MagicMock(spec=["market_data_route", "fetch_ohlcv"])
+        adapter.market_data_route = "vendor_native"
         factory = MagicMock(return_value=adapter)
 
         with (
             patch("librae.orchestration.live._build_state_store") as build_state_store,
             patch("librae.orchestration.live._TimescaleCallbacks") as build_callbacks,
-            pytest.raises(ValueError, match=r"daily IBKR.*calendar_id.*AAPL"),
+            pytest.raises(ValueError, match=r"AAPL.*must declare market_data_calendar_id"),
         ):
             build_live_trader(
                 _HoldStrategy(),
@@ -8430,36 +8287,6 @@ class TestMultiAdapterRouting:
         assert trader._get_cost_model("BTCUSDT").commission_rate == 0.001
         assert trader._instruments["MU"].margin == get_market("us_equity").short_sale_margin
         assert trader._instruments["BTCUSDT"].margin is None
-
-
-class TestIBKRLiveFactory:
-    @pytest.mark.usefixtures("live_halt_file")
-    def test_us_equity_builds_ibkr_instead_of_crypto(self):
-        with (
-            patch("librae.brokers.ibkr_adapter.IBKRAdapter") as mock_cls,
-            patch(
-                "librae.orchestration.live._build_state_store",
-                return_value=MemoryLiveStateStore(restart_durable_for_tests=True),
-            ),
-            patch("librae.orchestration.live._build_notifier", return_value=None),
-            patch("librae.orchestration.live._TimescaleCallbacks"),
-        ):
-            mock_cls.return_value = _mock_order_adapter()
-            trader = build_live_trader(
-                _HoldStrategy(),
-                _simple_feature_fn,
-                config=_test_cfg(
-                    mode="live",
-                    symbols=["MU"],
-                    market="us_equity",
-                    data_source="ibkr",
-                    broker="ibkr",
-                ),
-                runtime_revision="test-runtime",
-            )
-
-        mock_cls.assert_called_once_with(trading_enabled=True)
-        assert trader._executor.get_order_adapter("MU") is mock_cls.return_value
 
 
 class TestShioajiLiveFactory:

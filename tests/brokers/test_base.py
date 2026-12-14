@@ -14,7 +14,6 @@ from librae.brokers.base import (
     validate_order_signal,
     with_settled_available_at,
 )
-from librae.brokers.ibkr_adapter import IBKRAdapter
 from librae.brokers.shioaji_adapter import ShioajiAdapter
 
 
@@ -167,26 +166,11 @@ def test_a_bar_is_available_when_drop_incomplete_would_release_it() -> None:
 
 def test_the_adapters_declare_the_availability_their_fetches_stamp() -> None:
     shioaji = ShioajiAdapter.__new__(ShioajiAdapter)
-    ibkr = IBKRAdapter.__new__(IBKRAdapter)
     taifex_last = pd.Timestamp("2026-11-05 13:44", tz="Asia/Taipei")
-    xnys_last = pd.Timestamp("2026-01-05 20:30Z")
-    xnys_day = pd.Timestamp("2026-01-05 14:30Z")
 
     assert shioaji.market_data_available_at(
         taifex_last, "M1", calendar_id="XTAIFEX", session_mode="extended"
     ) == pd.Timestamp("2026-11-05 13:46", tz="Asia/Taipei")
-    assert ibkr.market_data_available_at(
-        xnys_last, "H1", calendar_id="XNYS", session_mode="regular"
-    ) == pd.Timestamp("2026-01-05 21:01Z")
-    assert ibkr.market_data_available_at(
-        xnys_last, "H1", calendar_id="XNYS", session_mode="extended"
-    ) == pd.Timestamp("2026-01-05 21:30Z")
-    assert ibkr.market_data_available_at(
-        xnys_day, "D1", calendar_id="XNYS", session_mode="regular"
-    ) == pd.Timestamp("2026-01-05 21:00Z")
-    assert ibkr.market_data_available_at(
-        xnys_day, "D1", calendar_id="XNYS", session_mode="extended"
-    ) == pd.Timestamp("2026-01-06 14:30Z")
 
 
 @pytest.mark.parametrize(
@@ -293,18 +277,3 @@ def test_the_shioaji_adapter_refuses_a_mode_its_fetches_do_not_serve(session_mod
             calendar_id="XTAIFEX",
             session_mode=session_mode,
         )
-
-
-@pytest.mark.parametrize("calendar_id", ["XTAIFEX", "XTAIFEX_1725"])
-def test_the_ibkr_adapter_takes_only_extended_bars_on_taifex(calendar_id: str) -> None:
-    ibkr = IBKRAdapter.__new__(IBKRAdapter)
-
-    with pytest.raises(ValueError, match="extended' only"):
-        ibkr.market_data_available_at(
-            pd.Timestamp("2026-11-05 08:45", tz="Asia/Taipei"),
-            "D1",
-            calendar_id=calendar_id,
-            session_mode="regular",
-        )
-    with pytest.raises(ValueError, match="extended' only"):
-        ibkr.fetch_ohlcv("TXF", "1d", session_mode="regular", calendar_id=calendar_id)

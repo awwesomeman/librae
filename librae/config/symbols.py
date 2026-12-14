@@ -46,7 +46,7 @@ from decimal import Decimal
 from functools import partial
 from math import isfinite
 from numbers import Real
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from datetime import date, datetime
@@ -69,13 +69,9 @@ from librae.core.utils import (
 )
 
 type AdapterName = str
-type BrokerName = str
-InstrumentKind = Literal["spot", "perpetual", "future"]
-AssetClass = Literal["crypto", "equity", "index", "commodity", "fx", "rate", "unknown"]
 _ADAPTER_BY_DATA_SOURCE: dict[str, AdapterName] = {
     "binance_spot": "crypto",
     "binance_futures_continuous": "crypto",
-    "ibkr": "ibkr",
     "shioaji": "shioaji",
 }
 # Contract expiry structure — orthogonal to continuous_alias (see the
@@ -456,140 +452,6 @@ def _check_registered_route(
             "where it still holds, since the source labels the bars the adapter "
             "fetches and the other two pick where orders go"
         )
-
-
-@dataclass(frozen=True)
-class AvailableSymbol:
-    """One live broker-catalog result, separate from configured accounting.
-
-    ``venue_symbol`` is the value Librae's adapter accepts. ``native_symbol``
-    is the venue's resolved display identifier when it differs (for example,
-    an IBKR futures local symbol while the adapter routes by root + month).
-    ``contract_rank`` is informational: 0 is the currently nearest listed
-    contract and 1 is the next one. A ranked exact contract remains pinned to
-    ``contract_month``; it does not silently become a rolling alias.
-    """
-
-    broker: BrokerName
-    canonical_symbol: str
-    venue_symbol: str
-    native_symbol: str
-    name: str
-    kind: InstrumentKind
-    asset_class: AssetClass
-    currency: str
-    instrument_type: str
-    security_type: str | None = None
-    exchange: str | None = None
-    contract_month: str | None = None
-    delivery_month: str | None = None
-    contract_rank: int | None = None
-    continuous_alias: bool = False
-    multiplier: float | None = None
-    tick_size: float | None = None
-    price_increment: float | None = None
-    min_notional: float | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.broker, str) or not self.broker:
-            raise ValueError("broker must be a non-empty string")
-        if self.kind not in ("spot", "perpetual", "future"):
-            raise ValueError(f"unsupported instrument kind: {self.kind!r}")
-        if self.asset_class not in (
-            "crypto",
-            "equity",
-            "index",
-            "commodity",
-            "fx",
-            "rate",
-            "unknown",
-        ):
-            raise ValueError(f"unsupported asset_class: {self.asset_class!r}")
-        if not all(
-            isinstance(value, str) and value
-            for value in (
-                self.canonical_symbol,
-                self.venue_symbol,
-                self.native_symbol,
-                self.name,
-                self.currency,
-            )
-        ):
-            raise ValueError("available-symbol text fields must be non-empty")
-        validate_instrument_type(self.instrument_type)
-        validate_contract_month(self.contract_month)
-        validate_contract_month(self.delivery_month)
-        if self.contract_rank is not None and (
-            isinstance(self.contract_rank, bool)
-            or not isinstance(self.contract_rank, int)
-            or self.contract_rank < 0
-        ):
-            raise ValueError("contract_rank must be a non-negative integer or None")
-        if not isinstance(self.continuous_alias, bool):
-            raise TypeError("continuous_alias must be a bool")
-        if self.continuous_alias and self.contract_month is not None:
-            raise ValueError("continuous alias cannot also pin contract_month")
-        for field_name in ("multiplier", "tick_size", "price_increment", "min_notional"):
-            value = getattr(self, field_name)
-            if value is not None and (
-                isinstance(value, bool)
-                or not isinstance(value, Real)
-                or not isfinite(value)
-                or value <= 0
-            ):
-                raise ValueError(f"{field_name} must be positive when supplied")
-
-    def market_data_kwargs(self) -> dict[str, object]:
-        """Return verified routing kwargs for the concrete adapter."""
-        if self.security_type == "STK" and self.broker == "binance":
-            return {}
-        kwargs: dict[str, object] = {
-            "continuous_alias": self.continuous_alias,
-            "contract_month": self.contract_month,
-        }
-        if self.broker == "ibkr":
-            kwargs.update(
-                security_type=self.security_type,
-                exchange=self.exchange,
-                currency=self.currency,
-            )
-        return kwargs
-
-    def instrument_override(self) -> dict[str, object]:
-        """Return the non-accounting portion of a RunConfig symbol route."""
-        if self.security_type == "STK" and self.broker == "binance":
-            raise ValueError(
-                "Binance Stocks REST does not provide historical OHLCV and is not "
-                "a built-in bar/live RunConfig adapter; use fetch_quote() or inject "
-                "an explicit historical bar source"
-            )
-        adapter: AdapterName = "crypto" if self.broker == "binance" else self.broker
-        route: dict[str, object] = {
-            "broker": self.broker,
-            "data_adapter": adapter,
-            "venue_symbol": self.venue_symbol,
-            "currency": self.currency,
-            "instrument_type": self.instrument_type,
-            "continuous_alias": self.continuous_alias,
-        }
-        for key in ("security_type", "exchange", "contract_month"):
-            value = getattr(self, key)
-            if value is not None:
-                route[key] = value
-        for key in ("price_increment", "min_notional"):
-            value = getattr(self, key)
-            if value is not None:
-                route[key] = value
-        return route
-
-    def cost_override(self) -> dict[str, float]:
-        """Return broker-verified contract economics for RunConfig."""
-        if self.multiplier is None:
-            raise ValueError(f"{self.native_symbol} catalog metadata has no contract multiplier")
-        costs = {"multiplier": self.multiplier}
-        if self.tick_size is not None:
-            costs["tick_size"] = self.tick_size
-        return costs
 
 
 @dataclass(frozen=True)
@@ -1225,6 +1087,8 @@ _BUILTIN_SYMBOLS: dict[str, SymbolInfo] = _build_registry(
             "data_adapter": "shioaji",
             "continuous_alias": True,
         },
+        # A US stock with IBKR bars. Librae ships no IBKR adapter, so a sim or
+        # live run of it injects one, or a factory registered as "ibkr".
         "MU": {
             "market": "us_equity",
             "data_source": "ibkr",
@@ -1299,7 +1163,6 @@ def resolve_symbol(
         calendar_id=config.calendar_id,
         account_id=config.account_id,
         account_currency=config.account.currency,
-        execution_broker=config.broker_for(symbol),
     )
 
 
@@ -1347,7 +1210,6 @@ def resolve_direct_symbol(
         calendar_id=None,
         account_id=account_id,
         account_currency=currency,
-        execution_broker=None,
     )
 
 
@@ -1363,7 +1225,6 @@ def _resolve_instrument(
     calendar_id: str | None,
     account_id: str,
     account_currency: str,
-    execution_broker: str | None,
 ) -> SymbolInfo:
     """Build one SymbolInfo from its registry entry, product and route.
 
@@ -1432,14 +1293,9 @@ def _resolve_instrument(
         "min_notional",
         registered.min_notional if registered else None,
     )
-    if (data_adapter == "ibkr" or execution_broker == "ibkr") and not security_type:
-        raise ValueError(
-            f"No security_type for IBKR-routed symbol={symbol!r}; set "
-            "instrument_overrides[symbol]['security_type']"
-        )
     if security_type == "FUT" and not exchange:
         raise ValueError(
-            f"No exchange for IBKR future={symbol!r}; set instrument_overrides[symbol]['exchange']"
+            f"No exchange for future={symbol!r}; set instrument_overrides[symbol]['exchange']"
         )
     continuous_alias_raw = route.get(
         "continuous_alias",

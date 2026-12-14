@@ -57,7 +57,7 @@ class TestAConfiguredBrokerAddsItsVenueRules:
 
     def test_a_supported_combination_passes(self) -> None:
         _validate(_resting("day"), broker="shioaji")
-        _validate(_resting("gtc"), broker="ibkr")
+        _validate(_resting("gtc"), broker="binance")
 
 
 class TestNeutralityIsPreserved:
@@ -108,17 +108,17 @@ class TestTheVenueIsResolvedPerSymbol:
 
     def test_the_overriding_venue_is_the_one_enforced(self) -> None:
         with pytest.raises(ValueError, match="shioaji does not support"):
-            _validate(_resting("gtc"), broker="ibkr", routes={"X": "shioaji"})
+            _validate(_resting("gtc"), broker="binance", routes={"X": "shioaji"})
 
     def test_a_symbol_routed_to_a_permissive_venue_is_not_rejected(self) -> None:
-        _validate(_resting("gtc"), broker="shioaji", routes={"X": "ibkr"})
+        _validate(_resting("gtc"), broker="shioaji", routes={"X": "binance"})
 
     def test_an_override_applies_with_no_run_level_broker(self) -> None:
         with pytest.raises(ValueError, match="shioaji does not support"):
             _validate(_resting("gtc"), broker=None, routes={"X": "shioaji"})
 
     def test_only_the_intents_own_symbol_decides(self) -> None:
-        _validate(_resting("gtc"), broker="ibkr", routes={"OTHER": "shioaji"})
+        _validate(_resting("gtc"), broker="binance", routes={"OTHER": "shioaji"})
 
     def test_a_non_primary_symbol_is_resolved_on_its_own_route(self) -> None:
         """The lookup key must be the intent's symbol, not the run's primary.
@@ -135,7 +135,7 @@ class TestTheVenueIsResolvedPerSymbol:
                 primary_symbol="X",
                 bars={"X": {"close": 100.0}, "Y": {"close": 100.0}},
                 positions={},
-                broker_for=lambda symbol: {"Y": "shioaji"}.get(symbol, "ibkr"),
+                broker_for=lambda symbol: {"Y": "shioaji"}.get(symbol, "binance"),
             )
 
     def test_the_primary_symbols_route_does_not_leak_onto_another_symbol(self) -> None:
@@ -147,7 +147,7 @@ class TestTheVenueIsResolvedPerSymbol:
             primary_symbol="X",
             bars={"X": {"close": 100.0}, "Y": {"close": 100.0}},
             positions={},
-            broker_for=lambda symbol: {"X": "shioaji"}.get(symbol, "ibkr"),
+            broker_for=lambda symbol: {"X": "shioaji"}.get(symbol, "binance"),
         )
 
 
@@ -163,12 +163,12 @@ class TestTheResolverIsTheOneRule:
             data_source="local",
             account=AccountConfig(currency="USD", initial_cash=1_000.0),
             mode="backtest",
-            broker="ibkr",
+            broker="binance",
             instrument_overrides={"X": {"broker": "shioaji"}},
         )
 
         assert config.broker_for("X") == "shioaji"
-        assert config.broker_for("Y") == "ibkr"
+        assert config.broker_for("Y") == "binance"
 
     def test_no_broker_anywhere_resolves_to_none(self) -> None:
         from librae.core.run_config import AccountConfig, RunConfig

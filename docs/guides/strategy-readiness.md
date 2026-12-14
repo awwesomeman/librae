@@ -116,17 +116,16 @@ account and therefore follows the broker-confirmed execution path.
 | `PortfolioWeights` | Complete one-account target state, resolved with the configured next-bar fill | The engine sizes from the latest completed close and replans from confirmed fills |
 | `OrderIntent` group (shared `group_id`) | Explicit quantities execute as one synchronous OHLCV approximation | Serial per-leg submission; a failed leg cancels its group only, other groups unaffected |
 
-The runnable [minimum-variance example](../../examples/minimum_variance/)
-keeps the risk model and optimizer in strategy code. The
+The
 [multi-leg spread example](../../examples/multi_leg_spread/) owns its hedge
-ratio and quantities. Both bundled runners are backtest-only because their
+ratio and quantities. Its bundled runner is backtest-only because its
 data is synthetic; attempting `sim` or `live` reports that boundary before
 strategy execution.
 
 ## External certification and intentional non-goals
 
 Broker paper or live claims require environment-specific lifecycle evidence for
-the selected Binance, Shioaji, or IBKR account. Broker-native stop, bracket,
+the selected Binance or Shioaji account. Broker-native stop, bracket,
 and OCO behavior also requires venue-specific evidence before a strategy
 depends on it. Track that work in the repository issue tracker rather than
 copying mutable issue status into this guide.

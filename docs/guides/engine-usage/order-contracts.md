@@ -161,8 +161,7 @@ model.
 
 Continuous near/next/quarterly aliases are dynamic identities, not exact
 contracts. They are orderable only when the selected adapter implements that
-explicit route (for example Shioaji's native `TXFR1` or IBKR front-month
-resolution); the repository's Crypto orchestration rejects its research-only
+explicit route (for example Shioaji's native `TXFR1`); the repository's Crypto orchestration rejects its research-only
 continuous series.
 A strategy that needs expiry-stable exposure supplies `contract_month` and a
 unique canonical `symbol`, or, in backtest and sim, declares a continuous
@@ -320,11 +319,8 @@ reuse a run built from another bar set; `extended` is left out, so a config
 that never names a session mode hashes the same as one that sets `extended`.
 Stored run bars carry all six
 dimensions; run metadata stores the exact primary identities so readers never
-fall back to a broad run-level source/type match. Built-in IBKR wiring maps
-the generic session value to IBKR's `useRTH` request
-flag, rejects `overnight`, and on the TAIFEX calendars also `regular`, since
-whether its RTH is the TAIFEX day segment is unverified. Other concrete adapters reject every mode but
-`extended` until they can honor it; an
+fall back to a broad run-level source/type match. Concrete adapters reject
+every mode but `extended` until they can honor it; an
 injected callable is caller-owned and must already return bars matching the
 configured mode.
 Direct `Backtest(...)` construction declares the same identity with its
@@ -346,25 +342,6 @@ closed rather than inventing one. For extended intraday data, the floor is the
 source-declared `available_at`, or the nominal fixed duration from `ts` when it
 is absent; the regular-session calendar does not prove provider-specific
 after-hours bucket anchors.
-
-IBKR `1d` labels are exchange session dates, not UTC midnight instants. Stock
-daily bars therefore require `calendar_id`: the adapter preserves
-`session_date`, anchors `ts` at the calendar session open, and adds
-`available_at`. Regular-session bars become usable at session close. Because
-the generic calendar does not invent vendor-specific after-hours boundaries,
-extended-session stock bars use a deliberately conservative
-not-earlier-than-next-session-open usability boundary. This is not presented
-as IBKR's actual publication timestamp. It can delay the value by one session
-but the IBKR adapter and live ingestion cache cannot expose a partial
-after-hours daily bar. Caller-owned historical backtest inputs are outside
-this adapter policy and still need the general availability-frontier contract.
-IBKR native futures daily bars fail closed: their
-settlement close may arrive hours later or be revised, so fetch completed
-intraday bars and resample by calendar session instead.
-The same settlement policy applies to native futures W/M bars. Native IBKR W/M
-bars for every instrument also fail closed because their date labels do not
-provide a safe availability instant; aggregate normalized daily or intraday
-bars with the calendar-aware period boundaries instead.
 
 Calendars own session labeling and resampling boundaries only. The engine
 still does not manufacture bars or infer suspensions, vendor outages,
@@ -512,8 +489,8 @@ asks for the newest few bars and widens the request until it reaches the
 newest cached one, so bars that closed while a poll failed, or that a source
 held back and released together, are not skipped. Live stops early when the
 source answers with fewer bars than asked, as a count-based source then has
-nothing older; an IBKR intraday request spans whole days instead, so a hole can
-remain there and thin the feature window. A sim replays every bar, so it
+nothing older; a source that serves intraday requests in whole days can leave
+a hole there and thin the feature window. A sim replays every bar, so it
 widens past a short answer too, until the answer reaches the bar the trading
 calendar expects after the cached one; a market closure therefore costs no
 wider request. When the source holds nothing back to it within the largest

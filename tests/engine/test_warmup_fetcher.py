@@ -229,14 +229,12 @@ class TestWarmupFetcher:
         full_history = _bars(timestamps)
         calls: list[dict[str, object]] = []
 
-        class Adapter:
-            market_data_route = "ibkr"
-
-            def fetch_ohlcv(self, *_args, **kwargs):
-                calls.append(kwargs)
-                if kwargs["limit"] == 6:
-                    return full_history.iloc[-3:].reset_index(drop=True)
-                return full_history.copy()
+        # A caller-owned callable serves the regular session itself.
+        def fetcher(_symbol, _timeframe, limit, *, drop_incomplete=False):
+            calls.append({"limit": limit})
+            if limit == 6:
+                return full_history.iloc[-3:].reset_index(drop=True)
+            return full_history.copy()
 
         strategy = MagicMock()
         strategy.on_bar.return_value = []
@@ -266,14 +264,13 @@ class TestWarmupFetcher:
             strategy,
             lambda frame: frame,
             config=config,
-            adapter=Adapter(),
+            adapter=fetcher,
             clock=lambda: datetime(2025, 1, 4, tzinfo=UTC),
         )
 
         trader._poll_cycle()
 
         assert [call["limit"] for call in calls] == [6, 12]
-        assert all(call["session_mode"] == "regular" for call in calls)
         assert trader.warmup_ready
         assert len(trader._ohlcv_cache["AAPL"]) == 5
         assert trader._last_bar_ts["AAPL"] == timestamps[-1]
@@ -1229,16 +1226,13 @@ class TestWarmupFetcher:
         assert events == []
 
     @staticmethod
-    def _ibkr_stock_trader(fetch, now: list[datetime], session_mode: str, events: list):
-        """A sim of AAPL on XNYS with a warmup of two bars, through an IBKR
-        route that answers ``fetch(limit)``."""
+    def _stock_trader(fetch, now: list[datetime], session_mode: str, events: list):
+        """A sim of AAPL on XNYS with a warmup of two bars, through a
+        caller-owned source that answers ``fetch(limit)``."""
         from librae.live.engine import LiveTrader
 
-        class Adapter:
-            market_data_route = "ibkr"
-
-            def fetch_ohlcv(self, *_args, **kwargs):
-                return fetch(kwargs["limit"])
+        def adapter(_symbol, _timeframe, limit, *, drop_incomplete=False):
+            return fetch(limit)
 
         strategy = MagicMock()
         strategy.on_bar.return_value = []
@@ -1264,7 +1258,7 @@ class TestWarmupFetcher:
                 symbol_cost_overrides={"AAPL": {"multiplier": 1.0}},
                 execution=ExecutionPolicy(max_bar_volume_participation_rate=None, warmup_periods=2),
             ),
-            adapter=Adapter(),
+            adapter=adapter,
             on_runtime_event=events.append,
             clock=lambda: now[0],
         )
@@ -1291,7 +1285,7 @@ class TestWarmupFetcher:
             recent = history["ts"] >= now[0] - timedelta(days=days)
             return history.loc[closed & recent].tail(limit).reset_index(drop=True)
 
-        trader, strategy = self._ibkr_stock_trader(fetch, now, "regular", events)
+        trader, strategy = self._stock_trader(fetch, now, "regular", events)
         trader._poll_cycle()
         assert trader._last_bar_ts["AAPL"] == session(3)[-1]
 
@@ -1318,7 +1312,7 @@ class TestWarmupFetcher:
             held = (history["ts"] >= oldest[0]) & (history["ts"] + timedelta(hours=1) <= now[0])
             return history.loc[held].tail(limit).reset_index(drop=True)
 
-        trader, strategy = self._ibkr_stock_trader(fetch, now, "extended", events)
+        trader, strategy = self._stock_trader(fetch, now, "extended", events)
         watermark = first + timedelta(hours=3)
         trader._ohlcv_cache["AAPL"] = history.iloc[2:4].reset_index(drop=True)
         trader._last_bar_ts["AAPL"] = watermark

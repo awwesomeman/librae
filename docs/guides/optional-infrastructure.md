@@ -324,22 +324,11 @@ Install only the adapter needed by the execution venue:
 |---|---|---|
 | `crypto-live` | `CryptoAdapter` / CCXT | Crypto |
 | `tw-live` | `ShioajiAdapter` | Taiwan futures; stock account routing is not currently supported |
-| `us-live` | `IBKRAdapter` | US stocks and futures |
 
 Market data and execution routing are separate. `data_source` chooses where
 bars come from; live execution needs an explicit `broker`,
 per-instrument broker override, or injected `order_adapter`. Librae does not
 infer an execution venue from a symbol.
-
-For an IBKR gateway on the Docker host, set `IBKR_HOST` to
-`host.docker.internal`; the reference trade script adds the Linux host-gateway
-mapping. For a gateway container on `quant_network`, use its service name.
-Container loopback is rejected because it would address the trade container
-itself. Standard IBKR ports identify paper (7497/4002) or production
-(7496/4001). When a proxy or container publishes a custom port, set
-`IBKR_ENVIRONMENT=paper` or `production` explicitly; an ambiguous environment
-fails before state lookup. These settings establish routing only and do not
-certify an IBKR session or order lifecycle.
 
 Adapters and credentials can be imported from `librae.brokers` for
 caller-owned research or custom wiring. See
@@ -615,8 +604,8 @@ been used as an intrusion entry point before.
 
    ```bash
    mkdir -p .credentials
-   cp .env.credentials.example .credentials/ibkr-main.env
-   chmod 600 .credentials/ibkr-main.env
+   cp .env.credentials.example .credentials/shioaji-main.env
+   chmod 600 .credentials/shioaji-main.env
    ```
 
 6. On the VM, start each deployment with a stable id, the account id and
@@ -626,9 +615,9 @@ been used as an intrusion entry point before.
    ./deploy/trade.sh start momentum-paper paper USD momentum sim 60 \
        --config configs/paper.yaml
 
-   ./deploy/trade.sh start momentum-live ibkr_main USD momentum live 60 \
-       --config configs/ibkr-main.yaml \
-       --credentials .credentials/ibkr-main.env
+   ./deploy/trade.sh start momentum-live shioaji_main TWD momentum live 60 \
+       --config configs/shioaji-main.yaml \
+       --credentials .credentials/shioaji-main.env
    ```
 
    Use `live` only after broker and checkpoint procedures are satisfied.
@@ -649,9 +638,9 @@ strategy:
     Trades one index future. Enters on a breakout, exits at the close;
     fixed size.
   account:
-    account_id: ibkr_main
-    currency: USD
-    initial_cash: 100000
+    account_id: shioaji_main
+    currency: TWD
+    initial_cash: 1000000
 ```
 
 The image preflight rejects a missing or different `account_id` or `currency`,
@@ -659,13 +648,13 @@ and a missing `description`, before an existing container is replaced. Container
 `deployment_id`, so the same image and strategy can run for multiple accounts:
 
 ```bash
-./deploy/trade.sh start momentum-main ibkr_main USD momentum live 60 \
-    --config configs/ibkr-main.yaml \
-    --credentials .credentials/ibkr-main.env
+./deploy/trade.sh start momentum-main shioaji_main TWD momentum live 60 \
+    --config configs/shioaji-main.yaml \
+    --credentials .credentials/shioaji-main.env
 
-./deploy/trade.sh start momentum-ira ibkr_ira USD momentum live 60 \
-    --config configs/ibkr-ira.yaml \
-    --credentials .credentials/ibkr-ira.env
+./deploy/trade.sh start momentum-alt shioaji_alt TWD momentum live 60 \
+    --config configs/shioaji-alt.yaml \
+    --credentials .credentials/shioaji-alt.env
 ```
 
 Both containers receive the same `TRADE_TIMESCALE_DSN` and use the same

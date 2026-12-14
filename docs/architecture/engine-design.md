@@ -131,7 +131,6 @@ document scoped to layering, boundaries, and naming conventions.
 | `execute_portfolio_weights(targets, ...)` | deterministic weight sizing and reduce-then-add planning |
 | `apply_execution_fill(...)` | apply an externally confirmed price/quantity/cost/timestamp without re-simulating it |
 | `close_position(pos, exit_price, cost_model, spot=...)` | close-out PnL + wallet-balance proceeds |
-| `available_metrics(kind=...)` | list supported summary or series metric names without computing them |
 | `summarize_performance(period_returns, ...)` | selectable full-sample metrics over caller-aligned return columns; no annualization |
 | `compute_performance_series(period_returns, ...)` | selectable return, wealth, cumulative-return, and drawdown paths |
 | `queue_market_exit_all(positions, reason=...)` | queues completed-bar risk decisions for the next observed open |

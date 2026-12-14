@@ -22,7 +22,6 @@ from .backtest.schema import (
     PositionSnapshotPoint,
     RunMetadata,
     StrategyMetrics,
-    RUN_ID_PATTERN,
 )
 from .backtest.engine import Backtest
 from .backtest.result import (
@@ -49,12 +48,10 @@ from .core.strategy import (
 )
 from .core.executor import (
     REASON_FORCE_CLOSE,
-    TradePnL,
     TradeResult,
     calc_equity,
     calc_trade_pnl,
     side_multiplier,
-    simulate_fill,
 )
 from .core.financing import (
     BORROW_RATE_MAX_AGE_QUOTING_PERIODS,
@@ -65,11 +62,8 @@ from .core.financing import (
     attribute_financing_to_closes,
 )
 from .core.metrics import (
-    DEFAULT_SERIES_METRICS,
-    DEFAULT_SUMMARY_METRICS,
     SeriesMetric,
     SummaryMetric,
-    available_metrics,
     closed_trades,
     compute_all,
     compute_performance_series,
@@ -114,7 +108,7 @@ from .core.utils import (
 )
 from .config.market_config import MarketConfig, get_market
 from .core.margin import MarginBracket, MarginSpec, MarginTerms
-from .config.symbols import AvailableSymbol, resolve_symbol
+from .config.symbols import resolve_symbol
 
 __all__ = [
     "__version__",
@@ -129,7 +123,6 @@ __all__ = [
     "PositionSnapshotPoint",
     "RunMetadata",
     "StrategyMetrics",
-    "RUN_ID_PATTERN",
     "CostModel",
     "AccountConfig",
     "AccountSnapshot",
@@ -142,7 +135,6 @@ __all__ = [
     "FeatureBatch",
     "BatchFeatureFn",
     "get_market",
-    "AvailableSymbol",
     "resolve_symbol",
     "OrderIntent",
     "OrderAction",
@@ -154,7 +146,6 @@ __all__ = [
     "Position",
     "PositionEventType",
     "PositionSide",
-    "TradePnL",
     "BORROW_RATE_MAX_AGE_QUOTING_PERIODS",
     "FinancingCashFlow",
     "FinancingLifecycleEvent",
@@ -164,7 +155,6 @@ __all__ = [
     "REASON_FORCE_CLOSE",
     "calc_trade_pnl",
     "side_multiplier",
-    "simulate_fill",
     "calc_equity",
     "Backtest",
     "BacktestResult",
@@ -175,11 +165,8 @@ __all__ = [
     "TradeResult",
     "closed_trades",
     "compute_all",
-    "available_metrics",
     "SummaryMetric",
     "SeriesMetric",
-    "DEFAULT_SUMMARY_METRICS",
-    "DEFAULT_SERIES_METRICS",
     "summarize_performance",
     "compute_performance_series",
     "compute_signal_outcomes",

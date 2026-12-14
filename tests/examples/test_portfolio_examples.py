@@ -6,12 +6,9 @@ from datetime import UTC, datetime
 
 import pandas as pd
 import pytest
-from examples.minimum_variance.strategy import DiagonalMinimumVarianceStrategy
-from examples.minimum_variance.strategy import prepare_signals as prepare_minimum_variance
 from examples.multi_leg_spread.strategy import MultiLegSpreadStrategy
 from examples.multi_leg_spread.strategy import prepare_signals as prepare_spread
 from examples.target_weights.strategy import TargetWeightsStrategy
-from examples.topk_selection.strategy import TopKSelectionStrategy
 from librae import (
     AccountSnapshot,
     Context,
@@ -74,72 +71,6 @@ def test_target_weights_strategy_submits_only_scheduled_non_null_weights() -> No
 
     assert isinstance(intent, PortfolioWeights)
     assert intent.weights == {"ALPHA": 0.6, "BETA": 0.35}
-
-
-def test_topk_strategy_selects_and_equal_weights_highest_scores() -> None:
-    intent = TopKSelectionStrategy(top_k=2).on_bar(
-        _context(
-            {
-                "ALPHA": {"score": 0.1},
-                "BETA": {"score": 0.3},
-                "GAMMA": {"score": 0.2},
-            }
-        )
-    )
-
-    assert isinstance(intent, PortfolioWeights)
-    assert intent.weights == {"BETA": 0.475, "GAMMA": 0.475}
-
-
-def test_minimum_variance_strategy_owns_risk_model_and_waits_for_complete_basket() -> None:
-    strategy = DiagonalMinimumVarianceStrategy(target_exposure=0.90)
-
-    incomplete = strategy.on_bar(
-        _context(
-            {
-                "LOW_VOL": {"return_variance": 0.01},
-                "HIGH_VOL": {"return_variance": 0.09},
-            },
-            symbols=("LOW_VOL", "MID_VOL", "HIGH_VOL"),
-        )
-    )
-    optimized = strategy.on_bar(
-        _context(
-            {
-                "LOW_VOL": {"return_variance": 0.01},
-                "MID_VOL": {"return_variance": 0.04},
-                "HIGH_VOL": {"return_variance": 0.09},
-            }
-        )
-    )
-
-    assert incomplete == []
-    assert isinstance(optimized, PortfolioWeights)
-    assert sum(optimized.weights.values()) == pytest.approx(0.90)
-    assert (
-        optimized.weights["LOW_VOL"] > optimized.weights["MID_VOL"] > optimized.weights["HIGH_VOL"]
-    )
-
-
-def test_minimum_variance_features_do_not_use_future_prices() -> None:
-    panel = _close_panel(
-        {
-            "A": [100.0, 101.0, 103.0, 102.0, 104.0, 105.0],
-            "B": [100.0, 99.0, 101.0, 100.0, 102.0, 101.0],
-        }
-    )
-    changed_future = panel.copy()
-    final_timestamp = panel.index.get_level_values("datetime").max()
-    changed_future.loc[(slice(None), final_timestamp), "close"] *= 10
-    prior_timestamp = panel.index.get_level_values("datetime").unique()[-2]
-
-    original = prepare_minimum_variance(panel, lookback=3)
-    changed = prepare_minimum_variance(changed_future, lookback=3)
-
-    for symbol in ("A", "B"):
-        assert original.loc[(symbol, prior_timestamp), "return_variance"] == pytest.approx(
-            changed.loc[(symbol, prior_timestamp), "return_variance"]
-        )
 
 
 def test_spread_strategy_emits_sized_entry_and_exit_groups() -> None:

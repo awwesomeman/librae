@@ -11,17 +11,17 @@ strategy:
     initial_cash: 100000
   instrument_overrides:
     ALPHA:
-      data_adapter: ibkr
+      data_adapter: supplied
       instrument_type: spot
       currency: USD
       security_type: STK
     BETA:
-      data_adapter: ibkr
+      data_adapter: supplied
       instrument_type: spot
       currency: USD
       security_type: STK
     GAMMA:
-      data_adapter: ibkr
+      data_adapter: supplied
       instrument_type: spot
       currency: USD
       security_type: STK

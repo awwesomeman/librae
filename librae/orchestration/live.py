@@ -27,7 +27,6 @@ from librae.live.engine import (
     _read_market_data_source_capabilities,
     _resolve_effective_calendars_from_capabilities,
     _resolve_market_data_subscription_snapshot,
-    _validate_market_data_calendar_preconditions,
 )
 from librae.live.execution_identity import ExecutionIdentity, resolve_execution_identity
 from librae.live.interfaces import Notifier
@@ -46,7 +45,6 @@ logger = logging.getLogger(__name__)
 
 _DATA_ADAPTER_BY_BROKER = {
     "binance": "crypto",
-    "ibkr": "ibkr",
     "shioaji": "shioaji",
 }
 _DB_FAILURE_ALERT_THRESHOLD = 3
@@ -168,10 +166,6 @@ def _build_adapter(
         from librae.brokers.shioaji_adapter import ShioajiAdapter
 
         return ShioajiAdapter(trading_enabled=trading)
-    if name == "ibkr":
-        from librae.brokers.ibkr_adapter import IBKRAdapter
-
-        return IBKRAdapter(trading_enabled=trading)
     if name in ("crypto", "binance"):
         from librae.brokers.crypto_adapter import CryptoAdapter, CryptoCredentials
 
@@ -683,27 +677,9 @@ def build_live_trader(
     if unknown_overrides:
         raise ValueError(f"data_adapter_overrides has unknown symbols: {sorted(unknown_overrides)}")
     override_capabilities = _read_market_data_source_capabilities(overrides)
-    early_route_owners = {
-        symbol: (
-            override_capabilities[symbol].route_owner
-            if symbol in override_capabilities
-            else instrument.data_adapter
-            if instrument.data_adapter not in factories
-            else None
-        )
-        for symbol, instrument in instruments.items()
-    }
-    early_calendars = _resolve_effective_calendars_from_capabilities(
-        instruments,
-        override_capabilities,
-    )
-    _validate_market_data_calendar_preconditions(
-        config.timeframe,
-        instruments,
-        early_route_owners,
-        early_calendars,
-    )
-
+    # Refuse a calendar conflict between the config and an injected source
+    # before any adapter is constructed (and logs in).
+    _resolve_effective_calendars_from_capabilities(instruments, override_capabilities)
     adapter_instances: dict[tuple[str, str, str], object] = {}
     data_adapters: dict[str, object] = {}
     for symbol, instrument in instruments.items():

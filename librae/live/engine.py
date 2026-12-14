@@ -261,7 +261,7 @@ def _funding_history(
     Only the generic adapter route binds one; a bare callable source has no
     settlement history.
     """
-    if instrument.instrument_type != "contract_perpetual" or route_owner in ("ibkr", "shioaji"):
+    if instrument.instrument_type != "contract_perpetual" or route_owner == "shioaji":
         return None
     if not callable(getattr(source, "fetch_ohlcv", None)):
         return None
@@ -292,20 +292,6 @@ def _bind_market_data_source(
             "adapter must be a bar-data callable or expose a callable fetch_ohlcv method"
         )
 
-    if route_owner == "ibkr":
-        return lambda _symbol, tf, limit, *, drop_incomplete=False: fetch_ohlcv(
-            instrument.venue_symbol,
-            tf,
-            limit=limit,
-            security_type=instrument.security_type,
-            exchange=instrument.exchange,
-            currency=instrument.currency,
-            continuous_alias=instrument.continuous_alias,
-            contract_month=instrument.contract_month,
-            calendar_id=resolved_calendar_id,
-            session_mode=session_mode,
-            drop_incomplete=drop_incomplete,
-        )
     if session_mode != "extended":
         raise ValueError(
             f"data adapter route {route_owner or 'caller-owned'!r} cannot honor "
@@ -579,12 +565,6 @@ def _resolve_market_data_subscription_snapshot(
         instruments,
         source_capabilities,
     )
-    _validate_market_data_calendar_preconditions(
-        timeframe,
-        instruments,
-        route_owners,
-        effective_calendars,
-    )
     subscriptions = _resolve_market_data_subscriptions(
         timeframe,
         session_mode,
@@ -602,8 +582,10 @@ def _validate_market_data_poll_routes(
 
     The runtime polls without a date window, which a Shioaji route serves
     from its tick subscription for futures only (``ShioajiAdapter.fetch_ohlcv``),
-    so any other contract would fail every poll. The route is named here for
-    the reason given in ``_validate_market_data_calendar_preconditions``. A
+    so any other contract would fail every poll. The rule names a route here
+    rather than living in its adapter because an adapter cannot refuse a run
+    it has not been constructed for, and this has to fail at startup rather
+    than on the first poll; it keys on a route name the caller declared. A
     declared ``security_type`` names the venue contract; without one, the
     ``contract_*`` instrument types are the futures.
     """
@@ -624,48 +606,6 @@ def _validate_market_data_poll_routes(
             f"Shioaji market data for {refused} cannot be polled: the runtime fetches "
             "without a date window, which Shioaji serves for futures only"
         )
-
-
-def _validate_market_data_calendar_preconditions(
-    timeframe: str,
-    instruments: Mapping[str, SymbolInfo],
-    route_owners: Mapping[str, str | None],
-    calendar_ids: Mapping[str, str | None],
-) -> None:
-    """Fail before polling when a route cannot normalize its requested bars.
-
-    WHY the rule names a route here rather than living in its adapter: an
-    adapter cannot refuse a run it has not been constructed for, and this
-    has to fail at startup rather than on the first daily bar. The route
-    name is hardcoded, so the engine does carry that much venue knowledge;
-    what keeps it defensible is that it keys on a name the caller declared,
-    and that the rule governs bar normalization the engine performs rather
-    than the venue's own trading rules. Every other route is left alone.
-    """
-    from librae.core.utils import to_ccxt
-
-    if to_ccxt(timeframe) != "1d":
-        return
-    missing = sorted(
-        symbol
-        for symbol in instruments
-        if route_owners.get(symbol) == "ibkr" and calendar_ids.get(symbol) is None
-    )
-    if missing:
-        raise ValueError(
-            "daily IBKR market data requires calendar_id for every IBKR-routed "
-            f"symbol; missing {missing}"
-        )
-    for symbol in instruments:
-        if route_owners.get(symbol) != "ibkr":
-            continue
-        calendar_id = calendar_ids[symbol]
-        try:
-            validate_calendar_id(calendar_id)
-        except ValueError as exc:
-            raise ValueError(
-                f"daily IBKR market data has invalid calendar_id for {symbol!r}: {calendar_id!r}"
-            ) from exc
 
 
 def _is_recovery_exit(request: OrderRequest) -> bool:
@@ -913,15 +853,6 @@ class LiveTrader:
             or set(snapshot.subscriptions) != expected_symbols
         ):
             raise ValueError("market-data snapshot symbols must exactly match config.symbols")
-        _validate_market_data_calendar_preconditions(
-            config.timeframe,
-            self._instruments,
-            snapshot.route_owners,
-            {
-                symbol: subscription.calendar_id
-                for symbol, subscription in snapshot.subscriptions.items()
-            },
-        )
         self._optional_symbols = frozenset(config.optional_symbols)
         self._market_data_subscriptions = dict(snapshot.subscriptions)
         # Off one bar grid, bar starts no longer order the bars by completion.
@@ -5470,9 +5401,9 @@ class LiveTrader:
         ``stop_when_short`` stops widening once the source answers with fewer
         bars than asked, past a dropped forming bar: a count-based source then
         has nothing older. A live poll runs every cycle, so it stops there;
-        warmup and a sim's poll do not, because an IBKR intraday request spans
-        whole days and only a wider one reaches past a market closure, and a
-        sim replays every bar it would skip.
+        warmup and a sim's poll do not, because a source that serves intraday
+        requests in whole days reaches past a market closure only with a wider
+        one, and a sim replays every bar it would skip.
         """
         largest = self._replay_reach(symbol)
         # Some adapters count a dropped forming bar in the limit, so three rows

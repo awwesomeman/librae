@@ -15,17 +15,14 @@ def test_public_broker_api_exports_adapters_and_credentials():
             "-c",
             (
                 "from librae.brokers import ("
-                "BinanceStocksAdapter, BinanceStocksCredentials, "
-                "CryptoAdapter, CryptoCredentials, IBKRAdapter, IBKRCredentials, "
-                "ShioajiAdapter, ShioajiCredentials"
+                "CryptoAdapter, CryptoCredentials, ShioajiAdapter, ShioajiCredentials"
                 "); "
                 "from librae.config.env import CredentialConfig; "
                 "assert all(issubclass(item, CredentialConfig) for item in ("
-                "BinanceStocksCredentials, CryptoCredentials, IBKRCredentials, "
-                "ShioajiCredentials"
+                "CryptoCredentials, ShioajiCredentials"
                 ")); "
                 "assert all(item is not None for item in ("
-                "BinanceStocksAdapter, CryptoAdapter, IBKRAdapter, ShioajiAdapter"
+                "CryptoAdapter, ShioajiAdapter"
                 "))"
             ),
         ],

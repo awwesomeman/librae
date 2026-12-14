@@ -18,7 +18,6 @@ blocked = {
     "ccxt",
     "exchange_calendars",
     "httpx",
-    "ib_async",
     "matplotlib",
     "psycopg2",
     "shioaji",
@@ -45,16 +44,9 @@ metrics = librae.compute_all(
 )
 assert metrics.period_sharpe is not None
 
-from librae.brokers import (
-    BinanceStocksAdapter,
-    CryptoAdapter,
-    IBKRAdapter,
-    ShioajiAdapter,
-)
+from librae.brokers import CryptoAdapter, ShioajiAdapter
 
-assert BinanceStocksAdapter
 assert CryptoAdapter
-assert IBKRAdapter
 assert ShioajiAdapter
 assert blocked.isdisjoint(sys.modules)
 """

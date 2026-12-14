@@ -10,7 +10,7 @@ from typing import Literal, Protocol, cast
 
 # Two of the three values mean "not production", and which one an adapter
 # reports follows the venue's own vocabulary rather than a librae distinction:
-# CCXT testnets report "sandbox", broker paper accounts (IBKR, Shioaji
+# CCXT testnets report "sandbox", broker paper accounts (Shioaji
 # simulation) report "paper". Test for `!= "production"` when the question is
 # whether real money is at risk; `== "paper"` silently excludes every testnet.
 ExecutionEnvironment = Literal["sandbox", "paper", "production"]

@@ -83,49 +83,28 @@ Routing metadata is intentionally separate from accounting overrides:
 
 ```yaml
 strategy:
-  symbols: [MU]
+  symbols: [SOLUSDT]
   account:
-    account_id: ibkr_main
-    currency: USD
-    initial_cash: 100000
-  market: us_equity
-  data_source: ibkr
-  broker: ibkr              # explicit execution choice; no symbol fallback
+    account_id: binance_main
+    currency: USDT
+    initial_cash: 10000
+  market: crypto
+  data_source: binance_spot
+  broker: binance           # explicit execution choice; no symbol fallback
   instrument_overrides:
-    MU:
-      data_adapter: ibkr
-      venue_symbol: MU
-      currency: USD
-      security_type: STK
-      quantity_step: 1
-      min_quantity: 1
-```
-
-An exact IBKR future keeps engine identity separate from venue resolution:
-
-```yaml
-strategy:
-  symbols: [ES_202609]       # opaque, unique engine/position key
-  market: us_futures
-  data_source: ibkr
-  broker: ibkr
-  instrument_overrides:
-    ES_202609:
-      data_adapter: ibkr
-      venue_symbol: ES       # broker product root
-      currency: USD
-      instrument_type: contract_quarterly
-      security_type: FUT
-      exchange: CME
-      contract_month: "202609"
-      quantity_step: 1
-      min_quantity: 1
+    SOLUSDT:
+      data_adapter: crypto
+      venue_symbol: SOL/USDT
+      instrument_type: spot
+      currency: USDT
+      quantity_step: 0.001
+      min_quantity: 0.001
   symbol_cost_overrides:
-    ES_202609:
-      multiplier: 50
+    SOLUSDT:
+      multiplier: 1
 ```
 
-A contract with no registered product or spec, as here, also declares its
+A contract with no registered product or spec also declares its
 venue's margin terms under `instrument_overrides`, for example
 `margin: {basis: per_contract, initial: ..., maintenance: ...}`; it is refused
 without them. For a rolling route, omit `contract_month` and set
@@ -176,8 +155,8 @@ For a live run, set one run-wide `broker` or compatible per-symbol
 `instrument_overrides.<symbol>.broker` values. Registered symbol metadata may
 supply market/data identifiers and contract economics, but never selects an
 execution broker. An unregistered live symbol must explicitly declare
-`instrument_type` and `currency`; an IBKR route must also declare
-`security_type` and a futures `exchange`. These are execution/accounting facts,
+`instrument_type` and `currency`; a future with a `security_type` of `FUT`
+also declares its `exchange`. These are execution/accounting facts,
 so they are not guessed from multiplier, market name, or ticker shape.
 
 One run maps its single account to one order-adapter instance and venue. This
