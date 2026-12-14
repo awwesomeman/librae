@@ -40,9 +40,6 @@ DATE_OK = "<!-- date-ok -->"
 # Historical or log-like locations, relative to the root, matched by prefix.
 EXCLUDED_PREFIXES = (
     "docs/decisions/",
-    "docs/plans/",
-    "docs/research/",
-    "docs/spikes/",
     "CHANGELOG",
 )
 # Directories never walked outside a git repository.

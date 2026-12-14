@@ -2,9 +2,9 @@
 
 > 狀態：implemented（持續演進中）
 > 範圍：schema, db, timescale_writer, timescale_reader, engine, wiring, grafana
-> 前置決策：[2026-03-31 DB Schema 優化](2026-03-31-database-schema-optimization.md)、[2026-04-02 Signal Monitor 審查](2026-04-02-signal-monitor-dashboard-review.md)
+> 前置決策：[2026-03-31 DB Schema 優化](2026-03-31-database-schema-optimization.md)
 > 動機：新增訊號監控需求後，重新審視現有 6 張表 + 1 張計劃中表的資料流，發現冗餘與整合機會
-> 注記（2026-04-05）：原始 7→6 表整合已全部落地。後續演進：+order_events 表（7 表）、移除 schema_version/sample 欄位、ohlcv.run_id 移除、signal_ts/strategy_name 命名待統一。詳見 [enhance_db_schema](../plans/enhance_db_schema.md)
+> 注記（2026-04-05）：原始 7→6 表整合已全部落地。後續演進：+order_events 表（7 表）、移除 schema_version/sample 欄位、ohlcv.run_id 移除、signal_ts/strategy_name 命名待統一。
 
 ## 現況分析
 
@@ -95,7 +95,7 @@ CREATE INDEX IF NOT EXISTS idx_signal_outcomes_lookup
 | **無 run_id** | 訊號監控是 strategy+symbol 維度，跨 run 累積。Sim restart 換 run_id 不影響歷史可見性 |
 | **無 signal_type** | 不區分 entry/exit/hold，那是 trade_blotter 的事。這裡只記錄「策略認為有訊號」的時刻 |
 | **含 timeframe** | canonical 格式（H1, M5），與 backtest_runs / ohlcv 一致。Dashboard 用此欄位 JOIN ohlcv 並作為 template variable，不再 hardcode |
-| **signal_value NOT NULL** | 只存有訊號的 bar（NaN 時間點不寫入），符合 [signal monitor decision doc](2026-04-02-signal-monitor-dashboard-review.md) |
+| **signal_value NOT NULL** | 只存有訊號的 bar（NaN 時間點不寫入） |
 | **含 price** | signal_ts 對應的收盤價，讓 Unrealized PnL query 不需額外 LATERAL JOIN |
 | **無 fwd_return / MFE / MAE 欄位** | 全部從 ohlcv on-demand 計算，使用者可自由輸入任意 forward horizon |
 
@@ -371,12 +371,7 @@ CREATE TABLE signal_metrics_cache (
 6. DB：`SELECT COUNT(*) FROM signal_outcomes` 確認資料量合理
 7. DB：確認 `strategy_signals` 可安全 DROP（無其他 consumer）
 
-## 執行計劃
-
-→ [enhance_db_schema.md](../plans/enhance_db_schema.md) — 執行計劃（含 Schema 演進歷程）
-
 ## 相關決策
 
 - [2026-03-31 DB Schema 優化](2026-03-31-database-schema-optimization.md) — P0 全部吸收（OHLCV dedup、params JSONB、migration 自動化）；P1 吸收 trade_blotter index + CHECK 約束 + equity_curve strategy_name；strategy_signals FK 因刪表而不適用；P2/P3 規模化項目暫不納入
-- [2026-04-02 Signal Monitor 審查](2026-04-02-signal-monitor-dashboard-review.md) — signal_outcomes 表設計原則、訊號模型定義
 - [2026-04-01 回測引擎優化](2026-04-01-backtest-engine-optimization.md) — cache 機制、引擎層 bug fixes

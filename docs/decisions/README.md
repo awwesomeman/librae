@@ -55,10 +55,5 @@ read them as history.
 
 ## Console and dashboards
 
-- [Dashboard architecture](2026-03-25-dashboard-architecture.md)
-- [Dashboard data scope](2026-03-26-dashboard-data-scope.md)
-- [Signal Monitor dashboard review](2026-04-02-signal-monitor-dashboard-review.md)
-- [Order detail panel research](2026-04-04-order-detail-panel-research.md)
-- [Grafana port binding is configurable](2026-07-28-grafana-bind-configurable.md)
 - [The account overview is a separate dashboard](2026-09-07-account-overview-is-a-separate-dashboard.md)
 - [A Streamlit console replaces the Grafana dashboards](2026-11-10-streamlit-console-replaces-grafana.md)
