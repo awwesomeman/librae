@@ -154,6 +154,24 @@ def test_recorded_features_carry_the_signals_the_strategy_read() -> None:
     assert "available_at" not in backtest.features.columns
 
 
+def test_features_are_recorded_only_for_the_trading_segment() -> None:
+    data = _bars()
+    strategy = _Record()
+    start = data.index.get_level_values("datetime")[20]
+    backtest = Backtest(
+        data,
+        strategy,
+        config=replace(_config("backtest"), start=start.isoformat()),
+        cost_model=CostModel.zero(),
+        feature_fn=_ema,
+    )
+    backtest.run()
+
+    recorded = backtest.features.index.get_level_values("datetime")
+    assert recorded.min() == start
+    assert list(recorded) == [pd.Timestamp(ctx.ts) for ctx in strategy.calls]
+
+
 def test_features_are_recorded_only_when_the_backtest_computes_them() -> None:
     backtest = Backtest(
         _ema(_bars()), _Record(), config=_config("backtest"), cost_model=CostModel.zero()
@@ -211,17 +229,20 @@ def _equal_where_sim_decides(
     auxiliary: tuple | None = None,
 ) -> dict[pd.Timestamp, tuple]:
     """Sim polled a minute after each bar's close, each poll serving the bars
-    closed by then, against ``Backtest(feature_fn=...)`` of the same bars.
+    closed by then, against ``Backtest(feature_fn=...)`` of the same bars
+    starting at the first bar.
 
-    Asserts both read the same at every call sim makes and returns those.
-    ``auxiliary`` is ``(subscription, frame)``, served by its ``available_at``.
+    Asserts both are called at the same times and read the same there, and
+    returns what sim read. ``auxiliary`` is ``(subscription, frame)``, served
+    by its ``available_at``.
     """
     cost_model = cost_model or CostModel.zero()
+    first_bar = data.index.get_level_values("datetime").min()
     backtest_strategy = _Record()
     Backtest(
         data,
         backtest_strategy,
-        config=config,
+        config=replace(config, start=first_bar.isoformat()),
         cost_model=cost_model,
         feature_fn=feature_fn,
         **({"auxiliary_data": {auxiliary[0]: auxiliary[1]}} if auxiliary else {}),
@@ -279,7 +300,7 @@ def _equal_where_sim_decides(
     sim = _seen(sim_strategy)
     backtest = _seen(backtest_strategy)
     assert sim, "sim must decide"
-    assert {ts: backtest.get(ts) for ts in sim} == sim
+    assert backtest == sim
     return sim
 
 
@@ -325,12 +346,6 @@ def test_two_symbols_with_staggered_starts_read_the_same_features() -> None:
     assert any(set(bars) == {"A", "B"} for _, _, bars in sim.values())
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="sim widens a per-symbol feature window to adv_lookback_sessions + 1 bars "
-    "while the backtest uses warmup_periods; passes once both use warmup_periods",
-)
 def test_an_adv_limit_does_not_widen_the_feature_window() -> None:
     data = _h1(SYMBOL, "2026-01-01T00:00Z", 60, 5)
     _equal_where_sim_decides(data, _h1_config([SYMBOL], adv_lookback_sessions=WARMUP * 2), _ema)

@@ -1987,12 +1987,13 @@ class Backtest:
 
     @property
     def features(self) -> pd.DataFrame:
-        """The feature row each event computed, by ``(symbol, datetime)``.
+        """The feature row each trading event computed, by ``(symbol, datetime)``.
 
         Recorded when ``feature_fn`` or ``batch_feature_fn`` computes the
         features, it is the frame ``save_strategy_results`` stores signals
         from: the rows the strategy read, not a recomputation over the whole
-        history. Without either callback the input ``data`` is that frame.
+        history, and none from the warmup before ``config.start``. Without
+        either callback the input ``data`` is that frame.
         """
         if self._result is None:
             raise RuntimeError("Call run() before accessing features")
