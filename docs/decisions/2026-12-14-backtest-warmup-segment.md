@@ -46,8 +46,10 @@ deployment and fast forwards through your strategy up to the present day."
    sim decides every symbol's newest bar, so an earlier event made only of
    newest bars starting at or after `start` is decided too; off one bar
    grid, another symbol's newest bar can complete before the event that
-   completes the warmup. A short warmup delays the first decision with a
-   warning; a run that never reaches it raises. `run_metadata.started_at` is
+   completes the warmup. At readiness both engines decide each symbol's
+   latest bar; a symbol with fewer than `history_periods` bars by that bar's
+   time is the strategy's to handle, through `ctx.available_symbols` or its
+   own checks. A short warmup delays the first decision with a warning; a run that never reaches it raises. `run_metadata.started_at` is
    the first decided event's first bar.
 3. **One feature window.** `history_periods` is `warmup_periods`, or
    `adv_lookback_sessions + 1` when longer. Sim/live keeps and waits for that

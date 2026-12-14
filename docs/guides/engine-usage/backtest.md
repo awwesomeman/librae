@@ -102,7 +102,9 @@ volume a fill reads, but nothing is decided, filled or valued on them, and
 first bar at or after `start` once every symbol has
 `ExecutionPolicy.history_periods` bars, counting that bar, as sim waits for;
 other symbols' newest bars at that point are decided too, as a sim decides
-them once ready. A shorter warmup delays the first decision with a warning,
+them once ready; a symbol with fewer than `history_periods` bars by such a
+bar's time is the strategy's to handle, through `ctx.available_symbols` or its
+own checks. A shorter warmup delays the first decision with a warning,
 and a run that never gets there raises. Pass `start` and at least that many bars before it; the result,
 `run_metadata.started_at` included, begins at the first decision. Without
 `start`, every bar given is traded. `config.end` is not read: the data's last
