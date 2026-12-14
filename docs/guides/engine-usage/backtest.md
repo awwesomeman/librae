@@ -92,7 +92,10 @@ OHLCV + point-in-time feature columns. A strategy observes completed bar T and
 the engine owns the execution delay, so an intent is first eligible on T+1.
 Callers must not pre-shift prices or signals to model that delay; doing so
 delays execution twice. Feature construction remains the caller's
-responsibility and must not use information unavailable at T.
+responsibility and must not use information unavailable at T. With
+`feature_fn` the frame holds raw bars and the engine computes each bar's
+features on the window sim uses
+([feature callbacks](../external-data.md#broker-ohlcv-outside-the-engine)).
 
 **Warmup before `start`**: with `config.start` set, the bars that start
 before it are warmup, the history a sim fetches before its first decision.

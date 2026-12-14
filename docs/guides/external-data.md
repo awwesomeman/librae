@@ -96,17 +96,24 @@ strategy evaluation and leaves the data watermark uncommitted for retry.
 
 Sim/live calls `feature_fn` on each symbol's last
 `ExecutionPolicy.warmup_periods` bars, however long the history the ADV limit
-keeps, while a backtest is given features computed once over the whole
-history. The two agree only when every feature
-forgets bars older than the window: a fixed window must fit in it, and an
-unbounded one (EMA, Wilder smoothing, cumulative or expanding statistics) must
-converge within it. `librae.testing.validate_feature_warmup(feature_fn, bars,
-warmup_periods)` compares the two at sampled bars of the caller's history and
-raises at the first bar where any column differs, naming every differing
-column; run it after `validate_feature_causality`, since a feature that reads
-later bars can pass it. A feature that cannot pass (a running sum) is
-rewritten to a bounded window. `batch_feature_fn` needs no such check: both
-modes give it the same bounded window.
+keeps. `Backtest(feature_fn=...)` calls the same function at each event on the
+same window, so a backtest of raw bars reads the values sim reads, including
+EMA, Wilder smoothing and other features with unbounded memory. The cost is one
+feature call on a full window per bar and symbol, which makes such a run many
+times slower than a pre-featured one. `Backtest.signals` holds the
+signal rows sim would record (non-zero `entry_signal` or `exit_signal`, with
+`signal_inputs`), the frame to store signals from.
+
+A backtest given features computed once over the whole history agrees with
+sim only when every feature forgets bars older than the window: a fixed window
+must fit in it, and an unbounded one must converge within it.
+`librae.testing.validate_feature_warmup(feature_fn, bars, warmup_periods)`
+compares the two at sampled bars of the caller's history and raises at the
+first bar where any column differs, naming every differing column; run it
+after `validate_feature_causality`, since a feature that reads later bars can
+pass it. A feature that cannot pass (a running sum) is rewritten to a bounded
+window, or run through `Backtest(feature_fn=...)`, which needs no such check;
+neither does `batch_feature_fn`, which both modes give the same bounded window.
 
 Cross-asset features opt in explicitly with `batch_feature_fn`; do not pass a
 legacy `feature_fn` at the same time. The callback receives an immutable
