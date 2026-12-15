@@ -178,6 +178,23 @@ class TestSimulatedReversal:
         ] == ["volume_capped"]
 
     @pytest.mark.parametrize("run", [_backtest, _sim], ids=["backtest", "sim"])
+    def test_legs_on_an_untradable_side_are_reported_not_dropped_silently(self, run):
+        """Live reports a leg whose side the bar cannot trade; a backtest or sim
+        that drops it without a record would show a decision that vanished."""
+        frame = _bars().assign(can_buy=True, can_sell=True)
+        frame.loc[frame["ts"] == FILLED_AT, "can_sell"] = False
+
+        events, runtime_events = run(_LongThenReverse(), frame)
+
+        assert _fills(events) == [(HOURS[5], "open", "long", 1.0, 105.0)]
+        skipped = [
+            (event.symbol, event.detail["reason"], event.detail["side"])
+            for event in runtime_events
+            if event.event_type == "decision_skipped" and pd.Timestamp(event.ts) == FILLED_AT
+        ]
+        assert skipped == [(SYMBOL, "side_not_tradable", "sell")]
+
+    @pytest.mark.parametrize("run", [_backtest, _sim], ids=["backtest", "sim"])
     def test_a_halt_on_the_deciding_bar_drops_both_legs(self, run):
         events, _ = run(
             _LongThenReverse(quantity=900.0),

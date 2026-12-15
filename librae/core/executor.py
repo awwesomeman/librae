@@ -544,6 +544,32 @@ def _withheld_addition_events(
     ]
 
 
+def _untradable_side_events(
+    intents: list[OrderIntent],
+    positions: Mapping[str, PositionState],
+    bars: Mapping[str, Mapping[str, object]],
+    ts: datetime,
+    *,
+    primary_symbol: str,
+) -> list[RuntimeEvent]:
+    """``side_not_tradable`` skips for the one-shot ungrouped intents this bar
+    cannot fill on their side, as live reports them.
+
+    They expire unfilled like any unpriced intent. A resting one stays
+    eligible, and a grouped one fails its group instead.
+    """
+    events: list[RuntimeEvent] = []
+    for intent in intents:
+        if intent.group_id is not None or intent.time_in_force in RESTING_TIME_IN_FORCE:
+            continue
+        symbol = intent.symbol or primary_symbol
+        held = positions.get(symbol)
+        side = _intent_order_side(intent, held.side if held is not None else None)
+        if side is not None and not order_side_is_tradable(bars.get(symbol, {}), side):
+            events.append(_skipped(ts, "side_not_tradable", symbol=symbol, side=side))
+    return events
+
+
 @dataclass
 class ExecutionResult:
     """Results from executing one decision on one bar."""
@@ -5252,6 +5278,9 @@ def execute_pending_decision_and_stops(
                         f"residual remains for {residual_symbols}"
                     )
         else:
+            refusals = _untradable_side_events(
+                decision, execution_positions, bars, ts, primary_symbol=primary_symbol
+            )
             # execute_order_intents raises rather than silently skipping a
             # leg with no price, so a grouped decision never fills some legs
             # and not others.

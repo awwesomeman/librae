@@ -236,7 +236,9 @@ Historical data may additionally provide non-null boolean `can_buy` and
 `can_sell` columns as a required pair. The data adapter must normalize
 market-specific price limits, halts, auctions, and empty-book states into these
 side-level facts. Entry, ordinary close, stop, margin-call, drawdown, and
-terminal fills share the rule. Triggered adverse stops and queued engine exits
+terminal fills share the rule. A strategy's one-shot intent on a side the bar
+cannot trade expires with a `side_not_tradable` skip, as live reports it.
+Triggered adverse stops and queued engine exits
 remain pending until the required side is tradable — or, on every
 `rebalance_residual_policy` including the default, until a bar's volume or
 ADV budget can fill any of it; a bar too thin to fill at all carries the exit
