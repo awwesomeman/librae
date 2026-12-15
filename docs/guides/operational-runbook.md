@@ -749,7 +749,7 @@ No new script — this rehearses the same live paper session
 manual procedure on top of the existing runner rather than a separate tool.
 
 1. Start a paper session: `./deploy/trade.sh start <deployment_id>
-   <account_id> <currency> <strategy> live <poll_seconds>` (or the
+   <account_id> <currency> <strategy> live [poll_seconds]` (or the
    kill-switch script above, adapted for `database_enabled=True`) against a
    broker sandbox, with the reference TimescaleDB running so state is
    durable.

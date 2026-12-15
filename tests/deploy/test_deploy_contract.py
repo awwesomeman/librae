@@ -93,6 +93,7 @@ def _run_trade_script(
     currency: str = "USD",
     strategy: str = "smoke",
     mode: str = "sim",
+    poll_seconds: str | None = "60",
     config_file: Path | None = None,
     credentials_file: Path | None = None,
     fake_image_account_id: str | None = None,
@@ -406,8 +407,9 @@ fi
             currency,
             strategy,
             mode,
-            "60",
         ]
+        if poll_seconds is not None:
+            command.append(poll_seconds)
         if config_file is not None:
             command.extend(("--config", str(config_file)))
         if credentials_file is not None:
@@ -1930,6 +1932,49 @@ def test_start_runs_the_shared_check_before_the_database_check(tmp_path: Path) -
     assert "python -c" in schema_check
     assert "-e TIMESCALE_DSN" in schema_check
     assert docker_calls.index(configuration_check) < docker_calls.index(schema_check)
+
+
+@pytest.mark.parametrize(
+    ("poll_seconds", "expected"),
+    [(None, ""), ("60", " --poll-seconds 60 ")],
+)
+def test_start_passes_poll_seconds_only_when_given(
+    tmp_path: Path, poll_seconds: str | None, expected: str
+) -> None:
+    image_reference = f"registry.example/librae-trade@sha256:{'3' * 64}"
+
+    result, docker_calls = _run_trade_script(
+        tmp_path, image_reference=image_reference, poll_seconds=poll_seconds
+    )
+
+    assert result.returncode == 0, result.stderr
+    final_run = next(call for call in docker_calls if call.startswith("run -d "))
+    if expected:
+        assert expected in f"{final_run} "
+        assert "poll=60s" in result.stdout
+    else:
+        assert "--poll-seconds" not in final_run
+        assert "poll=default" in result.stdout
+
+
+def test_start_without_poll_seconds_still_reads_config_after_the_mode(tmp_path: Path) -> None:
+    image_reference = f"registry.example/librae-trade@sha256:{'3' * 64}"
+    config_file = tmp_path / "account-main.yaml"
+    config_file.write_text(
+        "strategy:\n  account:\n    account_id: account-main\n", encoding="utf-8"
+    )
+
+    result, docker_calls = _run_trade_script(
+        tmp_path,
+        image_reference=image_reference,
+        poll_seconds=None,
+        config_file=config_file,
+    )
+
+    assert result.returncode == 0, result.stderr
+    final_run = next(call for call in docker_calls if call.startswith("run -d "))
+    assert "--poll-seconds" not in final_run
+    assert "--config /app/deployment/config.yaml" in final_run
 
 
 def test_start_stops_before_the_database_when_the_shared_check_fails(tmp_path: Path) -> None:
