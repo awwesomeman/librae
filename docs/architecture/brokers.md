@@ -47,7 +47,9 @@ Part of the [architecture](../../architecture.md).
   a poll for complete bars raises, so the engine reports a failing fetch
   rather than a quiet feed. Once the SDK's calls, the poll's contract lookup
   included, have raised any SDK error for two query spacings with none going
-  through, the next poll that fails while the market is in session raises
+  through, or a `TokenError` at all, the next poll that fails while the
+  market is in session, or while a closed segment's last minutes still wait
+  for `kbars()`, raises
   `BrokerSessionLostError` (`librae.integrations`), which
   ends `LiveTrader.run` without a clean stop, once its state is written, so the
   process supervisor starts it again with a new login
