@@ -40,18 +40,27 @@ rather than one that answers on time with nothing new.
 
 Any error the SDK raises counts toward a lost session, whichever call
 raised it: ``kbars()``, ``subscribe()``, ``unsubscribe()`` or a live poll's
-contract lookup. Its type says nothing about the session: on 2026-12-07
-every ``kbars()`` from a night close on raised ``ShioajiConnectionError``
-("SessionNotEstablished") until the process was restarted, eight hours
-later, and on 2026-12-09 every poll raised ``ShioajiValueError`` from the
-SDK's contracts API, with the same subcode, for eight and a half hours.
-Once calls have kept failing for ``_SESSION_LOST_AFTER_NS`` with none going
-through, the first poll that fails while the contract's market is in
-session ends the process with ``BrokerSessionLostError``. Outside the
-sessions nothing is lost by waiting, and a broker down for maintenance
-there would only fail the new login. A lookup that goes through clears only
-failed lookups: on 2026-12-07 the SDK answered them with no session, since
-``kbars()`` is asked only after one.
+contract lookup. Its type mostly says nothing about the session: on
+2026-12-07 every ``kbars()`` from a night close on raised
+``ShioajiConnectionError`` ("SessionNotEstablished") until the process was
+restarted, eight hours later, and on 2026-12-09 every poll raised
+``ShioajiValueError`` from the SDK's contracts API, with the same subcode,
+for eight and a half hours. Once calls have kept failing for
+``_SESSION_LOST_AFTER_NS`` with none going through, the first poll that
+fails while the session is due ends the process with
+``BrokerSessionLostError``. A ``TokenError`` does say: the session's token
+is invalid or expired (HTTP 401, shioaji 1.7.0 type stub), so it counts at
+once, though no sooner than ``_SESSION_LOST_AFTER_NS`` after the login,
+which keeps a restart loop as slow as that constant's comment says.
+
+The session is due while the contract's market is in session, and while a
+poll still owes one of its minutes: the last minutes of a closed segment,
+until ``kbars()`` settles them. A decision at a segment's close waits on
+those, so a dead session cannot be kept through the break after it.
+Otherwise nothing is lost by waiting outside the sessions, and a broker
+down for maintenance there would only fail the new login. A lookup that
+goes through clears only failed lookups: on 2026-12-07 the SDK answered
+them with no session, since ``kbars()`` is asked only after one.
 
 A new process logs in afresh; logging in again within this one would race
 the contract lookups and dated queries that share the session, and whether
@@ -155,6 +164,11 @@ def _is_sdk_error(error: Exception) -> bool:
     # stub, _core.pyi); one raised without the SDK imported cannot be its own.
     sdk = sys.modules.get("shioaji")
     return sdk is not None and isinstance(error, sdk.ShioajiError)
+
+
+def _is_token_error(error: Exception) -> bool:
+    sdk = sys.modules.get("shioaji")
+    return sdk is not None and isinstance(error, sdk.TokenError)
 
 
 def _in_session(at_ns: int, calendar_id: str) -> bool:
@@ -458,11 +472,12 @@ class ShioajiBarStream:
         self._callbacks_set = False
         self._budget_day: date | None = None
         self._queries_today = 0
+        self._login_ns = _now_ns()  # the adapter builds the stream on login
         # Of the session's calls ("session": kbars(), subscribe(),
         # unsubscribe()) and of contract lookups ("lookup"): when the first
-        # error since one went through came, when the latest did, and what
-        # it said.
-        self._failing: dict[str, tuple[int, int, str]] = {}
+        # error since one went through came, what the latest said, and
+        # whether the session counts as lost by now.
+        self._failing: dict[str, tuple[int, str, bool]] = {}
 
     # -- SDK callbacks: they only append, as Shioaji asks of quote callbacks.
     # SDK 1.7.10 dropped an exception raised in one without a trace on
@@ -612,8 +627,13 @@ class ShioajiBarStream:
         except Exception as error:
             if _is_sdk_error(error):
                 now = _now_ns()
-                first = self._failing[kind][0] if kind in self._failing else now
-                self._failing[kind] = (first, now, f"{type(error).__name__}: {error}")
+                first, _, lost = self._failing.get(kind, (now, "", False))
+                lost = (
+                    lost
+                    or now >= first + _SESSION_LOST_AFTER_NS
+                    or (_is_token_error(error) and now >= self._login_ns + _SESSION_LOST_AFTER_NS)
+                )
+                self._failing[kind] = (first, f"{type(error).__name__}: {error}", lost)
             raise
         if kind == "session":
             self._failing.clear()
@@ -624,22 +644,29 @@ class ShioajiBarStream:
     @contextmanager
     def _ending_lost_session(self, calendar_id: str) -> Iterator[None]:
         """End the process at a failing poll once the session counts as lost,
-        while ``calendar_id``'s market is in session (see the module docstring)."""
+        while ``calendar_id``'s session is due (see the module docstring)."""
         try:
             yield
         except Exception as error:
-            lost = [
-                (first, latest)
-                for first, last, latest in self._failing.values()
-                if last >= first + _SESSION_LOST_AFTER_NS
-            ]
-            if lost and _in_session(_now_ns(), calendar_id):
+            lost = [(first, latest) for first, latest, is_lost in self._failing.values() if is_lost]
+            if lost and self._session_due(calendar_id):
                 first, latest = min(lost)
                 raise BrokerSessionLostError(
                     f"Shioaji SDK calls have failed since "
                     f"{pd.Timestamp(first, tz=UTC).isoformat()} with none going through: {latest}"
                 ) from error
             raise
+
+    def _session_due(self, calendar_id: str) -> bool:
+        """Whether ``calendar_id``'s market is in session, or a poll still owes
+        one of its session minutes (see the module docstring)."""
+        return _in_session(_now_ns(), calendar_id) or any(
+            book.calendar_id == calendar_id
+            and book.holds_gap()
+            and book.final_before is not None
+            and _in_session(book.final_before, calendar_id)
+            for book in self._books.values()
+        )
 
     def _book(self, contract: Any, stream_code: str, calendar_id: str) -> _MinuteBook:
         code = str(contract.code)

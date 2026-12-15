@@ -39,6 +39,10 @@ class FakeValueError(FakeSdkError, ValueError):
     """Stands in for shioaji.ShioajiValueError."""
 
 
+class FakeTokenError(FakeSdkError):
+    """Stands in for shioaji.TokenError."""
+
+
 # What every live poll raised from the SDK's contracts API for eight and a half
 # hours on 2026-12-09.
 SESSION_NOT_ESTABLISHED = (
@@ -196,7 +200,11 @@ def adapter(session):
 
 @pytest.fixture
 def sdk(monkeypatch):
-    monkeypatch.setitem(sys.modules, "shioaji", SimpleNamespace(ShioajiError=FakeSdkError))
+    monkeypatch.setitem(
+        sys.modules,
+        "shioaji",
+        SimpleNamespace(ShioajiError=FakeSdkError, TokenError=FakeTokenError),
+    )
 
 
 def _poll(adapter, clock, at: str, timeframe: str = "1m", limit: int = 200) -> pd.DataFrame:
@@ -683,6 +691,13 @@ class TestSegments:
         _trade_each_minute(session, "2026-11-05 04:42", "2026-11-05 04:59")
 
     @staticmethod
+    def _day_close_streamed(adapter, session, clock) -> None:
+        _poll(adapter, clock, "2026-11-05 08:30:00")
+        _trade_each_minute(session, "2026-11-05 08:45", "2026-11-05 13:44")
+        session.trade("2026-11-05 13:45:00.024", 150, 500)
+        _poll(adapter, clock, "2026-11-05 13:45:30")  # 13:44 waits for the refill at 13:46
+
+    @staticmethod
     def _polls_until(adapter, session, clock, first: str, last: str, *, fails) -> list[str]:
         """Polls each minute from ``first`` to ``last``, each raising ``fails``;
         returns the minutes that queried kbars()."""
@@ -740,31 +755,60 @@ class TestSegments:
         assert len(session.kbars_calls) == 3
 
     @pytest.mark.usefixtures("sdk")
-    def test_a_session_gone_at_a_close_ends_the_process_when_the_market_opens(
-        self, adapter, session, clock
+    @pytest.mark.parametrize(
+        ("close", "refill", "since"),
+        [
+            pytest.param(
+                "night",
+                "2026-11-05 05:01:05",
+                "2026-11-04T21:01:05",
+                id="night close, market shut until 08:45",
+            ),
+            pytest.param(
+                "day",
+                "2026-11-05 13:46:05",
+                "2026-11-05T05:46:05",
+                id="day close, market shut until 15:00",
+            ),
+        ],
+    )
+    def test_a_session_gone_at_a_close_ends_the_process_while_the_close_is_owed(
+        self, adapter, session, clock, close, refill, since
     ):
-        self._night_close_streamed(adapter, session, clock)
+        streamed = self._night_close_streamed if close == "night" else self._day_close_streamed
+        streamed(adapter, session, clock)
         session.session_ended = True
+        first = pd.Timestamp(refill)
 
         with pytest.raises(FakeConnectionError):
-            _poll(adapter, clock, "2026-11-05 05:01:05")
+            _poll(adapter, clock, str(first))
         queried = self._polls_until(
             adapter,
             session,
             clock,
-            "2026-11-05 05:02:05",
-            "2026-11-05 05:10:05",
+            str(first + pd.Timedelta(minutes=1)),
+            str(first + pd.Timedelta(minutes=9)),
             fails=RuntimeError,
         )
-        # Lost from here on, but the market stays closed until 08:45.
-        for at in ("05:11:05", "08:44:05"):
-            with pytest.raises(FakeConnectionError):
-                _poll(adapter, clock, f"2026-11-05 {at}")
-        with pytest.raises(BrokerSessionLostError, match="since 2026-11-04T21:01:05"):
-            _poll(adapter, clock, "2026-11-05 08:45:05")
+        # The market is shut, but the segment's last minute is still owed.
+        with pytest.raises(BrokerSessionLostError, match=f"since {since}"):
+            _poll(adapter, clock, str(first + pd.Timedelta(minutes=10)))
 
         assert queried == [], "the polls between fail without a query"
-        assert len(session.kbars_calls) == 5
+
+    @pytest.mark.usefixtures("sdk")
+    def test_a_refused_token_at_the_day_close_ends_the_process_at_once(
+        self, adapter, session, clock, monkeypatch
+    ):
+        self._day_close_streamed(adapter, session, clock)
+
+        def kbars(**_query):
+            raise FakeTokenError("kbars: token expired")
+
+        monkeypatch.setattr(session, "kbars", kbars)
+
+        with pytest.raises(BrokerSessionLostError, match="FakeTokenError: kbars: token expired"):
+            _poll(adapter, clock, "2026-11-05 13:46:05")
 
     @pytest.mark.usefixtures("sdk")
     def test_errors_from_outside_the_sdk_only_back_off(self, adapter, session, clock, monkeypatch):
@@ -799,12 +843,11 @@ class TestSegments:
         for at in ("05:01:05", "05:11:05", "05:31:05", "06:11:05"):  # backs off to an hour
             with pytest.raises(RuntimeError, match="timeout"):
                 _poll(adapter, clock, f"2026-11-05 {at}")
-        for at in ("07:11:05", "08:12:05"):
-            with pytest.raises(FakeConnectionError):
-                _poll(adapter, clock, f"2026-11-05 {at}")
+        with pytest.raises(FakeConnectionError):
+            _poll(adapter, clock, "2026-11-05 07:11:05")
 
         with pytest.raises(BrokerSessionLostError, match="since 2026-11-04T23:11:05"):
-            _poll(adapter, clock, "2026-11-05 08:45:05")
+            _poll(adapter, clock, "2026-11-05 08:12:05")
 
     @pytest.mark.usefixtures("sdk")
     def test_a_lost_subscription_on_a_gone_session_ends_the_process(self, adapter, session, clock):
@@ -891,6 +934,32 @@ class TestLostSession:
         with pytest.raises(BrokerSessionLostError, match="since 2026-11-05T01:00:05"):
             _poll(adapter, clock, "2026-11-05 09:15:05")
 
+    @staticmethod
+    def _token_refused(session, monkeypatch) -> None:
+        def kbars(**_query):
+            raise FakeTokenError("kbars: token expired")
+
+        monkeypatch.setattr(session, "kbars", kbars)
+
+    def test_a_refused_token_ends_the_process_at_once(self, adapter, session, clock, monkeypatch):
+        self._token_refused(session, monkeypatch)
+
+        # The adapter logged in at 09:00, the clock's start.
+        with pytest.raises(BrokerSessionLostError, match="since 2026-11-05T01:20:05"):
+            _poll(adapter, clock, "2026-11-05 09:20:05")
+
+    def test_a_token_refused_soon_after_login_waits_out_the_window(
+        self, adapter, session, clock, monkeypatch
+    ):
+        """A login whose token is refused at once would otherwise restart
+        as fast as the supervisor allows."""
+        self._token_refused(session, monkeypatch)
+
+        with pytest.raises(FakeTokenError):
+            _poll(adapter, clock, "2026-11-05 09:05:05")
+        with pytest.raises(BrokerSessionLostError, match="since 2026-11-05T01:05:05"):
+            _poll(adapter, clock, "2026-11-05 09:10:05")  # the seed asked again
+
     def test_a_connection_error_that_clears_does_not_end_the_process(self, adapter, session, clock):
         _poll(adapter, clock, "2026-11-05 08:30:00")  # seeded before the open
         session.session_ended = True
@@ -937,6 +1006,28 @@ class TestLostSession:
         self._lookups_fail(adapter, session, clock, closed.append(last))
 
         with pytest.raises(BrokerSessionLostError, match="since 2026-11-04T21:00:05"):
+            _poll(adapter, clock, "2026-11-05 08:45:05")
+
+    def test_a_close_owed_by_the_contract_an_alias_left_is_not_waited_on(
+        self, adapter, session, clock
+    ):
+        """The roll drops that contract's minutes, so its owed 13:44 does
+        not keep the session due through the break."""
+        TestSegments._day_close_streamed(adapter, session, clock)
+        session.contract = SimpleNamespace(security_type="FUT", code="TXFR1", target_code="TXFL6")
+        _poll(adapter, clock, "2026-11-05 13:46:05")
+        closed = pd.date_range("2026-11-05 13:50:05", "2026-11-05 14:50:05", freq="10min")
+        self._lookups_fail(adapter, session, clock, closed)
+
+        with pytest.raises(BrokerSessionLostError, match="since 2026-11-05T05:50:05"):
+            _poll(adapter, clock, "2026-11-05 15:00:05")
+
+    def test_a_settled_close_leaves_a_lost_session_to_the_next_open(self, adapter, session, clock):
+        TestSegments._night_streamed(adapter, session, clock)
+        closed = pd.date_range("2026-11-05 05:15:05", "2026-11-05 08:30:05", freq="15min")
+        self._lookups_fail(adapter, session, clock, closed)
+
+        with pytest.raises(BrokerSessionLostError, match="since 2026-11-04T21:15:05"):
             _poll(adapter, clock, "2026-11-05 08:45:05")
 
 

@@ -210,7 +210,8 @@ tenth of the timeframe, at least 5 and at most 300 seconds (`default_poll_second
     close by T, and sends nothing late: a time it reaches more than the grace
     after T, or once T's session has closed, is skipped with a Decision
     Skipped alert and a `decision_skipped` event, reason
-    `decision_time_missed` or `decision_session_closed`. A restarted sim
+    `decision_time_missed` or `decision_session_closed`; a failing feed
+    skips it then too, rather than once the feed answers. A restarted sim
     decides each missed time in its catch-up, on the bars before it, as a
     backtest does. A decision cancelled at its session close, and a later
     time the bars cannot decide at (skipped as `decision_time_invalid`; the

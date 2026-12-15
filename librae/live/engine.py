@@ -4682,6 +4682,14 @@ class LiveTrader:
         if any(result.outcome != "success" for result in fetch_results.values()):
             if not self.warmup_ready:
                 self._report_incomplete_warmup()
+            if (
+                self._decide_at is not None
+                and not self._executor.simulation
+                and self._held_store_outage is None
+            ):
+                # No bar came in to decide on, but a time live has missed is
+                # skipped and alerted now, not once the feed answers again.
+                self._pass_over_missed_decision_times()
             return
         if self._on_heartbeat:
             self._on_heartbeat(self._run_id)
@@ -5148,16 +5156,7 @@ class LiveTrader:
         grace = self._staleness_grace(self._primary_subscriptions[0])
         due = self._decision_times(self._last_trigger_at, now if before is None else before)
         if not self._executor.simulation:
-            # Each later time has a later grace and session close, so the
-            # missed ones lead.
-            missed = [
-                decision
-                for decision in due
-                if now > decision.at + grace or now >= self._decision_session_close(decision.at)
-            ]
-            if missed:
-                self._pass_over_decision_times(missed, grace, now)
-                due = due[len(missed) :]
+            due = self._pass_over_decision_times(due, grace, now)
         for decision in due:
             processed = (
                 self._last_cycle_ts is not None and self._last_cycle_ts >= decision.bar_start
@@ -5168,14 +5167,34 @@ class LiveTrader:
             if not self._decide_at_time(decision, late=late):
                 return
 
-    def _pass_over_decision_times(
-        self, missed: Sequence[_DecisionTime], grace: timedelta, now: datetime
-    ) -> None:
-        """Live: record decision times reached too late as skipped, sending nothing.
+    def _pass_over_missed_decision_times(self) -> None:
+        """Live, on a poll that brought no bars: pass over the times
+        ``_fire_decision_times`` would pass over once a fetch goes through."""
+        if self._last_trigger_at is None:
+            return
+        now = self._utc_now()
+        grace = self._staleness_grace(self._primary_subscriptions[0])
+        self._pass_over_decision_times(self._decision_times(self._last_trigger_at, now), grace, now)
 
-        Alerted before the checkpoint, so a store outage cannot lose the alert
-        of a time the run has already passed over.
+    def _pass_over_decision_times(
+        self, due: list[_DecisionTime], grace: timedelta, now: datetime
+    ) -> list[_DecisionTime]:
+        """Live: record the times of ``due`` reached too late as skipped, sending
+        nothing, and return the rest.
+
+        Too late is more than ``grace`` after the time, or once its session
+        has closed. Alerted before the checkpoint, so a store outage cannot
+        lose the alert of a time the run has already passed over.
         """
+        # Each later time has a later grace and session close, so the missed
+        # ones lead.
+        missed = [
+            decision
+            for decision in due
+            if now > decision.at + grace or now >= self._decision_session_close(decision.at)
+        ]
+        if not missed:
+            return due
         self._last_trigger_at = missed[-1].at
         logger.warning(
             "Decision times passed over, reached more than %s after each or after its "
@@ -5208,6 +5227,7 @@ class LiveTrader:
             key="decision time missed",
         )
         self._persist_state()
+        return due[len(missed) :]
 
     def _decide_at_time(self, decision: _DecisionTime, *, late: bool) -> bool:
         """Call the strategy at one decision time on the newest bars before it.

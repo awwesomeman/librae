@@ -1088,6 +1088,7 @@ def _live(
     now: pd.Timestamp,
     placed: list,
     decide_at: tuple[DecideAt, ...] = (TEN_UTC,),
+    timeframe: str = "H1",
     **kwargs,
 ) -> _Runtime:
     """A live ``_Runtime`` whose broker fills each order at once, noting when it was sent."""
@@ -1101,7 +1102,7 @@ def _live(
 
     adapter.place_order.side_effect = place
     runtime = _Runtime(
-        strategy, data, decide_at, timeframe="H1", now=now, order_adapter=adapter, **kwargs
+        strategy, data, decide_at, timeframe=timeframe, now=now, order_adapter=adapter, **kwargs
     )
     return runtime
 
@@ -1259,6 +1260,69 @@ def test_live_fires_a_missed_decision_time_only_within_its_grace(
     )
     assert bool(titled(restarted.alerts, "Decision Skipped")) is not sent
     assert restarted.trader._last_trigger_at == _utc("2025-01-01 10:00")
+
+
+def test_live_passes_over_a_decision_time_while_its_feed_fails() -> None:
+    """The feed fails from 10:00: past that time's grace it is skipped with
+    an alert then, not once the feed answers again."""
+    placed: list = []
+    strategy = _Flip()
+    runtime = _live(strategy, _hourly(), _utc("2025-01-01 09:01"), placed)
+    runtime.poll(_utc("2025-01-01 09:01"))
+    serve = runtime._serve
+
+    def failing(*_args) -> pd.DataFrame:
+        raise ConnectionError("feed down")
+
+    runtime._serve = failing
+    # At the grace's end the time is not missed yet, nor decided on old bars.
+    runtime.poll(_utc("2025-01-01 10:00:05"), _utc("2025-01-01 12:00"))
+    assert _skipped(runtime, "decision_time_missed") == []
+    assert (placed, strategy.calls) == ([], [])
+    assert not titled(runtime.alerts, "Decision Bar Missing")
+
+    runtime.poll(_utc("2025-01-01 12:00:05"))
+
+    assert _skipped(runtime, "decision_time_missed") == ["2025-01-01T10:00:00+00:00"]
+    assert titled(runtime.alerts, "Decision Skipped")
+    runtime._serve = serve
+    runtime.poll(_utc("2025-01-01 12:01"))
+    assert placed == []
+    assert strategy.calls == []
+    assert len(titled(runtime.alerts, "Decision Skipped")) == 1
+
+
+def test_live_skips_the_day_close_decision_when_its_feed_fails_to_the_close() -> None:
+    """TAIFEX's 13:44 decision with the feed failing from 13:44: the day
+    session closes at 13:45, inside the two-minute grace, and the time is
+    skipped then as one its session closed on."""
+    placed: list = []
+    strategy = _Flip()
+    data = _frame(_taifex_minutes((date(2026, 3, 3),)))
+    start = pd.Timestamp("2026-03-03 13:40:05", tz=TAIPEI).tz_convert("UTC")
+    runtime = _live(
+        strategy,
+        data,
+        start,
+        placed,
+        decide_at=(CLOSE_MINUS_ONE,),
+        timeframe="M1",
+        calendar_id="XTAIFEX",
+    )
+    runtime.poll(start)
+
+    def failing(*_args) -> pd.DataFrame:
+        raise ConnectionError("feed down")
+
+    runtime._serve = failing
+    runtime.poll(pd.Timestamp("2026-03-03 13:44:30", tz=TAIPEI).tz_convert("UTC"))
+    assert _skipped(runtime, "decision_session_closed") == []
+
+    runtime.poll(pd.Timestamp("2026-03-03 13:45:30", tz=TAIPEI).tz_convert("UTC"))
+
+    assert _skipped(runtime, "decision_session_closed") == ["2026-03-03T05:44:00+00:00"]
+    assert titled(runtime.alerts, "Decision Skipped")
+    assert (placed, strategy.calls) == ([], [])
 
 
 def test_the_loop_wakes_at_the_decision_time_and_retries_until_it_fires() -> None:
