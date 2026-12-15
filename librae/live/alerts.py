@@ -177,7 +177,7 @@ EVENTS: Mapping[str, EventKind] = {
     "startup_failed": EventKind(
         "Startup Failed",
         Level.ACTION,
-        action="Check the database and its schema",
+        action="Fix what the reason names; it restarts itself",
     ),
     "decision_skipped": EventKind(
         "Decision Skipped",

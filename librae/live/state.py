@@ -50,13 +50,15 @@ def _timestamps_from_dict(raw: dict, *, field: str) -> dict[str, datetime]:
 # Bump whenever this document or a persisted nested dataclass changes shape
 # or meaning. Old checkpoints are deliberately rejected instead of silently
 # defaulted.
-_STATE_SCHEMA_VERSION = 37
+_STATE_SCHEMA_VERSION = 38
 # The one exception: previous versions that lack only fields no build writing
 # them recorded, which load empty, as that build's own restart would. Each bump
 # decides afresh which of its previous versions are additive in the same way.
-# Version 36 lacks ``pending_trigger_at`` and ``last_trigger_at``, which only a
-# run with ``decide_at`` writes, and no version 36 build ran one in sim or live.
-_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS: tuple[int, ...] = (36,)
+# Version 36 also lacks ``pending_trigger_at`` and ``last_trigger_at``, which
+# only a run with ``decide_at`` writes, and no version 36 build ran one in sim
+# or live. Versions 36 and 37 lack ``entered_groups``, which only a live run's
+# queued order groups set, and neither ran live.
+_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS: tuple[int, ...] = (36, 37)
 
 
 def normalize_runtime_revision(
@@ -405,6 +407,8 @@ class LiveRuntimeState:
     entries_paused: bool = False
     # Queued groups that have sent no leg yet, so the entry checks still judge them.
     unstarted_groups: list[str] = field(default_factory=list)
+    # Queued groups that have sent an entry, which their other entries hedge.
+    entered_groups: list[str] = field(default_factory=list)
     adv_session_labels: dict[str, str] = field(default_factory=dict)
     adv_filled_quantities: dict[str, float] = field(default_factory=dict)
 
@@ -526,6 +530,7 @@ class LiveRuntimeState:
             "failed_rebalance_symbols": list(self.failed_rebalance_symbols),
             "entries_paused": self.entries_paused,
             "unstarted_groups": list(self.unstarted_groups),
+            "entered_groups": list(self.entered_groups),
             "adv_session_labels": self.adv_session_labels,
             "adv_filled_quantities": self.adv_filled_quantities,
         }
@@ -605,12 +610,10 @@ class LiveRuntimeState:
             ),
             pending_trigger_at=(
                 _timestamps_from_dict(raw["pending_trigger_at"], field="pending_trigger_at")
-                if schema_version == _STATE_SCHEMA_VERSION
+                if schema_version > 36
                 else {}
             ),
-            last_trigger_at=(
-                _to_utc(raw["last_trigger_at"]) if schema_version == _STATE_SCHEMA_VERSION else None
-            ),
+            last_trigger_at=_to_utc(raw["last_trigger_at"]) if schema_version > 36 else None,
             active_orders=[TrackedOrder.from_dict(item) for item in raw["active_orders"]],
             live_rebalance=(
                 LiveRebalance.from_dict(raw["live_rebalance"])
@@ -641,6 +644,11 @@ class LiveRuntimeState:
             failed_rebalance_symbols=[str(symbol) for symbol in raw["failed_rebalance_symbols"]],
             entries_paused=bool(raw["entries_paused"]),
             unstarted_groups=[str(group_id) for group_id in raw["unstarted_groups"]],
+            entered_groups=(
+                [str(group_id) for group_id in raw["entered_groups"]]
+                if schema_version == _STATE_SCHEMA_VERSION
+                else []
+            ),
             adv_session_labels={
                 str(symbol): str(label) for symbol, label in raw["adv_session_labels"].items()
             },

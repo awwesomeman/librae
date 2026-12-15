@@ -30,6 +30,7 @@ from librae.core.strategy import OrderIntent, PortfolioWeights, PositionState, S
 from tests.engine.live_factories import (
     TEST_CLOCK_NOW,
     _test_cfg,
+    capture_alerts,
     make_live_runner,
     make_live_trader,
     with_run_leases,
@@ -447,6 +448,38 @@ class TestLiveReversal:
         assert trader._halted is True
         position = trader._positions[SYMBOL]
         assert (position.side, position.quantity) == ("long", pytest.approx(left))
+
+    def test_a_restart_between_the_legs_drops_the_entry_it_planned(self):
+        """However long the restart took, its entry would go out on a decision from before it."""
+        adapter = _live_adapter(close=WORKING)
+        trader, _ = _live_trader(adapter)
+        _decide(trader, _reversal())
+        assert _placed(adapter) == [("sell", "close")]
+        alerts: list[dict] = []
+        events: list = []
+
+        # The process dies with the entry queued; the close fills meanwhile.
+        restarted = make_live_trader(
+            _LongThenReverse(),
+            adapter,
+            config=_config("live"),
+            state_store=trader._state_store,
+            on_runtime_event=events.append,
+        )
+        capture_alerts(restarted, alerts)
+        restarted._initialize_run()
+        restarted._advance_live_orders()
+
+        assert _placed(adapter) == [("sell", "close")]
+        assert restarted._active_orders == []
+        assert restarted._positions == {}
+        assert restarted._halted is False
+        [skipped] = [event for event in events if event.event_type == "decision_skipped"]
+        assert skipped.detail["reason"] == "planned_before_restart"
+        assert [alert["kind"] for alert in alerts if alert["kind"] == "decision_skipped"] == [
+            "decision_skipped"
+        ]
+        assert restarted._state_store.load(restarted._state_key).active_orders == []
 
 
 class _ShortWhileLong(Strategy):

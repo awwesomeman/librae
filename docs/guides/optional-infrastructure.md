@@ -56,10 +56,9 @@ see [Schema revisions](#schema-revisions) for an existing database.
 new write requires a complete non-empty identity list. The reference
 live factory treats `backtest_runs` registration as a startup precondition: if the
 foreign-key parent cannot be written, construction fails before polling or
-order execution and emits a distinct **Startup Failed** alert when a notifier
-is configured. That alert means persistence startup failed, not that a run
-started without a run row. Other analytics callbacks remain best-effort
-after successful registration.
+order execution and emits a **Startup Failed** alert naming the run row when a
+notifier is configured; no run starts without one. Other analytics callbacks
+remain best-effort after successful registration.
 
 For a database outside the reference Compose setup, run the script with a
 database-owner connection and set `POSTGRES_APP_PASSWORD` and
