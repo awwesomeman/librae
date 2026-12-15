@@ -541,7 +541,7 @@ def test_memory_store_lease_is_exclusive_until_release():
     assert store.acquire_lease("live:abc") is True
 
 
-@pytest.mark.parametrize("version_delta", [-2, 1])
+@pytest.mark.parametrize("version_delta", [-3, 1])
 def test_runtime_state_rejects_non_current_schema(version_delta):
     raw = LiveRuntimeState(
         state_key="sim:abc",
@@ -559,9 +559,8 @@ def test_runtime_state_rejects_non_current_schema(version_delta):
         LiveRuntimeState.from_dict(raw)
 
 
-def test_the_previous_version_loads_without_decision_times():
-    """Only a run with decide_at writes them, and none ran in sim or live before."""
-    raw = LiveRuntimeState(
+def _checkpoint_with_decision_times_and_entered_groups() -> dict:
+    return LiveRuntimeState(
         state_key="sim:abc",
         run_id="run-1",
         config_hash="abc",
@@ -570,14 +569,40 @@ def test_the_previous_version_loads_without_decision_times():
         cash=1_000.0,
         pending_trigger_at={"BTC/USDT": datetime(2025, 1, 2, 1, tzinfo=UTC)},
         last_trigger_at=datetime(2025, 1, 2, 1, tzinfo=UTC),
+        entered_groups=["pair"],
     ).to_dict()
+
+
+def test_the_previous_version_loads_without_entered_groups():
+    """Only a live run's queued groups set them, and none ran live before."""
+    raw = _checkpoint_with_decision_times_and_entered_groups()
     raw["schema_version"] -= 1
-    del raw["pending_trigger_at"], raw["last_trigger_at"]
+    del raw["entered_groups"]
+
+    restored = LiveRuntimeState.from_dict(raw)
+
+    assert restored.entered_groups == []
+    assert restored.pending_trigger_at == {"BTC/USDT": datetime(2025, 1, 2, 1, tzinfo=UTC)}
+    assert restored.last_trigger_at == datetime(2025, 1, 2, 1, tzinfo=UTC)
+
+
+def test_the_version_before_it_loads_without_decision_times_either():
+    """Only a run with decide_at writes them, and none ran in sim or live before."""
+    raw = _checkpoint_with_decision_times_and_entered_groups()
+    raw["schema_version"] -= 2
+    del raw["pending_trigger_at"], raw["last_trigger_at"], raw["entered_groups"]
 
     restored = LiveRuntimeState.from_dict(raw)
 
     assert restored.pending_trigger_at == {}
     assert restored.last_trigger_at is None
+    assert restored.entered_groups == []
+
+
+def test_entered_groups_survive_a_checkpoint_round_trip():
+    raw = _checkpoint_with_decision_times_and_entered_groups()
+
+    assert LiveRuntimeState.from_dict(raw).entered_groups == ["pair"]
 
 
 def test_runtime_state_rejects_missing_required_fact_instead_of_defaulting():

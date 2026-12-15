@@ -2,7 +2,8 @@
 
 An entry among them is dropped with a ``decision_skipped`` event (reason
 ``planned_before_restart``): it was decided on bars from before the restart.
-Exits still go out, and so do the legs of a group that has started.
+Exits still go out, and so do the entries of a group whose entry already went
+out, which hedge it.
 """
 
 from __future__ import annotations
@@ -113,6 +114,93 @@ def test_a_group_with_a_leg_sent_finishes():
 
     assert _effects(adapter) == [("BBB", "open")]
     assert set(restarted._positions) == {"AAA", "BBB"}
+    assert _dropped(events) == []
+
+
+def _sent_first_leg_then_died(decision, positions):
+    """A store holding ``decision`` whose first leg went out and rests, by a process now gone."""
+    store = MemoryLiveStateStore(restart_durable_for_tests=True)
+    working = _adapter(below_minimum="")
+    working.place_order.side_effect = lambda signal: _resting(signal["client_order_id"])
+    trader, _, _ = _trader(working, state_store=store)
+    trader._positions = positions
+    trader._execute_live_decision(decision, _bars(), TEST_CLOCK_NOW)
+    first, second = trader._active_orders
+    assert first.placement_attempted and not second.placement_attempted
+    return store
+
+
+@pytest.mark.parametrize(
+    ("polled", "venue_aaa", "still_working"),
+    [
+        (lambda order_id: _broker_report(order_id=order_id, quantity=1.0), 0.0, False),
+        (lambda order_id: _resting(order_id), 1.0, True),
+        (
+            lambda order_id: {
+                **_broker_report(order_id=order_id, quantity=1.0, filled=0.4),
+                "status": "partially_filled",
+            },
+            0.6,
+            True,
+        ),
+    ],
+    ids=["exit-filled", "exit-working", "exit-partly-filled"],
+)
+def test_a_group_whose_only_sent_leg_was_an_exit_loses_its_entries(
+    polled, venue_aaa, still_working
+):
+    """Its sent exit needs no hedge, so its entry would only trade an old decision."""
+    rotation = [
+        OrderIntent(action="close", symbol="AAA", group_id="rotation"),
+        OrderIntent(action="long", symbol="BBB", quantity=1.0, group_id="rotation"),
+    ]
+    held = replace(_position("AAA"), group_id="rotation")
+    store = _sent_first_leg_then_died(rotation, {"AAA": held})
+    adapter = _adapter(below_minimum="")
+    adapter.get_order.side_effect = lambda order_id, _symbol: polled(order_id)
+    restarted, events = _new_process(store, adapter, held=set())
+    adapter.get_position.side_effect = lambda request: {
+        "symbol": request.symbol,
+        "size": venue_aaa if request.symbol == "AAA" else 0.0,
+        "avg_price": 100.0,
+        "unrealized_pnl": 0.0,
+    }
+
+    restarted._initialize_run()
+    restarted._advance_live_orders()
+
+    adapter.place_order.assert_not_called()
+    assert _dropped(events) == [("BBB", "open")]
+    assert [order.request.symbol for order in restarted._active_orders] == (
+        ["AAA"] if still_working else []
+    )
+
+
+def test_a_group_whose_add_filled_during_the_restart_keeps_its_entries():
+    """The add went out, so the rest of its group hedges it."""
+    pair = [
+        OrderIntent(action="long", symbol="AAA", quantity=1.0, group_id="pair"),
+        OrderIntent(action="long", symbol="BBB", quantity=1.0, group_id="pair"),
+    ]
+    held = replace(_position("AAA"), group_id="pair")
+    store = _sent_first_leg_then_died(pair, {"AAA": held})
+    adapter = _adapter(below_minimum="")
+    adapter.get_order.side_effect = lambda order_id, _symbol: _broker_report(
+        order_id=order_id, quantity=1.0
+    )
+    restarted, events = _new_process(store, adapter, held=set())
+    adapter.get_position.side_effect = lambda request: {
+        "symbol": request.symbol,
+        "size": 2.0 if request.symbol == "AAA" else 0.0,
+        "avg_price": 100.0,
+        "unrealized_pnl": 0.0,
+    }
+
+    restarted._initialize_run()
+    restarted._advance_live_orders()
+
+    assert _effects(adapter) == [("BBB", "open")]
+    assert restarted._positions["AAA"].quantity == pytest.approx(2.0)
     assert _dropped(events) == []
 
 

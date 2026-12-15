@@ -107,9 +107,10 @@ the checkpoint holds queued but never sent, since they were decided on bars
 from before the restart: each is a `decision_skipped` event (reason
 `planned_before_restart`), under one **Decision Skipped** alert, and the
 strategy's next decision, or a target rebalance's next replan, plans again
-from fresh bars. Exits are never dropped, nor is any leg of a group that has
-started; a group not yet started keeps its exits. A drop the store does not
-take fails the start, recording nothing. The row's `error` keeps what a
+from fresh bars. Exits are never dropped. A group whose entry already went
+out keeps its other entries, which hedge it; any other group keeps only its
+exits. The groups that have sent an entry are checkpointed at placement. A
+drop the store does not take fails the start, recording nothing. The row's `error` keeps what a
 failed placement raised: the venue's reason for a definite refusal, which is
 `rejected`, or the error of an unknown outcome, whose status stays unresolved
 because the order may still rest at the venue; an unknown outcome's error is

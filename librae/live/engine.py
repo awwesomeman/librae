@@ -1195,6 +1195,9 @@ class LiveTrader:
         # checks still judge. Checkpointed: a restart must neither send an
         # unjudged group nor re-judge a started one.
         self._unstarted_groups: set[str] = set()
+        # Queued groups that have sent an entry, whose other entries hedge it,
+        # so a restart still sends them. Checkpointed.
+        self._entered_groups: set[str] = set()
         # Set only while a flatten submits its exits, before it halts the account.
         self._flatten_at: datetime | None = None
         # The last order an entry fill was booked for, until the risk limits are checked.
@@ -1617,6 +1620,7 @@ class LiveTrader:
             failed_rebalance_symbols=sorted(self._failed_rebalance_symbols),
             entries_paused=self._entries_paused,
             unstarted_groups=sorted(self._unstarted_groups),
+            entered_groups=sorted(self._entered_groups),
             adv_session_labels=dict(self._adv_session_labels),
             adv_filled_quantities=dict(self._adv_filled_quantities),
         )
@@ -1694,6 +1698,7 @@ class LiveTrader:
         self._pending_ohlcv = list(state.pending_ohlcv)
         self._active_orders = state.active_orders
         self._unstarted_groups = set(state.unstarted_groups)
+        self._entered_groups = set(state.entered_groups)
         self._live_rebalance = state.live_rebalance
         self._equity_peak = state.equity_peak
         self._prev_equity = state.prev_equity
@@ -3722,21 +3727,18 @@ class LiveTrader:
         They were decided and sized on bars from before the restart, however
         long ago that was. The strategy's next decision, or a target
         rebalance's next replan, plans again from fresh bars. Exits are never
-        dropped, nor is any leg of a group that has started, whose sent legs
-        would otherwise stay unhedged; a group not yet started keeps its
-        exits. The drop is written before it is recorded or alerted; a failed
-        write puts the queue back and fails the start, so the next start
-        drops and reports them once.
+        dropped. A group whose entry already went out keeps its other
+        entries, which hedge it; any other group keeps only its exits. The
+        drop is written before it is recorded or alerted; a failed write puts
+        the queue back and fails the start, so the next start drops and
+        reports them once.
         """
         legs = [
             tracked
             for tracked in self._active_orders
             if not tracked.placement_attempted
             and tracked.request.position_effect in ("open", "add")
-            and (
-                tracked.request.group_id is None
-                or tracked.request.group_id in self._unstarted_groups
-            )
+            and tracked.request.group_id not in self._entered_groups
         ]
         if not legs:
             return
@@ -7135,6 +7137,7 @@ class LiveTrader:
         self._unstarted_groups = {
             request.group_id for request in requests if request.group_id is not None
         }
+        self._entered_groups = set()
         self._persist_state(*queued)
         self._advance_live_orders()
         return not self._active_orders and not self._halted
@@ -7362,12 +7365,19 @@ class LiveTrader:
                 attempted_at = self._clock()
                 if attempted_at.tzinfo is None:
                     raise ValueError("clock must return a timezone-aware datetime")
-                unsent = (set(self._unstarted_groups), self._leg_ahead_of_bar)
+                unsent = (
+                    set(self._unstarted_groups),
+                    set(self._entered_groups),
+                    self._leg_ahead_of_bar,
+                )
                 tracked.placement_attempted = True
                 tracked.placement_attempted_at = attempted_at.astimezone(UTC)
-                # Its first leg starts a group, recorded in the same write.
+                # Its first leg starts a group, and its first entry enters it,
+                # recorded in the same write.
                 if request.group_id is not None:
                     self._unstarted_groups.discard(request.group_id)
+                    if request.position_effect in ("open", "add"):
+                        self._entered_groups.add(request.group_id)
                 if self._live_rebalance is not None and self._rebalance_bar is None:
                     self._leg_ahead_of_bar = True
                 try:
@@ -7377,7 +7387,7 @@ class LiveTrader:
                     # poll would look it up, find nothing and halt as ambiguous.
                     tracked.placement_attempted = False
                     tracked.placement_attempted_at = None
-                    self._unstarted_groups, self._leg_ahead_of_bar = unsent
+                    self._unstarted_groups, self._entered_groups, self._leg_ahead_of_bar = unsent
                     raise
                 try:
                     report = self._timed_order_call(
