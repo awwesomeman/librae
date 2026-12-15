@@ -104,6 +104,12 @@ def _require_shioaji():
 # Which one a network blip raises has not been observed live.
 _UNANSWERED_ERRORS = ("ShioajiConnectionError", "ShioajiTimeoutError", "SystemMaintenance")
 
+# The subcode of a call the SDK made with no session to the server, so the
+# venue never saw it. Its type varies: on 2026-12-09 every contract lookup
+# raised it as ShioajiValueError until the process restarted (see
+# ``shioaji_stream``).
+_NO_SESSION_SUBCODE = "SessionNotEstablished"
+
 
 def _unanswered_reads_unavailable[**P, R](
     read: Callable[Concatenate[ShioajiAdapter, P], R],
@@ -122,7 +128,12 @@ def _unanswered_reads_unavailable[**P, R](
             # An SDK error implies the SDK is imported; without it nothing classifies.
             sdk = sys.modules.get("shioaji")
             unanswered = tuple(getattr(sdk, name) for name in _UNANSWERED_ERRORS) if sdk else ()
-            if not isinstance(exc, unanswered):
+            no_session = (
+                sdk is not None
+                and isinstance(exc, sdk.ShioajiError)
+                and _NO_SESSION_SUBCODE in str(exc)
+            )
+            if not (isinstance(exc, unanswered) or no_session):
                 raise
             raise BrokerUnavailableError(str(exc)) from exc
 

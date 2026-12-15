@@ -213,6 +213,38 @@ def _build_alerts(notifier: Notifier | None) -> Alerts:
     )
 
 
+def _alert_adapter_failed(
+    notifier: Notifier | None, config: RunConfig, name: str, error: Exception
+) -> None:
+    """Alert **Startup Failed** for an adapter that did not start, and wait for it to go out.
+
+    Building one logs in to its broker, before the run's own alerts exist.
+    The supervisor restarts a process that fails there, and while the cause
+    lasts every start fails the same way: without this, positions and
+    resting orders would go unwatched with nothing said.
+    """
+    try:
+        alerts = _build_alerts(notifier)
+    except Exception:
+        logger.exception("Startup Failed alert not sent")
+        return
+    alerts.bind(
+        strategy=config.strategy_name,
+        account=config.account_id,
+        live=config.mode == "live",
+        currency=config.account.currency,
+        clock=lambda: datetime.now(UTC),
+        inhibited=lambda: False,
+    )
+    alerts.fire(
+        "startup_failed",
+        f"the {name} adapter did not start ({type(error).__name__}: {error}); "
+        "trading did not start.",
+        key=f"{name} not started",
+    )
+    alerts.close()
+
+
 def _build_state_store() -> object:
     try:
         from librae.db.timescale_state import TimescaleLiveStateStore
@@ -680,6 +712,16 @@ def build_live_trader(
     # Refuse a calendar conflict between the config and an injected source
     # before any adapter is constructed (and logs in).
     _resolve_effective_calendars_from_capabilities(instruments, override_capabilities)
+
+    def start_adapter(name: str, *, trading: bool, instrument_type: str | None) -> object:
+        try:
+            return _build_adapter(
+                name, trading=trading, factories=factories, instrument_type=instrument_type
+            )
+        except Exception as exc:
+            _alert_adapter_failed(resolved_notifier, config, name, exc)
+            raise
+
     adapter_instances: dict[tuple[str, str, str], object] = {}
     data_adapters: dict[str, object] = {}
     for symbol, instrument in instruments.items():
@@ -700,10 +742,9 @@ def build_live_trader(
         key = (instrument.data_adapter, instrument.data_source, instrument.instrument_type)
         instance = adapter_instances.get(key)
         if instance is None:
-            instance = _build_adapter(
+            instance = start_adapter(
                 instrument.data_adapter,
                 trading=trading,
-                factories=factories,
                 instrument_type=instrument.instrument_type,
             )
             adapter_instances[key] = instance
@@ -742,10 +783,9 @@ def build_live_trader(
                 instance = (
                     data_instance
                     if adapter_name == instrument.data_adapter
-                    else _build_adapter(
+                    else start_adapter(
                         broker,
                         trading=True,
-                        factories=factories,
                         instrument_type=instrument.instrument_type,
                     )
                 )

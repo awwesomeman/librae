@@ -1589,6 +1589,43 @@ def test_a_start_failing_on_its_run_row_still_delivers_startup_failed() -> None:
     assert "<b>Startup Failed" in text.split("\n")[0]
 
 
+def test_a_start_whose_broker_login_fails_rings_startup_failed() -> None:
+    """A supervisor that keeps restarting a process failing at login would otherwise be silent."""
+
+    class Recording:
+        enabled = True
+
+        def __init__(self) -> None:
+            self.sent: list[tuple[str, bool]] = []
+
+        def send_message(self, text: str, *, audience: str, silent: bool) -> None:
+            time.sleep(0.2)  # a network send: it lands only if someone waits
+            self.sent.append((text, silent))
+
+    notifier = Recording()
+    with (
+        patch(
+            "librae.orchestration.live._build_adapter",
+            side_effect=RuntimeError("login refused: SessionNotEstablished"),
+        ),
+        patch("librae.orchestration.live._build_notifier", return_value=notifier),
+        pytest.raises(RuntimeError, match="login refused"),
+    ):
+        build_live_trader(
+            MagicMock(),
+            lambda frame: frame,
+            config=make_test_cfg(mode="live", broker="binance"),
+            runtime_revision="test-runtime",
+            state_store=MemoryLiveStateStore(),
+            telegram_config=None,
+        )
+
+    [(text, silent)] = notifier.sent
+    assert "<b>Startup Failed" in text.split("\n")[0]
+    assert "login refused: SessionNotEstablished" in text
+    assert silent is False
+
+
 def test_timescale_callbacks_mark_financing_writes_critical() -> None:
     """Irreplaceable event writes must request immediate alerts."""
     config = make_test_cfg(mode="sim")

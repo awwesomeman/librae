@@ -102,7 +102,13 @@ shape; it is not a business/domain version.
 and active order facts for audit/idempotency without growing the checkpoint.
 Placement-attempted and its UTC wall-clock timestamp are saved before network
 I/O, so an ambiguous placement outcome is looked up rather than blindly
-retried, and local order age survives restart. The row's `error` keeps what a
+retried, and local order age survives restart. A start drops the entries
+the checkpoint holds queued but never sent, since they were decided on bars
+from before the restart: each is a `decision_skipped` event (reason
+`planned_before_restart`), under one **Decision Skipped** alert, and the
+strategy decides again on its next bar. Queued exits still go out, as does
+every leg of a group that has started; a group not yet started is dropped
+whole when any leg opens or adds. The row's `error` keeps what a
 failed placement raised: the venue's reason for a definite refusal, which is
 `rejected`, or the error of an unknown outcome, whose status stays unresolved
 because the order may still rest at the venue; an unknown outcome's error is
@@ -201,7 +207,8 @@ later answer unlocks it, since a cache, a warmup or a backoff says nothing
 about the session. From that cycle on no strategy decision is made and
 no order is placed: queued orders, and the exits of a flatten waiting on its
 halt's cancels, stay in the checkpoint for the next process to send after
-startup reconciliation. Periodic reconciliation stops too: a read failing on
+startup reconciliation, which drops the queued entries (see
+[Reconciliation](#reconciliation-live-only)). Periodic reconciliation stops too: a read failing on
 the dead session would halt an account the next process reconciles anyway.
 Between poll cycles the run then exits: **Broker Session Lost** alerts, no
 clean stop is recorded, and the supervisor starts a new process, which logs

@@ -38,7 +38,10 @@ same fill point; live sends the entry only after the close has filled.
   the symbol. A close that ends any way but filled (rejected, cancelled,
   expired, timed out, partly filled), for a grouped position too, halts the
   account and drops the entry; so does any halt before the entry is sent. A
-  failed entry halts as any failed ungrouped order does.
+  failed entry halts as any failed ungrouped order does. A restart before
+  the entry is sent drops it, since it was decided before the restart
+  ([restart](live-operations.md#reconciliation-live-only)); the position
+  ends flat once the close fills.
 - An entry refused because the opposite position is still open, whether no
   close came before it or that close did not complete, is a `decision_skipped`
   event (reason `opposite_side`) and is logged once per symbol per run.

@@ -1929,13 +1929,26 @@ def _sdk_errors() -> SimpleNamespace:
     class TokenError(ShioajiError):
         pass
 
+    class ShioajiValueError(ShioajiError, ValueError):
+        pass
+
     return SimpleNamespace(
+        ShioajiError=ShioajiError,
         ShioajiConnectionError=ShioajiConnectionError,
         ShioajiTimeoutError=ShioajiTimeoutError,
         SystemMaintenance=SystemMaintenance,
         TokenError=TokenError,
+        ShioajiValueError=ShioajiValueError,
         Action=SimpleNamespace(Buy="Buy", Sell="Sell"),
     )
+
+
+# What every call to the SDK's contracts API raised, with the session gone, for
+# eight and a half hours on 2026-12-09.
+_SESSION_NOT_ESTABLISHED = (
+    "contracts: transient transport failure: Session error SolClient send request "
+    "api/v1/data/contracts_version, code: NotReady, SubCode(SessionNotEstablished)"
+)
 
 
 def _failing_read(read: str, error: Exception):
@@ -1974,6 +1987,19 @@ class TestUnansweredReads:
         sdk = _sdk_errors()
         monkeypatch.setitem(sys.modules, "shioaji", sdk)
         original = getattr(sdk, error_name)("no answer")
+        _, call = _failing_read(read, original)
+
+        with pytest.raises(BrokerUnavailableError) as raised:
+            call()
+
+        assert raised.value.__cause__ is original
+
+    @pytest.mark.parametrize("read", _READS)
+    def test_a_read_with_no_session_is_unavailable_whatever_its_type(self, monkeypatch, read):
+        """Halting on it would beat the restart a lost session ends in."""
+        sdk = _sdk_errors()
+        monkeypatch.setitem(sys.modules, "shioaji", sdk)
+        original = sdk.ShioajiValueError(_SESSION_NOT_ESTABLISHED)
         _, call = _failing_read(read, original)
 
         with pytest.raises(BrokerUnavailableError) as raised:
