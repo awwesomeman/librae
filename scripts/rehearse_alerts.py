@@ -108,6 +108,12 @@ SAMPLES: dict[str, tuple[str, str | None]] = {
         "settles nor rolls it. Not halted.",
         "TXFR1",
     ),
+    "roll_skipped": (
+        "holds 1 long of TX202611, but its schedule holds TX202612 from this session, and "
+        "a halted account does not roll; TX202611 is settled at its final settlement "
+        "price after 2026-11-18 13:30, outside the ledger.",
+        "TXFR1",
+    ),
     "run_crashed": ("KeyError: 'close'; positions kept: TXFR1 +1.", None),
     "startup_failed": (
         "run metadata for run-1 not stored (OperationalError: connection refused); "
@@ -201,6 +207,7 @@ KEYS: dict[str, str] = {
     "poll_failing": "3 cycles in a row",
     "exit_skipped": "TXFR1 close without mark",
     "contract_overdue": "TXFR1 no new bars",
+    "roll_skipped": "TXFR1 TX202611 not rolled",
     "run_crashed": "KeyError 'close'",
     "startup_failed": "run metadata not stored",
     "stale_data": "TXFR1 M1 no new bar",

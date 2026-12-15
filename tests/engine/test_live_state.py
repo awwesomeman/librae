@@ -541,7 +541,7 @@ def test_memory_store_lease_is_exclusive_until_release():
     assert store.acquire_lease("live:abc") is True
 
 
-@pytest.mark.parametrize("version_delta", [-3, 1])
+@pytest.mark.parametrize("version_delta", [-4, 1])
 def test_runtime_state_rejects_non_current_schema(version_delta):
     raw = LiveRuntimeState(
         state_key="sim:abc",
@@ -559,6 +559,27 @@ def test_runtime_state_rejects_non_current_schema(version_delta):
         LiveRuntimeState.from_dict(raw)
 
 
+def _roll_leg() -> TrackedOrder:
+    return TrackedOrder(
+        request=OrderRequest(
+            client_order_id="strategy-TXR1-rollopen-1",
+            symbol="TXR1",
+            side="buy",
+            quantity=2.0,
+            order_type="market",
+            submitted_at=datetime(2025, 1, 2, tzinfo=UTC),
+            reason="roll",
+            venue_symbol="TXFA5",
+            security_type="FUT",
+            contract_month="202501",
+            reference_price=20_000.0,
+        ),
+        not_before=datetime(2025, 1, 2, 7, tzinfo=UTC),
+        roll=True,
+        roll_group_id="pair",
+    )
+
+
 def _checkpoint_with_decision_times_and_entered_groups() -> dict:
     return LiveRuntimeState(
         state_key="sim:abc",
@@ -570,13 +591,40 @@ def _checkpoint_with_decision_times_and_entered_groups() -> dict:
         pending_trigger_at={"BTC/USDT": datetime(2025, 1, 2, 1, tzinfo=UTC)},
         last_trigger_at=datetime(2025, 1, 2, 1, tzinfo=UTC),
         entered_groups=["pair"],
+        active_orders=[_roll_leg()],
     ).to_dict()
 
 
-def test_the_previous_version_loads_without_entered_groups():
-    """Only a live run's queued groups set them, and none ran live before."""
-    raw = _checkpoint_with_decision_times_and_entered_groups()
+def _before_live_rolls(raw: dict) -> dict:
+    for order in raw["active_orders"]:
+        del order["not_before"], order["roll"], order["roll_group_id"]
+    return raw
+
+
+def test_a_roll_leg_survives_a_checkpoint_round_trip():
+    [restored] = LiveRuntimeState.from_dict(
+        _checkpoint_with_decision_times_and_entered_groups()
+    ).active_orders
+
+    assert restored == _roll_leg()
+
+
+def test_the_previous_version_loads_its_orders_as_no_roll():
+    """Only a live roll sets them, and none ran before."""
+    raw = _before_live_rolls(_checkpoint_with_decision_times_and_entered_groups())
     raw["schema_version"] -= 1
+
+    restored = LiveRuntimeState.from_dict(raw)
+
+    [order] = restored.active_orders
+    assert (order.not_before, order.roll, order.roll_group_id) == (None, False, None)
+    assert restored.entered_groups == ["pair"]
+
+
+def test_the_version_before_it_loads_without_entered_groups():
+    """Only a live run's queued groups set them, and none ran live before."""
+    raw = _before_live_rolls(_checkpoint_with_decision_times_and_entered_groups())
+    raw["schema_version"] -= 2
     del raw["entered_groups"]
 
     restored = LiveRuntimeState.from_dict(raw)
@@ -586,10 +634,10 @@ def test_the_previous_version_loads_without_entered_groups():
     assert restored.last_trigger_at == datetime(2025, 1, 2, 1, tzinfo=UTC)
 
 
-def test_the_version_before_it_loads_without_decision_times_either():
+def test_the_version_before_those_loads_without_decision_times_either():
     """Only a run with decide_at writes them, and none ran in sim or live before."""
-    raw = _checkpoint_with_decision_times_and_entered_groups()
-    raw["schema_version"] -= 2
+    raw = _before_live_rolls(_checkpoint_with_decision_times_and_entered_groups())
+    raw["schema_version"] -= 3
     del raw["pending_trigger_at"], raw["last_trigger_at"], raw["entered_groups"]
 
     restored = LiveRuntimeState.from_dict(raw)

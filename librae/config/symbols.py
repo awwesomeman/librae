@@ -627,9 +627,9 @@ class SymbolInfo:
         """The contract this rolled series holds at the bar starting at ``ts``,
         as ``<product><YYYYMM>``: its product's schedule on the bar's session.
 
-        A position entered at ``entry_at`` holds ``rolled_contract(entry_at)``,
-        since entries fill on the scheduled contract and each roll restarts
-        the position.
+        A position holds the contract of its entry's session
+        (``held_contract``), since entries fill on the scheduled contract and
+        each roll restarts the position.
         """
         from librae.core.trading_calendar import session_label
 
@@ -638,6 +638,22 @@ class SymbolInfo:
         product = _BUILTIN_PRODUCTS[self.product]
         assert product.calendar_id is not None  # a product with a roll schedule has one
         return product.rolled_contract(session_label(ts, product.calendar_id))
+
+    def held_contract(self, entry_at: datetime) -> str:
+        """The contract a position of this rolled series holds, entered at ``entry_at``.
+
+        ``rolled_contract`` of the session the fill counts toward
+        (``execution_session_label``): a simulated fill is at a bar's start,
+        but a broker's is an instant, which may fall on a segment's close,
+        where no bar starts.
+        """
+        from librae.core.trading_calendar import execution_session_label
+
+        if not self.roll or self.product is None:
+            raise ValueError(f"{self.symbol!r} is not a rolled series")
+        product = _BUILTIN_PRODUCTS[self.product]
+        assert product.calendar_id is not None  # a product with a roll schedule has one
+        return product.rolled_contract(execution_session_label(entry_at, product.calendar_id))
 
     def normalize_quantity(self, quantity: float) -> float:
         """Round a requested quantity toward zero and enforce its minimum."""

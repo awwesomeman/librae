@@ -233,9 +233,8 @@ def test_roll_is_refused_on_an_exact_contract() -> None:
         )
 
 
-def test_roll_is_refused_in_a_live_run() -> None:
-    with pytest.raises(ValueError, match="a live run does not roll positions yet"):
-        _config(mode="live", broker="shioaji")
+def test_a_live_run_may_roll() -> None:
+    assert _config(mode="live", broker="shioaji").mode == "live"
 
 
 def test_roll_must_be_a_bool() -> None:

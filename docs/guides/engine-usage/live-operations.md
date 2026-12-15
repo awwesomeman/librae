@@ -34,7 +34,11 @@ When no order or grouped execution is active, the checks repeat every
   ledger. Crypto spot uses base-asset balance inventory, not the
   derivatives-only positions endpoint. A sell that reduces or closes owned
   inventory is valid; opening or adding a short is refused in every mode (see
-  quantity and short feasibility above).
+  quantity and short feasibility above). A rolled series is read per dated
+  contract: the one its position holds, the one its schedule holds now or,
+  between sessions, from the next, and those of its queued orders; a position
+  or open order on any of them that the ledger does not hold is a mismatch or
+  an orphan.
 - **Cash** (`_reconcile_cash`, for adapters exposing `get_balance()`): warns
   only, never overwrites. A Telegram alert fires once discrepancy exceeds
   `LiveTrader.CASH_RECONCILE_TOLERANCE_PCT` (default 1%). Broker free/total
@@ -107,7 +111,8 @@ the checkpoint holds queued but never sent, since they were decided on bars
 from before the restart: each is a `decision_skipped` event (reason
 `planned_before_restart`), under one **Decision Skipped** alert, and the
 strategy's next decision, or a target rebalance's next replan, plans again
-from fresh bars. Exits are never dropped. A group whose entry already went
+from fresh bars. Exits are never dropped, nor the legs of a roll
+([live roll](instruments-and-futures.md#rolling-a-position-on-the-schedule)). A group whose entry already went
 out keeps its other entries, which hedge it; any other group keeps only its
 exits. The groups that have sent an entry are checkpointed at placement. A
 drop the store does not take fails the start, recording nothing. The row's `error` keeps what a

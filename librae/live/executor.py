@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict
 from librae.config.symbols import canonicalize_price_to_increment
 from librae.core import EPSILON
 from librae.core.cost_model import CostModel
+from librae.core.executor import REASON_ROLL
 from librae.core.strategy import PositionEventType, TimeInForce
 from librae.core.utils import validate_contract_month
 
@@ -332,6 +333,13 @@ class OrderAdapter(Protocol):
     ``normalize_limit_price(signal) -> float``. ``LiveExecutor`` obtains that
     exact expected value before preparation and rejects any different result;
     an undeclared adapter price change remains invalid.
+
+    An adapter that trades a rolled series (``SymbolInfo.roll``) declares
+    ``dated_contract_symbol(venue_symbol, contract_month) -> str``: the venue
+    symbol of the ``contract_month`` contract of the product whose continuous
+    series ``venue_symbol`` names, checked against the venue's delivery
+    month. Every order and position read of a rolled series then names that
+    dated contract, never the continuous alias.
     """
 
     def prepare_order(self, signal: OrderSignal) -> OrderSignal: ...
@@ -370,7 +378,8 @@ class BrokerUnavailableError(Exception):
 
     Adapters raise it, chained from the SDK error, only from the position,
     open-order, balance and order status (``get_order``, ``find_order``)
-    reads, and only for failures they know are transient (timeouts,
+    reads and the dated contract lookup (``dated_contract_symbol``), and only
+    for failures they know are transient (timeouts,
     connection loss, rate limits, venue maintenance). Anything else,
     including authentication and permission errors, must propagate
     unchanged: periodic reconciliation and the order poll tolerate this type
@@ -449,6 +458,17 @@ class LiveExecutor:
         self._strategy_name = strategy_name
         self._order_adapters = order_adapters
         self._instruments = dict(instruments or {})
+        self._dated_symbols: dict[tuple[str, str], str] = {}
+        if not simulation:
+            for symbol, instrument in self._instruments.items():
+                if instrument.roll and not callable(
+                    getattr(self.get_order_adapter(symbol), "dated_contract_symbol", None)
+                ):
+                    raise ValueError(
+                        f"{symbol!r} rolls, but its live order_adapter declares no "
+                        "dated_contract_symbol, so its orders could only name the continuous "
+                        "alias, which resolves to the month the venue points at"
+                    )
 
     def get_cost_model(self, symbol: str) -> CostModel:
         if symbol in self._cost_models:
@@ -476,27 +496,103 @@ class LiveExecutor:
         except KeyError as exc:
             raise ValueError(f"No order adapter configured for {symbol!r}") from exc
 
-    def get_position(self, symbol: str) -> Mapping[str, object]:
-        """Read one configured instrument through the shared broker boundary."""
+    def get_position(
+        self, symbol: str, *, contract_month: str | None = None
+    ) -> Mapping[str, object]:
+        """Read one configured instrument through the shared broker boundary.
+
+        ``contract_month`` reads that dated contract of a rolled ``symbol``.
+        """
         try:
             instrument = self._instruments[symbol]
         except KeyError as exc:
             raise ValueError(f"No instrument route configured for {symbol!r}") from exc
         request = PositionRequest(
             symbol=symbol,
-            venue_symbol=instrument.venue_symbol,
+            venue_symbol=(
+                instrument.venue_symbol
+                if contract_month is None
+                else self.dated_venue_symbol(symbol, contract_month)
+            ),
             currency=instrument.currency,
             multiplier=self.get_cost_model(symbol).multiplier,
             security_type=instrument.security_type,
             exchange=instrument.exchange,
-            continuous_alias=instrument.continuous_alias,
-            contract_month=instrument.contract_month,
+            continuous_alias=instrument.continuous_alias and contract_month is None,
+            contract_month=instrument.contract_month if contract_month is None else contract_month,
         )
         adapter = self.get_order_adapter(symbol)
         raw = adapter.get_position(request)
         if not isinstance(raw, Mapping):
             raise ValueError(f"broker position for {symbol} must be a mapping")
         return raw
+
+    def dated_venue_symbol(self, symbol: str, contract_month: str) -> str:
+        """The venue symbol of ``contract_month`` of rolled ``symbol``'s product.
+
+        Its adapter's ``dated_contract_symbol`` resolves it once per month.
+        """
+        key = (symbol, contract_month)
+        if key not in self._dated_symbols:
+            instrument = self._instruments[symbol]
+            if not instrument.roll:
+                raise ValueError(f"{symbol!r} is not a rolled series")
+            adapter = self.get_order_adapter(symbol)
+            resolved = adapter.dated_contract_symbol(  # type: ignore[union-attr]
+                instrument.venue_symbol, validate_contract_month(contract_month)
+            )
+            if not isinstance(resolved, str) or not resolved:
+                raise ValueError(
+                    f"{symbol} contract month {contract_month} resolved to {resolved!r}, "
+                    "not a venue symbol"
+                )
+            self._dated_symbols[key] = resolved
+        return self._dated_symbols[key]
+
+    def on_contract(self, request: OrderRequest, contract_month: str) -> OrderRequest:
+        """``request`` sent to the ``contract_month`` contract of its rolled symbol."""
+        return replace(
+            request,
+            venue_symbol=self.dated_venue_symbol(request.symbol, contract_month),
+            continuous_alias=False,
+            contract_month=contract_month,
+        )
+
+    def roll_request(
+        self,
+        symbol: str,
+        *,
+        side: OrderSide,
+        quantity: float,
+        position_effect: Literal["open", "close"],
+        contract_month: str,
+        ts: datetime,
+        sequence: int,
+    ) -> OrderRequest:
+        """One market leg of an engine roll of ``symbol``, on ``contract_month``.
+
+        Its client order id names the roll, so it never equals a strategy
+        order's.
+        """
+        instrument = self._instruments[symbol]
+        request = OrderRequest(
+            client_order_id=_build_client_order_id(
+                self._strategy_name, symbol, f"roll{position_effect}", ts, sequence
+            ),
+            symbol=symbol,
+            side=side,
+            quantity=quantity,
+            order_type="market",
+            submitted_at=ts,
+            reason=REASON_ROLL,
+            venue_symbol=instrument.venue_symbol,
+            position_effect=position_effect,
+            security_type=instrument.security_type,
+            exchange=instrument.exchange,
+            currency=instrument.currency,
+            continuous_alias=instrument.continuous_alias,
+        )
+        return self.on_contract(request, contract_month)
 
     def request_from_event(
         self,
@@ -733,11 +829,17 @@ class LiveExecutor:
             broker_client_order_id=self.broker_client_order_id(adapter, request),
         )
 
-    def list_open_orders(self, symbol: str) -> list[dict]:
-        """Return raw open orders for startup orphan detection."""
+    def list_open_orders(self, symbol: str, *, contract_month: str | None = None) -> list[dict]:
+        """Return raw open orders for startup orphan detection.
+
+        ``contract_month`` reads that dated contract of a rolled ``symbol``.
+        """
         adapter = self.get_order_adapter(symbol)
         instrument = self._instruments.get(symbol)
-        venue_symbol = instrument.venue_symbol if instrument else symbol
+        if contract_month is not None:
+            venue_symbol = self.dated_venue_symbol(symbol, contract_month)
+        else:
+            venue_symbol = instrument.venue_symbol if instrument else symbol
         raw = adapter.list_open_orders(venue_symbol)
         if not isinstance(raw, list) or any(not isinstance(item, dict) for item in raw):
             raise ValueError("broker open orders must be a list of mappings")

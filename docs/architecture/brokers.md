@@ -65,11 +65,17 @@ Part of the [architecture](../../architecture.md).
 
 A dated contract pins its `contract_month`; it does not roll later. A
 venue-native R1/R2 alias has `continuous_alias=True` and may change its
-target. Backtest and sim
-roll a continuous series only when it is declared `roll`, on its product's
+target. The engine
+rolls a continuous series only when it is declared `roll`, on its product's
 schedule and from bars naming each contract
-([rolling a position](../guides/engine-usage/instruments-and-futures.md#rolling-a-position-on-the-schedule));
-a live run refuses the key. Otherwise a backtest refuses a continuous-series
+([rolling a position](../guides/engine-usage/instruments-and-futures.md#rolling-a-position-on-the-schedule)).
+A live run sends such a series' orders and position reads to dated
+contracts, never its alias, so its order adapter must declare
+`dated_contract_symbol` (`OrderAdapter` in `librae/live/executor.py`).
+`ShioajiAdapter` builds the code from the alias's root, a month letter and the
+year's last digit (`TXFA7` for TXF's 2027-01 month) and checks it against the
+contract's delivery month; the code format is unverified against the venue.
+Otherwise a backtest refuses a continuous-series
 position held through a contract switch rather than booking the gap between
 contracts: where the bars name their contract, the switch is where it
 changes; a registered TAIFEX alias read from its own source switches in its

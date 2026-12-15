@@ -135,7 +135,7 @@ document scoped to layering, boundaries, and naming conventions.
 | `compute_performance_series(period_returns, ...)` | selectable return, wealth, cumulative-return, and drawdown paths |
 | `queue_market_exit_all(positions, reason=...)` | queues completed-bar risk decisions for the next observed open |
 | `liquidate_all(positions, bars, ts, ...)` | liquidity-aware terminal close under the documented end-of-run convention |
-| `execute_contract_switches(...)` | backtest and sim's roll: on a rolled symbol's switch bar, its market exits fill on the expiring contract, the rest rolls, and its priced intents are skipped ([rolling a position](../guides/engine-usage/instruments-and-futures.md#rolling-a-position-on-the-schedule)) |
+| `execute_contract_switches(...)` | backtest and sim's roll: on a rolled symbol's switch bar, its market exits fill on the expiring contract, the rest rolls, and its priced intents are skipped ([rolling a position](../guides/engine-usage/instruments-and-futures.md#rolling-a-position-on-the-schedule)); live queues the same orders before the bar and sends them at its start |
 | `scale_into_position(pos, fill, cost_model)` | add to a position in the same direction (weighted-average entry) |
 | `reduce_position(pos, closed_qty)` | pro-rate position state after a partial close |
 | `calc_trade_pnl(...)` | single-trade PnL breakdown |

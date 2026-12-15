@@ -1850,6 +1850,46 @@ def test_position_lookup_rejects_unknown_direction():
         adapter.get_position(_position_request("TXFR1"))
 
 
+class TestDatedContractSymbol:
+    """A rolled series' orders name the dated contract its alias's product lists."""
+
+    @staticmethod
+    def _adapter(delivery_month: str = "202701", *, alias_code: str = "TXFR1"):
+        adapter = _make_adapter(ca_activated=True)
+        contracts = {
+            alias_code: _rolling_contract(code=alias_code, target_code="TXFL6"),
+            "TXFA7": SimpleNamespace(security_type="FUT", code="TXFA7", target_code=""),
+        }
+        adapter._api.contracts.get.side_effect = contracts.get
+        adapter._api.contracts.info.return_value = SimpleNamespace(delivery_month=delivery_month)
+        return adapter
+
+    def test_the_code_is_the_root_a_month_letter_and_the_years_last_digit(self):
+        adapter = self._adapter()
+
+        assert adapter.dated_contract_symbol("TXFR1", "202701") == "TXFA7"
+        adapter._api.contracts.get.assert_called_with("TXFA7")
+
+    def test_a_contract_of_another_delivery_month_is_refused(self):
+        """One digit cannot tell 2027 from 2017; the delivery month can."""
+        adapter = self._adapter(delivery_month="201701")
+
+        with pytest.raises(ValueError, match="contract month mismatch"):
+            adapter.dated_contract_symbol("TXFR1", "202701")
+
+    def test_a_route_that_is_no_alias_is_refused(self):
+        adapter = self._adapter()
+
+        with pytest.raises(ValueError, match="is not a continuous R1/R2 alias"):
+            adapter.dated_contract_symbol("TXFA7", "202701")
+
+    def test_a_month_the_venue_does_not_list_is_refused(self):
+        adapter = self._adapter()
+
+        with pytest.raises(ValueError, match="Unknown symbol: TXFB7"):
+            adapter.dated_contract_symbol("TXFR1", "202702")
+
+
 class TestResolveContract:
     def test_futures_found(self):
         adapter = _make_adapter()
@@ -1961,6 +2001,7 @@ def _failing_read(read: str, error: Exception):
         "list_open_orders": adapter._api.update_status,
         "get_position": adapter._api.list_positions,
         "get_balance": adapter._api.margin,
+        "dated_contract_symbol": adapter._resolve_contract,
     }[read]
     sdk_call.side_effect = error
     call = {
@@ -1969,11 +2010,19 @@ def _failing_read(read: str, error: Exception):
         "list_open_orders": lambda: adapter.list_open_orders("2330"),
         "get_position": lambda: adapter.get_position(_position_request("2330")),
         "get_balance": lambda: adapter.get_balance("TWD"),
+        "dated_contract_symbol": lambda: adapter.dated_contract_symbol("TXFR1", "202701"),
     }[read]
     return adapter, call
 
 
-_READS = ["find_order", "get_balance", "get_order", "get_position", "list_open_orders"]
+_READS = [
+    "dated_contract_symbol",
+    "find_order",
+    "get_balance",
+    "get_order",
+    "get_position",
+    "list_open_orders",
+]
 
 
 class TestUnansweredReads:
