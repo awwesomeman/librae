@@ -15,14 +15,15 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 import pandas as pd
 import pytest
-from librae import splice_contract_bars
-from librae.core.run_config import ExecutionPolicy, RiskPolicy, RuntimePolicy
+from librae import Backtest, splice_contract_bars
+from librae.core.executor import REASON_DRAWDOWN_BREACH
+from librae.core.run_config import DecideAt, ExecutionPolicy, RiskPolicy, RuntimePolicy
 from librae.core.strategy import OrderIntent, PortfolioWeights, Strategy
-from librae.core.trading_calendar import period_close
+from librae.core.trading_calendar import period_close, session_bounds, sessions_in_range
 from librae.live.engine import LiveTrader
 from librae.live.execution_identity import ExecutionIdentity
 from librae.live.executor import BrokerUnavailableError, PositionRequest, _build_client_order_id
@@ -30,6 +31,7 @@ from librae.live.state import (
     LiveRebalance,
     LiveRuntimeState,
     MemoryLiveStateStore,
+    OwedRollOpen,
     TrackedOrder,
 )
 
@@ -48,6 +50,7 @@ from tests.engine.test_futures_roll import (
     _close,
     _config,
     _contract,
+    _data,
     _long,
 )
 
@@ -177,8 +180,36 @@ class _FundedVenue(_Venue):
         return {"free": free, "used": 0.0, "total": 5_000_000.0}
 
 
-def _close_of(start: pd.Timestamp) -> pd.Timestamp:
-    return period_close(start, "D1", CALENDAR, session_mode="extended")
+class _WorkingVenue(_Venue):
+    """Leaves the next order of each venue symbol in ``working`` open and unfilled
+    at the venue until ``fill_working`` fills it as placed."""
+
+    def __init__(self, clock: Callable[[], datetime]) -> None:
+        super().__init__(clock)
+        self.working: set[str] = set()
+        self.unfilled: dict[str, dict] = {}
+
+    def place_order(self, signal: dict) -> dict:
+        report = super().place_order(signal)
+        if signal["symbol"] not in self.working:
+            return report
+        self.working.discard(signal["symbol"])
+        self.unfilled[report["id"]] = report
+        fields = ("id", "clientOrderId", "symbol", "side", "amount")
+        self.reports[report["id"]] = {
+            **{key: report[key] for key in fields},
+            "status": "open",
+            "filled": 0.0,
+        }
+        return dict(self.reports[report["id"]])
+
+    def fill_working(self) -> None:
+        self.reports.update(self.unfilled)
+        self.unfilled.clear()
+
+
+def _close_of(start: pd.Timestamp, session_mode: str = "extended") -> pd.Timestamp:
+    return period_close(start, "D1", CALENDAR, session_mode=session_mode)
 
 
 class _Live:
@@ -194,11 +225,14 @@ class _Live:
         risk: RiskPolicy | None = None,
         now: pd.Timestamp | None = None,
         with_other: bool = False,
+        session_mode: str = "extended",
+        decide_at: tuple[DecideAt, ...] | None = None,
     ) -> None:
         """``with_other`` adds ``OTHER``, a second rolled series, MTX's."""
         frames = {SYMBOL: rolled.reset_index().rename(columns={"index": "ts"})}
         if with_other:
             frames[OTHER] = MTX_ROLLED.reset_index().rename(columns={"index": "ts"})
+        self.session_mode = session_mode
         self.now = now if now is not None else _close_of(NOV[0]) + pd.Timedelta(minutes=1)
         self.venue = venue or _Venue(lambda: self.now.to_pydatetime())
         self.venue.clock = lambda: self.now.to_pydatetime()
@@ -209,7 +243,7 @@ class _Live:
 
         def serve(symbol, _timeframe, _limit, **_kwargs) -> pd.DataFrame:
             frame = frames[symbol]
-            closed = [_close_of(start) <= self.now for start in frame["ts"]]
+            closed = [_close_of(start, session_mode) <= self.now for start in frame["ts"]]
             return frame.loc[closed].copy()
 
         self.trader = LiveTrader(
@@ -218,8 +252,11 @@ class _Live:
             config=_config(
                 mode="live",
                 broker="fixture",
+                session_mode=session_mode,
                 runtime=RuntimePolicy(poll_seconds=0),
-                execution=ExecutionPolicy(max_bar_volume_participation_rate=None, warmup_periods=1),
+                execution=ExecutionPolicy(
+                    max_bar_volume_participation_rate=None, warmup_periods=1, decide_at=decide_at
+                ),
                 **({"risk": risk} if risk is not None else {}),
                 **(
                     {
@@ -257,7 +294,9 @@ class _Live:
 
     def poll_after(self, *starts: pd.Timestamp) -> None:
         """Poll a minute after each bar closes, before the next session opens."""
-        self.poll(*(_close_of(start) + pd.Timedelta(minutes=1) for start in starts))
+        self.poll(
+            *(_close_of(start, self.session_mode) + pd.Timedelta(minutes=1) for start in starts)
+        )
 
     @property
     def halts(self) -> list[str]:
@@ -271,11 +310,11 @@ class _Live:
             for signal in self.venue.placed
         ]
 
-    def held(self) -> tuple[str, float, str] | None:
-        position = self.trader._positions.get(SYMBOL)
+    def held(self, symbol: str = SYMBOL) -> tuple[str, float, str] | None:
+        position = self.trader._positions.get(symbol)
         if position is None:
             return None
-        instrument = self.trader._instruments[SYMBOL]
+        instrument = self.trader._instruments[symbol]
         return position.side, position.quantity, instrument.held_contract(position.entry_at)
 
 
@@ -688,6 +727,125 @@ def test_a_fill_stamped_in_another_contracts_session_halts() -> None:
     assert live.placed()[1:] == ROLL
 
 
+# ── Decision times ────────────────────────────────────────────────────────
+
+# Regular-session D1 bars, deciding at each regular open on the bar before it.
+# The switch session's open decides on the last bar before the switch, on
+# November's month, and its orders fill in the switch session, on December's.
+OPEN = DecideAt(anchor="regular_open", offset_minutes=0)
+REGULAR = pd.DatetimeIndex(
+    [
+        session_bounds(day, CALENDAR, session_mode="regular")[0]
+        for day in sessions_in_range(date(2026, 11, 10), date(2026, 11, 20), CALENDAR)
+    ]
+)
+REGULAR_ROLLED = splice_contract_bars(
+    {"TX202611": _contract(REGULAR, NOV_PRICE), "TX202612": _contract(REGULAR, DEC_PRICE)}, "TX"
+)
+REGULAR_SWITCH = pd.Timestamp(
+    session_bounds(date(2026, 11, 17), CALENDAR, session_mode="regular")[0]
+)
+REGULAR_BEFORE = REGULAR[REGULAR.get_loc(REGULAR_SWITCH) - 1]
+
+
+def _deciding_at_the_open(script) -> _Live:
+    """A live run deciding ``script`` at each regular open, polled at each open
+    and after each close through the last bar before the switch."""
+    live = _Live(
+        Scripted(script),
+        rolled=REGULAR_ROLLED,
+        session_mode="regular",
+        decide_at=(OPEN,),
+        now=_close_of(REGULAR[0], "regular") + pd.Timedelta(minutes=1),
+    )
+    live.poll_after(REGULAR[0])
+    for start in REGULAR[1 : REGULAR.get_loc(REGULAR_BEFORE) + 1]:
+        live.poll(start + pd.Timedelta(seconds=30))
+        live.poll_after(start)
+    return live
+
+
+def test_an_entry_decided_at_the_switch_sessions_open_goes_to_the_new_contract() -> None:
+    script = {REGULAR_BEFORE: [_long()]}
+    live = _deciding_at_the_open(script)
+
+    live.poll(REGULAR_SWITCH + pd.Timedelta(seconds=30))
+
+    assert live.placed() == [("TXF202612", "buy", "open", 2.0)]
+    assert live.held() == ("long", 2.0, "TX202612")
+    assert live.halts == []
+    backtest = Backtest(
+        _data(REGULAR_ROLLED),
+        Scripted(script),
+        config=_config(
+            session_mode="regular",
+            execution=ExecutionPolicy(max_bar_volume_participation_rate=None, decide_at=(OPEN,)),
+        ),
+        cost_model=COSTS,
+    ).run()
+    assert backtest.position_events[0].contract == "TX202612"
+
+
+def test_an_add_decided_at_the_switch_sessions_open_goes_to_the_rolled_contract() -> None:
+    live = _deciding_at_the_open({REGULAR[0]: [_long()], REGULAR_BEFORE: [_long(1.0)]})
+
+    live.poll(REGULAR_SWITCH + pd.Timedelta(seconds=30))
+
+    assert live.placed()[1:] == [*ROLL, ("TXF202612", "buy", "add", 1.0)]
+    assert live.held() == ("long", 3.0, "TX202612")
+    assert live.halts == []
+
+
+def test_a_priced_intent_decided_at_the_switch_sessions_open_is_skipped() -> None:
+    """Its price was set on the expiring contract's bars, as on the switch bar."""
+    live = _deciding_at_the_open({REGULAR_BEFORE: [_long(limit_price=19_900.0)]})
+
+    live.poll(REGULAR_SWITCH + pd.Timedelta(seconds=30))
+
+    assert live.placed() == []
+    [skipped] = [
+        event
+        for event in live.runtime_events
+        if event.event_type == "decision_skipped" and event.detail["reason"] == "contract_roll"
+    ]
+    assert skipped.symbol == SYMBOL
+
+
+def test_an_unanswered_lookup_at_a_decision_time_fails_before_the_strategy_decides() -> None:
+    """The next poll decides the time once, on December's month."""
+    live = _deciding_at_the_open({REGULAR_BEFORE: [_long()]})
+    live.trader._executor._dated_symbols.clear()  # as a new process starts
+    live.venue.unanswered.add("202612")
+
+    with pytest.raises(BrokerUnavailableError):
+        live.poll(REGULAR_SWITCH + pd.Timedelta(seconds=30))
+    live.poll(REGULAR_SWITCH + pd.Timedelta(minutes=1))
+
+    contexts = live.trader._strategy.contexts
+    assert [pd.Timestamp(ctx.ts) for ctx in contexts].count(REGULAR_BEFORE) == 1
+    assert live.placed() == [("TXF202612", "buy", "open", 2.0)]
+
+
+def test_a_decision_time_after_a_reset_waits_for_the_open_a_roll_owes() -> None:
+    """The reset's reconciliation round reaches the next open's decision
+    time, which waits until the open fills rather than see the series flat."""
+    live = _deciding_at_the_open({REGULAR[0]: [_long()]})
+    live.venue.outcomes["TXF202612"] = "rejected"
+    live.poll(REGULAR_SWITCH + pd.Timedelta(seconds=30))
+    live.poll_after(REGULAR_SWITCH)
+    assert live.halts == ["Roll Incomplete"]
+    next_open = REGULAR[REGULAR.get_loc(REGULAR_SWITCH) + 1]
+
+    _reset(live, next_open + pd.Timedelta(seconds=30))
+    live.poll(next_open + pd.Timedelta(minutes=1))
+
+    assert live.placed()[1:] == [*ROLL, ROLL[1]]
+    [decided] = [
+        ctx for ctx in live.trader._strategy.contexts if pd.Timestamp(ctx.decision_at) == next_open
+    ]
+    assert SYMBOL in decided.positions
+
+
 # ── An unanswered contract lookup ─────────────────────────────────────────
 
 
@@ -842,6 +1000,201 @@ def test_a_halt_while_the_roll_waits_drops_it() -> None:
     assert len(exactly(live.alerts, "Roll Skipped While Halted")) == 1
 
 
+# ── A roll left flat ──────────────────────────────────────────────────────
+
+
+def _holding_both() -> _Live:
+    """A run holding two lots of each series, November's months, to the last bar
+    before the switch; OTHER's position in group ``pair``."""
+    other = OrderIntent(action="long", symbol=OTHER, quantity=2.0, group_id="pair")
+    live = _Live(Scripted({NOV[0]: [_long(), other]}), with_other=True)
+    live.poll_after(*NOV[: NOV.get_loc(BEFORE) + 1])
+    return live
+
+
+def _reset(live: _Live, at: pd.Timestamp) -> None:
+    """Reset the halt, then poll at ``at`` with the reconciliation round that verifies it."""
+    live.trader._account_lease_acquired = live.trader._lease_acquired = True
+    live.trader.reset_halt()
+    live.poll(at, reconcile=True)
+
+
+LEFT_FLAT = "left flat by a roll whose open has not filled"
+
+
+def test_a_series_left_flat_by_another_series_roll_halting_is_named_and_reopens_after_a_reset() -> (
+    None
+):
+    """Rolling together, OTHER's close fills and TXR1's is refused: the halt
+    drops OTHER's open, unsent. It names OTHER, and after a reset OTHER's open
+    goes out with TXR1's roll once a reconciliation round matched the book."""
+    live = _holding_both()
+    live.venue.outcomes["TXF202611"] = "rejected"
+
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+
+    assert live.placed()[2:] == [
+        ("MXF202611", "sell", "close", 2.0),
+        ("TXF202611", "sell", "close", 2.0),
+    ]
+    assert live.held(OTHER) is None
+    [halt] = exactly(live.alerts, "Roll Incomplete")
+    assert f"{OTHER} {LEFT_FLAT}" in halt["cause"]
+    _reset(live, AT_SWITCH + pd.Timedelta(minutes=1))
+    assert live.placed()[4:] == [], "nothing goes out before a round matched the book"
+    live.poll(AT_SWITCH + pd.Timedelta(minutes=2))
+
+    assert live.placed()[4:] == [
+        ("TXF202611", "sell", "close", 2.0),
+        ("MXF202612", "buy", "open", 2.0),
+        ("TXF202612", "buy", "open", 2.0),
+    ]
+    assert live.held(OTHER) == ("long", 2.0, "MTX202612")
+    assert live.trader._positions[OTHER].group_id == "pair"
+    assert live.held() == ("long", 2.0, "TX202612")
+    assert live.halts == ["Roll Incomplete"]
+
+
+def test_any_halt_between_a_rolls_close_fill_and_its_open_leaves_the_open_to_the_reset() -> None:
+    """An operator halts while the close works at the venue, which has filled
+    it: the halt's cancel finds it filled and drops the open, unsent."""
+    venue = _WorkingVenue(lambda: datetime.now(UTC))
+    live = _holding(venue=venue)
+    venue.working.add("TXF202611")
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+    assert live.placed()[1:] == [ROLL[0]]
+    venue.fill_working()
+    live.trader._account_lease_acquired = live.trader._lease_acquired = True
+
+    live.trader.halt("operator")
+
+    assert live.held() is None and live.trader._active_orders == []
+    [halt] = exactly(live.alerts, "Manual Halt")
+    assert f"{SYMBOL} {LEFT_FLAT}" in halt["cause"]
+    _reset(live, AT_SWITCH + pd.Timedelta(minutes=1))
+    live.poll(AT_SWITCH + pd.Timedelta(minutes=2))
+
+    assert live.placed()[1:] == ROLL
+    assert live.held() == ("long", 2.0, "TX202612")
+
+
+def test_after_a_reset_no_decision_sees_the_series_flat_before_its_open_fills() -> None:
+    """The switch bar closed while halted. Its decision is passed over rather
+    than made on a book without the position, and the open waits for the next
+    session's start."""
+    live = _holding()
+    live.venue.outcomes["TXF202612"] = "rejected"
+    live.poll(
+        _close_of(BEFORE) + pd.Timedelta(minutes=2),
+        AT_SWITCH,
+        _close_of(SWITCH) + pd.Timedelta(minutes=1),
+    )
+    [halt] = exactly(live.alerts, "Roll Incomplete")
+    assert f"{SYMBOL} {LEFT_FLAT}" in halt["cause"]
+
+    _reset(live, _close_of(SWITCH) + pd.Timedelta(minutes=2))
+    live.poll(_close_of(SWITCH) + pd.Timedelta(minutes=3))
+    assert {tracked.not_before for tracked in live.trader._active_orders} == {AFTER}
+    live.poll(AFTER + pd.Timedelta(seconds=30))
+    live.poll_after(AFTER)
+
+    assert live.placed()[1:] == [*ROLL, ROLL[1]]
+    assert live.held() == ("long", 2.0, "TX202612")
+    decided = {pd.Timestamp(ctx.ts): ctx for ctx in live.trader._strategy.contexts}
+    assert SWITCH not in decided
+    assert SYMBOL in decided[AFTER].positions
+    assert live.halts == ["Roll Incomplete"]
+
+
+def test_a_flatten_requested_after_the_reset_keeps_the_series_flat() -> None:
+    live = _holding()
+    live.venue.outcomes["TXF202612"] = "rejected"
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+    live.trader._account_lease_acquired = live.trader._lease_acquired = True
+    live.trader.reset_halt()
+    live.trader.request_flatten()
+    live.poll(AT_SWITCH + pd.Timedelta(minutes=1), reconcile=True)
+    live.poll(AT_SWITCH + pd.Timedelta(minutes=2))
+    assert live.halts == ["Roll Incomplete", "Operator Flatten"]
+
+    _reset(live, AT_SWITCH + pd.Timedelta(minutes=3))
+    live.poll(AT_SWITCH + pd.Timedelta(minutes=4))
+
+    assert live.placed()[1:] == ROLL
+    assert live.held() is None
+
+
+def test_a_decisions_exit_ends_before_the_rolls_close_so_the_close_owes_what_it_rolled() -> None:
+    """The queue lets the exit end before the roll's close goes out, so the
+    close leaves the series flat whichever fill comes last at the venue."""
+    live = _holding({BEFORE: [_close(quantity=1.0)]})
+    live.venue.outcomes["TXF202612"] = "rejected"
+
+    live.poll(AT_SWITCH)
+
+    assert live.placed()[1:] == [
+        ("TXF202611", "sell", "reduce", 1.0),
+        ("TXF202611", "sell", "close", 1.0),
+        ("TXF202612", "buy", "open", 1.0),
+    ]
+    assert live.trader._owed_roll_opens == {SYMBOL: OwedRollOpen("long", 1.0)}
+    _reset(live, AT_SWITCH + pd.Timedelta(minutes=1))
+    live.poll(AT_SWITCH + pd.Timedelta(minutes=2))
+    assert live.placed()[4:] == [("TXF202612", "buy", "open", 1.0)]
+    assert live.held() == ("long", 1.0, "TX202612")
+
+
+def test_a_partly_filled_roll_open_settles_what_the_roll_owed() -> None:
+    """The part that filled holds the series: the halt names it, and nothing
+    is owed or reopened."""
+    live = _holding()
+    live.venue.outcomes["TXF202612"] = 1.0
+
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+
+    [halt] = exactly(live.alerts, "Roll Incomplete")
+    assert "the ledger holds 1 long of TX202612" in halt["cause"]
+    assert LEFT_FLAT not in halt["cause"]
+    assert live.trader._owed_roll_opens == {}
+    _reset(live, AT_SWITCH + pd.Timedelta(minutes=1))
+    live.poll(AT_SWITCH + pd.Timedelta(minutes=2))
+    assert live.placed()[1:] == ROLL
+    assert live.held() == ("long", 1.0, "TX202612")
+
+
+def test_a_flatten_supersedes_a_roll_close_whose_cancel_the_venue_has_not_confirmed() -> None:
+    """A breach flattens while the roll's close works and the venue confirms
+    no cancel; a halt that finds the book differs drops the flatten's exits,
+    and the close then fills. The series stays flat after a reset."""
+    venue = _WorkingVenue(lambda: datetime.now(UTC))
+    live = _holding(venue=venue)
+    venue.working.add("TXF202611")
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+    assert live.placed()[1:] == [ROLL[0]]
+    live.trader._flatten_account_and_halt(
+        AT_SWITCH.to_pydatetime(),
+        reason=REASON_DRAWDOWN_BREACH,
+        title="Drawdown Breach",
+        detail="max drawdown exceeded",
+    )
+    assert live.trader._pending_flatten is not None
+    live.trader._halt_live(
+        title="Periodic Position Reconciliation Mismatch",
+        message="Local and broker positions differ for configured symbols",
+        book_differs=True,
+    )
+    assert live.trader._pending_flatten is None
+
+    venue.fill_working()
+    live.poll(AT_SWITCH + pd.Timedelta(minutes=1))
+    assert live.trader._active_orders == [] and live.held() is None
+    _reset(live, AT_SWITCH + pd.Timedelta(minutes=2))
+    live.poll(AT_SWITCH + pd.Timedelta(minutes=3))
+
+    assert live.placed()[1:] == [ROLL[0]]
+    assert live.trader._owed_roll_opens == {}
+
+
 # ── Restarts ──────────────────────────────────────────────────────────────
 
 
@@ -960,6 +1313,37 @@ def test_a_restart_between_the_legs_sends_the_open_from_a_flat_ledger() -> None:
         if event.event_type == "decision_skipped"
         and event.detail["reason"] == "planned_before_restart"
     ]
+
+
+def test_a_restart_keeps_the_open_a_roll_owes() -> None:
+    live = _holding(store=_JsonStore())
+    live.venue.outcomes["TXF202612"] = "rejected"
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+
+    restarted = _restarted(live)
+    _reset(restarted, AT_SWITCH + pd.Timedelta(minutes=1))
+    restarted.poll(AT_SWITCH + pd.Timedelta(minutes=2))
+
+    assert restarted.placed()[1:] == [*ROLL, ROLL[1]]
+    assert restarted.held() == ("long", 2.0, "TX202612")
+
+
+def test_a_checkpoint_owing_a_roll_open_off_the_series_step_is_refused() -> None:
+    live = _Live(Scripted({}), store=_JsonStore())
+    live.trader._owed_roll_opens[SYMBOL] = OwedRollOpen("long", 1.5)
+    live.trader._persist_state()
+
+    with pytest.raises(ValueError, match="off its step grid"):
+        _restarted(live)
+
+
+def test_a_checkpoint_owing_a_roll_open_to_a_series_it_holds_is_refused() -> None:
+    live = _holding(store=_JsonStore())
+    live.trader._owed_roll_opens[SYMBOL] = OwedRollOpen("long", 2.0)
+    live.trader._persist_state()
+
+    with pytest.raises(ValueError, match="owes a roll's open to \\['TXR1'\\]"):
+        _restarted(live)
 
 
 # ── Reconciliation ────────────────────────────────────────────────────────

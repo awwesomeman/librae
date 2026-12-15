@@ -13,6 +13,7 @@ from librae.live.state import (
     LiveRebalance,
     LiveRuntimeState,
     MemoryLiveStateStore,
+    OwedRollOpen,
     PendingFlatten,
     TrackedOrder,
 )
@@ -541,7 +542,7 @@ def test_memory_store_lease_is_exclusive_until_release():
     assert store.acquire_lease("live:abc") is True
 
 
-@pytest.mark.parametrize("version_delta", [-4, 1])
+@pytest.mark.parametrize("version_delta", [-5, 1])
 def test_runtime_state_rejects_non_current_schema(version_delta):
     raw = LiveRuntimeState(
         state_key="sim:abc",
@@ -592,11 +593,17 @@ def _checkpoint_with_decision_times_and_entered_groups() -> dict:
         last_trigger_at=datetime(2025, 1, 2, 1, tzinfo=UTC),
         entered_groups=["pair"],
         active_orders=[_roll_leg()],
+        owed_roll_opens={"MXR1": OwedRollOpen("short", 3.0, "pair")},
     ).to_dict()
 
 
+def _before_owed_roll_opens(raw: dict) -> dict:
+    del raw["owed_roll_opens"]
+    return raw
+
+
 def _before_live_rolls(raw: dict) -> dict:
-    for order in raw["active_orders"]:
+    for order in _before_owed_roll_opens(raw)["active_orders"]:
         del order["not_before"], order["roll"], order["roll_group_id"]
     return raw
 
@@ -609,10 +616,42 @@ def test_a_roll_leg_survives_a_checkpoint_round_trip():
     assert restored == _roll_leg()
 
 
-def test_the_previous_version_loads_its_orders_as_no_roll():
+def test_an_owed_roll_open_survives_a_checkpoint_round_trip():
+    restored = LiveRuntimeState.from_dict(_checkpoint_with_decision_times_and_entered_groups())
+
+    assert restored.owed_roll_opens == {"MXR1": OwedRollOpen("short", 3.0, "pair")}
+
+
+@pytest.mark.parametrize(
+    ("owed", "message"),
+    [
+        ({"side": "buy", "quantity": 1.0, "group_id": None}, "long or short"),
+        ({"side": "long", "quantity": 0.0, "group_id": None}, "not a positive quantity"),
+    ],
+)
+def test_a_checkpoint_refuses_an_owed_roll_open_no_engine_writes(owed, message):
+    raw = _checkpoint_with_decision_times_and_entered_groups()
+    raw["owed_roll_opens"] = {"MXR1": owed}
+
+    with pytest.raises(ValueError, match=message):
+        LiveRuntimeState.from_dict(raw)
+
+
+def test_the_previous_version_loads_without_owed_roll_opens():
+    """None of its builds recorded one."""
+    raw = _before_owed_roll_opens(_checkpoint_with_decision_times_and_entered_groups())
+    raw["schema_version"] -= 1
+
+    restored = LiveRuntimeState.from_dict(raw)
+
+    assert restored.owed_roll_opens == {}
+    assert restored.active_orders == [_roll_leg()]
+
+
+def test_the_version_before_it_loads_its_orders_as_no_roll():
     """Only a live roll sets them, and none ran before."""
     raw = _before_live_rolls(_checkpoint_with_decision_times_and_entered_groups())
-    raw["schema_version"] -= 1
+    raw["schema_version"] -= 2
 
     restored = LiveRuntimeState.from_dict(raw)
 
@@ -621,10 +660,10 @@ def test_the_previous_version_loads_its_orders_as_no_roll():
     assert restored.entered_groups == ["pair"]
 
 
-def test_the_version_before_it_loads_without_entered_groups():
+def test_the_version_before_those_loads_without_entered_groups():
     """Only a live run's queued groups set them, and none ran live before."""
     raw = _before_live_rolls(_checkpoint_with_decision_times_and_entered_groups())
-    raw["schema_version"] -= 2
+    raw["schema_version"] -= 3
     del raw["entered_groups"]
 
     restored = LiveRuntimeState.from_dict(raw)
@@ -634,10 +673,10 @@ def test_the_version_before_it_loads_without_entered_groups():
     assert restored.last_trigger_at == datetime(2025, 1, 2, 1, tzinfo=UTC)
 
 
-def test_the_version_before_those_loads_without_decision_times_either():
+def test_the_oldest_loadable_version_loads_without_decision_times_either():
     """Only a run with decide_at writes them, and none ran in sim or live before."""
     raw = _before_live_rolls(_checkpoint_with_decision_times_and_entered_groups())
-    raw["schema_version"] -= 3
+    raw["schema_version"] -= 4
     del raw["pending_trigger_at"], raw["last_trigger_at"], raw["entered_groups"]
 
     restored = LiveRuntimeState.from_dict(raw)

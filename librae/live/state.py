@@ -12,7 +12,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from math import isfinite
-from typing import Protocol
+from typing import Literal, Protocol
 
 from librae.core import EPSILON
 from librae.core.market_data import MarketDataSubscription
@@ -50,7 +50,7 @@ def _timestamps_from_dict(raw: dict, *, field: str) -> dict[str, datetime]:
 # Bump whenever this document or a persisted nested dataclass changes shape
 # or meaning. Old checkpoints are deliberately rejected instead of silently
 # defaulted.
-_STATE_SCHEMA_VERSION = 39
+_STATE_SCHEMA_VERSION = 40
 # The one exception: previous versions that lack only fields no build writing
 # them recorded, which load empty, as that build's own restart would. Each bump
 # decides afresh which of its previous versions are additive in the same way.
@@ -59,8 +59,10 @@ _STATE_SCHEMA_VERSION = 39
 # or live. Versions 36 and 37 lack ``entered_groups``, which only a live run's
 # queued order groups set, and neither ran live. Versions 36 to 38 lack each
 # tracked order's ``not_before``, ``roll`` and ``roll_group_id``, which only a
-# live roll sets, and none of them ran one.
-_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS: tuple[int, ...] = (36, 37, 38)
+# live roll sets, and none of them ran one. Versions 36 to 39 lack
+# ``owed_roll_opens``, which none of them recorded; loaded empty, a series a
+# roll left flat stays flat, as their own restart leaves it.
+_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS: tuple[int, ...] = (36, 37, 38, 39)
 
 
 def normalize_runtime_revision(
@@ -181,7 +183,8 @@ class TrackedOrder:
     not_before: datetime | None = None
     # A leg of an engine roll. Its request names no group, so no rule judging
     # a group reaches it; ``roll_group_id`` is the group of the rolled
-    # position, which the open leg's fill keeps.
+    # position, which the open leg's fill keeps. A flatten clears it on a
+    # close still in flight, which then only closes.
     roll: bool = False
     roll_group_id: str | None = None
 
@@ -355,6 +358,34 @@ class PendingFlatten:
         return cls(reason=str(raw["reason"]), title=str(raw["title"]), detail=str(raw["detail"]))
 
 
+@dataclass(frozen=True)
+class OwedRollOpen:
+    """The open leg a live roll owes a series its filled close left flat: the
+    closed position's side, quantity and group."""
+
+    side: Literal["long", "short"]
+    quantity: float
+    group_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.side not in ("long", "short"):
+            raise ValueError(f"an owed roll open is long or short, not {self.side!r}")
+        if not _is_positive_quantity(self.quantity):
+            raise ValueError(f"an owed roll open of {self.quantity!r} is not a positive quantity")
+
+    def to_dict(self) -> dict:
+        return {"side": self.side, "quantity": self.quantity, "group_id": self.group_id}
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> OwedRollOpen:
+        group_id = raw["group_id"]
+        return cls(
+            side=raw["side"],
+            quantity=raw["quantity"],
+            group_id=str(group_id) if group_id is not None else None,
+        )
+
+
 @dataclass
 class LiveRuntimeState:
     """One restartable strategy deployment checkpoint."""
@@ -442,6 +473,9 @@ class LiveRuntimeState:
     entered_groups: list[str] = field(default_factory=list)
     adv_session_labels: dict[str, str] = field(default_factory=dict)
     adv_filled_quantities: dict[str, float] = field(default_factory=dict)
+    # Live: the series whose roll's close filled and left them flat, with the
+    # open each is owed until a fill of the series puts a position on again.
+    owed_roll_opens: dict[str, OwedRollOpen] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.account_id, str) or not self.account_id:
@@ -564,6 +598,9 @@ class LiveRuntimeState:
             "entered_groups": list(self.entered_groups),
             "adv_session_labels": self.adv_session_labels,
             "adv_filled_quantities": self.adv_filled_quantities,
+            "owed_roll_opens": {
+                symbol: owed.to_dict() for symbol, owed in self.owed_roll_opens.items()
+            },
         }
 
     @classmethod
@@ -688,6 +725,14 @@ class LiveRuntimeState:
                 str(symbol): float(quantity)
                 for symbol, quantity in raw["adv_filled_quantities"].items()
             },
+            owed_roll_opens=(
+                {
+                    str(symbol): OwedRollOpen.from_dict(item)
+                    for symbol, item in raw["owed_roll_opens"].items()
+                }
+                if schema_version > 39
+                else {}
+            ),
         )
 
 
