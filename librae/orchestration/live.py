@@ -217,13 +217,13 @@ def _build_alerts(notifier: Notifier | None) -> Alerts:
     )
 
 
-def _startup_failed_marker(config: RunConfig) -> Path:
-    """Where a run remembers its last **Startup Failed** push across restarts.
+def _startup_failed_marker(config: RunConfig, adapter: str) -> Path:
+    """Where a run remembers its last **Startup Failed** push for ``adapter`` across restarts.
 
     The temp directory, which a supervisor's restart of the same container
     keeps (unverified on the deployed host); a new container starts over.
     """
-    run = "\0".join((config.mode, config.account_id, config.strategy_name))
+    run = "\0".join((config.mode, config.account_id, config.strategy_name, adapter))
     digest = hashlib.sha256(run.encode()).hexdigest()[:16]
     return Path(tempfile.gettempdir()) / f"librae-startup-failed-{digest}"
 
@@ -246,7 +246,7 @@ def _alert_adapter_failed(
         "trading did not start."
     )
     try:
-        marker = _startup_failed_marker(config)
+        marker = _startup_failed_marker(config, name)
         try:
             pushed_ago = time.time() - marker.stat().st_mtime
         except OSError:
@@ -265,8 +265,10 @@ def _alert_adapter_failed(
             clock=lambda: datetime.now(UTC),
             inhibited=lambda: False,
         )
-        alerts.fire("startup_failed", reason, key=f"{name} not started")
-        alerts.close()
+        try:
+            alerts.fire("startup_failed", reason, key=f"{name} not started")
+        finally:
+            alerts.close()
     except Exception:
         logger.exception("Startup Failed alert not sent: %s", reason)
         return
@@ -754,7 +756,7 @@ def build_live_trader(
             raise
         # A later failure is a new problem and pushes at once.
         with suppress(OSError):
-            _startup_failed_marker(config).unlink(missing_ok=True)
+            _startup_failed_marker(config, name).unlink(missing_ok=True)
         return adapter
 
     adapter_instances: dict[tuple[str, str, str], object] = {}

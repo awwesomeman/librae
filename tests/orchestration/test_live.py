@@ -1654,6 +1654,35 @@ def test_a_login_failing_on_every_restart_pushes_once_until_one_starts(
     assert len(notifier.sent) == 2
 
 
+def test_a_data_adapter_starting_does_not_reopen_a_failing_order_adapters_pushes(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    notifier = _Recording()
+
+    def data_starts_orders_refused(name, **_kwargs):
+        if name == "shioaji":
+            raise RuntimeError("login refused")
+        return MagicMock()
+
+    for _ in range(2):  # the supervisor's restarts
+        with (
+            patch("librae.orchestration.live._build_adapter", data_starts_orders_refused),
+            patch("librae.orchestration.live._build_notifier", return_value=notifier),
+            pytest.raises(RuntimeError, match="login refused"),
+        ):
+            build_live_trader(
+                MagicMock(),
+                lambda frame: frame,
+                config=make_test_cfg(mode="live", broker="shioaji"),
+                runtime_revision="test-runtime",
+                database_enabled=False,
+                state_store=MemoryLiveStateStore(),
+            )
+
+    assert len(notifier.sent) == 1
+
+
 def test_an_alert_that_cannot_be_sent_leaves_the_login_error(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
 
