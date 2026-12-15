@@ -327,12 +327,14 @@ position keeps its last mark.
 after the last bar before the switch, known in advance from the schedule, and
 sent at the switch bar's start:
 
-- The queue is the decision's exits of the position, on the contract it
-  holds; a market close of what they leave, on that contract; a market open
-  of the same side and quantity on the new contract, which keeps the
-  position's `group_id`; then the decision's entries, on the new contract.
-  Intents carrying a price are skipped as on the switch bar. Every order in
-  the queue waits for the switch bar's start. With no decision on that bar,
+- The queue is every exit of the decision, a position's on the contract it
+  holds; a market close of what they leave of the position, on that
+  contract; a market open of the same side and quantity on the new contract,
+  which keeps the position's `group_id`; then every entry of the decision, a
+  rolled series' on the new contract. Intents carrying a price are skipped as
+  on the switch bar. Every order in the queue waits for the switch bar's
+  start; a fill stamped up to a minute before it counts in the switch bar,
+  that being the venue's clock. With no decision on that bar,
   or one held back by working orders or a target rebalance, the roll is
   queued on its own at the next poll; a rebalance under way plans its next
   leg on the next bar, from the rolled book.
@@ -340,9 +342,11 @@ sent at the switch bar's start:
   its alias: an exit the contract its position holds, which is the
   schedule's at its entry fill, and an entry the contract of the bar it fills
   on. The order adapter resolves each contract's venue symbol
-  (`dated_contract_symbol`); a run whose adapter lacks it does not start. An
-  add to a position on a contract the schedule has left is refused
-  (`Live Order Preflight Rejected`).
+  (`dated_contract_symbol`); a run whose adapter lacks it does not start. A
+  lookup the venue leaves unanswered fails the cycle before the strategy
+  decides, and the next poll decides the bar again. An add to a position on
+  a contract the schedule has left is refused (`Live Order Preflight
+  Rejected`).
 - The legs use the market time in force (`ioc`) and no risk limit, volume
   cap or minimum: the roll leaves the exposure unchanged. The open goes out
   only after the close filled. Either leg ending in any way but filled, the
@@ -351,10 +355,10 @@ sent at the switch bar's start:
   naming what the ledger holds; nothing retries. Pausing entries does not
   drop the open, the post-fill risk check does not judge it, and a restart
   keeps both legs.
-- Until the switch bar closes, the new position is valued at the open's
-  fill, since the bars still price the expiring contract. A position's
-  contract is the schedule's at its entry fill's time, so an entry fill
-  stamped in another contract's session halts the account
+- A position of the series is valued at its latest fill until its next bar,
+  since around a switch the last bar may price the other contract. A
+  position's contract is the schedule's at its entry fill's time, so an entry
+  fill stamped in another contract's session halts the account
   (`Contract Schedule Mismatch`).
 - A halted account does not roll: once the switch bar's session starts it
   alerts `Roll Skipped While Halted`. After `reset_halt()`, a position still

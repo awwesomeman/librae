@@ -462,7 +462,7 @@ class LiveExecutor:
         if not simulation:
             for symbol, instrument in self._instruments.items():
                 if instrument.roll and not callable(
-                    getattr(type(self.get_order_adapter(symbol)), "dated_contract_symbol", None)
+                    getattr(self.get_order_adapter(symbol), "dated_contract_symbol", None)
                 ):
                     raise ValueError(
                         f"{symbol!r} rolls, but its live order_adapter declares no "

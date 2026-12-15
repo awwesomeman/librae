@@ -14,7 +14,7 @@ import types
 from collections import deque
 from collections.abc import Callable, Container, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -2976,6 +2976,11 @@ class LiveTrader:
     # not a config.params knob (nothing in this run should reasonably need a
     # different tolerance).
     CASH_RECONCILE_TOLERANCE_PCT = 0.01
+
+    # How far before a queued order's ``not_before`` its venue may stamp the
+    # fill and still count it in the switch bar it was sent in: an engine
+    # constant, as above, bounding a venue clock behind this one.
+    NOT_BEFORE_CLOCK_SKEW = timedelta(seconds=60)
 
     def _reconcile_cash(self) -> None:
         """Best-effort: alert on cash/broker drift at startup, never
@@ -7260,9 +7265,10 @@ class LiveTrader:
         bar: an intent for a switched symbol that carries a price is skipped
         (``contract_roll``), its exits go to the contract its position holds,
         what they leave of the position rolls (``_roll_legs``) and its entries
-        go to the switch's contract; every queued order waits for the switch
-        bar's start (``not_before``). A target rebalance waits for the next
-        bar, whose leg is planned from the rolled book.
+        go to the switch's contract. The queue is every exit, the rolls'
+        closes, their opens, then every entry, and each order waits for the
+        switch bar's start (``not_before``). A target rebalance waits for the
+        next bar, whose leg is planned from the rolled book.
         """
         if self._flatten_at is None:
             # A flatten that waited on its halt's cancellation exits a halted account.
@@ -7328,20 +7334,19 @@ class LiveTrader:
             return False
 
         queued = [TrackedOrder(request=request) for request in requests]
-        # Each roll goes after the exits of its position, else first.
-        head = 0
-        for symbol, legs in rolls.items():
-            exits = [
-                index
-                for index, tracked in enumerate(queued)
-                if not tracked.roll
-                and tracked.request.symbol == symbol
-                and tracked.request.position_effect in ("reduce", "close")
+        if switches:
+            # The switch bar's order: every exit, the rolls' closes, their
+            # opens, then every entry, so no entry goes out, or takes margin,
+            # before a roll. A symbol takes one intent or a reversal, a close
+            # planned before its open, so no exit moves ahead of an entry it
+            # was sized after.
+            legs = [leg for symbol_legs in rolls.values() for leg in symbol_legs]
+            queued = [
+                *(t for t in queued if t.request.position_effect in ("reduce", "close")),
+                *(leg for leg in legs if leg.request.position_effect == "close"),
+                *(leg for leg in legs if leg.request.position_effect == "open"),
+                *(t for t in queued if t.request.position_effect in ("open", "add")),
             ]
-            at = exits[-1] + 1 if exits else head
-            queued[at:at] = legs
-            if not exits:
-                head += len(legs)
         if not queued:
             return True
         if self._active_orders:
@@ -7382,6 +7387,24 @@ class LiveTrader:
             ):
                 switches[symbol] = _LiveSwitch(contract, following.to_pydatetime())
         return switches
+
+    def _resolve_switch_contracts(self, switches: Mapping[str, _LiveSwitch]) -> None:
+        """Look up the venue symbols a switch's orders need before anything decides.
+
+        A lookup the venue leaves unanswered raises ``BrokerUnavailableError``
+        before the strategy is called or anything is queued, so the cycle
+        fails as an outage and the next poll decides the bar afresh; the
+        executor keeps each answer. One the venue refuses is left to the
+        order it fails (``Roll Incomplete`` or a preflight halt).
+        """
+        for symbol, switch in switches.items():
+            position = self._positions.get(symbol)
+            contracts = {switch.contract}
+            if position is not None:
+                contracts.add(self._instruments[symbol].held_contract(position.entry_at))
+            for contract in sorted(contracts):
+                with suppress(ValueError):
+                    self._executor.dated_venue_symbol(symbol, contract[-6:])
 
     def _roll_legs(
         self,
@@ -7471,10 +7494,16 @@ class LiveTrader:
 
         The decision on that bar queues it with its own orders; this queues
         one no decision did: none was made, or working orders or a target
-        rebalance held it back. Live only, with nothing queued, and after a
-        reset only once a reconciliation round matched the book.
+        rebalance held it back. Live only, never on a halted account, with
+        nothing queued, and after a reset only once a reconciliation round
+        matched the book.
         """
-        if self._executor.simulation or self._active_orders or self._resume_unverified:
+        if (
+            self._executor.simulation
+            or self._halted
+            or self._active_orders
+            or self._resume_unverified
+        ):
             return
         starts = {
             symbol: self._last_bar_ts[symbol]
@@ -7490,16 +7519,24 @@ class LiveTrader:
         if not due:
             return
         logger.info("Queueing the rolls no decision queued: %s", sorted(due))
-        self._execute_live_decision(
-            [],
-            {
-                symbol: {"close": self._last_prices[symbol]}
-                for symbol in due
-                if symbol in self._last_prices
-            },
-            max(starts[symbol] for symbol in due),
-            switches=due,
-        )
+        try:
+            self._execute_live_decision(
+                [],
+                {
+                    symbol: {"close": self._last_prices[symbol]}
+                    for symbol in due
+                    if symbol in self._last_prices
+                },
+                max(starts[symbol] for symbol in due),
+                switches=due,
+            )
+        except BrokerUnavailableError:
+            if self._active_orders:
+                raise
+            # A contract lookup went unanswered and nothing was queued. The
+            # next poll tries again, and the periodic reconciliation, which
+            # reads the same contracts, counts the outage.
+            logger.warning("Rolls of %s not queued: broker unavailable", sorted(due), exc_info=True)
 
     def _queue_next_live_rebalance_order(
         self,
@@ -8582,7 +8619,15 @@ class LiveTrader:
             delta_tax = report.tax - tracked.tax
             if delta_tax < -EPSILON:
                 raise ValueError("broker cumulative execution costs moved backwards")
-            adv_session = self._fill_adv_session(report.symbol, report.executed_at)
+            fill_at = report.executed_at
+            if (
+                tracked.not_before is not None
+                and tracked.not_before - self.NOT_BEFORE_CLOCK_SKEW <= fill_at < tracked.not_before
+            ):
+                # Sent once this clock reached the switch bar, it filled in
+                # that bar: a stamp just before it is the venue's clock.
+                fill_at = tracked.not_before
+            adv_session = self._fill_adv_session(report.symbol, fill_at)
             fill = Fill(
                 symbol=report.symbol,
                 side="long" if report.side == "buy" else "short",
@@ -8598,7 +8643,7 @@ class LiveTrader:
                 self._positions,
                 self._cash,
                 fill,
-                report.executed_at,
+                fill_at,
                 order_side=report.side,
                 cost_model=self._get_cost_model(report.symbol),
                 spot=self._is_spot(report.symbol),
@@ -8612,12 +8657,13 @@ class LiveTrader:
                 instrument = self._instruments[report.symbol]
                 contract = f"{instrument.product}{request.contract_month}"
                 result.events[:] = [replace(event, contract=contract) for event in result.events]
-                if tracked.roll and request.position_effect == "open":
-                    # The bars price the expiring contract until the switch
-                    # bar closes; marked by them, the new position would book
-                    # the spread as PnL.
-                    self._last_prices[report.symbol] = fill.price
                 position = self._positions.get(report.symbol)
+                if position is not None:
+                    # Around a switch the last bar may price another contract
+                    # than the one held, and marked by it the position would
+                    # book the spread as PnL: its fill marks it until the
+                    # next bar.
+                    self._last_prices[report.symbol] = fill.price
                 if request.position_effect in ("open", "add") and position is not None:
                     # The ledger takes a position's contract from its entry
                     # time, so a fill stamped in another contract's session
@@ -8626,7 +8672,7 @@ class LiveTrader:
                     if stamped != contract:
                         off_schedule = (
                             f"{report.symbol} filled {delta_quantity:g} of {contract} at "
-                            f"{report.executed_at.isoformat()}, which the schedule puts on "
+                            f"{fill_at.isoformat()}, which the schedule puts on "
                             f"{stamped}, so the ledger would send the position's orders to "
                             f"{stamped}. See Contract Schedule Mismatch in the operational "
                             "runbook"
@@ -9490,11 +9536,9 @@ class LiveTrader:
         self._leg_ahead_of_bar = self._stop_holds_next_bar = False
         # Live: the rolled symbols whose next bar is on another contract. The
         # roll goes ahead of a target rebalance, which waits for the next bar.
-        live_switches = (
-            self._live_switches(bar_ts)
-            if not self._executor.simulation and not execution_already_committed
-            else {}
-        )
+        # A bar decided again after its decision failed has the same switches.
+        live_switches = {} if self._executor.simulation else self._live_switches(bar_ts)
+        self._resolve_switch_contracts(live_switches)
         if (
             not execution_already_committed
             and not self._executor.simulation

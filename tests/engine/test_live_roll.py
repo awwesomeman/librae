@@ -12,19 +12,26 @@ Design: docs/decisions/2026-12-10-engine-futures-roll.md, "Live roll".
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 
 import pandas as pd
 import pytest
+from librae import splice_contract_bars
 from librae.core.run_config import ExecutionPolicy, RiskPolicy, RuntimePolicy
-from librae.core.strategy import PortfolioWeights, Strategy
+from librae.core.strategy import OrderIntent, PortfolioWeights, Strategy
 from librae.core.trading_calendar import period_close
 from librae.live.engine import LiveTrader
 from librae.live.execution_identity import ExecutionIdentity
-from librae.live.executor import PositionRequest, _build_client_order_id
-from librae.live.state import LiveRebalance, MemoryLiveStateStore, TrackedOrder
+from librae.live.executor import BrokerUnavailableError, PositionRequest, _build_client_order_id
+from librae.live.state import (
+    LiveRebalance,
+    LiveRuntimeState,
+    MemoryLiveStateStore,
+    TrackedOrder,
+)
 
 from tests.engine.live_factories import capture_alerts, exactly, halt_file_of
 from tests.engine.test_futures_roll import (
@@ -34,11 +41,13 @@ from tests.engine.test_futures_roll import (
     COSTS,
     NOV,
     NOV_ROLLED,
+    ROLLED,
     SWITCH,
     SYMBOL,
     Scripted,
     _close,
     _config,
+    _contract,
     _long,
 )
 
@@ -46,6 +55,11 @@ pytest.importorskip("exchange_calendars")
 
 NOV_PRICE = 20_000.0  # each contract's price, as NOV_ROLLED has them
 DEC_PRICE = 19_850.0
+OTHER = "MXR1"
+MTX_ROLLED = splice_contract_bars(
+    {"MTX202611": _contract(NOV, NOV_PRICE), "MTX202612": _contract(NOV, DEC_PRICE)}, "MTX"
+)
+MTX_COSTS = replace(COSTS, multiplier=50.0, commission_per_contract=30.0)
 
 
 class _Venue:
@@ -58,7 +72,12 @@ class _Venue:
 
     def __init__(self, clock: Callable[[], datetime]) -> None:
         self.clock = clock
-        self.prices = {"TXF202611": NOV_PRICE, "TXF202612": DEC_PRICE}
+        self.prices = {
+            "TXF202611": NOV_PRICE,
+            "TXF202612": DEC_PRICE,
+            "MXF202611": NOV_PRICE,
+            "MXF202612": DEC_PRICE,
+        }
         self.positions: dict[str, float] = {}
         self.averages: dict[str, float] = {}
         self.reports: dict[str, dict] = {}
@@ -68,13 +87,18 @@ class _Venue:
         self.outcomes: dict[str, object] = {}
         # The execution time each venue symbol's next fill reports, else the clock's.
         self.stamps: dict[str, datetime] = {}
+        # Contract months whose next lookup the venue leaves unanswered.
+        self.unanswered: set[str] = set()
 
     def execution_identity(self) -> ExecutionIdentity:
         return ExecutionIdentity("fixture", "paper", "fixture", "a" * 24)
 
     def dated_contract_symbol(self, venue_symbol: str, contract_month: str) -> str:
-        assert venue_symbol == SYMBOL, "a dated contract is resolved from the series' route"
-        return f"TXF{contract_month}"
+        if contract_month in self.unanswered:
+            self.unanswered.discard(contract_month)
+            raise BrokerUnavailableError("contracts lookup timed out")
+        roots = {SYMBOL: "TXF", OTHER: "MXF"}
+        return f"{roots[venue_symbol]}{contract_month}"
 
     def prepare_order(self, signal: dict) -> dict:
         return dict(signal)
@@ -169,8 +193,12 @@ class _Live:
         rolled: pd.DataFrame = NOV_ROLLED,
         risk: RiskPolicy | None = None,
         now: pd.Timestamp | None = None,
+        with_other: bool = False,
     ) -> None:
-        frame = rolled.reset_index().rename(columns={"index": "ts"})
+        """``with_other`` adds ``OTHER``, a second rolled series, MTX's."""
+        frames = {SYMBOL: rolled.reset_index().rename(columns={"index": "ts"})}
+        if with_other:
+            frames[OTHER] = MTX_ROLLED.reset_index().rename(columns={"index": "ts"})
         self.now = now if now is not None else _close_of(NOV[0]) + pd.Timedelta(minutes=1)
         self.venue = venue or _Venue(lambda: self.now.to_pydatetime())
         self.venue.clock = lambda: self.now.to_pydatetime()
@@ -179,7 +207,8 @@ class _Live:
         self.runtime_events: list = []
         self.alerts: list[dict] = []
 
-        def serve(_symbol, _timeframe, _limit, **_kwargs) -> pd.DataFrame:
+        def serve(symbol, _timeframe, _limit, **_kwargs) -> pd.DataFrame:
+            frame = frames[symbol]
             closed = [_close_of(start) <= self.now for start in frame["ts"]]
             return frame.loc[closed].copy()
 
@@ -192,9 +221,20 @@ class _Live:
                 runtime=RuntimePolicy(poll_seconds=0),
                 execution=ExecutionPolicy(max_bar_volume_participation_rate=None, warmup_periods=1),
                 **({"risk": risk} if risk is not None else {}),
+                **(
+                    {
+                        "symbols": (SYMBOL, OTHER),
+                        "instrument_overrides": {
+                            SYMBOL: {"data_adapter": "test", **ROLLED},
+                            OTHER: {"data_adapter": "test", **ROLLED, "product": "MTX"},
+                        },
+                    }
+                    if with_other
+                    else {}
+                ),
             ),
             adapter=serve,
-            cost_model=COSTS,
+            cost_model={SYMBOL: COSTS, OTHER: MTX_COSTS} if with_other else COSTS,
             order_adapter=self.venue,
             state_store=self.store,
             runtime_revision="test-runtime",
@@ -344,6 +384,34 @@ def test_the_decisions_entry_goes_after_the_roll_on_the_new_contract() -> None:
     assert live.held() == ("long", 3.0, "TX202612")
 
 
+def test_every_exit_goes_before_the_roll_and_every_entry_after_it() -> None:
+    """An entry the decision lists first would otherwise go out, and take
+    margin, ahead of the roll."""
+    live = _Live(
+        Scripted(
+            {
+                NOV[0]: [_long()],
+                BEFORE: [
+                    OrderIntent(action="long", symbol=OTHER, quantity=1.0),
+                    _close(quantity=1.0),
+                ],
+            }
+        ),
+        with_other=True,
+    )
+    live.poll_after(*NOV[: NOV.get_loc(BEFORE) + 1])
+
+    live.poll(AT_SWITCH)
+
+    assert live.placed()[1:] == [
+        ("TXF202611", "sell", "reduce", 1.0),
+        ("TXF202611", "sell", "close", 1.0),
+        ("TXF202612", "buy", "open", 1.0),
+        ("MXF202612", "buy", "open", 1.0),
+    ]
+    assert live.halts == []
+
+
 def test_a_close_before_the_switch_fills_on_the_expiring_contract_and_nothing_rolls() -> None:
     live = _holding({BEFORE: [_close()]})
 
@@ -362,6 +430,17 @@ def test_an_entry_into_a_flat_series_before_the_switch_waits_and_goes_to_the_new
 
     assert live.placed() == [("TXF202612", "buy", "open", 2.0)]
     assert live.held() == ("long", 2.0, "TX202612")
+
+
+def test_an_entry_into_the_new_contract_is_marked_at_its_fill() -> None:
+    """The last bar prices November's month; marked by it, December's
+    position would book the spread as PnL."""
+    live = _Live(Scripted({BEFORE: [_long()]}))
+    live.poll_after(*NOV[: NOV.get_loc(BEFORE) + 1])
+
+    live.poll(AT_SWITCH)
+
+    assert live.trader._last_prices[SYMBOL] == DEC_PRICE
 
 
 def test_an_intent_carrying_a_price_is_skipped_before_the_switch() -> None:
@@ -579,11 +658,26 @@ def test_an_add_to_a_position_left_on_its_old_contract_is_refused() -> None:
     assert live.placed()[1:] == []
 
 
+def test_a_fill_stamped_just_before_the_switch_counts_in_the_switch_bar() -> None:
+    """The order went out once this clock reached the switch bar: a stamp a
+    second earlier is the venue's clock."""
+    live = _holding()
+    live.venue.stamps["TXF202612"] = (SWITCH - pd.Timedelta(seconds=1)).to_pydatetime()
+
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+    live.poll(AT_SWITCH + pd.Timedelta(minutes=1))
+
+    assert live.halts == []
+    assert live.held() == ("long", 2.0, "TX202612")
+    assert live.trader._positions[SYMBOL].entry_at == SWITCH
+    assert live.placed()[1:] == ROLL
+
+
 def test_a_fill_stamped_in_another_contracts_session_halts() -> None:
     """The ledger takes the position's contract from its fill time, and would
     roll the new position again."""
     live = _holding()
-    live.venue.stamps["TXF202612"] = (SWITCH - pd.Timedelta(seconds=1)).to_pydatetime()
+    live.venue.stamps["TXF202612"] = (SWITCH - pd.Timedelta(minutes=2)).to_pydatetime()
 
     live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
     live.poll(AT_SWITCH + pd.Timedelta(minutes=1))
@@ -592,6 +686,82 @@ def test_a_fill_stamped_in_another_contracts_session_halts() -> None:
     [halt] = exactly(live.alerts, "Contract Schedule Mismatch")
     assert "filled 2 of TX202612" in halt["cause"] and "puts on TX202611" in halt["cause"]
     assert live.placed()[1:] == ROLL
+
+
+# ── An unanswered contract lookup ─────────────────────────────────────────
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_an_unanswered_lookup_fails_the_cycle_before_the_strategy_decides(held) -> None:
+    """The next poll decides the bar afresh, once, as the switch bar: nothing
+    goes out before it, nothing to the expiring contract but the roll's close."""
+    script = {BEFORE: [_long(1.0)], **({NOV[0]: [_long()]} if held else {})}
+    strategy = Scripted(script)
+    live = _Live(strategy)
+    live.poll_after(*NOV[: NOV.get_loc(BEFORE)])
+    live.venue.unanswered.add("202612")
+
+    with pytest.raises(BrokerUnavailableError):
+        live.poll_after(BEFORE)
+    assert live.trader._active_orders == []
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), SWITCH - pd.Timedelta(seconds=1))
+
+    assert [pd.Timestamp(ctx.ts) for ctx in strategy.contexts].count(BEFORE) == 1
+    roll = [("TXF202611", "sell", "close", 2.0, True), ("TXF202612", "buy", "open", 2.0, True)]
+    entry = ("TXF202612", "buy", "add" if held else "open", 1.0, False)
+    assert _queued(live) == [*(roll if held else []), entry]
+    assert {tracked.not_before for tracked in live.trader._active_orders} == {SWITCH}
+    assert live.placed() == ([("TXF202611", "buy", "open", 2.0)] if held else [])
+    assert live.halts == []
+
+
+class _FailsOnceAt(Scripted):
+    """Raises on its first decision at ``at``, as a strategy reading a venue might."""
+
+    def __init__(self, script, at: pd.Timestamp) -> None:
+        super().__init__(script)
+        self.fail_at: pd.Timestamp | None = at
+
+    def on_bar(self, ctx):
+        if pd.Timestamp(ctx.ts) == self.fail_at:
+            self.fail_at = None
+            raise BrokerUnavailableError("venue read timed out")
+        return super().on_bar(ctx)
+
+
+def test_a_switch_bar_decided_again_is_still_a_switch() -> None:
+    """Its execution was committed on the first attempt; the second decision
+    must still wait for the switch bar and go to the new contract."""
+    live = _Live(_FailsOnceAt({NOV[0]: [_long()], BEFORE: [_long(1.0)]}, BEFORE))
+    live.poll_after(*NOV[: NOV.get_loc(BEFORE)])
+
+    with pytest.raises(BrokerUnavailableError):
+        live.poll_after(BEFORE)
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), SWITCH - pd.Timedelta(seconds=1))
+
+    assert live.placed() == [("TXF202611", "buy", "open", 2.0)]
+    assert _queued(live) == [
+        ("TXF202611", "sell", "close", 2.0, True),
+        ("TXF202612", "buy", "open", 2.0, True),
+        ("TXF202612", "buy", "add", 1.0, False),
+    ]
+    live.poll(AT_SWITCH)
+    assert live.placed()[1:] == [*ROLL, ("TXF202612", "buy", "add", 1.0)]
+
+
+def test_an_unanswered_lookup_leaves_the_roll_to_the_next_poll() -> None:
+    """The rest of the poll goes on; the outage is the venue's, not the store's."""
+    live = _holding()
+    live.trader._executor._dated_symbols.clear()  # as a new process starts
+    live.venue.unanswered.add("202612")
+
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2))
+    assert live.trader._active_orders == []
+    assert live.trader._held_store_outage is None
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=3), AT_SWITCH)
+
+    assert live.placed()[1:] == ROLL
+    assert live.halts == []
 
 
 # ── Halted accounts ───────────────────────────────────────────────────────
@@ -628,6 +798,37 @@ def test_after_a_reset_a_position_left_behind_rolls_once_the_book_is_reconciled(
     assert live.held() == ("long", 2.0, "TX202612")
 
 
+def test_a_halted_account_does_not_look_for_rolls(caplog) -> None:
+    live = _holding()
+    live.trader._account_lease_acquired = live.trader._lease_acquired = True
+    live.trader.halt("operator")
+
+    with caplog.at_level("INFO", logger="librae.live.engine"):
+        live.poll(AT_SWITCH, AT_SWITCH + pd.Timedelta(minutes=1))
+
+    assert "Queueing the rolls" not in caplog.text
+
+
+def test_a_reset_after_the_switch_bar_closed_rolls_the_position_left_behind() -> None:
+    """The bar the run resumes on is already the new contract's: the roll is
+    due only because the position is still on the expiring one."""
+    live = _holding()
+    live.trader._account_lease_acquired = live.trader._lease_acquired = True
+    live.trader.halt("operator")
+    live.poll(_close_of(SWITCH) + pd.Timedelta(minutes=1))
+    live.trader.reset_halt()
+
+    live.poll(_close_of(SWITCH) + pd.Timedelta(minutes=2), reconcile=True)
+    assert live.trader._last_bar_ts[SYMBOL] == SWITCH
+    live.poll(_close_of(SWITCH) + pd.Timedelta(minutes=3))
+    assert {tracked.not_before for tracked in live.trader._active_orders} == {AFTER}
+    live.poll(AFTER + pd.Timedelta(seconds=30))
+
+    assert live.placed()[1:] == ROLL
+    assert live.held() == ("long", 2.0, "TX202612")
+    assert live.halts == ["Manual Halt"]
+
+
 def test_a_halt_while_the_roll_waits_drops_it() -> None:
     live = _holding()
     live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2))
@@ -650,8 +851,35 @@ def _restarted(live: _Live) -> _Live:
     return _Live(Scripted({}), venue=live.venue, store=live.store, now=live.now)
 
 
+class _JsonStore(MemoryLiveStateStore):
+    """Keeps each checkpoint as the JSON a database store writes."""
+
+    def __init__(self) -> None:
+        super().__init__(restart_durable_for_tests=True)
+
+    def save(self, state, orders=()):
+        super().save(LiveRuntimeState.from_dict(json.loads(json.dumps(state.to_dict()))), orders)
+
+
+class _Crash(BaseException):
+    """The process dies mid-call; no handler of the engine's catches it."""
+
+
+class _DyingVenue(_Venue):
+    """Takes and fills the order for ``die_on``, then the process dies before its answer."""
+
+    die_on: str | None = None
+
+    def place_order(self, signal: dict) -> dict:
+        report = super().place_order(signal)
+        if signal["symbol"] == self.die_on:
+            self.die_on = None
+            raise _Crash
+        return report
+
+
 def test_a_restart_before_the_switch_keeps_the_roll_and_drops_the_queued_entry() -> None:
-    live = _holding({BEFORE: [_long(1.0)]})
+    live = _holding({BEFORE: [_long(1.0)]}, store=_JsonStore())
 
     restarted = _restarted(live)
 
@@ -662,6 +890,43 @@ def test_a_restart_before_the_switch_keeps_the_roll_and_drops_the_queued_entry()
     restarted.poll(AT_SWITCH)
     assert restarted.placed()[1:] == ROLL
     assert restarted.held() == ("long", 2.0, "TX202612")
+
+
+@pytest.mark.parametrize("leg", ["TXF202611", "TXF202612"])
+def test_a_restart_after_a_leg_went_out_unanswered_finds_it_and_sends_nothing_twice(leg) -> None:
+    venue = _DyingVenue(lambda: datetime.now(UTC))
+    live = _holding(venue=venue, store=_JsonStore())
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2))
+    venue.die_on = leg
+    with pytest.raises(_Crash):
+        live.poll(AT_SWITCH)
+
+    restarted = _restarted(live)
+    restarted.poll(AT_SWITCH + pd.Timedelta(seconds=10))
+    restarted.poll(AT_SWITCH + pd.Timedelta(minutes=1), reconcile=True)
+
+    assert restarted.placed()[1:] == ROLL
+    assert venue.positions == {"TXF202611": 0.0, "TXF202612": 2.0}
+    assert restarted.held() == ("long", 2.0, "TX202612")
+    assert restarted.halts == []
+
+
+@pytest.mark.parametrize("leg", ["TXF202611", "TXF202612"])
+def test_a_restart_after_a_leg_the_venue_cannot_find_halts_without_resending(leg) -> None:
+    venue = _DyingVenue(lambda: datetime.now(UTC))
+    live = _holding(venue=venue, store=_JsonStore())
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2))
+    venue.die_on = leg
+    with pytest.raises(_Crash):
+        live.poll(AT_SWITCH)
+    sent = list(live.placed())
+    venue.reports.clear()  # the venue no longer finds it
+
+    restarted = _restarted(live)
+    restarted.poll(AT_SWITCH + pd.Timedelta(seconds=10))
+
+    assert restarted.placed() == sent
+    assert restarted.halts[0] == "Ambiguous Restored Order"
 
 
 class _Died(Exception):
@@ -768,6 +1033,19 @@ def test_a_live_position_holds_the_contract_of_the_session_its_fill_counts_towar
 
     assert instrument.held_contract(at_close) == "TX202611"
     assert instrument.held_contract(SWITCH.to_pydatetime()) == "TX202612"
+
+
+def test_an_adapter_forwarding_its_methods_may_roll() -> None:
+    class _Forwarding:
+        def __init__(self, venue: _Venue) -> None:
+            self._venue = venue
+
+        def __getattr__(self, name: str):
+            return getattr(self._venue, name)
+
+    live = _Live(Scripted({}), venue=_Forwarding(_Venue(lambda: datetime.now(UTC))))  # type: ignore[arg-type]
+
+    assert live.trader._executor.dated_venue_symbol(SYMBOL, "202612") == "TXF202612"
 
 
 @pytest.mark.parametrize("resolved", ["", None, 7])
