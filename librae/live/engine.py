@@ -184,6 +184,7 @@ from .state import (
     LiveRebalance,
     LiveRuntimeState,
     LiveStateStore,
+    OwedRollOpen,
     PendingFlatten,
     PendingOhlcvDelivery,
     StateStoreUnavailableError,
@@ -1090,6 +1091,11 @@ class LiveTrader:
         self._contract_end_unjudged: set[str] = set()
         # Roll Skipped While Halted alerted, per symbol and contract held.
         self._rolls_skipped_alerted: set[tuple[str, str]] = set()
+        # The rolled series a roll's filled close left flat, each with the open
+        # it is owed until a fill of the series puts a position on again: a
+        # halt before that leaves it to the next roll check (_queue_due_rolls).
+        # Checkpointed with the fill.
+        self._owed_roll_opens: dict[str, OwedRollOpen] = {}
         # The contracts whose closes a Contract Bars Ended halt kept (_enter_halt).
         self._halt_kept_closes: frozenset[str] = frozenset()
         self._last_prices: dict[str, float] = {}
@@ -1636,6 +1642,7 @@ class LiveTrader:
             entered_groups=sorted(self._entered_groups),
             adv_session_labels=dict(self._adv_session_labels),
             adv_filled_quantities=dict(self._adv_filled_quantities),
+            owed_roll_opens=dict(self._owed_roll_opens),
         )
 
     def _restore_state(
@@ -1692,6 +1699,26 @@ class LiveTrader:
                     f"runtime checkpoint holds {symbol!r} at a quantity below its step of "
                     f"{instrument.quantity_step!r}"
                 )
+        # A roll's open is owed only to a series this run rolls and holds flat.
+        misowed = sorted(
+            symbol
+            for symbol in state.owed_roll_opens
+            if symbol not in self._rolled or symbol in state.positions
+        )
+        if misowed:
+            raise ValueError(
+                f"runtime checkpoint owes a roll's open to {misowed}, which this run does not "
+                "roll or the checkpoint holds"
+            )
+        owed_roll_opens: dict[str, OwedRollOpen] = {}
+        for symbol, owed in state.owed_roll_opens.items():
+            step = self._instruments[symbol].quantity_step
+            quantity = on_quantity_grid(owed.quantity, step)
+            if quantity <= EPSILON:
+                raise ValueError(
+                    f"runtime checkpoint owes {symbol!r} a roll's open below its step of {step!r}"
+                )
+            owed_roll_opens[symbol] = replace(owed, quantity=quantity)
         self._positions = state.positions
         self._last_prices = state.last_prices
         self._last_cycle_ts = state.last_cycle_ts
@@ -1743,6 +1770,7 @@ class LiveTrader:
         self._entries_paused = state.entries_paused
         self._adv_session_labels = state.adv_session_labels
         self._adv_filled_quantities = state.adv_filled_quantities
+        self._owed_roll_opens = owed_roll_opens
         # The flag is not checkpointed, so a stop between a close and its
         # refresh would leave the stored KPIs behind the stored trades.
         self._performance_dirty = True
@@ -3219,6 +3247,13 @@ class LiveTrader:
                 note = cancel_note + note
             if dropped is not None:
                 note += f"; the {dropped.title} exits not yet sent are dropped"
+            if self._owed_roll_opens:
+                # After the cancels, which may book a roll's close and drop its open.
+                note += (
+                    f"; {', '.join(sorted(self._owed_roll_opens))} left flat by a roll whose "
+                    "open has not filled; reset_halt() sends it once a reconciliation round "
+                    "matches the book"
+                )
             logger.error("%s: %s", title, message)
             self._alert_halt(
                 title,
@@ -5182,9 +5217,11 @@ class LiveTrader:
         loop processed it, else an earlier bar and an empty ``ctx.bar``. In
         sim that bar's event is the last processed, so the strategy decides
         as a backtest's call after that event does. Live sends the orders at
-        once, each priced on its symbol's last close by the decision time.
-        Returns False while live orders or a live rebalance hold decisions,
-        so the time waits.
+        once, each priced on its symbol's last close by the decision time,
+        with the switches of the bar they fill on, the one after the decision
+        bar (``_live_switches``), as a decision on a bar does. Returns False
+        while live orders, a live rebalance or a roll's owed open hold
+        decisions, so the time waits.
         """
         primary_symbol = self._symbols[0]
         if self._halted:
@@ -5193,9 +5230,18 @@ class LiveTrader:
             self._persist_state()
             return True
         if not self._executor.simulation and (
-            self._live_rebalance is not None or self._active_orders
+            self._live_rebalance is not None or self._active_orders or self._owed_roll_opens
         ):
             return False
+        # Before the strategy is called: an unanswered lookup fails the cycle,
+        # and the time is decided on the next poll.
+        # decide_at puts every symbol on one calendar, so all share the decision bar.
+        switches = (
+            {}
+            if self._executor.simulation
+            else self._live_switches(dict.fromkeys(self._symbols, decision.bar_start))
+        )
+        self._resolve_switch_contracts(switches)
         now = self._utc_now()
         if late:
             logger.warning(
@@ -5329,6 +5375,7 @@ class LiveTrader:
                         for symbol, history in histories.items()
                         if (adv := self._lagged_adv(symbol, history)) is not None
                     },
+                    switches=switches,
                 )
         self._persist_state()
         return True
@@ -7368,11 +7415,13 @@ class LiveTrader:
 
     def _live_switches(self, bar_starts: Mapping[str, datetime]) -> dict[str, _LiveSwitch]:
         """The rolled symbols whose bar after the one starting at ``bar_starts`` is on
-        another contract than that bar or than the position held.
+        another contract than that bar or than the position held, or that are
+        owed a roll's open.
 
         The schedule says so in advance, so the bar the decision follows is
         enough. A position on another contract than the next bar's, also one
-        a missed switch left behind, rolls to it.
+        a missed switch left behind, rolls to it, and a series a roll left
+        flat (``_owed_roll_opens``) reopens on it.
         """
         switches: dict[str, _LiveSwitch] = {}
         for symbol, start in bar_starts.items():
@@ -7382,8 +7431,12 @@ class LiveTrader:
             following = self._next_bar_start(symbol, pd.Timestamp(start))
             contract = instrument.rolled_contract(following)
             position = self._positions.get(symbol)
-            if contract != instrument.rolled_contract(start) or (
-                position is not None and instrument.held_contract(position.entry_at) != contract
+            if (
+                contract != instrument.rolled_contract(start)
+                or (
+                    position is not None and instrument.held_contract(position.entry_at) != contract
+                )
+                or symbol in self._owed_roll_opens
             ):
                 switches[symbol] = _LiveSwitch(contract, following.to_pydatetime())
         return switches
@@ -7419,8 +7472,9 @@ class LiveTrader:
         What ``planned`` leaves of the position: a market close on the
         contract it holds, then a market open of the same side and quantity
         on the switch's contract, taking the position's group at its fill.
-        The venue prepares both, but no risk limit, volume cap or minimum
-        applies: the roll leaves the exposure unchanged. Raises
+        A series a roll left flat gets the open it is owed alone. The venue
+        prepares each leg, but no risk limit, volume cap or minimum applies:
+        the roll leaves the exposure unchanged. Raises
         ``RollUnavailableError`` when a leg cannot be prepared whole.
         """
         legs: dict[str, list[TrackedOrder]] = {}
@@ -7428,37 +7482,46 @@ class LiveTrader:
         submitted_at = self._utc_now()
         for symbol, switch in switches.items():
             position = self._positions.get(symbol)
-            if position is None:
+            owed = self._owed_roll_opens.get(symbol)
+            held: str | None = None
+            if position is not None:
+                held = self._instruments[symbol].held_contract(position.entry_at)
+                if held == switch.contract:
+                    continue
+                exited = sum(
+                    request.quantity
+                    for request in planned
+                    if request.symbol == symbol and request.position_effect in ("reduce", "close")
+                )
+                side, group_id = position.side, position.group_id
+                quantity = on_quantity_grid(position.quantity - exited, self._quantity_step(symbol))
+                holding = f"holds {position.quantity:g} {position.side} of {held}"
+                roll = f"roll from {held} to {switch.contract}"
+            elif owed is not None:
+                side, quantity, group_id = owed.side, owed.quantity, owed.group_id
+                holding = f"is owed the {quantity:g} {side} open of a roll whose close filled"
+                roll = f"roll to {switch.contract} after its close"
+            else:
                 continue
-            instrument = self._instruments[symbol]
-            held = instrument.held_contract(position.entry_at)
-            if held == switch.contract:
-                continue
-            exited = sum(
-                request.quantity
-                for request in planned
-                if request.symbol == symbol and request.position_effect in ("reduce", "close")
-            )
-            quantity = on_quantity_grid(position.quantity - exited, self._quantity_step(symbol))
             if quantity <= EPSILON:
                 continue
             reference = bars.get(symbol, {}).get("close", self._last_prices.get(symbol))
             if reference is None or not isfinite(reference) or reference <= 0:
                 raise RollUnavailableError(
-                    f"{symbol} holds {position.quantity:g} {position.side} of {held}, which "
-                    f"rolls to {switch.contract}, but no price sizes the roll"
+                    f"{symbol} {holding}, which rolls to {switch.contract}, but no price sizes "
+                    "the roll"
                 )
-            opening: Literal["buy", "sell"] = "buy" if position.side == "long" else "sell"
+            opening: Literal["buy", "sell"] = "buy" if side == "long" else "sell"
             closing: Literal["buy", "sell"] = "sell" if opening == "buy" else "buy"
             symbol_legs: list[TrackedOrder] = []
-            for side, effect, contract in (
-                (closing, "close", held),
+            for leg_side, effect, contract in (
+                *(((closing, "close", held),) if held is not None else ()),
                 (opening, "open", switch.contract),
             ):
                 try:
                     request = self._executor.roll_request(
                         symbol,
-                        side=side,
+                        side=leg_side,
                         quantity=quantity,
                         position_effect=effect,  # type: ignore[arg-type]
                         contract_month=contract[-6:],
@@ -7470,19 +7533,19 @@ class LiveTrader:
                     )
                 except ValueError as exc:
                     raise RollUnavailableError(
-                        f"{symbol} roll from {held} to {switch.contract}: its {effect} leg "
-                        f"of {quantity:g} cannot be prepared ({exc})"
+                        f"{symbol} {roll}: its {effect} leg of {quantity:g} cannot be prepared "
+                        f"({exc})"
                     ) from exc
                 if not isclose(prepared.quantity, quantity, rel_tol=0.0, abs_tol=EPSILON):
                     raise RollUnavailableError(
-                        f"{symbol} roll from {held} to {switch.contract}: the venue prepares "
-                        f"its {effect} leg as {prepared.quantity:g}, not the {quantity:g} held"
+                        f"{symbol} {roll}: the venue prepares its {effect} leg as "
+                        f"{prepared.quantity:g}, not the {quantity:g} it rolls"
                     )
                 symbol_legs.append(
                     TrackedOrder(
                         request=prepared,
                         roll=True,
-                        roll_group_id=position.group_id if effect == "open" else None,
+                        roll_group_id=group_id if effect == "open" else None,
                     )
                 )
                 sequence += 1
@@ -7490,11 +7553,13 @@ class LiveTrader:
         return legs
 
     def _queue_due_rolls(self) -> None:
-        """Queue the roll of each rolled position its last bar's successor moves off its contract.
+        """Queue the roll of each rolled position its last bar's successor moves off its contract,
+        and the open a roll owes a series its close left flat.
 
-        The decision on that bar queues it with its own orders; this queues
-        one no decision did: none was made, or working orders or a target
-        rebalance held it back. Live only, never on a halted account, with
+        The decision on that bar queues a roll with its own orders; this
+        queues one no decision did: none was made, or working orders or a
+        target rebalance held it back. An owed open is one a halt kept from
+        going out or filling. Live only, never on a halted account, with
         nothing queued, and after a reset only once a reconciliation round
         matched the book.
         """
@@ -7507,13 +7572,14 @@ class LiveTrader:
             return
         starts = {
             symbol: self._last_bar_ts[symbol]
-            for symbol in sorted(self._rolled & set(self._positions))
+            for symbol in sorted(self._rolled & {*self._positions, *self._owed_roll_opens})
             if symbol in self._last_bar_ts
         }
         due = {
             symbol: switch
             for symbol, switch in self._live_switches(starts).items()
-            if self._instruments[symbol].held_contract(self._positions[symbol].entry_at)
+            if symbol in self._owed_roll_opens
+            or self._instruments[symbol].held_contract(self._positions[symbol].entry_at)
             != switch.contract
         }
         if not due:
@@ -8628,6 +8694,7 @@ class LiveTrader:
                 # that bar: a stamp just before it is the venue's clock.
                 fill_at = tracked.not_before
             adv_session = self._fill_adv_session(report.symbol, fill_at)
+            held_before = self._positions.get(report.symbol)
             fill = Fill(
                 symbol=report.symbol,
                 side="long" if report.side == "buy" else "short",
@@ -8664,6 +8731,19 @@ class LiveTrader:
                     # book the spread as PnL: its fill marks it until the
                     # next bar.
                     self._last_prices[report.symbol] = fill.price
+                    # A position on again settles any open a roll owed.
+                    self._owed_roll_opens.pop(report.symbol, None)
+                elif (
+                    tracked.roll and request.position_effect == "close" and held_before is not None
+                ):
+                    # The roll's close left the series flat: its open is owed
+                    # until it fills, whatever halts the account before then.
+                    # The queue sends every exit of its batch, and lets it
+                    # end, before the roll's close goes out, so flat here is
+                    # the roll's own outcome.
+                    self._owed_roll_opens[report.symbol] = OwedRollOpen(
+                        held_before.side, request.quantity, held_before.group_id
+                    )
                 if request.position_effect in ("open", "add") and position is not None:
                     # The ledger takes a position's contract from its entry
                     # time, so a fill stamped in another contract's session
@@ -9553,8 +9633,13 @@ class LiveTrader:
                 lagged_adv_by_symbol=lagged_adv_by_symbol,
             )
 
+        # A series owed a roll's open holds decisions too, which would see it
+        # flat; the next roll check sends the open from this bar
+        # (_queue_due_rolls).
         live_rebalance_blocks_decisions = not self._executor.simulation and (
-            self._live_rebalance is not None or bool(self._active_orders)
+            self._live_rebalance is not None
+            or bool(self._active_orders)
+            or bool(self._owed_roll_opens)
         )
         # The bar volume already filled on the bar each symbol last executed,
         # when it is in this event; each step then carries its own.
@@ -10658,6 +10743,13 @@ class LiveTrader:
         if not self._executor.simulation and self._active_orders:
             cancel_failure, cancel_note = self._cancel_for_halt()
             exits_owed = self._halt_cancels_pending
+        # A flatten supersedes any roll still in flight: a roll's close whose
+        # cancel the venue has not confirmed now only closes, so a late fill
+        # owes no open, and no series a roll left flat reopens.
+        for tracked in self._active_orders:
+            if tracked.roll and tracked.request.position_effect == "close":
+                tracked.roll = False
+        self._owed_roll_opens.clear()
         if self._executor.simulation:
             queue_market_exit_all(self._positions, reason=reason)
             if decided_at is not None:

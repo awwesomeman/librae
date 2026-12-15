@@ -341,7 +341,10 @@ sent at the switch bar's start:
 - Every order and position read of the series names a dated contract, never
   its alias: an exit the contract its position holds, which is the
   schedule's at its entry fill, and an entry the contract of the bar it fills
-  on. The order adapter resolves each contract's venue symbol
+  on. With `decide_at` that is the bar starting at the decision time, so a
+  time at the switch session's open decides as the switch bar's: entries go
+  to the new contract and intents carrying a price are skipped. The order
+  adapter resolves each contract's venue symbol
   (`dated_contract_symbol`); a run whose adapter lacks it does not start. A
   lookup the venue leaves unanswered fails the cycle before the strategy
   decides, and the next poll decides the bar again. An add to a position on
@@ -352,17 +355,24 @@ sent at the switch bar's start:
   only after the close filled. Either leg ending in any way but filled, the
   venue preparing either for another quantity, or the open's free balance
   short or unreadable, halts the account (`Roll Incomplete`), its message
-  naming what the ledger holds; nothing retries. Pausing entries does not
-  drop the open, the post-fill risk check does not judge it, and a restart
-  keeps both legs.
+  naming what the ledger holds; nothing retries while halted. Pausing
+  entries does not drop the open, the post-fill risk check does not judge
+  it, and a restart keeps both legs.
+- A series whose close filled is owed its open until a fill of the series
+  puts a position on again. Any halt before then, `Roll Incomplete` of
+  another series' leg included, leaves it flat and names it (`left flat by a
+  roll whose open has not filled`); the strategy decides nothing while an
+  open is owed. A flatten drops the open, and a roll's close still working
+  then only closes.
 - A position of the series is valued at its latest fill until its next bar,
   since around a switch the last bar may price the other contract. A
   position's contract is the schedule's at its entry fill's time, so an entry
   fill stamped in another contract's session halts the account
   (`Contract Schedule Mismatch`).
 - A halted account does not roll: once the switch bar's session starts it
-  alerts `Roll Skipped While Halted`. After `reset_halt()`, a position still
-  on its old contract rolls, at once, once a reconciliation round has matched
-  the book.
+  alerts `Roll Skipped While Halted`. After `reset_halt()`, once a
+  reconciliation round has matched the book, a position still on its old
+  contract rolls and an owed open goes out, at the next bar's start or at
+  once if that has passed.
 - [Reconciliation](live-operations.md#reconciliation-live-only) reads the
   series per dated contract.
