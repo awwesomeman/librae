@@ -2007,6 +2007,17 @@ class TestUnansweredReads:
 
         assert raised.value.__cause__ is original
 
+    def test_a_value_error_without_the_no_session_subcode_keeps_its_type(self, monkeypatch):
+        sdk = _sdk_errors()
+        monkeypatch.setitem(sys.modules, "shioaji", sdk)
+        original = sdk.ShioajiValueError("contract TXF202701 SessionNotEstablished in its name")
+        _, call = _failing_read("get_position", original)
+
+        with pytest.raises(sdk.ShioajiValueError) as raised:
+            call()
+
+        assert raised.value is original
+
     @pytest.mark.parametrize("read", _READS)
     def test_an_answered_refusal_keeps_its_type(self, monkeypatch, read):
         sdk = _sdk_errors()

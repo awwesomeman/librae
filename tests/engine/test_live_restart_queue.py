@@ -7,16 +7,20 @@ Exits still go out, and so do the legs of a group that has started.
 
 from __future__ import annotations
 
-from librae.core.strategy import OrderIntent
+from dataclasses import replace
+
+import pytest
+from librae.core.strategy import OrderIntent, PortfolioWeights
 from librae.live.state import MemoryLiveStateStore
 
 from tests.engine.live_factories import (
     TEST_CLOCK_NOW,
     _HoldStrategy,
     _test_cfg,
+    capture_alerts,
     make_live_trader,
 )
-from tests.engine.test_live_flatten import SYMBOLS, _adapter, _bars, _trader
+from tests.engine.test_live_flatten import SYMBOLS, _adapter, _bars, _position, _trader
 from tests.engine.test_live_operator_halt import _resting
 from tests.engine.test_live_runner import _broker_report
 
@@ -28,7 +32,7 @@ def _pair() -> list[OrderIntent]:
     ]
 
 
-def _restart(store, adapter, held: set[str]):
+def _new_process(store, adapter, held: set[str]):
     """A new process on ``store`` whose venue holds one lot of each of ``held``."""
     adapter.get_position.side_effect = lambda request: {
         "symbol": request.symbol,
@@ -44,9 +48,25 @@ def _restart(store, adapter, held: set[str]):
         config=_test_cfg(mode="live", symbols=SYMBOLS),
         on_runtime_event=events.append,
     )
+    return restarted, events
+
+
+def _restart(store, adapter, held: set[str]):
+    restarted, events = _new_process(store, adapter, held)
     restarted._initialize_run()
     restarted._advance_live_orders()
     return restarted, events
+
+
+def _died_before_sending(decision, positions=None):
+    """A store holding ``decision`` queued by a process that died before sending any of it."""
+    store = MemoryLiveStateStore(restart_durable_for_tests=True)
+    trader, _, _ = _trader(_adapter(below_minimum=""), state_store=store)
+    if positions is not None:
+        trader._positions = positions
+    trader._advance_live_orders = lambda **_kwargs: None  # the process dies here
+    trader._execute_live_decision(decision, _bars(), TEST_CLOCK_NOW)
+    return store
 
 
 def _effects(adapter) -> list[tuple[str, str]]:
@@ -66,11 +86,8 @@ def _dropped(events) -> list[tuple[str, str]]:
 
 
 def test_queued_exits_still_go_out():
-    store = MemoryLiveStateStore(restart_durable_for_tests=True)
-    trader, _, _ = _trader(_adapter(below_minimum=""), state_store=store)
-    trader._advance_live_orders = lambda **_kwargs: None  # the process dies here
     closes = [OrderIntent(action="close", symbol=symbol) for symbol in ("AAA", "BBB")]
-    trader._execute_live_decision(closes, _bars(), TEST_CLOCK_NOW)
+    store = _died_before_sending(closes)
     adapter = _adapter(below_minimum="")
 
     restarted, events = _restart(store, adapter, held=set(SYMBOLS))
@@ -99,12 +116,8 @@ def test_a_group_with_a_leg_sent_finishes():
     assert _dropped(events) == []
 
 
-def test_a_group_with_no_leg_sent_is_dropped_whole():
-    store = MemoryLiveStateStore(restart_durable_for_tests=True)
-    trader, _, _ = _trader(_adapter(below_minimum=""), state_store=store)
-    trader._positions = {}
-    trader._advance_live_orders = lambda **_kwargs: None  # the process dies here
-    trader._execute_live_decision(_pair(), _bars(), TEST_CLOCK_NOW)
+def test_a_group_with_no_leg_sent_loses_its_entries():
+    store = _died_before_sending(_pair(), positions={})
     adapter = _adapter(below_minimum="")
 
     restarted, events = _restart(store, adapter, held=set())
@@ -113,3 +126,65 @@ def test_a_group_with_no_leg_sent_is_dropped_whole():
     assert restarted._active_orders == []
     assert restarted._unstarted_groups == set()
     assert _dropped(events) == [("AAA", "open"), ("BBB", "open")]
+
+
+def test_a_group_with_no_leg_sent_keeps_its_exit():
+    rotation = [
+        OrderIntent(action="close", symbol="AAA", group_id="rotation"),
+        OrderIntent(action="long", symbol="BBB", quantity=1.0, group_id="rotation"),
+    ]
+    held = replace(_position("AAA"), group_id="rotation")
+    store = _died_before_sending(rotation, positions={"AAA": held})
+    adapter = _adapter(below_minimum="")
+
+    restarted, events = _restart(store, adapter, held={"AAA"})
+
+    assert _effects(adapter) == [("AAA", "close")]
+    assert restarted._positions == {}
+    assert _dropped(events) == [("BBB", "open")]
+
+
+def test_a_rebalance_leg_queued_before_the_restart_is_replanned_not_sent():
+    store = _died_before_sending(PortfolioWeights({"AAA": 0.5}), positions={})
+    adapter = _adapter(below_minimum="")
+
+    restarted, events = _restart(store, adapter, held=set())
+
+    adapter.place_order.assert_not_called()
+    assert restarted._active_orders == []
+    assert restarted._live_rebalance is not None  # the next bar replans it
+    assert _dropped(events) == [("AAA", "open")]
+
+
+class _DownAtTheDrop(MemoryLiveStateStore):
+    """Goes down at the write that records an unsent order as cancelled."""
+
+    down = False
+
+    def save(self, state, orders=()):
+        if any(not row.placement_attempted and row.status == "cancelled" for row in orders):
+            self.down = True
+        if self.down:
+            raise OSError("checkpoint store unavailable")
+        super().save(state, orders)
+
+
+def test_a_drop_the_store_refuses_fails_the_start_and_records_nothing():
+    store = _DownAtTheDrop(restart_durable_for_tests=True)
+    trader, _, _ = _trader(_adapter(below_minimum=""), state_store=store)
+    trader._positions = {}
+    trader._advance_live_orders = lambda **_kwargs: None  # the process dies here
+    trader._execute_live_decision(_pair(), _bars(), TEST_CLOCK_NOW)
+    adapter = _adapter(below_minimum="")
+    restarted, events = _new_process(store, adapter, held=set())
+    alerts = capture_alerts(restarted)
+
+    with pytest.raises(OSError, match="checkpoint store"):
+        restarted._initialize_run()
+
+    adapter.place_order.assert_not_called()
+    assert [order.request.symbol for order in restarted._active_orders] == ["AAA", "BBB"]
+    assert all(order.status == "submitted" for order in restarted._active_orders)
+    assert restarted._unstarted_groups == {"pair"}
+    assert _dropped(events) == []
+    assert [alert for alert in alerts if alert["kind"] == "decision_skipped"] == []

@@ -3720,45 +3720,48 @@ class LiveTrader:
         """Drop the unsent entries a previous process queued, before any goes out.
 
         They were decided and sized on bars from before the restart, however
-        long ago that was; a target rebalance replans its next leg from fresh
-        bars instead. The strategy decides again on its next bar from the
-        reconciled book. Exits still go out, and so does every leg of a group
-        that has started, whose sent legs would otherwise stay unhedged; a
-        group not yet started is dropped whole when any leg opens or adds. A
-        halted account sends no entry anyway.
+        long ago that was. The strategy's next decision, or a target
+        rebalance's next replan, plans again from fresh bars. Exits are never
+        dropped, nor is any leg of a group that has started, whose sent legs
+        would otherwise stay unhedged; a group not yet started keeps its
+        exits. The drop is written before it is recorded or alerted; a failed
+        write puts the queue back and fails the start, so the next start
+        drops and reports them once.
         """
-        if self._halted or self._live_rebalance is not None:
-            return
-
-        def opens(group_id: str) -> bool:
-            return any(
-                leg.request.group_id == group_id and leg.request.position_effect in ("open", "add")
-                for leg in self._active_orders
-            )
-
         legs = [
             tracked
             for tracked in self._active_orders
             if not tracked.placement_attempted
+            and tracked.request.position_effect in ("open", "add")
             and (
-                tracked.request.position_effect in ("open", "add")
-                if tracked.request.group_id is None
-                else tracked.request.group_id in self._unstarted_groups
-                and opens(tracked.request.group_id)
+                tracked.request.group_id is None
+                or tracked.request.group_id in self._unstarted_groups
             )
         ]
         if not legs:
             return
+        queue, unstarted = list(self._active_orders), set(self._unstarted_groups)
+        statuses = [leg.status for leg in legs]
         for leg in legs:
-            if leg.request.group_id is not None:
-                self._unstarted_groups.discard(leg.request.group_id)
-        failure = self._drop_unsent(legs)
+            leg.status = "cancelled"
+            self._active_orders.remove(leg)
+        # A group left with only its exits stays unstarted until one goes out.
+        self._unstarted_groups -= {leg.request.group_id for leg in legs} - {
+            order.request.group_id for order in self._active_orders
+        }
+        try:
+            self._persist_state(*legs)
+        except Exception:
+            for leg, status in zip(legs, statuses, strict=True):
+                leg.status = status
+            self._active_orders, self._unstarted_groups = queue, unstarted
+            raise
         summary = ", ".join(
             f"{leg.request.symbol} {leg.request.side} {leg.request.quantity:g} to "
             f"{leg.request.position_effect}"
             for leg in legs
         )
-        logger.warning("Dropped orders planned before the restart: %s", summary)
+        logger.warning("Dropped entries queued before the restart: %s", summary)
         for leg in legs:
             request = leg.request
             self._record_runtime_event(
@@ -3775,11 +3778,9 @@ class LiveTrader:
         self._alerts.fire(
             "decision_skipped",
             f"{summary} not submitted: queued before the restart, so decided on bars before "
-            "it; the strategy decides again on its next bar.",
+            "it; the next decision plans again from fresh bars.",
             key="entry dropped at restart",
         )
-        if failure is not None:
-            raise failure
 
     def _halt_order_reconciliation(self, error: Exception, *, halted: bool) -> None:
         """Halt for a startup order reconciliation that raised ``error``.

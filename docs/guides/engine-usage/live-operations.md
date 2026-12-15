@@ -106,9 +106,10 @@ retried, and local order age survives restart. A start drops the entries
 the checkpoint holds queued but never sent, since they were decided on bars
 from before the restart: each is a `decision_skipped` event (reason
 `planned_before_restart`), under one **Decision Skipped** alert, and the
-strategy decides again on its next bar. Queued exits still go out, as does
-every leg of a group that has started; a group not yet started is dropped
-whole when any leg opens or adds. The row's `error` keeps what a
+strategy's next decision, or a target rebalance's next replan, plans again
+from fresh bars. Exits are never dropped, nor is any leg of a group that has
+started; a group not yet started keeps its exits. A drop the store does not
+take fails the start, recording nothing. The row's `error` keeps what a
 failed placement raised: the venue's reason for a definite refusal, which is
 `rejected`, or the error of an unknown outcome, whose status stays unresolved
 because the order may still rest at the venue; an unknown outcome's error is

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
+import tempfile
+import time
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +33,7 @@ from librae.live.engine import (
 )
 from librae.live.execution_identity import ExecutionIdentity, resolve_execution_identity
 from librae.live.interfaces import Notifier
+from librae.live.persistent_alerts import REPEAT_INTERVAL
 from librae.live.state import normalize_runtime_revision
 
 if TYPE_CHECKING:
@@ -213,6 +217,17 @@ def _build_alerts(notifier: Notifier | None) -> Alerts:
     )
 
 
+def _startup_failed_marker(config: RunConfig) -> Path:
+    """Where a run remembers its last **Startup Failed** push across restarts.
+
+    The temp directory, which a supervisor's restart of the same container
+    keeps (unverified on the deployed host); a new container starts over.
+    """
+    run = "\0".join((config.mode, config.account_id, config.strategy_name))
+    digest = hashlib.sha256(run.encode()).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f"librae-startup-failed-{digest}"
+
+
 def _alert_adapter_failed(
     notifier: Notifier | None, config: RunConfig, name: str, error: Exception
 ) -> None:
@@ -221,28 +236,44 @@ def _alert_adapter_failed(
     Building one logs in to its broker, before the run's own alerts exist.
     The supervisor restarts a process that fails there, and while the cause
     lasts every start fails the same way: without this, positions and
-    resting orders would go unwatched with nothing said.
+    resting orders would go unwatched with nothing said. Such a loop pushes
+    as a lasting problem repeats, at most once per ``REPEAT_INTERVAL``,
+    until an adapter starts again. Nothing here raises, so the caller's
+    error is the one that ends the start.
     """
-    try:
-        alerts = _build_alerts(notifier)
-    except Exception:
-        logger.exception("Startup Failed alert not sent")
-        return
-    alerts.bind(
-        strategy=config.strategy_name,
-        account=config.account_id,
-        live=config.mode == "live",
-        currency=config.account.currency,
-        clock=lambda: datetime.now(UTC),
-        inhibited=lambda: False,
-    )
-    alerts.fire(
-        "startup_failed",
+    reason = (
         f"the {name} adapter did not start ({type(error).__name__}: {error}); "
-        "trading did not start.",
-        key=f"{name} not started",
+        "trading did not start."
     )
-    alerts.close()
+    try:
+        marker = _startup_failed_marker(config)
+        try:
+            pushed_ago = time.time() - marker.stat().st_mtime
+        except OSError:
+            pushed_ago = None
+        if pushed_ago is not None and 0 <= pushed_ago < REPEAT_INTERVAL.total_seconds():
+            logger.error(
+                "Startup Failed, pushed %.0fs ago, not pushed again: %s", pushed_ago, reason
+            )
+            return
+        alerts = _build_alerts(notifier)
+        alerts.bind(
+            strategy=config.strategy_name,
+            account=config.account_id,
+            live=config.mode == "live",
+            currency=config.account.currency,
+            clock=lambda: datetime.now(UTC),
+            inhibited=lambda: False,
+        )
+        alerts.fire("startup_failed", reason, key=f"{name} not started")
+        alerts.close()
+    except Exception:
+        logger.exception("Startup Failed alert not sent: %s", reason)
+        return
+    try:
+        marker.touch()
+    except OSError:
+        logger.warning("Startup Failed push not remembered; the next start pushes again")
 
 
 def _build_state_store() -> object:
@@ -715,12 +746,16 @@ def build_live_trader(
 
     def start_adapter(name: str, *, trading: bool, instrument_type: str | None) -> object:
         try:
-            return _build_adapter(
+            adapter = _build_adapter(
                 name, trading=trading, factories=factories, instrument_type=instrument_type
             )
         except Exception as exc:
             _alert_adapter_failed(resolved_notifier, config, name, exc)
             raise
+        # A later failure is a new problem and pushes at once.
+        with suppress(OSError):
+            _startup_failed_marker(config).unlink(missing_ok=True)
+        return adapter
 
     adapter_instances: dict[tuple[str, str, str], object] = {}
     data_adapters: dict[str, object] = {}

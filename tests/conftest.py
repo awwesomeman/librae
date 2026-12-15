@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 
 
@@ -46,6 +47,14 @@ def _no_telegram_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """A run's notifier is on whenever these are set, so a test would message real chats."""
     for name in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_OPS_CHAT_ID"):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _temp_files_outside_the_system_temp(tmp_path_factory: pytest.TempPathFactory):
+    """A failed start remembers its Startup Failed push in the temp directory."""
+    system, tempfile.tempdir = tempfile.tempdir, str(tmp_path_factory.mktemp("tempdir"))
+    yield
+    tempfile.tempdir = system
 
 
 @pytest.fixture

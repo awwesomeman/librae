@@ -104,11 +104,11 @@ def _require_shioaji():
 # Which one a network blip raises has not been observed live.
 _UNANSWERED_ERRORS = ("ShioajiConnectionError", "ShioajiTimeoutError", "SystemMaintenance")
 
-# The subcode of a call the SDK made with no session to the server, so the
-# venue never saw it. Its type varies: on 2026-12-09 every contract lookup
-# raised it as ShioajiValueError until the process restarted (see
-# ``shioaji_stream``).
-_NO_SESSION_SUBCODE = "SessionNotEstablished"
+# The subcode the SDK names a call with no session to the server, so the venue
+# never saw it. Its type varies: on 2026-12-09 every contract lookup raised it
+# as ShioajiValueError until the process restarted, its text ending
+# "code: NotReady, SubCode(SessionNotEstablished)" (see ``shioaji_stream``).
+_NO_SESSION_SUBCODE = "SubCode(SessionNotEstablished)"
 
 
 def _unanswered_reads_unavailable[**P, R](
@@ -130,7 +130,7 @@ def _unanswered_reads_unavailable[**P, R](
             unanswered = tuple(getattr(sdk, name) for name in _UNANSWERED_ERRORS) if sdk else ()
             no_session = (
                 sdk is not None
-                and isinstance(exc, sdk.ShioajiError)
+                and isinstance(exc, getattr(sdk, "ShioajiError", ()))
                 and _NO_SESSION_SUBCODE in str(exc)
             )
             if not (isinstance(exc, unanswered) or no_session):

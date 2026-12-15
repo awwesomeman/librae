@@ -7,6 +7,7 @@ import os
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -1589,41 +1590,78 @@ def test_a_start_failing_on_its_run_row_still_delivers_startup_failed() -> None:
     assert "<b>Startup Failed" in text.split("\n")[0]
 
 
-def test_a_start_whose_broker_login_fails_rings_startup_failed() -> None:
-    """A supervisor that keeps restarting a process failing at login would otherwise be silent."""
+class _Recording:
+    enabled = True
 
-    class Recording:
-        enabled = True
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, bool]] = []
 
-        def __init__(self) -> None:
-            self.sent: list[tuple[str, bool]] = []
+    def send_message(self, text: str, *, audience: str, silent: bool) -> None:
+        time.sleep(0.2)  # a network send: it lands only if someone waits
+        self.sent.append((text, silent))
 
-        def send_message(self, text: str, *, audience: str, silent: bool) -> None:
-            time.sleep(0.2)  # a network send: it lands only if someone waits
-            self.sent.append((text, silent))
 
-    notifier = Recording()
+def _start_live(notifier, build_adapter) -> None:
+    """Build a live trader whose adapters ``build_adapter`` stands in for."""
     with (
-        patch(
-            "librae.orchestration.live._build_adapter",
-            side_effect=RuntimeError("login refused: SessionNotEstablished"),
-        ),
+        patch("librae.orchestration.live._build_adapter", build_adapter),
         patch("librae.orchestration.live._build_notifier", return_value=notifier),
-        pytest.raises(RuntimeError, match="login refused"),
     ):
         build_live_trader(
             MagicMock(),
             lambda frame: frame,
             config=make_test_cfg(mode="live", broker="binance"),
             runtime_revision="test-runtime",
+            database_enabled=False,
             state_store=MemoryLiveStateStore(),
             telegram_config=None,
         )
+
+
+def _refused_login(*_args, **_kwargs):
+    raise RuntimeError("login refused: SessionNotEstablished")
+
+
+def test_a_start_whose_broker_login_fails_rings_startup_failed(monkeypatch, tmp_path) -> None:
+    """A supervisor that keeps restarting a process failing at login would otherwise be silent."""
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    notifier = _Recording()
+
+    with pytest.raises(RuntimeError, match="login refused"):
+        _start_live(notifier, _refused_login)
 
     [(text, silent)] = notifier.sent
     assert "<b>Startup Failed" in text.split("\n")[0]
     assert "login refused: SessionNotEstablished" in text
     assert silent is False
+
+
+def test_a_login_failing_on_every_restart_pushes_once_until_one_starts(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    notifier = _Recording()
+
+    for _ in range(3):  # the supervisor's restarts
+        with pytest.raises(RuntimeError, match="login refused"):
+            _start_live(notifier, _refused_login)
+    assert len(notifier.sent) == 1
+
+    with suppress(Exception):  # the adapter starts; the rest of the start is not under test
+        _start_live(notifier, MagicMock(return_value=_execution_adapter()))
+    with pytest.raises(RuntimeError, match="login refused"):
+        _start_live(notifier, _refused_login)
+    assert len(notifier.sent) == 2
+
+
+def test_an_alert_that_cannot_be_sent_leaves_the_login_error(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+
+    with (
+        patch.object(Alerts, "bind", side_effect=ValueError("alert not composed")),
+        pytest.raises(RuntimeError, match="login refused"),
+    ):
+        _start_live(_Recording(), _refused_login)
 
 
 def test_timescale_callbacks_mark_financing_writes_critical() -> None:
