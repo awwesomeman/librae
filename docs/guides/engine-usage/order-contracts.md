@@ -167,11 +167,12 @@ contracts. They are orderable only when the selected adapter implements that
 explicit route (for example Shioaji's native `TXFR1`); the repository's Crypto orchestration rejects its research-only
 continuous series.
 A strategy that needs expiry-stable exposure supplies `contract_month` and a
-unique canonical `symbol`, or, in backtest and sim, declares a continuous
-series `roll`, which the engine rolls on its product's schedule. On that
-series' switch bar its market closes fill on the expiring contract, a
-grouped one on its own, and its priced intents, a market entry with a stop
-or take-profit included, are skipped with the rest of their group
+unique canonical `symbol`, or declares a continuous series `roll`, which
+the engine rolls on its product's schedule. On that series' switch bar its
+market closes fill on the expiring contract, a grouped one on its own, and
+its priced intents, a market entry with a stop or take-profit included, are
+skipped with the rest of their group; a live run queues the same before the
+switch bar
 ([Rolling a position on the schedule](instruments-and-futures.md#rolling-a-position-on-the-schedule)).
 Otherwise roll timing is the strategy's decision; the engine never converts
 an exact contract into a rolling alias.

@@ -4801,32 +4801,7 @@ def execute_contract_switches(
     Returns the decision left for the bar and what filled; ``positions``
     holds the result.
     """
-    runtime_events: list[RuntimeEvent] = []
-    if not isinstance(decision, PortfolioWeights):
-        priced_groups = {
-            intent.group_id
-            for intent in decision
-            if intent.group_id is not None
-            and _carries_switched_price(intent, switches, primary_symbol)
-        }
-        skipped = [
-            intent
-            for intent in decision
-            if _carries_switched_price(intent, switches, primary_symbol)
-            or intent.group_id in priced_groups - {None}
-        ]
-        runtime_events.extend(
-            _skipped(
-                ts,
-                "contract_roll",
-                symbol=intent.symbol or primary_symbol,
-                action=intent.action,
-                **({"group_id": intent.group_id} if intent.group_id is not None else {}),
-            )
-            for intent in skipped
-        )
-        skipped_ids = {id(intent) for intent in skipped}
-        decision = [intent for intent in decision if id(intent) not in skipped_ids]
+    decision, runtime_events = skip_switched_prices(ts, decision, switches, primary_symbol)
 
     held = [symbol for symbol in switches if symbol in positions]
     if not held:
@@ -5000,6 +4975,42 @@ def execute_contract_switches(
     return decision, ExecutionResult(
         trades=trades, events=events, cash_delta=cash_delta, runtime_events=runtime_events
     )
+
+
+def skip_switched_prices(
+    ts: datetime, decision: StrategyDecision, switches: Container[str], primary_symbol: str
+) -> tuple[StrategyDecision, list[RuntimeEvent]]:
+    """``decision`` without its intents for a symbol in ``switches`` that carry a
+    price (a limit, stop or take-profit), each with the rest of its group, and
+    a ``decision_skipped`` event (reason ``contract_roll``) per intent dropped.
+
+    The price was set against the expiring contract.
+    """
+    if isinstance(decision, PortfolioWeights):
+        return decision, []
+    priced_groups = {
+        intent.group_id
+        for intent in decision
+        if intent.group_id is not None and _carries_switched_price(intent, switches, primary_symbol)
+    }
+    skipped = [
+        intent
+        for intent in decision
+        if _carries_switched_price(intent, switches, primary_symbol)
+        or intent.group_id in priced_groups - {None}
+    ]
+    events = [
+        _skipped(
+            ts,
+            "contract_roll",
+            symbol=intent.symbol or primary_symbol,
+            action=intent.action,
+            **({"group_id": intent.group_id} if intent.group_id is not None else {}),
+        )
+        for intent in skipped
+    ]
+    skipped_ids = {id(intent) for intent in skipped}
+    return [intent for intent in decision if id(intent) not in skipped_ids], events
 
 
 def _carries_switched_price(

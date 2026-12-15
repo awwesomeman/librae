@@ -1,0 +1,832 @@
+"""A rolled futures series in a live run: the engine rolls a held position itself.
+
+After the last bar before a switch the engine queues the roll, a market close
+on the contract held, then a market open on the next, behind the decision's
+exits and ahead of its entries, every order waiting for the switch bar's
+start and naming a dated contract. A leg that does not fill halts
+(``Roll Incomplete``); a halted account does not roll and alerts once the
+roll has passed (``Roll Skipped While Halted``).
+
+Design: docs/decisions/2026-12-10-engine-futures-roll.md, "Live roll".
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import UTC, datetime
+
+import pandas as pd
+import pytest
+from librae.core.run_config import ExecutionPolicy, RiskPolicy, RuntimePolicy
+from librae.core.strategy import PortfolioWeights, Strategy
+from librae.core.trading_calendar import period_close
+from librae.live.engine import LiveTrader
+from librae.live.execution_identity import ExecutionIdentity
+from librae.live.executor import PositionRequest, _build_client_order_id
+from librae.live.state import LiveRebalance, MemoryLiveStateStore, TrackedOrder
+
+from tests.engine.live_factories import capture_alerts, exactly, halt_file_of
+from tests.engine.test_futures_roll import (
+    AFTER,
+    BEFORE,
+    CALENDAR,
+    COSTS,
+    NOV,
+    NOV_ROLLED,
+    SWITCH,
+    SYMBOL,
+    Scripted,
+    _close,
+    _config,
+    _long,
+)
+
+pytest.importorskip("exchange_calendars")
+
+NOV_PRICE = 20_000.0  # each contract's price, as NOV_ROLLED has them
+DEC_PRICE = 19_850.0
+
+
+class _Venue:
+    """A broker holding each dated contract under its own venue symbol, ``TXF<YYYYMM>``.
+
+    A market order fills whole at its contract's price at once, unless
+    ``outcomes`` holds another answer for its venue symbol: ``rejected``, or a
+    number, the quantity filled before the rest is cancelled.
+    """
+
+    def __init__(self, clock: Callable[[], datetime]) -> None:
+        self.clock = clock
+        self.prices = {"TXF202611": NOV_PRICE, "TXF202612": DEC_PRICE}
+        self.positions: dict[str, float] = {}
+        self.averages: dict[str, float] = {}
+        self.reports: dict[str, dict] = {}
+        self.placed: list[dict] = []
+        self.position_reads: list[str] = []
+        self.open_orders: dict[str, list[dict]] = {}
+        self.outcomes: dict[str, object] = {}
+        # The execution time each venue symbol's next fill reports, else the clock's.
+        self.stamps: dict[str, datetime] = {}
+
+    def execution_identity(self) -> ExecutionIdentity:
+        return ExecutionIdentity("fixture", "paper", "fixture", "a" * 24)
+
+    def dated_contract_symbol(self, venue_symbol: str, contract_month: str) -> str:
+        assert venue_symbol == SYMBOL, "a dated contract is resolved from the series' route"
+        return f"TXF{contract_month}"
+
+    def prepare_order(self, signal: dict) -> dict:
+        return dict(signal)
+
+    def place_order(self, signal: dict) -> dict:
+        self.placed.append(signal)
+        symbol, quantity = signal["symbol"], float(signal["quantity"])
+        outcome = self.outcomes.pop(symbol, quantity)
+        report = {
+            "id": f"order-{len(self.placed)}",
+            "clientOrderId": signal["client_order_id"],
+            "symbol": symbol,
+            "side": signal["side"],
+            "amount": quantity,
+            "status": "rejected" if outcome == "rejected" else "filled",
+            "filled": 0.0,
+        }
+        if outcome != "rejected":
+            filled = float(outcome)  # type: ignore[arg-type]
+            price = self.prices[symbol]
+            report.update(
+                filled=filled,
+                average=price,
+                commission=40.0 * filled,
+                executed_at=self.stamps.pop(symbol, None) or self.clock(),
+                status="filled" if filled == quantity else "cancelled",
+            )
+            signed = filled if signal["side"] == "buy" else -filled
+            held = self.positions.get(symbol, 0.0)
+            if abs(held + signed) > 1e-9 and abs(held + signed) > abs(held):
+                self.averages[symbol] = price
+            self.positions[symbol] = held + signed
+        self.reports[report["id"]] = report
+        return dict(report)
+
+    def find_order(self, client_order_id: str, symbol: str) -> dict | None:
+        for report in self.reports.values():
+            if report["clientOrderId"] == client_order_id:
+                return dict(report)
+        return None
+
+    def get_order(self, order_id: str, symbol: str) -> dict:
+        return dict(self.reports[order_id])
+
+    def list_open_orders(self, symbol: str) -> list[dict]:
+        return list(self.open_orders.get(symbol, []))
+
+    def cancel_order(self, order_id: str, symbol: str) -> dict:
+        return dict(self.reports[order_id])
+
+    def get_position(self, request: PositionRequest) -> dict:
+        self.position_reads.append(request.venue_symbol)
+        assert not request.continuous_alias, "a rolled series is never read through its alias"
+        return {
+            "symbol": request.symbol,
+            "size": self.positions.get(request.venue_symbol, 0.0),
+            "avg_price": self.averages.get(request.venue_symbol),
+            "unrealized_pnl": 0.0,
+        }
+
+
+class _FundedVenue(_Venue):
+    """A venue whose free balance the engine reads before an entry; ``free``
+    answers each read, the last one answering every read after it."""
+
+    def __init__(self, clock: Callable[[], datetime]) -> None:
+        super().__init__(clock)
+        self.free: list[float | Exception] = [1e12]
+        self.balance_reads = 0
+
+    def get_balance(self, currency: str) -> dict[str, float]:
+        self.balance_reads += 1
+        free = self.free[0] if len(self.free) == 1 else self.free.pop(0)
+        if isinstance(free, Exception):
+            raise free
+        return {"free": free, "used": 0.0, "total": 5_000_000.0}
+
+
+def _close_of(start: pd.Timestamp) -> pd.Timestamp:
+    return period_close(start, "D1", CALENDAR, session_mode="extended")
+
+
+class _Live:
+    """A live run of ``rolled`` on ``venue``, its clock set by each poll."""
+
+    def __init__(
+        self,
+        strategy: Strategy,
+        *,
+        venue: _Venue | None = None,
+        store: MemoryLiveStateStore | None = None,
+        rolled: pd.DataFrame = NOV_ROLLED,
+        risk: RiskPolicy | None = None,
+        now: pd.Timestamp | None = None,
+    ) -> None:
+        frame = rolled.reset_index().rename(columns={"index": "ts"})
+        self.now = now if now is not None else _close_of(NOV[0]) + pd.Timedelta(minutes=1)
+        self.venue = venue or _Venue(lambda: self.now.to_pydatetime())
+        self.venue.clock = lambda: self.now.to_pydatetime()
+        self.store = store or MemoryLiveStateStore(restart_durable_for_tests=True)
+        self.position_events: list = []
+        self.runtime_events: list = []
+        self.alerts: list[dict] = []
+
+        def serve(_symbol, _timeframe, _limit, **_kwargs) -> pd.DataFrame:
+            closed = [_close_of(start) <= self.now for start in frame["ts"]]
+            return frame.loc[closed].copy()
+
+        self.trader = LiveTrader(
+            strategy,
+            lambda history: history,
+            config=_config(
+                mode="live",
+                broker="fixture",
+                runtime=RuntimePolicy(poll_seconds=0),
+                execution=ExecutionPolicy(max_bar_volume_participation_rate=None, warmup_periods=1),
+                **({"risk": risk} if risk is not None else {}),
+            ),
+            adapter=serve,
+            cost_model=COSTS,
+            order_adapter=self.venue,
+            state_store=self.store,
+            runtime_revision="test-runtime",
+            halt_file=halt_file_of(self.store),
+            clock=lambda: self.now.to_pydatetime(),
+            on_runtime_event=self.runtime_events.append,
+        )
+        self.trader.STALE_DATA_TOLERANCE_BARS = 100
+        self.trader._on_position_event = lambda event, _sequence: self.position_events.append(event)
+        capture_alerts(self.trader, self.alerts)
+        self.trader._initialize_run()
+
+    def poll(self, *instants: pd.Timestamp, reconcile: bool = False) -> None:
+        """Poll at each of ``instants``; periodic reconciliation only with ``reconcile``."""
+        for now in instants:
+            self.now = now
+            if not reconcile:
+                self.trader._last_reconciliation_at = now.to_pydatetime()
+            self.trader._poll_cycle()
+
+    def poll_after(self, *starts: pd.Timestamp) -> None:
+        """Poll a minute after each bar closes, before the next session opens."""
+        self.poll(*(_close_of(start) + pd.Timedelta(minutes=1) for start in starts))
+
+    @property
+    def halts(self) -> list[str]:
+        return [
+            event.detail["reason"] for event in self.runtime_events if event.event_type == "halted"
+        ]
+
+    def placed(self) -> list[tuple[str, str, str, float]]:
+        return [
+            (signal["symbol"], signal["side"], signal["position_effect"], signal["quantity"])
+            for signal in self.venue.placed
+        ]
+
+    def held(self) -> tuple[str, float, str] | None:
+        position = self.trader._positions.get(SYMBOL)
+        if position is None:
+            return None
+        instrument = self.trader._instruments[SYMBOL]
+        return position.side, position.quantity, instrument.held_contract(position.entry_at)
+
+
+def _holding(script=None, **kwargs) -> _Live:
+    """A run that bought two lots of November's month on its first bar and held them to
+    the last bar before the switch, whose decision ``script`` gives."""
+    live = _Live(Scripted({NOV[0]: [_long()], **(script or {})}), **kwargs)
+    live.poll_after(*NOV[: NOV.get_loc(BEFORE) + 1])
+    return live
+
+
+def _queued(live: _Live) -> list[tuple[str, str, str, float, bool]]:
+    return [
+        (
+            tracked.request.venue_symbol,
+            tracked.request.side,
+            tracked.request.position_effect,
+            tracked.request.quantity,
+            tracked.roll,
+        )
+        for tracked in live.trader._active_orders
+    ]
+
+
+AT_SWITCH = SWITCH + pd.Timedelta(seconds=30)
+ROLL = [("TXF202611", "sell", "close", 2.0), ("TXF202612", "buy", "open", 2.0)]
+
+
+# ── The roll ──────────────────────────────────────────────────────────────
+
+
+def test_a_held_position_rolls_at_the_switch_bars_start_on_dated_contracts() -> None:
+    live = _holding()
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2))
+
+    assert _queued(live) == [
+        ("TXF202611", "sell", "close", 2.0, True),
+        ("TXF202612", "buy", "open", 2.0, True),
+    ]
+    assert {tracked.not_before for tracked in live.trader._active_orders} == {SWITCH}
+    live.poll(SWITCH - pd.Timedelta(seconds=1))
+    assert live.placed() == [("TXF202611", "buy", "open", 2.0)], "nothing goes out before"
+
+    live.poll(AT_SWITCH)
+
+    assert live.placed()[1:] == ROLL
+    assert live.held() == ("long", 2.0, "TX202612")
+    assert live.trader._positions[SYMBOL].entry_price == DEC_PRICE
+    assert [
+        (event.event_type, event.reason, event.contract, event.price)
+        for event in live.position_events
+    ] == [
+        ("open", "", "TX202611", NOV_PRICE),
+        ("close", "roll", "TX202611", NOV_PRICE),
+        ("open", "roll", "TX202612", DEC_PRICE),
+    ]
+    assert live.halts == []
+    assert set(live.venue.position_reads) <= {"TXF202611", "TXF202612"}
+
+
+def test_the_rolled_position_is_marked_at_its_fill_until_the_switch_bar_closes() -> None:
+    """The bars price November's month until then: marked by them, the new
+    position would book the spread as PnL."""
+    live = _holding()
+    equity_before, _ = live.trader._calc_account_snapshot()
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+
+    equity_after, _ = live.trader._calc_account_snapshot()
+
+    assert live.trader._last_prices[SYMBOL] == DEC_PRICE
+    assert equity_after == pytest.approx(equity_before - 4 * 40.0)
+
+
+def test_a_position_not_yet_rolled_keeps_its_mark_off_the_next_contracts_bar() -> None:
+    """Its roll has not gone out, and the switch bar prices December's month."""
+    live = _holding()
+    live.trader._queue_due_rolls = lambda: None  # type: ignore[method-assign]
+    mark = live.trader._last_prices[SYMBOL]
+
+    live.poll_after(SWITCH)
+
+    assert live.trader._last_bar_ts[SYMBOL] == SWITCH
+    assert live.trader._last_prices[SYMBOL] == mark
+
+
+def test_the_decisions_exit_goes_first_on_the_expiring_contract_and_the_rest_rolls() -> None:
+    live = _holding({BEFORE: [_close(quantity=1.0)]})
+
+    live.poll(AT_SWITCH)
+
+    assert live.placed()[1:] == [
+        ("TXF202611", "sell", "reduce", 1.0),
+        ("TXF202611", "sell", "close", 1.0),
+        ("TXF202612", "buy", "open", 1.0),
+    ]
+    assert live.held() == ("long", 1.0, "TX202612")
+
+
+def test_the_decisions_entry_goes_after_the_roll_on_the_new_contract() -> None:
+    live = _holding({BEFORE: [_long(1.0)]})
+
+    assert {tracked.not_before for tracked in live.trader._active_orders} == {SWITCH}
+    live.poll(AT_SWITCH)
+
+    assert live.placed()[1:] == [*ROLL, ("TXF202612", "buy", "add", 1.0)]
+    assert live.held() == ("long", 3.0, "TX202612")
+
+
+def test_a_close_before_the_switch_fills_on_the_expiring_contract_and_nothing_rolls() -> None:
+    live = _holding({BEFORE: [_close()]})
+
+    live.poll(AT_SWITCH, AT_SWITCH + pd.Timedelta(minutes=1))
+
+    assert live.placed()[1:] == [("TXF202611", "sell", "close", 2.0)]
+    assert live.held() is None
+
+
+def test_an_entry_into_a_flat_series_before_the_switch_waits_and_goes_to_the_new_contract() -> None:
+    live = _Live(Scripted({BEFORE: [_long()]}))
+    live.poll_after(*NOV[: NOV.get_loc(BEFORE) + 1])
+
+    assert live.placed() == []
+    live.poll(AT_SWITCH)
+
+    assert live.placed() == [("TXF202612", "buy", "open", 2.0)]
+    assert live.held() == ("long", 2.0, "TX202612")
+
+
+def test_an_intent_carrying_a_price_is_skipped_before_the_switch() -> None:
+    live = _holding({BEFORE: [_long(1.0, limit_price=19_900.0)]})
+
+    live.poll(AT_SWITCH)
+
+    assert live.placed()[1:] == ROLL
+    [skipped] = [
+        event
+        for event in live.runtime_events
+        if event.event_type == "decision_skipped" and event.detail["reason"] == "contract_roll"
+    ]
+    assert skipped.symbol == SYMBOL
+
+
+def test_a_target_rebalance_waits_for_the_roll_and_replans_on_the_next_bar() -> None:
+    live = _holding({BEFORE: PortfolioWeights({SYMBOL: 0.5})})
+    assert live.trader._live_rebalance is not None
+
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+    assert live.placed()[1:] == ROLL
+    live.poll_after(SWITCH)
+
+    assert live.placed()[3][0] == "TXF202612"
+    assert live.trader._live_rebalance is None
+
+
+def test_a_rebalance_under_way_waits_for_the_roll_and_replans_from_the_rolled_book() -> None:
+    live = _Live(Scripted({NOV[0]: [_long()]}))
+    live.poll_after(*NOV[: NOV.get_loc(BEFORE)])
+    live.trader._live_rebalance = LiveRebalance(
+        targets=PortfolioWeights({SYMBOL: 0.5}),
+        reference_prices={SYMBOL: NOV_PRICE},
+        reference_volumes={SYMBOL: None},
+        lagged_adv_by_symbol={},
+        decided_at=NOV[NOV.get_loc(BEFORE) - 1].to_pydatetime(),
+    )
+
+    live.poll_after(BEFORE)
+    assert live.placed() == [("TXF202611", "buy", "open", 2.0)]
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+    assert live.placed()[1:] == ROLL
+    live.poll_after(SWITCH)
+
+    assert [signal[0] for signal in live.placed()[3:]] == ["TXF202612"]
+
+
+def test_after_the_roll_the_next_exit_goes_to_the_new_contract() -> None:
+    live = _holding({SWITCH: [_close()]})
+
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+    live.poll_after(SWITCH)
+
+    assert live.placed()[-1] == ("TXF202612", "sell", "close", 2.0)
+    assert live.held() is None
+
+
+# ── Failures halt ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("venue_symbol", "outcome", "held"),
+    [
+        ("TXF202611", "rejected", "the ledger holds 2 long of TX202611"),
+        ("TXF202611", 1.0, "the ledger holds 1 long of TX202611"),
+        ("TXF202612", "rejected", "the ledger holds no TXR1 position"),
+        ("TXF202612", 1.0, "the ledger holds 1 long of TX202612"),
+    ],
+)
+def test_a_roll_leg_that_does_not_fill_halts_roll_incomplete(venue_symbol, outcome, held) -> None:
+    live = _holding()
+    live.venue.outcomes[venue_symbol] = outcome
+
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+
+    assert live.halts == ["Roll Incomplete"]
+    [halt] = exactly(live.alerts, "Roll Incomplete")
+    assert held in halt["cause"]
+    if venue_symbol == "TXF202611":
+        assert live.placed()[1:] == [ROLL[0]], "the open goes out only after the close filled"
+
+
+@pytest.mark.parametrize(
+    ("prepare", "cause"),
+    [
+        (lambda signal: {**signal, "quantity": 1.0}, "prepares its close leg as 1, not the 2"),
+        (lambda signal: (_ for _ in ()).throw(ValueError("closed")), "cannot be prepared"),
+    ],
+)
+def test_a_roll_the_venue_cannot_prepare_whole_halts_before_any_leg(prepare, cause) -> None:
+    live = _holding()
+    live.venue.prepare_order = prepare  # type: ignore[method-assign]
+
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+
+    assert live.halts == ["Roll Incomplete"]
+    [halt] = exactly(live.alerts, "Roll Incomplete")
+    assert cause in halt["cause"]
+    assert live.placed()[1:] == [] and live.trader._active_orders == []
+
+
+def test_a_roll_with_no_price_to_size_it_halts() -> None:
+    live = _holding()
+    del live.trader._last_prices[SYMBOL]
+
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2))
+
+    assert live.halts == ["Roll Incomplete"]
+    assert live.trader._active_orders == []
+
+
+def test_a_halted_account_queues_no_roll_even_when_asked() -> None:
+    live = _holding()
+    live.trader._account_lease_acquired = live.trader._lease_acquired = True
+    live.trader.halt("operator")
+    switches = live.trader._live_switches({SYMBOL: BEFORE.to_pydatetime()})
+    assert switches
+
+    live.trader._execute_live_decision([], {}, BEFORE.to_pydatetime(), switches=switches)
+
+    assert live.trader._active_orders == []
+
+
+def test_pausing_entries_does_not_drop_the_rolls_open() -> None:
+    live = _holding()
+    live.trader._account_lease_acquired = live.trader._lease_acquired = True
+    live.trader.pause_entries()
+
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+
+    assert live.placed()[1:] == ROLL
+    assert live.held() == ("long", 2.0, "TX202612")
+
+
+@pytest.mark.parametrize(
+    ("free", "cause"),
+    [(0.0, "the broker free balance is 0.00 TWD"), (ConnectionError("down"), "could not be")],
+)
+def test_a_roll_open_the_balance_cannot_fund_halts_instead_of_dropping(free, cause) -> None:
+    venue = _FundedVenue(lambda: datetime.now(UTC))
+    live = _holding(venue=venue)
+    venue.free = [free]
+
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+
+    assert live.placed()[1:] == [ROLL[0]]
+    assert live.halts == ["Roll Incomplete"]
+    [halt] = exactly(live.alerts, "Roll Incomplete")
+    assert cause in halt["cause"] and "the ledger holds no TXR1 position" in halt["cause"]
+
+
+def test_a_funded_roll_open_goes_out_on_one_balance_read() -> None:
+    """Read again as an entry's, a balance short by then would drop it."""
+    venue = _FundedVenue(lambda: datetime.now(UTC))
+    live = _holding(venue=venue)
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2))
+    venue.free, venue.balance_reads = [1e12, 0.0], 0
+
+    live.poll(AT_SWITCH)
+
+    assert live.placed()[1:] == ROLL
+    assert venue.balance_reads == 1
+
+
+def test_the_rolls_open_fill_is_not_judged_as_an_entry() -> None:
+    """The roll leaves the exposure as it was, so a limit the held position
+    already exceeds does not halt it."""
+    live = _holding()
+    live.trader._risk_policy = replace(live.trader._risk_policy, max_gross_exposure=0.1)
+
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+
+    assert live.halts == []
+    assert live.held() == ("long", 2.0, "TX202612")
+
+
+def test_a_roll_close_that_would_cross_the_position_halts_unsent() -> None:
+    live = _holding()
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2))
+    live.trader._positions[SYMBOL].quantity = 1.0  # something closed one lot meanwhile
+
+    live.poll(AT_SWITCH)
+
+    assert live.placed()[1:] == []
+    assert live.halts == ["Roll Incomplete"]
+    [halt] = exactly(live.alerts, "Roll Incomplete")
+    assert "the ledger no longer holds what it closes" in halt["cause"]
+
+
+def test_a_roll_open_behind_a_close_that_left_the_position_halts_unsent() -> None:
+    live = _holding()
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2))
+    close, _ = live.trader._active_orders
+    close.request = replace(close.request, quantity=1.0)  # closes less than held
+
+    live.poll(AT_SWITCH)
+
+    assert live.placed()[1:] == [("TXF202611", "sell", "close", 1.0)]
+    assert live.halts == ["Roll Incomplete"]
+    [halt] = exactly(live.alerts, "Roll Incomplete")
+    assert "the close leg did not leave the symbol flat" in halt["cause"]
+
+
+def test_an_add_to_a_position_left_on_its_old_contract_is_refused() -> None:
+    """An add would otherwise split one position across two contracts."""
+    live = _holding()
+    live.trader._account_lease_acquired = live.trader._lease_acquired = True
+    live.now = AT_SWITCH
+    bars = {SYMBOL: {"close": DEC_PRICE, "open": DEC_PRICE, "high": DEC_PRICE, "low": DEC_PRICE}}
+
+    live.trader._execute_live_decision([_long(1.0)], bars, SWITCH.to_pydatetime())
+
+    assert live.halts == ["Live Order Preflight Rejected"]
+    assert live.placed()[1:] == []
+
+
+def test_a_fill_stamped_in_another_contracts_session_halts() -> None:
+    """The ledger takes the position's contract from its fill time, and would
+    roll the new position again."""
+    live = _holding()
+    live.venue.stamps["TXF202612"] = (SWITCH - pd.Timedelta(seconds=1)).to_pydatetime()
+
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+    live.poll(AT_SWITCH + pd.Timedelta(minutes=1))
+
+    assert live.halts == ["Contract Schedule Mismatch"]
+    [halt] = exactly(live.alerts, "Contract Schedule Mismatch")
+    assert "filled 2 of TX202612" in halt["cause"] and "puts on TX202611" in halt["cause"]
+    assert live.placed()[1:] == ROLL
+
+
+# ── Halted accounts ───────────────────────────────────────────────────────
+
+
+def test_a_halted_account_does_not_roll_and_alerts_once_the_roll_passed() -> None:
+    live = _holding()
+    live.trader._account_lease_acquired = live.trader._lease_acquired = True
+    live.trader.halt("operator")
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), SWITCH - pd.Timedelta(seconds=1))
+    assert exactly(live.alerts, "Roll Skipped While Halted") == []
+
+    live.poll(AT_SWITCH, AT_SWITCH + pd.Timedelta(minutes=5))
+
+    assert live.placed()[1:] == []
+    assert live.held() == ("long", 2.0, "TX202611")
+    [alert] = exactly(live.alerts, "Roll Skipped While Halted")
+    assert "holds 2 long of TX202611" in alert["cause"]
+
+
+def test_after_a_reset_a_position_left_behind_rolls_once_the_book_is_reconciled() -> None:
+    live = _holding()
+    live.trader._account_lease_acquired = live.trader._lease_acquired = True
+    live.trader.halt("operator")
+    live.poll(AT_SWITCH)
+    live.trader.reset_halt()
+
+    live.poll(AT_SWITCH + pd.Timedelta(minutes=1), reconcile=True)
+    assert live.placed()[1:] == [], "nothing goes out before a round matched the book"
+    assert not live.trader._resume_unverified
+    live.poll(AT_SWITCH + pd.Timedelta(minutes=2))
+
+    assert live.placed()[1:] == ROLL
+    assert live.held() == ("long", 2.0, "TX202612")
+
+
+def test_a_halt_while_the_roll_waits_drops_it() -> None:
+    live = _holding()
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2))
+    live.trader._account_lease_acquired = live.trader._lease_acquired = True
+
+    live.trader.halt("operator")
+    live.poll(AT_SWITCH)
+
+    assert live.trader._active_orders == []
+    assert live.placed()[1:] == []
+    assert len(exactly(live.alerts, "Roll Skipped While Halted")) == 1
+
+
+# ── Restarts ──────────────────────────────────────────────────────────────
+
+
+def _restarted(live: _Live) -> _Live:
+    """A new process on ``live``'s store and venue, at ``live``'s time."""
+    live.store._leases.clear()  # the old process is gone
+    return _Live(Scripted({}), venue=live.venue, store=live.store, now=live.now)
+
+
+def test_a_restart_before_the_switch_keeps_the_roll_and_drops_the_queued_entry() -> None:
+    live = _holding({BEFORE: [_long(1.0)]})
+
+    restarted = _restarted(live)
+
+    assert _queued(restarted) == [
+        ("TXF202611", "sell", "close", 2.0, True),
+        ("TXF202612", "buy", "open", 2.0, True),
+    ]
+    restarted.poll(AT_SWITCH)
+    assert restarted.placed()[1:] == ROLL
+    assert restarted.held() == ("long", 2.0, "TX202612")
+
+
+class _Died(Exception):
+    """The process ends here."""
+
+
+def test_a_restart_between_the_legs_sends_the_open_from_a_flat_ledger() -> None:
+    live = _holding()
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2))
+
+    def die_before_the_open(tracked: TrackedOrder) -> bool:
+        if tracked.request.position_effect == "open":
+            raise _Died
+        return False
+
+    live.trader._halt_on_unfunded_roll = die_before_the_open  # type: ignore[method-assign]
+    with pytest.raises(_Died):
+        live.poll(AT_SWITCH)
+    assert live.placed()[1:] == [ROLL[0]]
+
+    restarted = _restarted(live)
+    assert restarted.held() is None
+    restarted.poll(AT_SWITCH + pd.Timedelta(seconds=10))
+
+    assert restarted.placed()[1:] == ROLL
+    assert restarted.held() == ("long", 2.0, "TX202612")
+    assert restarted.halts == []
+    assert not [
+        event
+        for event in restarted.runtime_events
+        if event.event_type == "decision_skipped"
+        and event.detail["reason"] == "planned_before_restart"
+    ]
+
+
+# ── Reconciliation ────────────────────────────────────────────────────────
+
+
+def test_reconciliation_halts_on_a_position_in_another_month_than_the_ledger_holds() -> None:
+    live = _holding()
+    live.venue.positions["TXF202612"] = 1.0
+
+    live.trader._last_reconciliation_at = None
+    live.trader._maybe_reconcile_runtime()
+
+    assert live.halts == ["Periodic Position Reconciliation Mismatch"]
+    assert "TXF202612" in live.venue.position_reads
+
+
+def test_reconciliation_halts_on_an_open_order_in_another_month() -> None:
+    live = _holding()
+    live.venue.open_orders["TXF202612"] = [{"id": "foreign", "clientOrderId": "x"}]
+
+    live.trader._last_reconciliation_at = None
+    live.trader._maybe_reconcile_runtime()
+
+    assert live.halts == ["Orphan Broker Orders"]
+
+
+def _reconciled(live: _Live) -> list[str]:
+    live.venue.position_reads.clear()
+    live.trader._last_reconciliation_at = None
+    live.trader._maybe_reconcile_runtime()
+    assert live.halts == []
+    return sorted(set(live.venue.position_reads))
+
+
+def test_reconciliation_reads_the_contract_held_and_the_one_scheduled() -> None:
+    """Before the switch session the schedule's is the next month's; after
+    the roll both are December's."""
+    live = _holding()
+    assert _reconciled(live) == ["TXF202611", "TXF202612"]
+
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+
+    assert _reconciled(live) == ["TXF202612"]
+
+
+# ── Wiring ────────────────────────────────────────────────────────────────
+
+
+def test_a_live_rolled_series_needs_an_adapter_that_resolves_dated_contracts() -> None:
+    class _AliasOnly(_Venue):
+        dated_contract_symbol = None  # type: ignore[assignment]
+
+    with pytest.raises(ValueError, match="declares no dated_contract_symbol"):
+        _Live(Scripted({}), venue=_AliasOnly(lambda: datetime.now(UTC)))
+
+
+def test_bars_off_the_schedule_halt_a_live_run() -> None:
+    off = NOV_ROLLED.copy()
+    off.loc[AFTER, "contract"] = "TX202611"
+
+    live = _Live(Scripted({}), rolled=off)
+    live.poll_after(*NOV[: NOV.get_loc(AFTER) + 1])
+
+    assert live.halts == ["Contract Schedule Mismatch"]
+
+
+def test_a_live_position_holds_the_contract_of_the_session_its_fill_counts_toward() -> None:
+    instrument = _Live(Scripted({})).trader._instruments[SYMBOL]
+    # 13:45 Taipei on the 16th closes the session before the switch.
+    at_close = pd.Timestamp("2026-11-16 05:45", tz="UTC").to_pydatetime()
+
+    assert instrument.held_contract(at_close) == "TX202611"
+    assert instrument.held_contract(SWITCH.to_pydatetime()) == "TX202612"
+
+
+@pytest.mark.parametrize("resolved", ["", None, 7])
+def test_a_dated_contract_must_resolve_to_a_venue_symbol(resolved) -> None:
+    live = _Live(Scripted({}))
+    live.venue.dated_contract_symbol = lambda *_args: resolved  # type: ignore[method-assign]
+    executor = live.trader._executor
+
+    with pytest.raises(ValueError, match="not a venue symbol"):
+        executor.dated_venue_symbol(SYMBOL, "202701")
+
+
+def test_a_roll_leg_is_a_market_order_on_its_dated_contract_with_its_own_order_id() -> None:
+    executor = _Live(Scripted({})).trader._executor
+    ts = datetime(2026, 11, 16, 7, tzinfo=UTC)
+
+    request = executor.roll_request(
+        SYMBOL,
+        side="sell",
+        quantity=2.0,
+        position_effect="close",
+        contract_month="202611",
+        ts=ts,
+        sequence=0,
+    )
+
+    assert (request.venue_symbol, request.contract_month, request.continuous_alias) == (
+        "TXF202611",
+        "202611",
+        False,
+    )
+    assert (request.reason, request.order_type, request.group_id) == ("roll", "market", None)
+    assert request.client_order_id != _build_client_order_id(
+        executor.strategy_name, SYMBOL, "close", ts, 0
+    )
+
+
+def test_a_roll_leg_carries_no_group_so_no_group_rule_reaches_it() -> None:
+    request = _Live(Scripted({})).trader._executor.roll_request(
+        SYMBOL,
+        side="buy",
+        quantity=1.0,
+        position_effect="open",
+        contract_month="202612",
+        ts=datetime(2026, 11, 16, 7, tzinfo=UTC),
+        sequence=1,
+    )
+    request = replace(request, reference_price=DEC_PRICE)
+    with pytest.raises(ValueError, match="in no group"):
+        TrackedOrder(request=replace(request, group_id="pair"), roll=True)
+    with pytest.raises(ValueError, match="only a roll's open leg"):
+        TrackedOrder(request=request, roll_group_id="pair")
+
+
+def test_the_rolled_position_keeps_its_group() -> None:
+    """The strategy's later intents under the group still apply to it."""
+    live = _holding({NOV[0]: [_long(group_id="pair")]})
+
+    live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2), AT_SWITCH)
+
+    assert live.trader._positions[SYMBOL].group_id == "pair"
+    assert [event.group_id for event in live.position_events] == ["pair", "pair", "pair"]

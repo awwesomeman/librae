@@ -76,6 +76,13 @@ logger = logging.getLogger(__name__)
 
 _TAIPEI = "Asia/Taipei"
 
+# A TAIFEX monthly future's code is its product root, a month letter (A for
+# January to L for December) and the year's last digit, as TXFA7 for TXF's
+# 2027-01 month. Unverified against the venue: the codes the tests use follow
+# it, and dated_contract_symbol checks each against the contract's own
+# delivery month, which also refuses the decade one digit cannot tell.
+_MONTH_LETTERS = "ABCDEFGHIJKL"
+
 # TAIFEX order conditions are ROD, IOC and FOK: there is no multi-day resting
 # order, so "gtc" has no equivalent, and a market order cannot be ROD
 # (rejected as op_code 9938).
@@ -792,6 +799,28 @@ class ShioajiAdapter:
             avg_price=lambda p: p.price,
             pnl=lambda p: getattr(p, "pnl", 0),
         )
+
+    @_unanswered_reads_unavailable
+    def dated_contract_symbol(self, venue_symbol: str, contract_month: str) -> str:
+        """The code of ``contract_month`` of the future whose R1/R2 alias is ``venue_symbol``.
+
+        The engine sends a rolled series' orders and position reads there,
+        never to the alias, which resolves to the month it points at when the
+        order arrives. The code is built (``_MONTH_LETTERS``) and then checked
+        against the venue's delivery month for it.
+        """
+        month = validate_contract_month(contract_month)
+        assert month is not None
+        alias = self._resolve_contract(venue_symbol)
+        self._validate_contract_selection(alias, continuous_alias=True, contract_month=None)
+        root = str(alias.code)[:-2]
+        if not root or not str(alias.code).endswith(("R1", "R2")):
+            raise ValueError(f"Shioaji alias {alias.code!r} names no product root")
+        code = f"{root}{_MONTH_LETTERS[int(month[4:]) - 1]}{month[3]}"
+        self._validate_contract_selection(
+            self._resolve_contract(code), continuous_alias=False, contract_month=month
+        )
+        return code
 
     @_unanswered_reads_unavailable
     def get_balance(self, currency: str) -> dict[str, float]:

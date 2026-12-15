@@ -169,6 +169,12 @@ EVENTS: Mapping[str, EventKind] = {
         Level.ACTION,
         action="Check expiry; close or roll",
     ),
+    "roll_skipped": EventKind(
+        "Roll Skipped While Halted",
+        Level.ACTION,
+        action="Flatten before the contract settles, then reset the halt",
+        broker=True,
+    ),
     "run_crashed": EventKind(
         "Run Crashed",
         Level.ACTION,

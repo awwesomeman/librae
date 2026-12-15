@@ -22,6 +22,7 @@ operational procedures layered on top of it, not a restatement of it.
 - [Pausing entries](#pausing-entries)
 - [Unclosable remainders](#unclosable-remainders)
 - [Expired contracts in a simulation](#expired-contracts-in-a-simulation)
+- [Rolled positions in a live run](#rolled-positions-in-a-live-run)
 - [DB backup and restore](#db-backup-and-restore)
 - [Restart recovery](#restart-recovery)
 
@@ -707,6 +708,20 @@ the position's entry. Two more halts concern it:
 |---|---|---|
 | Contract Schedule Mismatch | A bar of the series names another contract than its schedule's, or omits, misplaces or zeroes `previous_contract_open`; the message names the bar. Halted, and nothing fills on that bar, so a position held into a switch bar it rejects stays on the expiring contract | Fix the data route, which builds the series with `splice_contract_bars`. With no position left on an expiring contract, `reset_halt()`; otherwise recover as for Roll Incomplete |
 | Roll Incomplete | The side the roll's open leg needs is not tradable on the switch bar (`can_buy` or `can_sell` false). Halted before either leg, with the position on the expiring contract | The series now prices the next contract, so nothing fills for the position, which keeps its last mark, and a reset does not roll it: stop the run and start the same configuration over with `--reset-state`, as for Contract Bars Ended |
+
+## Rolled positions in a live run
+
+A live run rolls a `roll` series with two market orders at the switch bar's
+start, the close first
+([how](engine-usage/instruments-and-futures.md#rolling-a-position-on-the-schedule)).
+The expiring contract trades until 13:30 Taipei time on its final settlement
+day; a position still held then is settled by the venue, outside the ledger.
+
+| Alert or cause | Meaning | Action |
+|---|---|---|
+| Roll Incomplete | A roll leg ended in any way but filled (the message names the leg and the venue's answer), the venue prepared a leg for another quantity, the open's free balance was short or unreadable, or a leg found the ledger not as planned. Halted; the message names what the ledger holds: the expiring contract, nothing, or part of the new contract | Compare the ledger with the broker for both contracts, and fix the cause the message names. `reset_halt()` then trades on from what the ledger holds: a position still on the expiring contract rolls once a reconciliation round matches the book, so reset before that contract's last trade. To go flat instead, call `request_flatten()` right after the reset: it waits for the same round and goes out in the poll after it, ahead of the roll. A trade made at the broker by hand leaves the ledger and the broker apart, and the next reconciliation halts |
+| Roll Skipped While Halted | The account was halted when its roll was due, so the position stayed on the expiring contract; alerts once per contract | Fix the halt's cause, then `reset_halt()` before the contract's last trade, which rolls the position, or flatten after the reset as for Roll Incomplete |
+| Contract Schedule Mismatch | A bar is off the schedule, as in a simulation, or a fill of the series is stamped in a session whose contract is not the one the order went to. The ledger takes a position's contract from its fill time, so it would send the position's later orders, a flatten's included, to the wrong contract. Halted | For a bar, as in a simulation. For a fill, compare the adapter's fill times with the venue's; close the position at the broker, then start from a flat book with the adapter fixed |
 
 ## DB backup and restore
 

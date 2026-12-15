@@ -50,15 +50,17 @@ def _timestamps_from_dict(raw: dict, *, field: str) -> dict[str, datetime]:
 # Bump whenever this document or a persisted nested dataclass changes shape
 # or meaning. Old checkpoints are deliberately rejected instead of silently
 # defaulted.
-_STATE_SCHEMA_VERSION = 38
+_STATE_SCHEMA_VERSION = 39
 # The one exception: previous versions that lack only fields no build writing
 # them recorded, which load empty, as that build's own restart would. Each bump
 # decides afresh which of its previous versions are additive in the same way.
 # Version 36 also lacks ``pending_trigger_at`` and ``last_trigger_at``, which
 # only a run with ``decide_at`` writes, and no version 36 build ran one in sim
 # or live. Versions 36 and 37 lack ``entered_groups``, which only a live run's
-# queued order groups set, and neither ran live.
-_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS: tuple[int, ...] = (36, 37)
+# queued order groups set, and neither ran live. Versions 36 to 38 lack each
+# tracked order's ``not_before``, ``roll`` and ``roll_group_id``, which only a
+# live roll sets, and none of them ran one.
+_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS: tuple[int, ...] = (36, 37, 38)
 
 
 def normalize_runtime_revision(
@@ -174,12 +176,32 @@ class TrackedOrder:
     # checkpoint document leaves it out and keeps its shape; see the
     # ``state_store`` contract in docs/architecture/run-configuration.md.
     error: str = ""
+    # Not sent before then: every order queued for a rolled symbol's contract
+    # switch waits for the switch bar's start.
+    not_before: datetime | None = None
+    # A leg of an engine roll. Its request names no group, so no rule judging
+    # a group reaches it; ``roll_group_id`` is the group of the rolled
+    # position, which the open leg's fill keeps.
+    roll: bool = False
+    roll_group_id: str | None = None
 
     def __post_init__(self) -> None:
         # WHY: every live order is prepared against a decision price; one
         # without it would leave its fills' shortfall silently unmeasured.
         if self.request.reference_price is None:
             raise ValueError("tracked order requires the decision reference_price")
+        if self.not_before is not None and self.not_before.tzinfo is None:
+            raise ValueError("not_before must be timezone-aware")
+        if self.roll and (
+            self.request.order_type != "market"
+            or self.request.group_id is not None
+            or self.request.contract_month is None
+        ):
+            raise ValueError("a roll leg is a market order on a dated contract, in no group")
+        if self.roll_group_id is not None and not (
+            self.roll and self.request.position_effect == "open"
+        ):
+            raise ValueError("only a roll's open leg keeps the rolled position's group")
 
     @property
     def implementation_shortfall(self) -> float | None:
@@ -213,10 +235,14 @@ class TrackedOrder:
             "commission": self.commission,
             "tax": self.tax,
             "executed_at": self.executed_at.isoformat() if self.executed_at else None,
+            "not_before": self.not_before.isoformat() if self.not_before else None,
+            "roll": self.roll,
+            "roll_group_id": self.roll_group_id,
         }
 
     @classmethod
-    def from_dict(cls, raw: dict) -> TrackedOrder:
+    def from_dict(cls, raw: dict, *, rolls: bool = True) -> TrackedOrder:
+        """Restore one order; without ``rolls``, from a checkpoint version before live rolls."""
         request_raw = dict(raw["request"])
         request_raw["submitted_at"] = _to_utc(request_raw["submitted_at"])
         placement_attempted = bool(raw["placement_attempted"])
@@ -237,6 +263,11 @@ class TrackedOrder:
             commission=float(raw["commission"]),
             tax=float(raw["tax"]),
             executed_at=_to_utc(raw["executed_at"]),
+            not_before=_to_utc(raw["not_before"]) if rolls else None,
+            roll=bool(raw["roll"]) if rolls else False,
+            roll_group_id=(
+                str(raw["roll_group_id"]) if rolls and raw["roll_group_id"] is not None else None
+            ),
         )
 
 
@@ -614,7 +645,10 @@ class LiveRuntimeState:
                 else {}
             ),
             last_trigger_at=_to_utc(raw["last_trigger_at"]) if schema_version > 36 else None,
-            active_orders=[TrackedOrder.from_dict(item) for item in raw["active_orders"]],
+            active_orders=[
+                TrackedOrder.from_dict(item, rolls=schema_version > 38)
+                for item in raw["active_orders"]
+            ],
             live_rebalance=(
                 LiveRebalance.from_dict(raw["live_rebalance"])
                 if raw["live_rebalance"] is not None
@@ -645,9 +679,7 @@ class LiveRuntimeState:
             entries_paused=bool(raw["entries_paused"]),
             unstarted_groups=[str(group_id) for group_id in raw["unstarted_groups"]],
             entered_groups=(
-                [str(group_id) for group_id in raw["entered_groups"]]
-                if schema_version == _STATE_SCHEMA_VERSION
-                else []
+                [str(group_id) for group_id in raw["entered_groups"]] if schema_version > 37 else []
             ),
             adv_session_labels={
                 str(symbol): str(label) for symbol, label in raw["adv_session_labels"].items()

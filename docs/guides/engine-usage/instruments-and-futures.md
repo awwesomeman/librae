@@ -150,7 +150,7 @@ rule the same way:
 | A registered alias read from its own source, such as Shioaji's `TXFR1` | nothing | the venue's alias rule, or the `contract` column when the bars carry one |
 | Your own continuous series of a known product, such as `TXR1` | `{"product": "TX", "continuous_alias": True}` in `instrument_overrides` | a `contract` column on every bar; without it the run is refused |
 | One exact contract | `{"product": "TX", "contract_month": "202611"}` | no switch, but an end: exit so the order fills by the contract's last bar |
-| A continuous series the engine rolls, in backtest or sim | `"roll": True` added to the series' declaration | the product's schedule: the engine [rolls the position](#rolling-a-position-on-the-schedule) |
+| A continuous series the engine rolls | `"roll": True` added to the series' declaration | the product's schedule: the engine [rolls the position](#rolling-a-position-on-the-schedule) |
 
 A dated contract (one with a `contract_month`) still held once it has
 stopped trading has no bar to close on and is never settled. It has stopped
@@ -259,21 +259,21 @@ the same two columns, but only back to the contract held at the decision:
 ### Rolling a position on the schedule
 
 `roll: true` in a symbol's `instrument_overrides` has the engine roll its
-positions on its product's schedule, in backtest and sim; the
+positions on its product's schedule, in every mode; the
 [futures roll decision](../../decisions/2026-12-10-engine-futures-roll.md)
 gives the reasons. The strategy orders the continuous symbol as before,
 `Context.positions` stays keyed by it, and it is never in
 `Context.exit_before_roll`. The key is refused on a symbol that is not a
 continuous series, on a registered next-month alias (`TXFR2`, `MXFR2`,
-`TMFR2`), on a product without a schedule, on bars longer than a session
-(`W1`), and in a `live` run. Without it nothing changes.
+`TMFR2`), on a product without a schedule and on bars longer than a session
+(`W1`). Without it nothing changes.
 
 **Bars.** A rolled symbol's bars are the held contract's raw bars, as
 `splice_contract_bars` builds them: `contract` on every bar, the contract the
 schedule holds on its session, and a positive `previous_contract_open` on each
 switch bar (the first bar of a new contract) and on no other. The alias rule
 is not accepted. A backtest checks every bar before its first and raises; a
-simulation checks each bar it processes and halts
+simulation or live run checks each bar it processes and halts
 (`Contract Schedule Mismatch`), filling nothing on it. Neither column reaches
 `Context` bars; features read them from the frame or `ctx.market_data`.
 
@@ -322,3 +322,43 @@ fails a backtest and halts a simulation (`Contract Bars Ended`), keeping no
 close. Until then a simulation neither fills nor values a position its
 halted account did not roll on the bars that price the next contract: the
 position keeps its last mark.
+
+**Live.** Live orders go out after a bar completes, so the roll is queued
+after the last bar before the switch, known in advance from the schedule, and
+sent at the switch bar's start:
+
+- The queue is the decision's exits of the position, on the contract it
+  holds; a market close of what they leave, on that contract; a market open
+  of the same side and quantity on the new contract, which keeps the
+  position's `group_id`; then the decision's entries, on the new contract.
+  Intents carrying a price are skipped as on the switch bar. Every order in
+  the queue waits for the switch bar's start. With no decision on that bar,
+  or one held back by working orders or a target rebalance, the roll is
+  queued on its own at the next poll; a rebalance under way plans its next
+  leg on the next bar, from the rolled book.
+- Every order and position read of the series names a dated contract, never
+  its alias: an exit the contract its position holds, which is the
+  schedule's at its entry fill, and an entry the contract of the bar it fills
+  on. The order adapter resolves each contract's venue symbol
+  (`dated_contract_symbol`); a run whose adapter lacks it does not start. An
+  add to a position on a contract the schedule has left is refused
+  (`Live Order Preflight Rejected`).
+- The legs use the market time in force (`ioc`) and no risk limit, volume
+  cap or minimum: the roll leaves the exposure unchanged. The open goes out
+  only after the close filled. Either leg ending in any way but filled, the
+  venue preparing either for another quantity, or the open's free balance
+  short or unreadable, halts the account (`Roll Incomplete`), its message
+  naming what the ledger holds; nothing retries. Pausing entries does not
+  drop the open, the post-fill risk check does not judge it, and a restart
+  keeps both legs.
+- Until the switch bar closes, the new position is valued at the open's
+  fill, since the bars still price the expiring contract. A position's
+  contract is the schedule's at its entry fill's time, so an entry fill
+  stamped in another contract's session halts the account
+  (`Contract Schedule Mismatch`).
+- A halted account does not roll: once the switch bar's session starts it
+  alerts `Roll Skipped While Halted`. After `reset_halt()`, a position still
+  on its old contract rolls, at once, once a reconciliation round has matched
+  the book.
+- [Reconciliation](live-operations.md#reconciliation-live-only) reads the
+  series per dated contract.
