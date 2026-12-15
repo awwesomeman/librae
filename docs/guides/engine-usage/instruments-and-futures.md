@@ -74,10 +74,12 @@ A D1 bar's `datetime` is the instant its period opens, and that depends on
 
 Choose the mode the vendor cut its daily bars for. A stamp that belongs to
 another mode is refused, naming the first offending timestamp and the stamp
-expected; a date-only stamp (midnight) falls outside every session and is
-refused as such. `period_start` returns the stamp for any instant inside the
-trading day, such as 09:00 Taipei time. Only trading days have a stamp; a
-vendor row for a closed day raises.
+expected. A date-only stamp (midnight) is refused too: UTC midnight (08:00
+Taipei) falls outside every session, and Taipei midnight after a trading day
+lies in its night session, so the error names the stamp expected.
+`period_start` returns the stamp for any instant inside the trading day, such
+as 09:00 Taipei time. Only trading days have a stamp; a vendor row for a
+closed day raises.
 
 ```python
 import pandas as pd
