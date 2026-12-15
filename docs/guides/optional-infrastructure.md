@@ -609,6 +609,11 @@ been used as an intrusion entry point before.
 
    Use `live` only after broker and checkpoint procedures are satisfied.
 
+   `poll_seconds` is optional. Left out, `trade.sh` passes no `--poll-seconds`
+   and the runner polls every `default_poll_seconds(timeframe)`, a tenth of the
+   timeframe within 5 to 300 seconds; give it only to override that. Mode comes
+   first, so a `poll_seconds` needs a mode before it.
+
    `--credentials` may be repeated, for example a broker key file and a
    market-data login file; each is passed to Docker as an `--env-file`, in the
    order given. Each file may hold only blank lines, `#` comments and

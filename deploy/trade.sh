@@ -17,6 +17,8 @@
 #       [--config <path>] [--credentials <path>]... \
 #       [--image <repository>@sha256:<digest>] [--memory <size>] [--force]
 #   mode: sim (default, no real orders) | live (places real orders)
+#   poll_seconds: seconds between poll cycles. Left out, the runner picks its
+#       own default, a tenth of the timeframe within 5 to 300 seconds.
 #
 # Examples:
 #   ./deploy/trade.sh start momentum-paper paper USD momentum
@@ -850,7 +852,7 @@ cmd_start() {
     shift 4
 
     local mode="sim"
-    local poll_seconds="60"
+    local poll_seconds=""
     if [[ $# -gt 0 && "${1}" != --* ]]; then
         mode="$1"
         shift
@@ -1059,7 +1061,14 @@ cmd_start() {
         docker rm "${container}" >/dev/null
     fi
 
-    echo "Starting ${container}: account=${account_id}, currency=${currency}, strategy=${strategy}, mode=${mode}, poll=${poll_seconds}s"
+    local poll_args=()
+    local poll_label="default"
+    if [[ -n "${poll_seconds}" ]]; then
+        poll_args=(--poll-seconds "${poll_seconds}")
+        poll_label="${poll_seconds}s"
+    fi
+
+    echo "Starting ${container}: account=${account_id}, currency=${currency}, strategy=${strategy}, mode=${mode}, poll=${poll_label}"
 
     TIMESCALE_DSN="${trade_timescale_dsn}" \
     TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}" \
@@ -1087,7 +1096,7 @@ cmd_start() {
         "${image}" \
         python -m "strategies.${strategy}.run" \
         --mode "${mode}" \
-        --poll-seconds "${poll_seconds}" \
+        "${poll_args[@]+"${poll_args[@]}"}" \
         --runtime-revision "${runtime_revision}" \
         "${runner_config_args[@]+"${runner_config_args[@]}"}"
 
