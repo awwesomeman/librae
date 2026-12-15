@@ -66,7 +66,7 @@ config = RunConfig(
 An unregistered symbol is declared in `instrument_overrides`, and a futures
 symbol also needs its costs and rolls; see
 [Daily futures bars](instruments-and-futures.md#daily-futures-bars-timestamps-costs-and-rolls). The
-other `RunConfig(..., )` snippets in this guide show only the field they
+other `RunConfig(...)` snippets in this guide show only the field they
 discuss; `...` stands for the fields above.
 
 The list of closed trades, one row per trade with its costs and financing,
