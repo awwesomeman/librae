@@ -1683,6 +1683,19 @@ def test_a_data_adapter_starting_does_not_reopen_a_failing_order_adapters_pushes
     assert len(notifier.sent) == 1
 
 
+def test_an_alert_that_fails_to_fire_still_closes_its_sender(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+
+    with (
+        patch.object(Alerts, "fire", side_effect=ValueError("alert not composed")),
+        patch.object(Alerts, "close", autospec=True) as close,
+        pytest.raises(RuntimeError, match="login refused"),
+    ):
+        _start_live(_Recording(), _refused_login)
+
+    close.assert_called_once()
+
+
 def test_an_alert_that_cannot_be_sent_leaves_the_login_error(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
 
