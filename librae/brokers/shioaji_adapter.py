@@ -202,6 +202,14 @@ class ShioajiAdapter:
     """
 
     market_data_route = "shioaji"
+    # A Shioaji Deal carries only seq, price, quantity and ts (shioaji 1.7.0
+    # and 1.8.1 type stubs; https://sinotrade.github.io/tutor/order/FutureOption/).
+    # A futures fee appears only in account queries keyed to positions, not
+    # orders: position detail, realized profit and loss, and margin's daily
+    # totals (https://sinotrade.github.io/tutor/accounting/position/), most of
+    # which the simulation venue does not serve
+    # (https://sinotrade.github.io/tutor/simulation/).
+    fill_reports_carry_fees = False
 
     def market_data_available_at(
         self,
@@ -748,13 +756,6 @@ class ShioajiAdapter:
                 getattr(deal, "datetime", None) or datetime.fromtimestamp(float(deal.ts), tz=UTC)
                 for deal in deals
             )
-            commissions = [
-                float(deal.commission)
-                for deal in deals
-                if isinstance(getattr(deal, "commission", None), Real)
-            ]
-            if len(commissions) == len(deals):
-                result["commission"] = sum(commissions)
         return result
 
     @_unanswered_reads_unavailable

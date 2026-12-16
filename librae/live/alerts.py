@@ -216,6 +216,9 @@ EVENTS: Mapping[str, EventKind] = {
     "halt_progress": EventKind("Halt Progress", Level.RECORD),
 }
 
+# A fill whose adapter reports no fees books commission and tax from the cost model.
+_ESTIMATED_FEES = "Fees: estimated from the cost model"
+
 # The engine logs each cause at its own level where it happens; these lines
 # record what was notified, so an operator's own halt is not an error.
 # A push held back past this many waiting is the least current one: a long
@@ -437,9 +440,13 @@ class Alerts:
         price: float,
         quantity: float | None,
         notional: float | None,
+        fees_estimated: bool = False,
     ) -> None:
         """A position opened or added to."""
-        self._push("strategy", [self._entry_line(symbol, side, price, quantity, notional)])
+        self._push(
+            "strategy",
+            [self._entry_line(symbol, side, price, quantity, notional, fees_estimated)],
+        )
 
     @_never_raises
     def exit(
@@ -455,6 +462,7 @@ class Alerts:
         exit_at: datetime,
         quantity: float | None = None,
         partial: bool = False,
+        fees_estimated: bool = False,
     ) -> None:
         """A position closed or reduced, with its realized P&L and how long it was held.
 
@@ -470,6 +478,7 @@ class Alerts:
             exit_at - entry_at,
             quantity,
             partial,
+            fees_estimated,
         )
         self._push("strategy", [line])
 
@@ -487,6 +496,7 @@ class Alerts:
                 fill["exit_at"] - fill["entry_at"],  # type: ignore[operator]
                 fill.get("quantity"),  # type: ignore[arg-type]
                 bool(fill.get("partial")),
+                bool(fill.get("fees_estimated")),
             )
             if fill["type"] == "exit"
             else self._entry_line(
@@ -495,6 +505,7 @@ class Alerts:
                 float(fill["price"]),  # type: ignore[arg-type]
                 fill.get("quantity"),  # type: ignore[arg-type]
                 fill.get("notional"),  # type: ignore[arg-type]
+                bool(fill.get("fees_estimated")),
             )
             for fill in fills
         ]
@@ -507,6 +518,7 @@ class Alerts:
         price: float,
         quantity: float | None,
         notional: float | None,
+        fees_estimated: bool = False,
     ) -> _Line:
         side_upper = side.upper()
         long = "LONG" in side_upper
@@ -514,10 +526,14 @@ class Alerts:
         size = f" {format_exact(quantity)}" if quantity is not None else ""
         title = f"{verb} {'Long' if long else 'Short'}{size} {symbol} @ {format_exact(price)}"
         fields = (f"Notional: ~{_num(notional)} {self._currency}",) if notional is not None else ()
+        item = title
+        if fees_estimated:
+            fields += (_ESTIMATED_FEES,)
+            item += " · fees estimated"
         with self._lock:
             self._entries += 1
         logger.info("%s", "; ".join([title, *fields]))
-        return _Line("", title, fields, fill=True)
+        return _Line("", title, fields, item=item, fill=True)
 
     def _exit_line(
         self,
@@ -530,6 +546,7 @@ class Alerts:
         held: timedelta,
         quantity: float | None = None,
         partial: bool = False,
+        fees_estimated: bool = False,
     ) -> _Line:
         size = f" {format_exact(quantity)}" if quantity is not None else ""
         verb = "Reduce" if partial else "Close"
@@ -540,11 +557,15 @@ class Alerts:
             f"Open price: {format_exact(entry_price)}",
             f"Held: {_span(held)}",
         )
+        item = f"{title} · {pnl}"
+        if fees_estimated:
+            fields += (_ESTIMATED_FEES,)
+            item += " · fees estimated"
         with self._lock:
             self._realized_pnl += net_pnl
             self._exits += 1
         logger.info("%s; %s", title, "; ".join(fields))
-        return _Line("", title, fields, item=f"{title} · {pnl}", fill=True)
+        return _Line("", title, fields, item=item, fill=True)
 
     # --- Daily summary ---
 

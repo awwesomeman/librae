@@ -6418,6 +6418,7 @@ class LiveTrader:
                         "price": event.price,
                         "quantity": event.fill_quantity,
                         "notional": event.notional,
+                        "fees_estimated": self._executor.fees_estimated(event.symbol),
                     }
                 )
 
@@ -6448,6 +6449,7 @@ class LiveTrader:
                     "exit_at": trade.exit_at,
                     "quantity": trade.quantity,
                     "partial": index < len(closings) and closings[index].event_type == "reduce",
+                    "fees_estimated": self._executor.fees_estimated(trade.symbol),
                 }
             )
             logger.info("Position closed: %s @ %.2f", trade.symbol, trade.exit_price)
@@ -6464,6 +6466,7 @@ class LiveTrader:
                     price=fill["price"],
                     quantity=fill["quantity"],
                     notional=fill["notional"],
+                    fees_estimated=fill["fees_estimated"],
                 )
             else:
                 self._alerts.exit(
@@ -6477,6 +6480,7 @@ class LiveTrader:
                     exit_at=fill["exit_at"],
                     quantity=fill["quantity"],
                     partial=fill["partial"],
+                    fees_estimated=fill["fees_estimated"],
                 )
 
         if self._on_runtime_event:
@@ -8685,6 +8689,26 @@ class LiveTrader:
             raise ValueError("broker cumulative filled quantity moved backwards")
         if abs(report.requested_quantity - request.quantity) > EPSILON:
             raise ValueError("broker requested quantity does not match the tracked request")
+        if self._executor.fees_estimated(report.symbol) and (
+            report.commission < tracked.commission - EPSILON or report.tax < tracked.tax - EPSILON
+        ):
+            # Re-estimated under a cost model changed since the booked part
+            # was: the booked fees stand, and the change is not refunded.
+            logger.warning(
+                "%s order_id=%s fees estimated below those already booked (commission "
+                "%.2f < %.2f, tax %.2f < %.2f): the cost model changed; nothing is refunded",
+                request.symbol,
+                report.order_id,
+                report.commission,
+                tracked.commission,
+                report.tax,
+                tracked.tax,
+            )
+            report = replace(
+                report,
+                commission=max(report.commission, tracked.commission),
+                tax=max(report.tax, tracked.tax),
+            )
 
         result: ExecutionResult | None = None
         off_schedule = ""

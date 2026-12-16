@@ -484,6 +484,52 @@ def test_a_partial_close_reads_as_a_reduction_and_holding_time_uses_its_two_larg
     assert fields(second[1])[-1] == "Held: 2d 4h"
 
 
+def test_a_fill_booked_with_estimated_fees_says_so():
+    run = _Run()
+    run.alerts.entry(
+        symbol="MXFR1",
+        side="LONG",
+        price=34902.0,
+        quantity=1.0,
+        notional=None,
+        fees_estimated=True,
+    )
+    run.settle()
+    run.alerts.exit(
+        symbol="MXFR1",
+        side="long",
+        entry_price=34902.0,
+        exit_price=34910.0,
+        net_pnl=330.0,
+        net_return=0.02,
+        entry_at=START,
+        exit_at=START + timedelta(minutes=15),
+        quantity=1.0,
+        fees_estimated=True,
+    )
+    run.settle()
+    run.alerts.fills(
+        [
+            {"type": "entry", "symbol": "MXFR1", "side": "LONG", "price": 1.0},
+            {
+                "type": "entry",
+                "symbol": "TXFR1",
+                "side": "LONG",
+                "price": 2.0,
+                "fees_estimated": True,
+            },
+        ]
+    )
+
+    entry, exit_, batch = run.sent()
+    assert fields(entry[1])[-1] == "Fees: estimated from the cost model"
+    assert fields(exit_[1])[-1] == "Fees: estimated from the cost model"
+    assert fields(batch[1])[-2:] == [
+        "Open Long MXFR1 @ 1",
+        "Open Long TXFR1 @ 2 · fees estimated",
+    ]
+
+
 def test_a_short_entry_has_its_own_title():
     run = _Run()
     run.alerts.entry(symbol="TXFR1", side="SHORT", price=1.0, quantity=1.0, notional=None)

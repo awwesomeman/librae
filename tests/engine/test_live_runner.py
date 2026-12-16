@@ -113,6 +113,12 @@ def _mock_order_adapter(mock_class: type[MagicMock] = MagicMock) -> MagicMock:
     return adapter
 
 
+class _FeeLessAdapter(MagicMock):
+    """An order adapter whose fill reports carry no commission or tax."""
+
+    fill_reports_carry_fees = False
+
+
 def _broker_report(
     *,
     order_id: str = "1",
@@ -477,6 +483,117 @@ class TestLiveExecutor:
         assert report.symbol == "BTCUSDT"
         assert report.side == "buy"
         assert report.requested_quantity == 1.0
+
+    @staticmethod
+    def _fee_less_fill() -> tuple[OrderRequest, dict]:
+        request = OrderRequest(
+            client_order_id="client-1",
+            symbol="TXF",
+            venue_symbol="TXFR1",
+            side="buy",
+            quantity=1.0,
+            order_type="market",
+            submitted_at=datetime(2025, 1, 1, tzinfo=UTC),
+            security_type="FUT",
+            continuous_alias=True,
+        )
+        raw = {
+            "id": "broker-1",
+            "clientOrderId": "client-1",
+            "symbol": "TXFR1",
+            "side": "buy",
+            "status": "Filled",
+            "amount": 1.0,
+            "filled": 1.0,
+            "average": 20_000.0,
+            "executed_at": datetime(2025, 1, 1, 1, tzinfo=UTC),
+        }
+        return request, raw
+
+    @staticmethod
+    def _txf_cost_model() -> CostModel:
+        return replace(
+            CostModel.zero(), multiplier=200.0, commission_per_contract=40.0, tax_rate=0.00002
+        )
+
+    def test_a_fill_without_a_fee_is_refused_from_an_adapter_that_reports_fees(self):
+        request, raw = self._fee_less_fill()
+        adapter = MagicMock()
+        adapter.get_order.return_value = raw
+        ex = LiveExecutor(self._txf_cost_model(), simulation=False, order_adapter=adapter)
+
+        with pytest.raises(ValueError, match="missing broker-confirmed commission/fee"):
+            ex.get_order(request, "broker-1")
+
+    @pytest.mark.parametrize("route", ["polling", "restart"])
+    def test_a_future_filled_through_an_adapter_reporting_no_fees_is_estimated_and_logged(
+        self, route, caplog
+    ):
+        request, raw = self._fee_less_fill()
+        adapter = _mock_order_adapter(_FeeLessAdapter)
+        adapter.get_order.return_value = adapter.find_order.return_value = raw
+        ex = LiveExecutor(self._txf_cost_model(), simulation=False, order_adapter=adapter)
+
+        with caplog.at_level(logging.INFO, logger="librae.live.executor"):
+            report = (
+                ex.get_order(request, "broker-1") if route == "polling" else ex.find_order(request)
+            )
+
+        assert report is not None
+        assert report.status == "filled"
+        assert (report.commission, report.tax) == pytest.approx((40.0, 80.0))
+        assert "fees=estimated" in caplog.text
+
+    def test_a_rolled_series_fill_is_estimated_from_the_series_cost_model(self):
+        request, raw = self._fee_less_fill()
+        dated = replace(
+            request, venue_symbol="TXFA7", continuous_alias=False, contract_month="202701"
+        )
+        adapter = _mock_order_adapter(_FeeLessAdapter)
+        adapter.get_order.return_value = {**raw, "symbol": "TXFA7"}
+        other = replace(self._txf_cost_model(), multiplier=10.0, commission_per_contract=1.0)
+        ex = LiveExecutor(
+            {"TXF": self._txf_cost_model(), "TXFA7": other},
+            simulation=False,
+            order_adapter=adapter,
+        )
+
+        report = ex.get_order(dated, "broker-1")
+
+        assert (report.commission, report.tax) == pytest.approx((40.0, 80.0))
+
+    @pytest.mark.parametrize("security_type", [None, "STK", "OPT"])
+    def test_a_fill_without_a_fee_that_is_not_a_future_is_refused(self, security_type, caplog):
+        request, raw = self._fee_less_fill()
+        adapter = _mock_order_adapter(_FeeLessAdapter)
+        adapter.get_order.return_value = raw
+        ex = LiveExecutor(self._txf_cost_model(), simulation=False, order_adapter=adapter)
+        other = replace(request, security_type=security_type, continuous_alias=False)
+
+        with pytest.raises(ValueError, match="missing broker-confirmed commission/fee"):
+            ex.get_order(other, "broker-1")
+
+    def test_an_unfilled_report_from_an_adapter_reporting_no_fees_carries_none(self, caplog):
+        request, raw = self._fee_less_fill()
+        adapter = _mock_order_adapter(_FeeLessAdapter)
+        adapter.get_order.return_value = {**raw, "status": "Submitted", "filled": 0.0}
+        ex = LiveExecutor(self._txf_cost_model(), simulation=False, order_adapter=adapter)
+
+        with caplog.at_level(logging.INFO, logger="librae.live.executor"):
+            report = ex.get_order(request, "broker-1")
+
+        assert (report.commission, report.tax) == (0.0, 0.0)
+        assert "fees=estimated" not in caplog.text
+
+    @pytest.mark.parametrize("fee", [{"commission": 40.0}, {"tax": 80.0}])
+    def test_a_fee_from_an_adapter_declaring_it_reports_none_is_refused(self, fee):
+        request, raw = self._fee_less_fill()
+        adapter = _mock_order_adapter(_FeeLessAdapter)
+        adapter.get_order.return_value = {**raw, **fee}
+        ex = LiveExecutor(self._txf_cost_model(), simulation=False, order_adapter=adapter)
+
+        with pytest.raises(ValueError, match="declares it never reports"):
+            ex.get_order(request, "broker-1")
 
     def test_submit_order_preserves_rejected_state(self):
         mock_adapter = MagicMock()
@@ -3156,6 +3273,7 @@ class TestLiveTrader:
             price=103.5,
             quantity=1.0,
             notional=103.5,
+            fees_estimated=False,
         )
         exit_call = runner._alerts.exit.call_args
         assert exit_call.kwargs["symbol"] == "BTCUSDT"
@@ -3180,6 +3298,7 @@ class TestLiveTrader:
             price=103.5,
             quantity=1.0,
             notional=103.5,
+            fees_estimated=False,
         )
 
     def test_sim_refuses_a_crypto_spot_short(self, caplog):
@@ -7761,6 +7880,115 @@ class TestLiveExecutionLifecycle:
         runner._reconcile_open_orders()
 
         assert runner._halted is False
+
+    @staticmethod
+    def _fee_less_future_trader(adapter: MagicMock, store: MemoryLiveStateStore) -> LiveTrader:
+        """A live future ``FUT1`` routed to an adapter whose fill reports carry no fees."""
+        return make_live_trader(
+            _AlwaysBuyStrategy(),
+            adapter,
+            state_store=store,
+            config=_test_cfg(
+                mode="live",
+                symbols=["FUT1"],
+                instrument_overrides={
+                    "FUT1": {
+                        "instrument_type": "contract_monthly",
+                        "security_type": "FUT",
+                        "exchange": "TAIFEX",
+                        "contract_month": "202612",
+                    }
+                },
+                symbol_cost_overrides={"FUT1": {"multiplier": 1.0}},
+            ),
+            cost_model=replace(CostModel.zero(), commission_per_contract=2.0, tax_rate=0.001),
+        )
+
+    def test_a_future_through_an_adapter_reporting_no_fees_books_and_announces_estimated_fees(
+        self,
+    ):
+        first_fill_at = datetime(2025, 1, 1, tzinfo=UTC)
+        adapter = _mock_order_adapter(_FeeLessAdapter)
+        reports = [
+            _broker_report(order_id="buy-1", average=100.0, executed_at=first_fill_at),
+            _broker_report(
+                order_id="sell-1", average=110.0, executed_at=first_fill_at + timedelta(hours=1)
+            ),
+        ]
+        for report in reports:
+            del report["fee"]
+        adapter.place_order.side_effect = reports
+        events: list[PositionEvent] = []
+        store = MemoryLiveStateStore(restart_durable_for_tests=True)
+        runner = self._fee_less_future_trader(adapter, store)
+        runner._on_position_event = lambda event, _sequence: events.append(event)
+        runner._alerts.entry = MagicMock()
+        runner._alerts.exit = MagicMock()
+
+        for start_hour in (0, 1):
+            frame = _make_ohlcv_df(start_hour=start_hour)
+            runner._process_bar("FUT1", frame, frame["ts"].iloc[-1].to_pydatetime())
+
+        assert runner._positions == {}
+        assert [(event.commission, event.tax) for event in events] == [
+            pytest.approx((2.0, 0.1)),
+            pytest.approx((2.0, 0.11)),
+        ]
+        assert [order.commission for order in store.orders.values()] == [2.0, 2.0]
+        assert runner._alerts.entry.call_args.kwargs["fees_estimated"] is True
+        assert runner._alerts.exit.call_args.kwargs["fees_estimated"] is True
+
+    def test_fees_re_estimated_below_those_booked_book_no_refund(self, caplog):
+        """A cost model changed across a restart re-estimates the whole order lower."""
+        adapter = _mock_order_adapter(_FeeLessAdapter)
+        store = MemoryLiveStateStore(restart_durable_for_tests=True)
+        runner = self._fee_less_future_trader(adapter, store)
+        events: list[PositionEvent] = []
+        runner._on_position_event = lambda event, _sequence: events.append(event)
+        request = OrderRequest(
+            client_order_id="client-1",
+            symbol="FUT1",
+            side="buy",
+            quantity=2.0,
+            order_type="market",
+            submitted_at=TEST_CLOCK_NOW,
+            security_type="FUT",
+            contract_month="202612",
+            reference_price=100.0,
+        )
+        tracked = TrackedOrder(
+            request=request,
+            placement_attempted=True,
+            placement_attempted_at=TEST_CLOCK_NOW,
+            order_id="broker-1",
+            status="partial",
+            filled_quantity=1.0,
+            filled_notional=100.0,
+            commission=5.0,
+            tax=0.5,
+            executed_at=TEST_CLOCK_NOW,
+        )
+        runner._active_orders = [tracked]
+        report = ExecutionReport(
+            order_id="broker-1",
+            client_order_id="client-1",
+            symbol="FUT1",
+            side="buy",
+            status="filled",
+            requested_quantity=2.0,
+            filled_quantity=2.0,
+            average_price=100.0,
+            commission=4.0,
+            tax=0.2,
+            executed_at=TEST_CLOCK_NOW,
+        )
+
+        with caplog.at_level(logging.WARNING, logger="librae.live.engine"):
+            runner._apply_order_report(tracked, report)
+
+        assert (events[-1].commission, events[-1].tax) == (0.0, 0.0)
+        assert (tracked.commission, tracked.tax) == (5.0, 0.5)
+        assert "fees estimated below those already booked" in caplog.text
 
     def test_exit_uses_broker_price_fees_and_timestamp(self):
         first_fill_at = datetime(2025, 1, 1, tzinfo=UTC)

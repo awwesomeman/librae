@@ -47,6 +47,10 @@ When no order or grouped execution is active, the checks repeat every
   best-effort means non-fatal, not silent. The broker's free balance acts on
   entries at submission instead, withholding one it cannot fund (see
   [the order contract](order-contracts.md#related-multi-leg-order-contract)).
+  Fees estimated for an adapter whose fill reports carry none
+  ([Broker Adapter Design](../../architecture/brokers.md#broker-adapter-design-libraebrokers))
+  differ from the broker's charges; the difference accumulates in the ledger
+  cash and alerts here once past the tolerance.
 
 A periodic round whose broker read raises `BrokerUnavailableError` (the
 adapter's statement that the venue did not answer; see
