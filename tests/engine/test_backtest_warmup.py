@@ -65,7 +65,8 @@ class _Flip(Strategy):
 
 class _Sim:
     """A sim of ``data`` polled a minute after given bars close, each poll
-    seeing the bars closed by then."""
+    seeing the newest ``limit`` bars closed by then, as a count-based source
+    serves them."""
 
     def __init__(
         self,
@@ -75,6 +76,8 @@ class _Sim:
         *,
         timeframe: str,
         feature_fn=lambda history: history,
+        cost_model: CostModel | None = None,
+        state_store=None,
     ) -> None:
         frame = data.xs(SYMBOL, level="symbol").reset_index().rename(columns={"datetime": "ts"})
         self._interval = INTERVALS[timeframe]
@@ -82,13 +85,19 @@ class _Sim:
         self.clock = {"now": self._published(0).to_pydatetime()}
         self.position_events: list = []
         self.equity: list[tuple[pd.Timestamp, float]] = []
+
+        def serve(_symbol: str, _timeframe: str, limit: int | None, **_kwargs) -> pd.DataFrame:
+            closed = frame.loc[frame["ts"] + self._interval <= self.clock["now"]]
+            return (closed if limit is None else closed.iloc[-limit:]).copy()
+
         self.trader = LiveTrader(
             strategy,
             feature_fn,
             config=_config("sim", execution, timeframe),
-            adapter={SYMBOL: lambda _symbol, _timeframe, _limit, **_kwargs: frame.copy()},
-            cost_model=CostModel.zero(),
+            adapter={SYMBOL: serve},
+            cost_model=cost_model or CostModel.zero(),
             clock=lambda: self.clock["now"],
+            state_store=state_store,
         )
         self.trader._on_position_event = lambda event, _sequence: self.position_events.append(event)
         self.trader._on_bar = lambda _run_id, ts, _account, _currency, equity, *_rest: (
@@ -99,11 +108,14 @@ class _Sim:
     def _published(self, bar: int) -> pd.Timestamp:
         return self._starts[bar] + self._interval + pd.Timedelta(minutes=1)
 
-    def poll_from(self, bar: int) -> None:
-        """Start at ``bar``'s close and poll after every later bar."""
-        for position in range(bar, len(self._starts)):
+    def poll_from(self, bar: int, stop: int | None = None, after_each=None) -> None:
+        """Start at ``bar``'s close and poll after every later bar before
+        ``stop``, calling ``after_each`` after each poll."""
+        for position in range(bar, len(self._starts) if stop is None else stop):
             self.clock["now"] = self._published(position).to_pydatetime()
             self.trader._poll_cycle()
+            if after_each is not None:
+                after_each()
 
 
 def _fills(events) -> list[tuple]:
@@ -211,6 +223,110 @@ def test_a_backtest_from_start_decides_and_fills_as_a_sim_started_there(
     assert _fills(result.position_events) == _fills(sim.position_events)
     assert [(pd.Timestamp(point.ts), point.equity) for point in result.account.equity_curve] == (
         sim.equity
+    )
+
+
+# Ten ticks of impact per bar's volume: an open of 0.5 against a volume of 5
+# slips one tick, a close of 0.5 against 1,000 a two-hundredth of one.
+IMPACT = CostModel(
+    multiplier=1.0,
+    commission_rate=0.0,
+    min_commission=0.0,
+    slippage_ticks=0.0,
+    tick_size=0.01,
+    tax_rate=0.0,
+    volume_impact_ticks=10.0,
+)
+
+
+def _one_bar_warmup_backtest(
+    data: pd.DataFrame, start_bar: int, strategy: Strategy, cost_model: CostModel
+):
+    starts = data.index.get_level_values("datetime")
+    return Backtest(
+        data,
+        strategy,
+        config=_config(
+            "backtest", ExecutionPolicy(warmup_periods=1), "H1", start=starts[start_bar].isoformat()
+        ),
+        cost_model=cost_model,
+    ).run()
+
+
+def _thin_before_opens(periods: int, start_bar: int) -> pd.DataFrame:
+    """Flipping from ``start_bar``, each open is decided on a bar of volume 5
+    and each close on one of 1,000: at the default 10% cap an open fills
+    0.5 of the 1 asked for and a close finishes."""
+    data = _bars(periods)
+    data["volume"] = np.where((np.arange(periods) - start_bar) % 2 == 0, 5.0, 1_000.0)
+    return data
+
+
+def _slippage(events) -> list[tuple]:
+    return [(pd.Timestamp(event.ts), event.event_type, event.slippage) for event in events]
+
+
+def test_a_one_bar_warmup_caps_each_fill_by_the_bar_before_it_as_a_backtest() -> None:
+    """The default bar-volume cap and the volume impact read the bar before
+    the fill, as in a backtest, though a one-bar warmup trims the sim's cache
+    to that bar after every poll."""
+    start_bar, periods = 2, 43
+    data = _thin_before_opens(periods, start_bar)
+    result = _one_bar_warmup_backtest(data, start_bar, backtest_strategy := _Flip(), IMPACT)
+    sim_strategy = _Flip()
+    sim = _Sim(
+        sim_strategy, data, ExecutionPolicy(warmup_periods=1), timeframe="H1", cost_model=IMPACT
+    )
+    cached: list[list[pd.Timestamp]] = []
+    sim.poll_from(
+        start_bar,
+        after_each=lambda: cached.append(list(sim.trader._ohlcv_cache[SYMBOL]["ts"])),
+    )
+
+    assert cached == [[start] for start in data.index.get_level_values("datetime")[start_bar:]]
+    assert _calls(backtest_strategy) == _calls(sim_strategy)
+    assert {(event.event_type, event.fill_quantity) for event in result.position_events} == {
+        ("open", 0.5),
+        ("close", 0.5),
+    }
+    assert _fills(result.position_events) == _fills(sim.position_events)
+    assert _slippage(sim.position_events) == _slippage(result.position_events)
+    assert {
+        (kind, round(slippage, 9)) for _ts, kind, slippage in _slippage(sim.position_events)
+    } == {
+        ("open", 0.005),
+        ("close", 0.000025),
+    }
+    assert [(pd.Timestamp(point.ts), point.equity) for point in result.account.equity_curve] == (
+        sim.equity
+    )
+
+
+def test_a_restarted_one_bar_warmup_sim_caps_its_first_replayed_fill_by_the_bar_before_it() -> None:
+    """A sim stopped with an open pending, restarted from its checkpoint after
+    three more bars, replays them: the open fills on the first, capped by the
+    volume of the bar it was decided on, as in a backtest."""
+    from librae.live.state import MemoryLiveStateStore
+
+    start_bar, periods = 2, 13
+    data = _thin_before_opens(periods, start_bar)
+    result = _one_bar_warmup_backtest(data, start_bar, _Flip(), CostModel.zero())
+    store = MemoryLiveStateStore()
+    execution = ExecutionPolicy(warmup_periods=1)
+    first = _Sim(_Flip(), data, execution, timeframe="H1", state_store=store)
+    # Decides an open on its last poll, which then never fills in this process.
+    first.poll_from(start_bar, stop=start_bar + 3)
+    restarted = _Sim(_Flip(), data, execution, timeframe="H1", state_store=store)
+    restarted.poll_from(start_bar + 5)
+
+    replayed = restarted.position_events[0]
+    assert (pd.Timestamp(replayed.ts), replayed.event_type, replayed.fill_quantity) == (
+        data.index.get_level_values("datetime")[start_bar + 3],
+        "open",
+        0.5,
+    )
+    assert _fills(result.position_events) == _fills(
+        first.position_events + restarted.position_events
     )
 
 
@@ -517,14 +633,15 @@ def test_off_one_grid_a_sim_launched_before_readiness_also_decides_a_newest_bar(
 
 
 @pytest.mark.parametrize(
-    ("warmup_periods", "bars_before_switch"),
+    ("warmup_periods", "bars_before_switch", "volume_cap"),
     [
-        pytest.param(3, 2, id="start two bars before the roll"),
-        pytest.param(15, 2, id="warmup spans an earlier roll"),
+        pytest.param(3, 2, None, id="start two bars before the roll"),
+        pytest.param(15, 2, None, id="warmup spans an earlier roll"),
+        pytest.param(1, 2, 0.1, id="one-bar warmup under the bar-volume cap"),
     ],
 )
 def test_a_rolled_future_started_just_before_its_roll_rolls_as_in_a_sim(
-    warmup_periods: int, bars_before_switch: int
+    warmup_periods: int, bars_before_switch: int, volume_cap: float | None
 ) -> None:
     pytest.importorskip("exchange_calendars")
     from tests.engine.test_futures_roll import (
@@ -546,7 +663,7 @@ def test_a_rolled_future_started_just_before_its_roll_rolls_as_in_a_sim(
         mode="sim",
         runtime=RuntimePolicy(poll_seconds=0),
         execution=ExecutionPolicy(
-            max_bar_volume_participation_rate=None, warmup_periods=warmup_periods
+            max_bar_volume_participation_rate=volume_cap, warmup_periods=warmup_periods
         ),
     )
 
@@ -711,6 +828,28 @@ def test_orders_for_symbols_without_a_bar_fill_as_in_a_sim() -> None:
     assert ("A", pd.Timestamp(index[21])) in {
         (event.symbol, pd.Timestamp(event.ts)) for event in events
     }
+
+
+def test_a_fill_after_a_gap_is_capped_by_the_last_bar_before_it_as_in_a_sim() -> None:
+    """The open decided on 08:00, A's last bar before three missing hours,
+    fills at 12:00 capped by 08:00's volume of 5, in both runs: the bar
+    before is the symbol's previous bar in the data, however old."""
+    index = pd.date_range("2025-01-01", periods=24, freq="h", tz="UTC")
+    data = _symbol_bars("A", index, 100.0)
+    data.loc[("A", index[8]), "volume"] = 5.0
+    data = data.drop([("A", start) for start in index[9:12]])
+
+    events = _assert_backtest_is_the_sim(
+        lambda: _FlipEach(index[20]),
+        data,
+        _two_symbol_config({"A": "24/7"}, ExecutionPolicy(warmup_periods=1), timeframe="H1"),
+        index[4],
+        CostModel.zero(),
+    )
+
+    assert {
+        (pd.Timestamp(event.ts), event.event_type, event.fill_quantity) for event in events
+    } >= {(index[12], "open", 0.5), (index[13], "close", 0.5)}
 
 
 def _three_calendars() -> tuple[pd.DataFrame, dict[str, str]]:
