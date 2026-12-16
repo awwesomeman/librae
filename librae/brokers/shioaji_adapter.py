@@ -69,7 +69,7 @@ from .base import (
     validate_time_in_force,
     with_settled_available_at,
 )
-from .shioaji_stream import ShioajiBarStream
+from .shioaji_stream import ShioajiBarStream, log_session_event
 from .shioaji_time import fold_closing_minutes, shioaji_kbar_starts
 
 logger = logging.getLogger(__name__)
@@ -248,6 +248,9 @@ class ShioajiAdapter:
             )
 
         self._api = sj.Shioaji(simulation=simulation)
+        # Before login: the SDK's default handler prints each session event,
+        # info included, and that text carries the account identifier.
+        self._api.set_event_callback(log_session_event)
         # login() takes no person_id (removed upstream — it returns the
         # accounts tied to api_key instead); person_id is still needed by
         # activate_ca() below to pick which account's CA to activate.

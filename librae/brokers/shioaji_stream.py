@@ -140,6 +140,11 @@ _SUBSCRIPTION_REFUSED_EVENT = 4
 _COLUMNS = ["ts", "open", "high", "low", "close", "volume"]
 
 
+def log_session_event(resp_code: int, event_code: int, _info: str, event: str) -> None:
+    """The SDK's event handler without its ``info`` text, which carries the account identifier."""
+    logger.info("Shioaji event: response %s, event %s, %s", resp_code, event_code, event)
+
+
 def _now_ns() -> int:
     return pd.Timestamp.now(tz=UTC).value
 
@@ -499,11 +504,12 @@ class ShioajiBarStream:
             )
         )
 
-    def _on_event(self, _resp_code: int, event_code: int, info: str, event: str) -> None:
+    def _on_event(self, resp_code: int, event_code: int, info: str, event: str) -> None:
+        log_session_event(resp_code, event_code, info, event)
         if event_code in _CONNECTION_LOST_EVENTS:
             self._inbox.append(("lost", event))
         elif event_code == _SUBSCRIPTION_REFUSED_EVENT:
-            self._inbox.append(("refused", f"{event} {info}"))
+            self._inbox.append(("refused", event))
 
     def _on_session_down(self) -> None:
         self._inbox.append(("lost", "session down"))

@@ -1075,3 +1075,13 @@ def test_a_naive_tick_time_reads_as_taipei():
     from librae.brokers.shioaji_stream import _tick_ns
 
     assert _tick_ns(datetime(2026, 11, 5, 8, 45, 0, 1)) == _taipei("2026-11-05 08:45").value + 1000
+
+
+def test_a_refused_subscription_is_logged_without_the_event_info(adapter, session, clock, caplog):
+    _trade_each_minute(session, "2026-11-05 08:45", "2026-11-05 09:00")
+    _poll(adapter, clock, "2026-11-05 09:01:05")  # subscribes, registering the handler
+    with caplog.at_level("DEBUG"):
+        session.on_event(0, 4, "session PYAPI/ACCOUNT-ID", "Subscription refused")
+        _poll(adapter, clock, "2026-11-05 09:01:30")
+    assert "Subscription refused" in caplog.text
+    assert "ACCOUNT-ID" not in caplog.text
