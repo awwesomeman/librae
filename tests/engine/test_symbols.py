@@ -391,6 +391,117 @@ class TestResolveSymbol:
         assert info.venue_symbol == "BTC/USDT"
         assert info.currency == "USDT"
 
+    @pytest.mark.parametrize(
+        ("symbol", "route"),
+        [
+            *((alias, {}) for alias in ("TXFR1", "TXFR2", "MXFR1", "MXFR2", "TMFR1", "TMFR2")),
+            *(
+                # The currency only sets this helper's account; the product's is TWD too.
+                (
+                    f"{product}202612",
+                    {"product": product, "contract_month": "202612", "currency": "TWD"},
+                )
+                for product in ("TX", "MTX", "TMF")
+            ),
+        ],
+    )
+    def test_a_taifex_contract_is_a_future_without_declaring_one(self, symbol, route):
+        """Its product names the venue contract, so the live engine prices and
+        routes it as a future whatever the run declares."""
+        info = resolve_symbol(
+            self._cfg(
+                symbols=[symbol],
+                market="tw_futures",
+                data_source="shioaji",
+                instrument_overrides={symbol: route} if route else None,
+            ),
+            symbol,
+        )
+
+        assert (info.security_type, info.exchange) == ("FUT", "TAIFEX")
+
+    def _mxfr1(self, route: dict) -> object:
+        return resolve_symbol(
+            self._cfg(
+                symbols=["MXFR1"],
+                market="tw_futures",
+                data_source="shioaji",
+                instrument_overrides={"MXFR1": route},
+            ),
+            "MXFR1",
+        )
+
+    def test_a_taifex_contract_may_restate_its_security_type_and_name_another_exchange(self):
+        """The exchange is only the product's default: a broker may use another code."""
+        info = self._mxfr1({"security_type": "FUT", "exchange": "FUTEX"})
+
+        assert (info.security_type, info.exchange) == ("FUT", "FUTEX")
+
+    def test_a_dated_taifex_contract_may_name_another_exchange(self):
+        info = resolve_symbol(
+            self._cfg(
+                symbols=["MTX202612"],
+                market="tw_futures",
+                data_source="shioaji",
+                instrument_overrides={
+                    "MTX202612": {
+                        "product": "MTX",
+                        "contract_month": "202612",
+                        "currency": "TWD",
+                        "exchange": "FUTEX",
+                    }
+                },
+            ),
+            "MTX202612",
+        )
+
+        assert (info.security_type, info.exchange) == ("FUT", "FUTEX")
+
+    def test_a_taifex_contract_cannot_change_its_security_type(self):
+        with pytest.raises(ValueError, match="security_type"):
+            self._mxfr1({"security_type": "STK"})
+
+    @pytest.mark.parametrize(
+        ("symbol", "route", "security_type"),
+        [
+            ("BTCUSDT_QUARTERLY", {"margin": FULL_MARGIN_DECLARATION}, None),
+            ("MU", None, "STK"),
+        ],
+    )
+    def test_a_symbol_of_no_product_keeps_its_own_security_type(self, symbol, route, security_type):
+        registered = get_symbol(symbol)
+        info = resolve_symbol(
+            self._cfg(
+                symbols=[symbol],
+                market=registered.market,
+                data_source=registered.data_source,
+                instrument_overrides={symbol: route} if route else None,
+            ),
+            symbol,
+        )
+
+        assert (info.security_type, info.exchange) == (security_type, None)
+
+    def test_a_future_without_an_exchange_is_refused(self):
+        with pytest.raises(ValueError, match="No exchange for future"):
+            resolve_symbol(
+                self._cfg(
+                    symbols=["ES"],
+                    instrument_overrides={
+                        "ES": {
+                            "data_adapter": "ibkr",
+                            "currency": "USD",
+                            "instrument_type": "contract_quarterly",
+                            "security_type": "FUT",
+                            "contract_month": "202609",
+                            "margin": FULL_MARGIN_DECLARATION,
+                        }
+                    },
+                    symbol_cost_overrides={"ES": {"multiplier": 50.0}},
+                ),
+                "ES",
+            )
+
     def test_unregistered_symbol_uses_explicit_route(self):
         info = resolve_symbol(
             self._cfg(

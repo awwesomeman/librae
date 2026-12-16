@@ -710,7 +710,10 @@ class ProductInfo:
 
     A product is a futures root (TAIFEX's TX, MTX, TMF): its contracts, and
     the continuous series made of them, differ only in which contract they
-    select. ``commission_per_contract`` is the per-side broker fee per
+    select, so they also share the venue ``security_type`` orders name.
+    ``exchange`` is only a default for its contracts, which a registry entry
+    or route may replace with the code its broker uses.
+    ``commission_per_contract`` is the per-side broker fee per
     contract, and ``margin`` the exchange's margin for every contract of it,
     built by ``margin_schedule`` on first use (TAIFEX's schedule needs the
     trading calendar). ``roll_schedule`` maps a session of ``calendar_id`` to
@@ -725,6 +728,8 @@ class ProductInfo:
     multiplier: float
     commission_per_contract: float
     calendar_id: str | None = None
+    security_type: str | None = None
+    exchange: str | None = None
     tick_size: float | None = None
     price_increment: float | None = None
     quantity_step: float | None = None
@@ -778,6 +783,7 @@ _PRODUCT_SPEC_FIELDS = (
     "instrument_type",
     "currency",
     "calendar_id",
+    "security_type",
     "multiplier",
     "tick_size",
     "price_increment",
@@ -793,6 +799,8 @@ def _taifex_index_future(product: str, multiplier: float, fee: float) -> Product
         instrument_type="contract_monthly",
         currency="TWD",
         calendar_id="XTAIFEX",
+        security_type="FUT",
+        exchange="TAIFEX",
         multiplier=multiplier,
         commission_per_contract=fee,
         tick_size=1.0,  # 1 index point; venue price limits remain contract-specific
@@ -975,7 +983,9 @@ def _build_registry(raw: dict[str, dict]) -> dict[str, SymbolInfo]:
                     f"registry entry {symbol!r} restates {restated}, which its product "
                     f"{product.product!r} sets"
                 )
-            inherited = {name: getattr(product, name) for name in _PRODUCT_SPEC_FIELDS}
+            inherited = {
+                name: getattr(product, name) for name in (*_PRODUCT_SPEC_FIELDS, "exchange")
+            }
             data = {**{k: v for k, v in inherited.items() if v is not None}, **data}
         instrument_type = str(data.get("instrument_type", ""))
         raw_multiplier = data.get("multiplier")
@@ -1299,8 +1309,8 @@ def _resolve_instrument(
             f"{currency!r} (RunConfig.account.currency, or Backtest(currency={currency!r}) "
             "without a RunConfig)"
         )
-    security_type = route.get("security_type") or (registered.security_type if registered else None)
-    exchange = route.get("exchange") or (registered.exchange if registered else None)
+    security_type = route.get("security_type") or (specs.security_type if specs else None)
+    exchange = route.get("exchange") or (specs.exchange if specs else None)
     calendar_id = route.get("calendar_id") or (specs.calendar_id if specs else calendar_id)
     quantity_step = route.get("quantity_step", specs.quantity_step if specs else None)
     min_quantity = route.get("min_quantity", specs.min_quantity if specs else None)

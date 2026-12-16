@@ -62,8 +62,9 @@ config = RunConfig(
 ```
 
 A futures product (a root such as TAIFEX's `TX`) declares once what all its
-contracts share: market, instrument type, currency, calendar, multiplier,
-tick and quantity rules, margin, and the per-contract fee (`ProductInfo` in
+contracts share: market, instrument type, venue security type, currency,
+calendar, multiplier, tick and quantity rules, margin, and the per-contract
+fee, plus a default exchange a route may change (`ProductInfo` in
 `librae/config/symbols.py`). A symbol of a built-in product sets
 `instrument_overrides[symbol]['product']` and only its own route; a
 registered symbol's product cannot be changed, and an override may not change
