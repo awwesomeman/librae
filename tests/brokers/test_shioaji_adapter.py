@@ -1605,31 +1605,50 @@ def test_trade_normalization_uses_cumulative_deals():
     assert "commission" not in result and "tax" not in result
 
 
-def _mxf_cost_model() -> CostModel:
-    return CostModel(
-        multiplier=50.0,
-        commission_rate=0.0,
-        min_commission=0.0,
-        slippage_ticks=0,
-        tick_size=1.0,
-        tax_rate=0.00002,
-        commission_per_contract=30.0,
+@pytest.mark.parametrize(
+    ("symbol", "route"),
+    [
+        ("MXFR1", {}),
+        ("MXF202612", {"product": "MTX", "contract_month": "202612", "venue_symbol": "MXFL6"}),
+    ],
+)
+def test_live_executor_books_a_registry_futures_fill_with_estimated_fees(symbol, route):
+    """Shioaji reports no fee; the registry alone makes the order a future, so
+    the fill is booked with its product's fee, not refused for a missing one."""
+    from librae.config.symbols import resolve_symbol
+    from librae.core.executor import PositionEvent
+
+    config = make_test_cfg(
+        symbols=[symbol],
+        market="tw_futures",
+        data_source="shioaji",
+        account=AccountConfig(currency="TWD", initial_cash=1_000_000.0),
+        mode="live",
+        broker="shioaji",
+        instrument_overrides={symbol: route} if route else None,
     )
-
-
-def test_live_executor_books_a_shioaji_fill_with_fees_estimated_from_the_cost_model():
-    """Shioaji reports no fee, so the fill is booked, not refused for a missing one."""
     adapter = _make_adapter(ca_activated=True)
-    request = OrderRequest(
-        client_order_id="strategy-MXFR1-open-20261216T015200",
-        symbol="MXFR1",
-        venue_symbol="MXFR1",
-        side="buy",
-        quantity=1.0,
-        order_type="market",
-        submitted_at=datetime(2026, 12, 16, 1, 52, tzinfo=UTC),
-        security_type="FUT",
-        continuous_alias=True,
+    executor = LiveExecutor(
+        CostModel.from_config(config, symbol=symbol),
+        simulation=False,
+        order_adapter=adapter,
+        instruments={symbol: resolve_symbol(config, symbol)},
+    )
+    request = executor.request_from_event(
+        PositionEvent(
+            ts=datetime(2026, 12, 16, 1, 52, tzinfo=UTC),
+            symbol=symbol,
+            side="long",
+            event_type="open",
+            fill_quantity=1.0,
+            price=34_902.0,
+            entry_price=34_902.0,
+            remaining_quantity=1.0,
+            notional=34_902.0 * 50,
+            commission=0.0,
+            slippage=0.0,
+            tax=0.0,
+        )
     )
     adapter._trades = MagicMock(
         return_value=[
@@ -1650,14 +1669,15 @@ def test_live_executor_books_a_shioaji_fill_with_fees_estimated_from_the_cost_mo
             )
         ]
     )
-    executor = LiveExecutor(_mxf_cost_model(), simulation=False, order_adapter=adapter)
 
     report = executor.get_order(request, "0E8893")
 
+    assert request.security_type == "FUT"
     assert report.status == "filled"
     assert report.filled_quantity == 1.0
     assert report.commission == 30.0
     assert report.tax == pytest.approx(34_902.0 * 50 * 0.00002)
+    assert executor.fees_estimated(symbol) is True
 
 
 def test_trade_lookup_resolves_continuous_symbol_to_contract_code():
