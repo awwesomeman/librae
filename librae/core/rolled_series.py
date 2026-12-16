@@ -24,7 +24,7 @@ import pandas as pd
 
 from librae.config.symbols import get_product
 from librae.core.market_data import CONTRACT_COLUMN, PREVIOUS_CONTRACT_OPEN_COLUMN
-from librae.core.trading_calendar import session_labels, sessions_in_range
+from librae.core.trading_calendar import previous_session, session_labels, sessions_in_range
 from librae.core.utils import validate_contract_month
 
 _PRICE_COLUMNS = ("open", "high", "low", "close")
@@ -166,6 +166,22 @@ def validate_rolled_bars(bars: pd.DataFrame, product: str) -> None:
     if PREVIOUS_CONTRACT_OPEN_COLUMN not in bars.columns:
         bars = bars.assign(**{PREVIOUS_CONTRACT_OPEN_COLUMN: np.nan})
     _previous_contract_open(bars)
+
+
+def on_switch_session(starts: pd.DatetimeIndex, product: str) -> np.ndarray:
+    """Whether each bar starting at ``starts`` is in a switch session of
+    ``product``'s rolled series: the first session holding a new contract."""
+    spec = get_product(product)
+    if spec.roll_schedule is None or spec.calendar_id is None:
+        raise ValueError(f"product {product!r} has no roll schedule")
+    calendar_id = spec.calendar_id
+    sessions = session_labels(starts, calendar_id)
+    switching = {
+        session: spec.roll_schedule(session)
+        != spec.roll_schedule(previous_session(session, calendar_id))
+        for session in set(sessions)
+    }
+    return np.array([switching[session] for session in sessions], dtype=bool)
 
 
 def roll_offset(bars: pd.DataFrame) -> pd.Series:

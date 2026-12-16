@@ -108,7 +108,7 @@ from librae.core.resting_orders import (
     require_resting_sessions,
     resting_session_of,
 )
-from librae.core.rolled_series import validate_rolled_bars
+from librae.core.rolled_series import on_switch_session, validate_rolled_bars
 from librae.core.strategy import (
     SIGNAL_INPUTS_COLUMN,
     AccountSnapshot,
@@ -10008,6 +10008,14 @@ class LiveTrader:
             }
             bars = {symbol: bar for symbol, bar in bars.items() if symbol not in unrolled}
             exposure_prices.update({symbol: self._last_prices[symbol] for symbol in unrolled})
+        # A rolled symbol's exits on its switch session are not capped by bar
+        # volume (execute_pending_decision_and_stops).
+        switch_session_symbols: set[str] = set()
+        for symbol in bars.keys() & self._rolled:
+            product = self._instruments[symbol].product
+            assert product is not None  # validated with the roll key
+            if on_switch_session(pd.DatetimeIndex([ts]), product)[0]:
+                switch_session_symbols.add(symbol)
         # A halted account runs only engine-owned exits, and any closes its
         # halt kept (_enter_halt), which then fill as a decision does.
         if self._halted and not ready_decision:
@@ -10027,6 +10035,7 @@ class LiveTrader:
                 eligible_symbols=eligible_stop_symbols,
                 get_executable_quantity=self._get_executable_quantity,
                 round_up_quantity=self._round_up_quantity,
+                bar_cap_exempt_exits=switch_session_symbols,
             )
             staged_cash = cash + step_result.cash_delta
         else:
@@ -10072,6 +10081,7 @@ class LiveTrader:
                 round_up_quantity=self._round_up_quantity,
                 entries_refused=self._margin_call_active,
                 quantity_step_of=self._quantity_step,
+                bar_cap_exempt_exits=switch_session_symbols,
             )
         name_bar_contracts(
             step_result,

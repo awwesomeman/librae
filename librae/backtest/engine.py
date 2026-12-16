@@ -122,7 +122,7 @@ from librae.core.resting_orders import (
     require_resting_sessions,
     resting_session_of,
 )
-from librae.core.rolled_series import validate_rolled_bars
+from librae.core.rolled_series import on_switch_session, validate_rolled_bars
 from librae.core.run_config import (
     MARKET_DATA_SESSION_MODES,
     ExecutionPolicy,
@@ -2077,6 +2077,7 @@ class Backtest:
         rebalance_state: PortfolioRebalanceState | None = None,
         stop_eligible_symbols: set[str] | None = None,
         entries_refused: bool = False,
+        bar_cap_exempt_exits: Container[str] = frozenset(),
     ) -> tuple[float, ExecutionResult]:
         if halted:
             result = check_stop_targets(
@@ -2094,6 +2095,7 @@ class Backtest:
                 eligible_symbols=stop_eligible_symbols,
                 get_executable_quantity=self._get_executable_quantity,
                 round_up_quantity=self._round_up_quantity,
+                bar_cap_exempt_exits=bar_cap_exempt_exits,
             )
             return cash + result.cash_delta, result
         max_position_notional = None
@@ -2137,6 +2139,7 @@ class Backtest:
             round_up_quantity=self._round_up_quantity,
             entries_refused=entries_refused,
             quantity_step_of=self._quantity_step,
+            bar_cap_exempt_exits=bar_cap_exempt_exits,
         )
 
     # --- Private helpers ---
@@ -2366,9 +2369,17 @@ class Backtest:
         rolled_contracts = self._rolled_contracts(contracts, timeframe)
         roll_guard = _RollGuard(contracts, self._alias_rule_session_labels(contracts))
         switches_by_ts: dict[pd.Timestamp, dict[str, ContractSwitch]] = {}
+        # A rolled symbol's exits on its switch session are not capped by bar
+        # volume (execute_pending_decision_and_stops).
+        switch_session_symbols: dict[pd.Timestamp, set[str]] = {}
         for symbol, by_bar in rolled_contracts.items():
             for switch_ts, switch in _contract_switches(by_bar).items():
                 switches_by_ts.setdefault(switch_ts, {})[symbol] = switch
+            product = self._instruments[symbol].product
+            assert product is not None  # validated with the roll key
+            starts = pd.DatetimeIndex(list(by_bar))
+            for start in starts[on_switch_session(starts, product)]:
+                switch_session_symbols.setdefault(start, set()).add(symbol)
         held_contract_ends: dict[tuple[str, pd.Timestamp], tuple[str, pd.Timestamp] | None] = {}
 
         def held_contract_end(
@@ -2614,6 +2625,7 @@ class Backtest:
                         exposure_prices=exposure_prices,
                         rebalance_state=pending_rebalance,
                         stop_eligible_symbols=stop_eligible_symbols,
+                        bar_cap_exempt_exits=switch_session_symbols.get(ts, frozenset()),
                     )
                     # WHY: only an executed target is the active one. Recording it
                     # before this call would let a deferred target show up in the
@@ -2659,6 +2671,7 @@ class Backtest:
                         get_lagged_adv=get_lagged_adv,
                         used_adv_quantity_by_symbol=used_adv_quantity_by_symbol,
                         exposure_prices=exposure_prices,
+                        bar_cap_exempt_exits=switch_session_symbols.get(ts, frozenset()),
                     )
                 else:
                     was_rebalance = (

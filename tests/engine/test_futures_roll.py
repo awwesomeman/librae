@@ -701,6 +701,7 @@ class _Sim:
         store: MemoryLiveStateStore | None = None,
         timeframe: str = "D1",
         decide_at: tuple[DecideAt, ...] | None = None,
+        max_bar_volume_participation_rate: float | None = None,
     ) -> None:
         frame = rolled.reset_index().rename(columns={"index": "ts"})
         self.timeframe = timeframe
@@ -721,7 +722,9 @@ class _Sim:
                 timeframe=timeframe,
                 runtime=RuntimePolicy(poll_seconds=0),
                 execution=ExecutionPolicy(
-                    max_bar_volume_participation_rate=None, warmup_periods=1, decide_at=decide_at
+                    max_bar_volume_participation_rate=max_bar_volume_participation_rate,
+                    warmup_periods=1,
+                    decide_at=decide_at,
                 ),
             ),
             adapter=serve,
@@ -915,3 +918,204 @@ def test_a_position_held_overnight_into_the_roll_session_rolls_before_the_open_d
         [event for event in result.position_events if event.reason != "force_close"]
     )
     assert len(sim_strategy.calls) == len(strategy.calls)
+
+
+# ── Switch-session liquidity ──────────────────────────────────────────────
+
+
+class _AtDecisionTimes(Strategy):
+    """Decides ``script`` keyed by the decision's Taipei time, ``"%m-%d %H:%M"``."""
+
+    def __init__(self, script: dict[str, list[OrderIntent]]) -> None:
+        self.script = script
+
+    def on_bar(self, ctx: Context) -> list[OrderIntent]:
+        assert ctx.decision_at is not None
+        at = pd.Timestamp(ctx.decision_at).tz_convert(TAIPEI).strftime("%m-%d %H:%M")
+        return list(self.script.get(at, []))
+
+
+SWITCH_LABELS = (date(2026, 11, 16), date(2026, 11, 17), date(2026, 11, 18))
+SWITCH_MINUTES = _minutes(SWITCH_LABELS)[:-1]
+SWITCH_NIGHT_OPEN = pd.Timestamp(session_bounds(date(2026, 11, 17), CALENDAR)[0])
+SWITCH_DAY_OPEN = pd.Timestamp("2026-11-17 08:45", tz=TAIPEI).tz_convert("UTC")
+
+
+def _new_month(volume: float = 7.0, *, wide_from: pd.Timestamp | None = None) -> pd.DataFrame:
+    """December's month: 50,000 lots a minute until November rolls into it,
+    ``volume`` from then on; from ``wide_from`` each bar reaches 100 points
+    below its open."""
+    frame = _contract(SWITCH_MINUTES, 19_850.0)
+    frame.loc[frame.index >= SWITCH_NIGHT_OPEN, "volume"] = volume
+    if wide_from is not None:
+        frame.loc[frame.index >= wide_from, "low"] = frame["open"] - 100.0
+    return frame
+
+
+def _switch_rolled(new_month: pd.DataFrame) -> pd.DataFrame:
+    return splice_contract_bars(
+        {"TX202611": _contract(SWITCH_MINUTES, 20_000.0), "TX202612": new_month}, "TX"
+    )
+
+
+SWITCH_DECIDE_AT = (CLOSE_MINUS_ONE, OPEN)
+
+
+def _switch_day_runs(script: dict[str, list[OrderIntent]], new_month: pd.DataFrame | None = None):
+    """A backtest and a sim of ``script`` on M1 bars around November's roll
+    under the default 10% bar cap, December's month trading 7 lots a minute
+    unless ``new_month`` says otherwise."""
+    rolled = _switch_rolled(_new_month() if new_month is None else new_month)
+    config = _config(timeframe="M1", execution=ExecutionPolicy(decide_at=SWITCH_DECIDE_AT))
+    assert config.execution.max_bar_volume_participation_rate == 0.1
+    result = Backtest(
+        _data(rolled), _AtDecisionTimes(script), config=config, cost_model=COSTS
+    ).run()
+
+    sim = _Sim(
+        _AtDecisionTimes(script),
+        rolled,
+        timeframe="M1",
+        decide_at=SWITCH_DECIDE_AT,
+        max_bar_volume_participation_rate=0.1,
+    )
+    polls = sorted(
+        {
+            (pd.Timestamp(label).tz_localize(TAIPEI) + offset).tz_convert("UTC")
+            for label in SWITCH_LABELS
+            for offset in (
+                pd.Timedelta(hours=8, minutes=46, seconds=30),
+                pd.Timedelta(hours=13, minutes=44, seconds=30),
+                pd.Timedelta(hours=13, minutes=45, seconds=30),
+            )
+        }
+    )
+    sim.poll(SWITCH_MINUTES[0] + pd.Timedelta(minutes=1, seconds=5), *polls)
+    assert _events(sim.position_events) == _events(
+        [event for event in result.position_events if event.reason != "force_close"]
+    )
+    assert not sim.halts
+    return result, sim
+
+
+def _local_fills(events) -> list[tuple]:
+    return [
+        (
+            pd.Timestamp(event.ts).tz_convert(TAIPEI).strftime("%m-%d %H:%M"),
+            event.event_type,
+            event.reason,
+            event.contract,
+            event.fill_quantity,
+        )
+        for event in events
+    ]
+
+
+def _capped_at(events) -> list[str]:
+    return [
+        pd.Timestamp(event.ts).tz_convert(TAIPEI).strftime("%m-%d %H:%M")
+        for event in events
+        if event.detail.get("reason") == "volume_capped"
+    ]
+
+
+ROLLED_IN = [
+    ("11-16 13:44", "open", "", "TX202611", 2.0),
+    ("11-16 15:00", "close", "roll", "TX202611", 2.0),
+    ("11-16 15:00", "open", "roll", "TX202612", 2.0),
+]
+
+
+def test_a_close_on_the_switch_session_is_not_capped_by_the_thin_new_month() -> None:
+    """The roll legs and a close at the switch session's day open, sized
+    against the new month's 7-lot night minute, all fill that session."""
+    _, sim = _switch_day_runs({"11-16 13:44": [_long(2.0)], "11-17 08:45": [_close()]})
+
+    assert _local_fills(sim.position_events) == [
+        *ROLLED_IN,
+        ("11-17 08:45", "close", "", "TX202612", 2.0),
+    ]
+
+
+def test_a_stop_on_the_switch_session_is_not_capped_by_the_thin_new_month() -> None:
+    """The stop, moved by the roll to 19,800, is crossed at the day open."""
+    _, sim = _switch_day_runs(
+        {"11-16 13:44": [_long(2.0, stop_price=19_950.0)]},
+        _new_month(wide_from=SWITCH_DAY_OPEN),
+    )
+
+    assert _local_fills(sim.position_events) == [
+        *ROLLED_IN,
+        ("11-17 08:45", "close", "stop_loss", "TX202612", 2.0),
+    ]
+
+
+def test_a_close_after_the_switch_session_is_capped() -> None:
+    result, sim = _switch_day_runs({"11-16 13:44": [_long(2.0)], "11-18 08:45": [_close()]})
+
+    assert _local_fills(sim.position_events) == ROLLED_IN
+    assert _capped_at(result.runtime_events) == _capped_at(sim.runtime_events) == ["11-18 08:45"]
+
+
+@pytest.mark.parametrize(
+    ("script", "fills"),
+    [
+        ({"11-16 13:44": [_long(2.0)], "11-17 08:45": [_long(1.0)]}, ROLLED_IN),
+        ({"11-17 08:45": [_long(1.0)]}, []),
+    ],
+    ids=["add", "entry"],
+)
+def test_an_add_or_entry_on_the_switch_session_is_capped(script, fills) -> None:
+    result, sim = _switch_day_runs(script)
+
+    assert _local_fills(sim.position_events) == fills
+    assert _capped_at(result.runtime_events) == _capped_at(sim.runtime_events) == ["11-17 08:45"]
+
+
+def test_an_uncapped_close_counts_toward_the_bar_volume_budget() -> None:
+    """At 15 lots a minute the budget is 1.5: the close of 2 exceeds it, and
+    the short of 1, which alone would fit, finds none left."""
+    reverse = [_close(), OrderIntent(action="short", symbol=SYMBOL, quantity=1.0)]
+    result, sim = _switch_day_runs(
+        {"11-16 13:44": [_long(2.0)], "11-17 08:45": reverse}, _new_month(15.0)
+    )
+
+    assert _local_fills(sim.position_events) == [
+        *ROLLED_IN,
+        ("11-17 08:45", "close", "", "TX202612", 2.0),
+    ]
+    assert _capped_at(result.runtime_events) == _capped_at(sim.runtime_events) == ["11-17 08:45"]
+
+
+def test_a_close_of_an_unrolled_contract_on_the_switch_session_is_capped() -> None:
+    """December's dated contract, traded beside the rolled series on the same
+    thin bars, keeps the cap."""
+    dated = "TX202612"
+    rolled = _switch_rolled(_new_month())
+    data = pd.concat([_data(rolled), _data(_new_month(), dated)]).sort_index()
+    config = _config(
+        timeframe="M1",
+        symbols=(SYMBOL, dated),
+        instrument_overrides={
+            SYMBOL: {"data_adapter": "test", **ROLLED},
+            dated: {"data_adapter": "test", "product": "TX", "contract_month": "202612"},
+        },
+        execution=ExecutionPolicy(decide_at=SWITCH_DECIDE_AT),
+    )
+    both = [SYMBOL, dated]
+    script = {
+        "11-16 13:44": [OrderIntent(action="long", symbol=s, quantity=1.0) for s in both],
+        "11-17 08:45": [OrderIntent(action="close", symbol=s) for s in both],
+    }
+    result = Backtest(data, _AtDecisionTimes(script), config=config, cost_model=COSTS).run()
+
+    assert [
+        (event.symbol, *fill)
+        for event in result.position_events
+        if (fill := _local_fills([event])[0])[0] == "11-17 08:45"
+    ] == [(SYMBOL, "11-17 08:45", "close", "", "TX202612", 1.0)]
+    assert [
+        (event.symbol, *_capped_at([event]))
+        for event in result.runtime_events
+        if event.detail.get("reason") == "volume_capped"
+    ] == [(dated, "11-17 08:45")]

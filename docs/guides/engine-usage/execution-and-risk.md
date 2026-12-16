@@ -98,7 +98,11 @@ tenth of the timeframe, at least 5 and at most 300 seconds (`default_poll_second
   execution: the alternative, refusing to trade after any gap, is worse, and
   it caps size rather than pricing a fill. The session-level ADV cap below is
   bounded by `adv_lookback_sessions`; this one is not.
-  Missing (NaN) volume rejects the fill. Constrained exits are explicit partial
+  Missing (NaN) volume rejects the fill. A rolled series' exits on its
+  switch session are exempt from this cap
+  ([rolling a position](instruments-and-futures.md#rolling-a-position-on-the-schedule)),
+  so missing volume rejects them only where volume impact or the ADV cap
+  needs it. Constrained exits are explicit partial
   fills and retain the remaining position for a later observed bar. Once a
   bar crosses the stop level, the remainder stays an active market exit, even
   when a take-profit crossed at the open filled first; a margin-call reduction

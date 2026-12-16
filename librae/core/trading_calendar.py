@@ -1056,6 +1056,16 @@ def next_session_open(value: date, calendar_id: str) -> pd.Timestamp:
     return _session_segments(calendar_id, next_label)[0][0]
 
 
+def previous_session(value: date, calendar_id: str) -> date:
+    """Return the trading session before the session ``value``."""
+    if type(value) is not date:
+        raise TypeError("session date must be a date")
+    if calendar_id == ALWAYS_OPEN_CALENDAR:
+        return value - timedelta(days=1)
+    calendar = _exchange_calendar(calendar_id)
+    return calendar.previous_session(_calendar_session(calendar, value)).date()
+
+
 def next_segment_open_after(
     value: object, calendar_id: str, *, session_mode: str = "extended"
 ) -> pd.Timestamp:
