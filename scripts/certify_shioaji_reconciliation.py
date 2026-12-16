@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Evidence LiveTrader's futures position and margin reconciliation on Shioaji's simulation venue.
 
-A ``mode=live`` LiveTrader trades one lot of an R1 alias (default
-``MXFR1``) on a Shioaji simulation account while every reconciliation read
-it makes is recorded. One command runs up to three processes in turn:
+A ``mode=live`` LiveTrader holds one lot of an R1 alias (default
+``MXFR1``), long or short (``--side``), on a Shioaji simulation account
+while every reconciliation read it makes is recorded. One command runs up
+to three processes in turn:
 
 1. ``open``: login; the alias's target contract checked against librae's
    TAIFEX contract rules; the futures account's margin read, through the
    SDK's default account and through ``futopt_account``; the account
    required flat with no open order on the alias. A LiveTrader started on an
-   empty checkpoint buys one lot at market, then runs until two periodic
+   empty checkpoint opens one lot at market, then runs until two periodic
    reconciliation rounds have passed with the lot held. After each round
    the same position is read through the alias and through the dated
    contract it names.
@@ -39,8 +40,8 @@ environment checked on every adapter):
   session at least ``cert._MIN_LEFT`` before the segment closes and before
   ``--deadline``, within the phase's order budget, and leaving the venue
   position, read through both routes just before, at the phase's target
-  (one lot long to open, flat otherwise). Anything else is refused and the
-  phase stops.
+  (one lot on ``--side`` to open, flat otherwise). Anything else is refused
+  and the phase stops.
 - Any halt, skipped decision, refused order, failed or skipped
   reconciliation round, unexpected ledger or venue position, timeout or
   interrupt stops the phase; a phase that stopped trades back what this run
@@ -56,15 +57,22 @@ The key file is read in this process and never printed. The step log,
 engine logs and reports have the key, secret and the login's account
 identifiers replaced; the summary carries no order id.
 
+The run fits in the TAIFEX trading session it starts in, day or night:
+``--deadline`` is a Taipei ``HH:MM`` at its next occurrence, which must fall
+in that session, and the account must be flat by it or by the session's
+close less ``cert._MIN_LEFT``, whichever comes first (``window``).
+
 Usage::
 
     uv run --extra tw-live python scripts/certify_shioaji_reconciliation.py \\
-        --credentials .credentials/<simulation-key>.env --deadline 13:00
+        --credentials .credentials/<simulation-key>.env --side long --deadline 13:00
 
 ``--preflight`` checks the key file, the contract rules and the time window
-without logging in. Everything a run writes goes to ``--out`` (default
-``logs/shioaji-reconciliation/<UTC time>/``): ``steps.log``, one JSON report
-and one engine log per phase, and ``summary.md``.
+without logging in. Everything a run writes goes to ``--out`` (default a
+new ``logs/shioaji-reconciliation/<UTC time>-<random>/`` per invocation, so a
+preflight and a run started in the same second do not share one):
+``steps.log``, one JSON report and one engine log per phase, and
+``summary.md``.
 
 Exit status: 0 evidenced, 1 not evidenced, 2 refused before login.
 """
@@ -82,6 +90,7 @@ import signal
 import subprocess
 import sys
 import threading
+import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -204,12 +213,28 @@ def credential_problems(values: Mapping[str, str], environ: Mapping[str, str]) -
 
 
 def deadline_at(text: str, now: pd.Timestamp) -> pd.Timestamp:
-    """``HH:MM`` Taipei time on ``now``'s Taipei date, in UTC."""
-    if not re.fullmatch(r"\d{2}:\d{2}", text):
+    """``--deadline`` as an instant, in UTC.
+
+    ``HH:MM`` is Taipei time at its next occurrence after ``now``, so a night
+    session's deadline may fall after midnight. The phases are handed the
+    instant the run resolved, as an ISO timestamp, and keep it as given.
+    """
+    if re.fullmatch(r"\d{2}:\d{2}", text):
+        hours, minutes = int(text[:2]), int(text[3:])
+        if hours > 23 or minutes > 59:
+            raise ValueError(f"--deadline {text!r} is not a time of day")
+        day = now.tz_convert(_TAIPEI).normalize()
+        at = day + pd.Timedelta(hours=hours, minutes=minutes)
+        if at <= now:
+            at += pd.Timedelta(days=1)
+        return at.tz_convert(UTC)
+    try:
+        at = pd.Timestamp(text)
+    except ValueError:
+        at = None
+    if at is None or at.tzinfo is None:
         raise ValueError(f"--deadline must be HH:MM, got {text!r}")
-    day = now.tz_convert(_TAIPEI).normalize()
-    hours, minutes = int(text[:2]), int(text[3:])
-    return (day + pd.Timedelta(hours=hours, minutes=minutes)).tz_convert(UTC)
+    return at.tz_convert(UTC)
 
 
 def near_month(now: pd.Timestamp) -> str:
@@ -233,15 +258,24 @@ def dated_code(symbol: str, contract_month: str) -> str:
     return f"{symbol[:-2]}{_MONTH_LETTERS[int(contract_month[4:]) - 1]}{contract_month[3]}"
 
 
-def window_problems(now: pd.Timestamp, deadline: pd.Timestamp, budget: timedelta) -> list[str]:
-    """Why a run needing ``budget`` cannot start at ``now``."""
+def window(
+    now: pd.Timestamp, deadline: pd.Timestamp, budget: timedelta
+) -> tuple[pd.Timestamp | None, list[str]]:
+    """When a run started at ``now`` must be flat by, and why it cannot start.
+
+    The earlier of ``deadline`` and the close of the session ``now`` is in,
+    less ``cert._MIN_LEFT``, after which no order goes out; a deadline past
+    that close names another session and is refused.
+    """
     close = cert.segment_close(now, TAIFEX_INDEX_CALENDAR)
     if close is None:
-        return ["the TAIFEX market is closed"]
+        return None, ["the TAIFEX market is closed"]
+    if deadline > close:
+        return None, [f"the deadline {_iso(deadline)} is past this session's close {_iso(close)}"]
     end = min(deadline, close - cert._MIN_LEFT)
     if now + budget > end:
-        return [f"{budget} does not fit before {_iso(end)}"]
-    return []
+        return end, [f"{budget} does not fit before {_iso(end)} (session close {_iso(close)})"]
+    return end, []
 
 
 # -- records -------------------------------------------------------------------
@@ -631,10 +665,14 @@ def usage_left(adapter: ShioajiAdapter) -> int:
 
 
 class OneLot(Strategy):
-    """Buys one lot while ``phase`` is ``enter``, closes it on ``exit``; each once per process."""
+    """Opens one lot on ``side`` while ``phase`` is ``enter``, closes it on ``exit``.
 
-    def __init__(self, symbol: str) -> None:
+    Each at most once per process.
+    """
+
+    def __init__(self, symbol: str, side: str = "long") -> None:
         self.symbol = symbol
+        self.side = side
         self.phase = "enter"
         self.sent: set[str] = set()
         self.decisions: list[dict[str, Any]] = []
@@ -644,7 +682,9 @@ class OneLot(Strategy):
         intent: list[OrderIntent] = []
         if self.phase == "enter" and not held and "enter" not in self.sent:
             intent = [
-                OrderIntent(action="long", symbol=self.symbol, quantity=_LOT, time_in_force="ioc")
+                OrderIntent(
+                    action=self.side, symbol=self.symbol, quantity=_LOT, time_in_force="ioc"
+                )
             ]
         elif self.phase == "exit" and held and "exit" not in self.sent:
             intent = [OrderIntent(action="close", symbol=self.symbol, time_in_force="ioc")]
@@ -782,9 +822,10 @@ class Monitor:
         if trader._halted:
             return self._stop("startup reconciliation halted the account")
         expected = 0 if self.phase == "open" else 1
+        side = self._strategy.side
         held = ledger.get(self._strategy.symbol, {})
-        if (held.get("quantity", 0.0), held.get("side", "long")) != (expected, "long"):
-            return self._stop(f"the ledger starts with {ledger}, not {expected:g} long")
+        if (held.get("quantity", 0.0), held.get("side", side)) != (expected, side):
+            return self._stop(f"the ledger starts with {ledger}, not {expected:g} {side}")
         self.startup["venue"] = self._side_reads()
 
     def cycle(self) -> None:
@@ -867,6 +908,7 @@ class Phase:
     log: Recorder
     redact: cert.Redactor
     assumed_free: float | None = None
+    side: str = "long"
     sleep: Callable[[float], None] | None = None
     data_source: object | None = None
     report: dict[str, Any] = field(default_factory=dict)
@@ -877,7 +919,13 @@ class Phase:
         self.alerts = CapturedAlerts()
         self.events: list[dict[str, Any]] = []
         self.fills: list[dict[str, Any]] = []
-        self.report.update(phase=self.name, started_at=_iso(self.now()), problems=[])
+        self.report.update(
+            phase=self.name,
+            side=self.side,
+            started_at=_iso(self.now()),
+            flat_by=_iso(self.deadline),
+            problems=[],
+        )
 
     # -- shared steps --------------------------------------------------------
 
@@ -1035,7 +1083,7 @@ class Phase:
     # -- the phases ----------------------------------------------------------
 
     def open(self) -> None:
-        adapter = self.login(target=_LOT)
+        adapter = self.login(target=self.lot)
         try:
             identity = self.identify(adapter)
             left = usage_left(adapter)
@@ -1064,10 +1112,11 @@ class Phase:
                 "target_code": identity.target_code,
                 "initial_cash": initial_cash,
                 "assumed_free": self.assumed_free,
+                "side": self.side,
             }
             (self.run_dir / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
             self.report["initial_cash"] = initial_cash
-            strategy = OneLot(self.symbol)
+            strategy = OneLot(self.symbol, self.side)
             monitor = Monitor(
                 "open",
                 strategy=strategy,
@@ -1086,14 +1135,19 @@ class Phase:
         finally:
             adapter.close()
 
+    @property
+    def lot(self) -> float:
+        """The run's position, signed: one lot long or short."""
+        return _LOT if self.side == "long" else -_LOT
+
     def require_venue_lot(self, adapter: GuardedAdapter, *, label: str) -> None:
         with self.calls.under(label):
             positions = adapter.venue_position()
             account = account_positions(adapter)
         self.report[label] = {"positions": positions, "account": account}
         self.log(f"{label}: {positions}, account {account}")
-        if any(size != _LOT for size in positions.values()):
-            raise _PhaseStopped(f"{label}: the venue reads {positions}, not one lot")
+        if any(size != self.lot for size in positions.values()):
+            raise _PhaseStopped(f"{label}: the venue reads {positions}, not {self.lot:g}")
 
     def resume(self) -> None:
         plan = json.loads((self.run_dir / "plan.json").read_text(encoding="utf-8"))
@@ -1106,7 +1160,7 @@ class Phase:
             self.require_venue_lot(adapter, label="before_restart")
             with self.calls.under("before_restart"):
                 trades_before = self._our_trades(adapter)
-            strategy = OneLot(self.symbol)
+            strategy = OneLot(self.symbol, self.side)
             monitor = Monitor(
                 "resume",
                 strategy=strategy,
@@ -1284,6 +1338,7 @@ class Phase:
             run_dir=self.run_dir,
             symbol=self.symbol,
             deadline=self.deadline,
+            side=self.side,
             sdk=self.sdk,
             api_key=self.api_key,
             secret_key=self.secret_key,
@@ -1448,11 +1503,13 @@ def render_summary(run_dir: Path) -> str:
         "## LiveTrader futures reconciliation on the Shioaji simulation account",
         "",
         f"Shioaji SDK {pre.get('sdk_version')}, librae {pre.get('librae_version')}, "
-        f"`simulation=True`, `mode=live` with a file checkpoint, one lot of "
+        f"`simulation=True`, `mode=live` with a file checkpoint, one lot "
+        f"**{opened.get('side', pre.get('side'))}** of "
         f"`{contract.get('symbol', pre.get('symbol'))}` -> `{contract.get('target_code')}` "
         f"(venue delivery month {contract.get('delivery_month')}; librae's near month "
         f"{contract.get('month')}, roll schedule {contract.get('schedule_month')}). "
-        f"Run {opened.get('started_at')} to {(resumed or opened).get('finished_at')}.",
+        f"Run {opened.get('started_at')} to {(resumed or opened).get('finished_at')}, "
+        f"flat by {pre.get('flat_by')} (session close {pre.get('session_close')}).",
         "",
         f"**Position reconciliation: {'evidenced' if evidenced(run_dir) else 'not evidenced'}** "
         f"(open {opened.get('status', 'not run')}, restart and close "
@@ -1597,7 +1654,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--symbol", default="MXFR1", help="R1 alias to trade (default MXFR1)")
     parser.add_argument(
-        "--deadline", required=True, help="HH:MM Taipei time the account must be flat by"
+        "--side", choices=("long", "short"), default="long", help="the lot's side (default long)"
+    )
+    parser.add_argument(
+        "--deadline",
+        required=True,
+        help="HH:MM Taipei time, in the current TAIFEX session, the account must be flat by",
     )
     parser.add_argument("--out", type=Path, help="run directory (default under logs/)")
     parser.add_argument(
@@ -1626,6 +1688,7 @@ def preflight(
         problems.append(f"credentials: {exc}")
     else:
         problems += credential_problems(values, environ)
+    flat_by: pd.Timestamp | None = None
     try:
         deadline: pd.Timestamp | None = deadline_at(args.deadline, now)
     except ValueError as exc:
@@ -1635,13 +1698,17 @@ def preflight(
     if not args.symbol.endswith("R1"):
         problems.append(f"{args.symbol} is not an R1 alias")
     if deadline is not None:
-        problems += window_problems(now, deadline, _RUN_BUDGET)
+        flat_by, late = window(now, deadline, _RUN_BUDGET)
+        problems += late
     if args.assume_free_margin is not None and not args.assume_free_margin > 0:
         problems.append("--assume-free-margin must be positive")
     facts = {
         "symbol": args.symbol,
         "checked_at": _iso(now),
+        "side": args.side,
         "deadline": _iso(deadline),
+        "session_close": _iso(cert.segment_close(now, TAIFEX_INDEX_CALENDAR)),
+        "flat_by": _iso(flat_by),
         "sdk_version": _sdk_version(),
         "librae_version": _librae_version(),
         "near_month": month,
@@ -1678,9 +1745,10 @@ def run_phase(
             log(f"refused: {problem}")
         return 2
     plan_path = run_dir / "plan.json"
-    assumed = args.assume_free_margin
+    assumed, side = args.assume_free_margin, args.side
     if args.phase == "resume" and plan_path.exists():
-        assumed = json.loads(plan_path.read_text(encoding="utf-8")).get("assumed_free")
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        assumed, side = plan.get("assumed_free"), plan.get("side", side)
     phase = Phase(
         args.phase,
         run_dir=run_dir,
@@ -1693,6 +1761,7 @@ def run_phase(
         log=log,
         redact=redact,
         assumed_free=assumed,
+        side=side,
         sleep=sleep,
         data_source=data_source,
     )
@@ -1723,6 +1792,8 @@ def _launch(phase: str, args: argparse.Namespace) -> int:
         str(args.credentials),
         "--symbol",
         args.symbol,
+        "--side",
+        args.side,
         "--deadline",
         args.deadline,
         "--out",
@@ -1749,13 +1820,16 @@ def orchestrate(
 ) -> int:
     """Preflight, then each phase in its own process, then the summary."""
     args.credentials = args.credentials.resolve()
-    args.out = (
-        args.out or Path("logs/shioaji-reconciliation") / f"{now():%Y%m%dT%H%M%SZ}"
-    ).resolve()
-    if args.out.exists() and any(args.out.iterdir()):
-        echo(f"refused: {args.out} is not empty; each run needs its own directory")
-        return 2
-    args.out.mkdir(parents=True, exist_ok=True)
+    if args.out is None:
+        name = f"{now():%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
+        args.out = (Path("logs/shioaji-reconciliation") / name).resolve()
+        args.out.mkdir(parents=True)
+    else:
+        args.out = args.out.resolve()
+        if args.out.exists() and any(args.out.iterdir()):
+            echo(f"refused: {args.out} is not empty; each run needs its own directory")
+            return 2
+        args.out.mkdir(parents=True, exist_ok=True)
     args.interrupted = False
     facts, values = preflight(args, environ=environ, now=now())
     redact = cert.Redactor(
@@ -1771,6 +1845,8 @@ def orchestrate(
     if args.preflight:
         log("preflight passed; no login made")
         return 0
+    # Every phase keeps the instant resolved here, across midnight too.
+    args.deadline = facts["flat_by"]
     for phase in _ORDER_PHASES:
         log(f"starting {phase}")
         status = launch(phase, args)
