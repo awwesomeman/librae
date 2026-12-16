@@ -76,6 +76,15 @@ def _build_client_order_id(
     return f"{symbol}-{event_type[:1]}{sequence}-{digest}"[:_MAX_CLIENT_ORDER_ID_LENGTH]
 
 
+def _reports_no_fees(adapter: object) -> bool:
+    """Whether ``adapter`` declares ``fill_reports_carry_fees = False``.
+
+    Read from its class, as ``broker_client_order_id`` is, so a test double's
+    auto-attribute does not declare it.
+    """
+    return getattr(type(adapter), "fill_reports_carry_fees", True) is False
+
+
 class OrderSignal(TypedDict):
     """Canonical mapping passed from Librae to an order adapter."""
 
@@ -105,7 +114,9 @@ class BrokerOrderReport(TypedDict, total=False):
     ``id``/``order_id`` and the snake/camel-case aliases reflect common SDK
     response shapes. Broker-provided identity fields must remain present so
     ``LiveExecutor`` can validate them before canonicalizing the report. A
-    filled quantity requires average price, commission, and execution time.
+    filled quantity requires average price, commission, and execution time,
+    except that an adapter declaring ``fill_reports_carry_fees = False``
+    reports neither commission nor tax (see ``OrderAdapter``).
     """
 
     id: str
@@ -340,6 +351,12 @@ class OrderAdapter(Protocol):
     series ``venue_symbol`` names, checked against the venue's delivery
     month. Every order and position read of a rolled series then names that
     dated contract, never the continuous alias.
+
+    An adapter whose venue reports fills without their commission or tax
+    declares the class attribute ``fill_reports_carry_fees = False``. Its
+    reports must then carry neither; ``LiveExecutor`` books each futures
+    fill with both estimated from the symbol's ``CostModel``, and refuses
+    any other fill of it, as it does any other adapter's fill without a fee.
     """
 
     def prepare_order(self, signal: OrderSignal) -> OrderSignal: ...
@@ -758,6 +775,7 @@ class LiveExecutor:
                 request,
                 raw,
                 broker_client_order_id=self.broker_client_order_id(adapter, request),
+                estimate_fees=self._fee_estimate(adapter, request),
             )
         except OrderRejectedError as exc:
             logger.error(
@@ -792,13 +810,14 @@ class LiveExecutor:
             raise
 
         logger.info(
-            "Order report: %s %s qty=%.4f status=%s filled=%.4f order_id=%s",
+            "Order report: %s %s qty=%.4f status=%s filled=%.4f order_id=%s%s",
             request.side,
             request.symbol,
             request.quantity,
             report.status,
             report.filled_quantity,
             report.order_id,
+            " fees=estimated" if self._estimated(adapter, request, report) else "",
         )
         return report
 
@@ -809,25 +828,15 @@ class LiveExecutor:
             request.client_order_id,
             request.venue_symbol or request.symbol,
         )
-        return (
-            self.normalize_report(
-                request,
-                raw,
-                broker_client_order_id=self.broker_client_order_id(adapter, request),
-            )
-            if raw is not None
-            else None
-        )
+        if raw is None:
+            return None
+        return self._read_report(adapter, request, raw)
 
     def get_order(self, request: OrderRequest, order_id: str) -> ExecutionReport:
         """Fetch the latest cumulative state for one broker order."""
         adapter = self.get_order_adapter(request.symbol)
         raw = adapter.get_order(order_id, request.venue_symbol or request.symbol)
-        return self.normalize_report(
-            request,
-            raw,
-            broker_client_order_id=self.broker_client_order_id(adapter, request),
-        )
+        return self._read_report(adapter, request, raw)
 
     def list_open_orders(self, symbol: str, *, contract_month: str | None = None) -> list[dict]:
         """Return raw open orders for startup orphan detection.
@@ -849,11 +858,62 @@ class LiveExecutor:
         """Cancel and return the broker's latest cumulative order state."""
         adapter = self.get_order_adapter(request.symbol)
         raw = adapter.cancel_order(order_id, request.venue_symbol or request.symbol)
-        return self.normalize_report(
+        return self._read_report(adapter, request, raw)
+
+    def fees_estimated(self, symbol: str) -> bool:
+        """Whether ``symbol``'s fills book fees estimated from its cost model.
+
+        True for a live future routed to an adapter whose fill reports carry
+        no fees; any other fill without a fee is refused.
+        """
+        if self._simulation:
+            return False
+        instrument = self._instruments.get(symbol)
+        # A fill notification reads this, and must not fail on a symbol without a route.
+        adapter = self._order_adapters.get(symbol, self._order_adapters.get("__default__"))
+        return (
+            instrument is not None
+            and instrument.security_type == "FUT"
+            and _reports_no_fees(adapter)
+        )
+
+    def _fee_estimate(self, adapter: object, request: OrderRequest) -> CostModel | None:
+        """The cost model a futures ``request``'s fees are estimated from, when
+        ``adapter`` declares its fill reports carry none.
+
+        A rolled series' dated contract is priced by the series' own model.
+        """
+        if request.security_type != "FUT" or not _reports_no_fees(adapter):
+            return None
+        return self.get_cost_model(request.symbol)
+
+    def _estimated(self, adapter: object, request: OrderRequest, report: ExecutionReport) -> bool:
+        return report.has_fill and self._fee_estimate(adapter, request) is not None
+
+    def _read_report(
+        self, adapter: OrderAdapter, request: OrderRequest, raw: object
+    ) -> ExecutionReport:
+        """Normalize a polled, looked-up or cancel answer, logging a fill whose fees are estimated."""
+        report = self.normalize_report(
             request,
             raw,
             broker_client_order_id=self.broker_client_order_id(adapter, request),
+            estimate_fees=self._fee_estimate(adapter, request),
         )
+        if self._estimated(adapter, request, report):
+            logger.info(
+                "Fill report: %s %s filled=%.4f/%.4f status=%s order_id=%s "
+                "commission=%.2f tax=%.2f fees=estimated",
+                request.side,
+                request.symbol,
+                report.filled_quantity,
+                report.requested_quantity,
+                report.status,
+                report.order_id,
+                report.commission,
+                report.tax,
+            )
+        return report
 
     @staticmethod
     def broker_client_order_id(adapter: object, request: OrderRequest) -> str:
@@ -878,8 +938,15 @@ class LiveExecutor:
         raw: object,
         *,
         broker_client_order_id: str | None = None,
+        estimate_fees: CostModel | None = None,
     ) -> ExecutionReport:
-        """Validate raw broker identity, then normalize one cumulative report."""
+        """Validate raw broker identity, then normalize one cumulative report.
+
+        ``estimate_fees`` is the symbol's cost model when the adapter declares
+        its fill reports carry no fees: a report carrying one is refused, and
+        a fill's cumulative commission and tax are estimated from it at the
+        reported average price.
+        """
         if not isinstance(raw, dict):
             raise ValueError("broker response must be a mapping")
 
@@ -926,8 +993,22 @@ class LiveExecutor:
             symbol=request.venue_symbol or request.symbol,
             average_price=average_price,
         )
+        tax_raw = raw.get("tax")
+        if estimate_fees is not None:
+            if commission_raw is not None or tax_raw is not None:
+                raise ValueError(
+                    "broker report carries a fee its adapter declares it never reports"
+                )
+            if (
+                filled_quantity > EPSILON
+                and average_price is not None
+                and isfinite(average_price)
+                and average_price > 0
+            ):
+                commission_raw = estimate_fees.calc_commission(average_price, filled_quantity)
+                tax_raw = estimate_fees.calc_tax(average_price, filled_quantity)
         commission = float(commission_raw or 0.0)
-        tax = float(raw.get("tax") or 0.0)
+        tax = float(tax_raw or 0.0)
         executed_at = cls._parse_timestamp(
             raw.get("executed_at")
             or raw.get("lastTradeTimestamp")

@@ -1572,6 +1572,13 @@ class TestPlaceOrder:
             )
 
 
+def _deal(price: float, quantity: int, at: datetime) -> SimpleNamespace:
+    """A deal with exactly the fields of shioaji's Deal, which carries no fee."""
+    return SimpleNamespace(
+        seq="000001", price=price, quantity=quantity, ts=at.timestamp(), datetime=at
+    )
+
+
 def test_trade_normalization_uses_cumulative_deals():
     from librae.brokers.shioaji_adapter import ShioajiAdapter
 
@@ -1582,14 +1589,7 @@ def test_trade_normalization_uses_cumulative_deals():
             status="PartFilled",
             order_quantity=2,
             deal_quantity=1,
-            deals=[
-                SimpleNamespace(
-                    price=100.0,
-                    quantity=1,
-                    datetime=datetime(2025, 1, 1, tzinfo=UTC),
-                    commission=0.2,
-                )
-            ],
+            deals=[_deal(100.0, 1, datetime(2025, 1, 1, tzinfo=UTC))],
         ),
     )
 
@@ -1601,8 +1601,63 @@ def test_trade_normalization_uses_cumulative_deals():
     assert result["status"] == "PartFilled"
     assert result["filled"] == 1.0
     assert result["average"] == 100.0
-    assert result["commission"] == 0.2
     assert result["executed_at"] == datetime(2025, 1, 1, tzinfo=UTC)
+    assert "commission" not in result and "tax" not in result
+
+
+def _mxf_cost_model() -> CostModel:
+    return CostModel(
+        multiplier=50.0,
+        commission_rate=0.0,
+        min_commission=0.0,
+        slippage_ticks=0,
+        tick_size=1.0,
+        tax_rate=0.00002,
+        commission_per_contract=30.0,
+    )
+
+
+def test_live_executor_books_a_shioaji_fill_with_fees_estimated_from_the_cost_model():
+    """Shioaji reports no fee, so the fill is booked, not refused for a missing one."""
+    adapter = _make_adapter(ca_activated=True)
+    request = OrderRequest(
+        client_order_id="strategy-MXFR1-open-20261216T015200",
+        symbol="MXFR1",
+        venue_symbol="MXFR1",
+        side="buy",
+        quantity=1.0,
+        order_type="market",
+        submitted_at=datetime(2026, 12, 16, 1, 52, tzinfo=UTC),
+        security_type="FUT",
+        continuous_alias=True,
+    )
+    adapter._trades = MagicMock(
+        return_value=[
+            SimpleNamespace(
+                order=SimpleNamespace(
+                    id="0E8893",
+                    quantity=1,
+                    custom_field=adapter.broker_client_order_id(request.client_order_id),
+                    action="Buy",
+                ),
+                status=SimpleNamespace(
+                    id="0E8893",
+                    status="Filled",
+                    order_quantity=1,
+                    deal_quantity=1,
+                    deals=[_deal(34_902.0, 1, datetime(2026, 12, 16, 1, 54, 2, tzinfo=UTC))],
+                ),
+            )
+        ]
+    )
+    executor = LiveExecutor(_mxf_cost_model(), simulation=False, order_adapter=adapter)
+
+    report = executor.get_order(request, "0E8893")
+
+    assert report.status == "filled"
+    assert report.filled_quantity == 1.0
+    assert report.commission == 30.0
+    assert report.tax == pytest.approx(34_902.0 * 50 * 0.00002)
 
 
 def test_trade_lookup_resolves_continuous_symbol_to_contract_code():

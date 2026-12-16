@@ -112,13 +112,14 @@ class PaperVenue:
                 if marketable:
                     status.status = "Filled"
                     status.deal_quantity = order.quantity
+                    # The fields of shioaji's Deal, which carries no fee.
                     status.deals = [
                         SimpleNamespace(
+                            seq="000001",
                             price=self.last,
                             quantity=order.quantity,
                             ts=0.0,
                             datetime=datetime(2026, 12, 15, 2, 0, tzinfo=UTC),
-                            commission=60.0,
                         )
                     ]
                     self.position += order.quantity if buy else -order.quantity
@@ -418,7 +419,11 @@ def test_a_run_in_session_certifies_and_leaves_the_account_as_it_found_it(venue,
     assert steps["reject"]["status"] == ("not_exercised" if reject == "accept" else "pass")
     assert steps["amend"]["status"] == steps["partial_fill"]["status"] == "not_exercised"
     assert steps["position_reconcile"]["detail"]["positions"] == {"alias": 1.0, "exact": 1.0}
-    assert steps["fill_open"]["detail"]["final"]["commission"] == 60.0
+    # TXFR1's product fee and the futures transaction tax on 200 x 20,000.
+    final = steps["fill_open"]["detail"]["final"]
+    assert report["fees"] == "estimated from the cost model"
+    assert final["commission"] == 40.0
+    assert final["tax"] == pytest.approx(80.0)
     assert venue.position == 0 and venue.open_trades() == []
     assert all(client.simulation is True for client in venue.clients)
     assert not any(client.logged_in for client in venue.clients)

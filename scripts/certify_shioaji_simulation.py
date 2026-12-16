@@ -74,6 +74,8 @@ from typing import Any
 
 import pandas as pd
 from librae.brokers.shioaji_adapter import ShioajiAdapter, ShioajiCredentials, _require_shioaji
+from librae.core.cost_model import CostModel
+from librae.core.run_config import AccountConfig, RunConfig
 from librae.core.strategy import TimeInForce
 from librae.core.trading_calendar import TAIFEX_INDEX_CALENDAR, period_start, segment_closes
 from librae.live.executor import (
@@ -286,6 +288,7 @@ def _summary(report: ExecutionReport) -> dict[str, Any]:
         "filled": report.filled_quantity,
         "average_price": report.average_price,
         "commission": report.commission,
+        "tax": report.tax,
         "executed_at": None if report.executed_at is None else report.executed_at.isoformat(),
     }
 
@@ -328,6 +331,21 @@ class Certification:
         self._alias_position: PositionRequest | None = None
         self._exact_position: PositionRequest | None = None
         self._limit_down = 0.0
+        # The fees LiveTrader books for this symbol: Shioaji reports none.
+        self.facts["fees"] = "estimated from the cost model"
+        self._cost_model = CostModel.from_config(
+            RunConfig(
+                strategy_name="shioaji_simulation_certification",
+                symbols=(symbol,),
+                timeframe="1m",
+                market="tw_futures",
+                data_source="shioaji",
+                account=AccountConfig(currency="TWD", initial_cash=1.0),
+                mode="live",
+                broker="shioaji",
+            ),
+            symbol=symbol,
+        )
 
     # -- running -------------------------------------------------------------
 
@@ -709,15 +727,15 @@ class Certification:
             position_effect=position_effect,
         )
 
-    @staticmethod
     def _normalize(
-        adapter: SimulationOrderAdapter, request: OrderRequest, raw: object
+        self, adapter: SimulationOrderAdapter, request: OrderRequest, raw: object
     ) -> ExecutionReport:
         """The report LiveTrader would read from ``raw``."""
         return LiveExecutor.normalize_report(
             request,
             raw,
             broker_client_order_id=adapter.broker_client_order_id(request.client_order_id),
+            estimate_fees=self._cost_model,
         )
 
     def _find(

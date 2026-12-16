@@ -121,3 +121,16 @@ def test_shioaji_contract() -> None:
     for field in ("code", "datetime", "close", "volume", "total_volume", "simtrade"):
         assert hasattr(sj.TickFOPv1, field)
     assert sj.QuoteType("tick") == sj.QuoteType.Tick
+
+
+def test_shioaji_deal_carries_no_fee() -> None:
+    """Why ShioajiAdapter declares its fill reports carry no fees, and the
+    shape its tests give a fake deal."""
+    from librae.brokers.shioaji_adapter import ShioajiAdapter, _require_shioaji
+
+    sj = _require_shioaji()
+    fields = {name for name in dir(sj.Deal) if not name.startswith("_")}
+
+    assert {"seq", "price", "quantity", "ts", "datetime"} <= fields
+    assert not fields & {"commission", "fee", "fees", "tax"}
+    assert ShioajiAdapter.fill_reports_carry_fees is False
