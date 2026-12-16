@@ -2238,6 +2238,30 @@ class TestInit:
         mock_api.activate_ca.assert_not_called()
         assert adapter._read_only is True
 
+    def test_session_events_are_logged_without_info_from_before_login(self, caplog):
+        from librae.brokers.shioaji_adapter import ShioajiAdapter, ShioajiCredentials
+
+        calls: list[str] = []
+        handlers: list = []
+        mock_api = MagicMock()
+        mock_api.set_event_callback.side_effect = lambda cb: (
+            calls.append("set_event_callback"),
+            handlers.append(cb),
+        )
+        mock_api.login.side_effect = lambda **_: calls.append("login")
+        with patch(
+            "librae.brokers.shioaji_adapter._require_shioaji", return_value=self._mock_sj(mock_api)
+        ):
+            ShioajiAdapter(
+                credentials=ShioajiCredentials(api_key="k", secret_key="s"),
+            )
+        assert calls == ["set_event_callback", "login"]
+
+        with caplog.at_level("DEBUG"):
+            handlers[0](0, 13, "session PYAPI/ACCOUNT-ID", "Session up")
+        assert "Session up" in caplog.text
+        assert "ACCOUNT-ID" not in caplog.text
+
     def _adapter_with_accounts(self, futopt: object, stock: object, *, simulation: bool = True):
         from librae.brokers.shioaji_adapter import ShioajiAdapter, ShioajiCredentials
 

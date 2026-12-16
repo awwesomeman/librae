@@ -140,6 +140,9 @@ class Client:
 
     stock_account = None
 
+    def set_event_callback(self, callback) -> None:
+        pass
+
     def login(self, api_key, secret_key, **_kwargs):
         assert (api_key, secret_key) == (API_KEY, SECRET_KEY)
         self.logged_in = True
