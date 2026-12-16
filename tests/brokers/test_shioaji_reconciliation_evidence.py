@@ -252,9 +252,15 @@ class Bars:
 
     def fetch_ohlcv(self, symbol, timeframe="1m", *, limit=200, **_kwargs) -> pd.DataFrame:
         now = self._clock.now() if self._frozen_at is None else self._frozen_at
-        session_open = (
-            now.tz_convert("Asia/Taipei").normalize() + pd.Timedelta(hours=8, minutes=45)
-        ).tz_convert("UTC")
+        local = now.tz_convert("Asia/Taipei")
+        day = local.normalize()
+        if local.hour >= 15:  # the night session, from 15:00 to 05:00
+            opened = day + pd.Timedelta(hours=15)
+        elif local.hour < 5:
+            opened = day - pd.Timedelta(hours=9)
+        else:
+            opened = day + pd.Timedelta(hours=8, minutes=45)
+        session_open = opened.tz_convert("UTC")
         last = now.floor("1min") - pd.Timedelta(minutes=1)
         first = max(session_open, last - pd.Timedelta(minutes=limit - 1))
         ts = pd.date_range(first, last, freq="1min")
@@ -285,22 +291,16 @@ def world(tmp_path, monkeypatch):
         signal.signal(sig, handler)
 
 
-def _args(world, *argv: str) -> argparse.Namespace:
+def _args(world, *argv: str, out: bool = True) -> argparse.Namespace:
+    deadline = [] if "--deadline" in argv else ["--deadline", "13:00"]
+    where = ["--out", str(world.out)] if out else []
     return rec._parser().parse_args(
-        [
-            "--credentials",
-            str(world.credentials),
-            "--deadline",
-            "13:00",
-            "--out",
-            str(world.out),
-            *argv,
-        ]
+        ["--credentials", str(world.credentials), *deadline, *where, *argv]
     )
 
 
 def _orchestrate(
-    world, *argv: str, environ=None, frozen_at=None
+    world, *argv: str, environ=None, frozen_at=None, out=True
 ) -> tuple[int, list[str], list[str]]:
     lines: list[str] = []
     phases: list[str] = []
@@ -319,7 +319,7 @@ def _orchestrate(
         )
 
     status = rec.orchestrate(
-        _args(world, *argv),
+        _args(world, *argv, out=out),
         environ=environ or {},
         now=world.clock.now,
         launch=launch,
@@ -378,6 +378,77 @@ def test_a_run_opens_restarts_and_closes_one_lot_through_livetrader(world):
         assert fill["commission"] == pytest.approx(model.calc_commission(22_000.0, 1.0))
         assert fill["tax"] == pytest.approx(model.calc_tax(22_000.0, 1.0)) and fill["tax"] > 0
     assert "estimated from the cost model (fees_estimated=True)" in summary
+
+
+def test_a_short_lot_opens_restarts_and_closes_through_livetrader(world):
+    status, _, lines = _orchestrate(world, "--side", "short")
+
+    assert status == 0, "\n".join(lines)
+    opened, resumed = _report(world, "open"), _report(world, "resume")
+    assert opened["side"] == resumed["side"] == "short"
+    assert [o["side"] for o in opened["placed"]] == ["sell"]
+    held = [r for r in opened["rounds"] if "MXFR1" in r["ledger"]]
+    assert len(held) >= 2
+    for round_ in held + resumed["rounds"]:
+        assert round_["ledger"]["MXFR1"]["side"] == "short"
+        reads = [r for r in round_["reads"] if r["call"] == "get_position"]
+        assert [(r["request"]["venue_symbol"], r["size"]) for r in reads] == [("MXFR1", -1.0)]
+        assert round_["venue"]["positions"] == {"alias": -1.0, "dated": -1.0}
+        assert [(p["code"], p["direction"]) for p in round_["venue"]["account"]] == [
+            ("MXFA7", "Sell")
+        ]
+    assert opened["after_open"]["positions"] == {"alias": -1.0, "dated": -1.0}
+    assert resumed["startup"]["halted"] is False
+    assert resumed["startup"]["ledger"]["MXFR1"] == {
+        "side": "short",
+        "quantity": 1.0,
+        "entry_price": 22_000.0,
+    }
+    assert [o["side"] for o in resumed["placed"]] == ["buy"]
+    assert resumed["after_close"]["positions"] == {"alias": 0.0, "dated": 0.0}
+    assert world.venue.position == 0
+    summary = (world.out / "summary.md").read_text()
+    assert "one lot **short** of `MXFR1`" in summary
+    assert "side reads alias -1, dated -1" in summary
+
+
+def test_a_night_session_run_crosses_midnight_within_the_session(world):
+    world.clock.at = pd.Timestamp("2026-12-16 23:58:30", tz="Asia/Taipei").tz_convert("UTC")
+
+    status, phases, lines = _orchestrate(world, "--side", "short", "--deadline", "05:00")
+
+    assert status == 0, "\n".join(lines)
+    assert phases == ["open", "resume"]
+    facts = _report(world, "preflight")
+    assert facts["deadline"] == "2026-12-17T05:00:00+08:00"
+    assert facts["session_close"] == "2026-12-17T05:00:00+08:00"
+    # No order goes out in the session's last quarter hour, so the run is flat before it.
+    assert facts["flat_by"] == "2026-12-17T04:45:00+08:00"
+    opened, resumed = _report(world, "open"), _report(world, "resume")
+    assert opened["flat_by"] == resumed["flat_by"] == "2026-12-17T04:45:00+08:00"
+    assert opened["started_at"].startswith("2026-12-16T23:58")
+    assert resumed["finished_at"].startswith("2026-12-17T00:0")
+    assert opened["contract"]["target_code"] == "MXFA7"
+    assert world.venue.position == 0
+
+
+@pytest.mark.parametrize(
+    ("at", "deadline", "refusal"),
+    [
+        # A night run cannot use a day-session deadline.
+        ("2026-12-16 15:05", "13:00", "past this session's close 2026-12-17T05:00:00+08:00"),
+        # Nor start when it cannot be flat a quarter hour before the close.
+        ("2026-12-17 04:20", "04:59", "(session close 2026-12-17T05:00:00+08:00)"),
+    ],
+)
+def test_a_run_that_cannot_finish_in_the_session_is_refused(world, at, deadline, refusal):
+    world.clock.at = pd.Timestamp(at, tz="Asia/Taipei").tz_convert("UTC")
+
+    status, phases, lines = _orchestrate(world, "--deadline", deadline)
+
+    assert status == 2 and phases == []
+    assert any(refusal in line for line in lines), "\n".join(lines)
+    assert world.venue.trades == []
 
 
 def test_nothing_identifying_reaches_the_reports_or_the_summary(world):
@@ -500,6 +571,24 @@ def test_a_window_too_short_for_the_run_is_refused(world):
     status, phases, _ = _orchestrate(world)
 
     assert status == 2 and phases == []
+
+
+def test_a_preflight_and_a_run_in_the_same_second_get_their_own_directories(
+    world, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    first, _, _ = _orchestrate(world, "--preflight", out=False)
+    second, phases, lines = _orchestrate(world, out=False)
+
+    assert first == 0
+    assert second == 0, "\n".join(lines)
+    assert phases == ["open", "resume"]
+    runs = list((tmp_path / "logs" / "shioaji-reconciliation").iterdir())
+    reports = sorted({p.name for p in run.glob("*.json")} for run in runs)
+    assert len(runs) == 2
+    assert {"preflight.json"} in reports
+    assert any({"open.json", "resume.json"} <= names for names in reports)
 
 
 def test_preflight_checks_without_logging_in(world):
