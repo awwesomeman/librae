@@ -6368,7 +6368,8 @@ class LiveTrader:
     def _replay_history_rows(self) -> int:
         """Bars a sim needs before its first uncommitted one: the warmup
         window's, and at least one at or before the watermark, since a fetch
-        reaching no further back may have missed bars in between."""
+        reaching no further back may have missed bars in between and a fill
+        on that first bar is capped by the volume of the one before it."""
         return max(self._warmup_periods - 1, 1)
 
     def _trim_runtime_caches(self) -> None:
@@ -9559,8 +9560,11 @@ class LiveTrader:
                     else:
                         if switch is not None:
                             switches.setdefault(start, {})[symbol] = switch
-                if len(history) > 1:
-                    previous_volume = history.iloc[-2].get("volume")
+                # From the cache, as the switch above: the warmup window can
+                # be this bar alone, and a fill on it is capped by the one before.
+                before = raw_df[raw_df["ts"] < start]
+                if not before.empty:
+                    previous_volume = before.iloc[-1].get("volume")
                     if previous_volume is not None and not pd.isna(previous_volume):
                         previous_volumes.setdefault(start, {})[symbol] = float(previous_volume)
                 adv = self._lagged_adv(symbol, history)
