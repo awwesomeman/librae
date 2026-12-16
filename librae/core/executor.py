@@ -1249,6 +1249,7 @@ def check_stop_targets(
     get_executable_quantity: Callable[[str, float], float] | None = None,
     round_up_quantity: Callable[[str, float], float] | None = None,
     queued_exits: bool | None = None,
+    bar_cap_exempt_exits: Container[str] = frozenset(),
 ) -> ExecutionResult:
     """Force-close any position whose stop-loss/take-profit is hit this bar.
 
@@ -1264,7 +1265,8 @@ def check_stop_targets(
     ``queued_exits`` True fills only the queued market exits, which belong
     at the open and read no trigger price; False checks only the stops and
     targets, the open's own crossings included; None does both, the queued
-    exit first for each symbol. Mutates *positions* in place.
+    exit first for each symbol. ``bar_cap_exempt_exits`` is as in
+    ``execute_pending_decision_and_stops``. Mutates *positions* in place.
     """
     trades: list[TradeResult] = []
     events: list[PositionEvent] = []
@@ -1308,7 +1310,7 @@ def check_stop_targets(
             return None
         max_volume_qty = _volume_fill_limit(
             sym,
-            max_bar_volume_participation_rate,
+            None if sym in bar_cap_exempt_exits else max_bar_volume_participation_rate,
             bar_volume,
             max_adv_participation_rate=max_adv_participation_rate,
             lagged_adv=get_lagged_adv(sym) if get_lagged_adv else None,
@@ -2189,6 +2191,7 @@ def execute_order_intents(
     marks: Mapping[str, float] | None = None,
     round_up_quantity: Callable[[str, float], float] | None = None,
     quantity_step_of: Callable[[str], float | None] | None = None,
+    bar_cap_exempt_exits: Container[str] = frozenset(),
 ) -> ExecutionResult:
     """Execute symbol-level intents: open, scale, partial/full close.
 
@@ -2211,8 +2214,10 @@ def execute_order_intents(
 
     max_bar_volume_participation_rate gives each symbol one cumulative budget for
     this data event across entries, additions, reductions, and closes. Missing
-    volume rejects the fill when this limit is enabled. get_volume also feeds
-    CostModel.calc_slippage's participation-scaled impact component. The
+    volume rejects the fill when this limit is enabled; a close of a symbol in
+    ``bar_cap_exempt_exits`` is not capped by it, but counts toward it.
+    get_volume also feeds CostModel.calc_slippage's participation-scaled
+    impact component. The
     optional ADV limit uses a separate counter that accumulates across every
     bar in the current trading session.
 
@@ -2256,6 +2261,7 @@ def execute_order_intents(
             get_min_notional=get_min_notional,
             round_up_quantity=round_up_quantity,
             quantity_step_of=quantity_step_of,
+            bar_cap_exempt_exits=bar_cap_exempt_exits,
         )
         result.runtime_events[:0] = normalization_events
         return result
@@ -2553,7 +2559,7 @@ def execute_order_intents(
                 continue
             max_volume_qty = _volume_fill_limit(
                 sym,
-                max_bar_volume_participation_rate,
+                None if sym in bar_cap_exempt_exits else max_bar_volume_participation_rate,
                 bar_volume,
                 max_adv_participation_rate=max_adv_participation_rate,
                 lagged_adv=get_lagged_adv(sym) if get_lagged_adv else None,
@@ -2750,6 +2756,7 @@ def _execute_order_intent_groups_atomically(
     get_min_notional: Callable[[str], float | None] | None,
     round_up_quantity: Callable[[str, float], float] | None = None,
     quantity_step_of: Callable[[str], float | None] | None = None,
+    bar_cap_exempt_exits: Container[str] = frozenset(),
 ) -> ExecutionResult:
     """Execute grouped simulation intents against isolated staged state.
 
@@ -2792,6 +2799,7 @@ def _execute_order_intent_groups_atomically(
         "get_min_notional": get_min_notional,
         "round_up_quantity": round_up_quantity,
         "quantity_step_of": quantity_step_of,
+        "bar_cap_exempt_exits": bar_cap_exempt_exits,
     }
 
     # WHY: ungrouped units commit straight into the caller's book as the loop
@@ -3220,11 +3228,14 @@ def execute_portfolio_weights(
     marks: Mapping[str, float] | None = None,
     round_up_quantity: Callable[[str, float], float] | None = None,
     quantity_step_of: Callable[[str], float | None] | None = None,
+    bar_cap_exempt_exits: Container[str] = frozenset(),
 ) -> ExecutionResult:
     """Resolve and execute a portfolio rebalance as one deterministic batch.
 
     Additions are scaled to the available margin the reductions leave, with
     held positions valued at ``marks`` (see ``execute_order_intents``).
+    Reductions of a symbol in ``bar_cap_exempt_exits`` are not capped by bar
+    volume (``execute_order_intents``).
 
     ``reductions_only`` executes the reduction phase alone, for a caller that
     may not open or add. The additions are sized but not executed, and come
@@ -3320,6 +3331,7 @@ def execute_portfolio_weights(
         get_margin=get_margin,
         primary_symbol=primary_symbol,
         max_bar_volume_participation_rate=max_bar_volume_participation_rate,
+        bar_cap_exempt_exits=bar_cap_exempt_exits,
         max_adv_participation_rate=max_adv_participation_rate,
         get_volume=get_volume,
         get_lagged_adv=get_lagged_adv,
@@ -3612,10 +3624,12 @@ def execute_portfolio_rebalance_slice(
     marks: Mapping[str, float] | None = None,
     round_up_quantity: Callable[[str, float], float] | None = None,
     quantity_step_of: Callable[[str], float | None] | None = None,
+    bar_cap_exempt_exits: Container[str] = frozenset(),
 ) -> ExecutionResult:
     """Execute one bounded-liquidity slice and retain only true residuals.
 
-    Additions are scaled to available margin as in ``execute_portfolio_weights``.
+    Additions are scaled to available margin as in ``execute_portfolio_weights``,
+    and reductions take ``bar_cap_exempt_exits`` as there.
     """
     if residual_policy == "discard":
         raise ValueError("discard policy cannot retain a cross-bar rebalance state")
@@ -3731,7 +3745,9 @@ def execute_portfolio_rebalance_slice(
         priced_intents[(order.phase, symbol)] = (intent, price)
         max_volume_qty = _volume_fill_limit(
             symbol,
-            max_bar_volume_participation_rate,
+            None
+            if order.phase == "reduction" and symbol in bar_cap_exempt_exits
+            else max_bar_volume_participation_rate,
             get_volume(symbol) if get_volume else None,
             max_adv_participation_rate=max_adv_participation_rate,
             lagged_adv=get_lagged_adv(symbol) if get_lagged_adv else None,
@@ -3814,6 +3830,7 @@ def execute_portfolio_rebalance_slice(
         get_margin=get_margin,
         primary_symbol=primary_symbol,
         max_bar_volume_participation_rate=max_bar_volume_participation_rate,
+        bar_cap_exempt_exits=bar_cap_exempt_exits,
         max_adv_participation_rate=max_adv_participation_rate,
         get_volume=get_volume,
         get_lagged_adv=get_lagged_adv,
@@ -5078,6 +5095,7 @@ def execute_pending_decision_and_stops(
     round_up_quantity: Callable[[str, float], float] | None = None,
     entries_refused: bool = False,
     quantity_step_of: Callable[[str], float | None] | None = None,
+    bar_cap_exempt_exits: Container[str] = frozenset(),
 ) -> tuple[float, ExecutionResult]:
     """Fill pending decisions and causally eligible protective exits, in bar time.
 
@@ -5101,6 +5119,13 @@ def execute_pending_decision_and_stops(
     Live broker execution intentionally does not call it. Open and limit fills
     use ``get_previous_volume`` so their liquidity cap and impact never depend
     on information completed after the fill timestamp.
+
+    Every exit (a close, a reduction, a stop, target or queued exit) of a
+    symbol in ``bar_cap_exempt_exits`` is not capped by
+    ``max_bar_volume_participation_rate``; it still counts toward that budget,
+    and the ADV cap still applies. The engines pass a rolled symbol on its
+    switch session (``on_switch_session``), where the previous bar can be the
+    new contract's, thin until the old one expires.
 
     A margin call's queued reduction and the strategy's closes of the same
     symbol count toward each other, whichever fills first
@@ -5222,6 +5247,7 @@ def execute_pending_decision_and_stops(
             "get_min_notional": get_min_notional,
             "round_up_quantity": round_up_quantity,
             "quantity_step_of": quantity_step_of,
+            "bar_cap_exempt_exits": bar_cap_exempt_exits,
         }
         refusals: list[RuntimeEvent] = []
         if isinstance(decision, PortfolioWeights) or state is not None:
@@ -5357,6 +5383,7 @@ def execute_pending_decision_and_stops(
             get_executable_quantity=get_executable_quantity,
             round_up_quantity=round_up_quantity,
             queued_exits=queued_exits,
+            bar_cap_exempt_exits=bar_cap_exempt_exits,
         )
         take(result)
         return result

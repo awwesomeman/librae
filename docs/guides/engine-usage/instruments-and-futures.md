@@ -306,6 +306,14 @@ account does not roll: its exits still fill at step 1, and a backtest raises
 if a position is left. A target that only resizes the position, and a
 rebalance residual, trade on the new contract after the roll.
 
+In a backtest or simulation, the symbol's exits for the rest of the switch
+session (closes, reductions, stops, take-profits and queued exits) are not
+capped by bar volume either, though they count toward it; entries and adds
+keep the cap, and every order keeps the ADV cap. The previous bar a fill is capped by there is the new
+contract's, which trades a fraction of the expiring one's volume until it
+expires (TAIFEX daily volume, TX and MTX: 15-19% on the switch sessions of
+2026-09-15 and 2026-12-15). <!-- date-ok -->
+
 **Records.** Each leg is an ordinary position event, and `contract` names the
 contract every fill of a rolled symbol traded (NULL for any other symbol).
 The roll's close is a closed trade like any other; the open starts a new

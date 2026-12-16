@@ -9,9 +9,11 @@ import pandas as pd
 import pytest
 from librae import adjust_to_held_contract, roll_offset, splice_contract_bars
 from librae.config.symbols import get_product
+from librae.core.rolled_series import on_switch_session
 from librae.core.taifex import taifex_roll_session
 from librae.core.trading_calendar import (
     period_start,
+    previous_session,
     session_bounds,
     session_label,
     sessions_in_range,
@@ -288,3 +290,34 @@ def test_the_splice_refuses_a_new_contract_without_an_open_at_the_switch() -> No
 def test_the_offset_refuses_a_switch_it_cannot_price(broken: pd.DataFrame) -> None:
     with pytest.raises(ValueError):
         roll_offset(broken)
+
+
+def test_the_previous_session_skips_a_closure() -> None:
+    # The new-year closure runs from 02-12 through 02-22.
+    assert previous_session(date(2026, 2, 23), CALENDAR) == date(2026, 2, 11)
+    assert previous_session(date(2026, 2, 11), CALENDAR) == date(2026, 2, 10)
+
+
+def _taipei(*stamps: str) -> pd.DatetimeIndex:
+    return pd.DatetimeIndex([pd.Timestamp(stamp, tz="Asia/Taipei") for stamp in stamps]).tz_convert(
+        "UTC"
+    )
+
+
+@pytest.mark.parametrize(
+    ("stamps", "expected"),
+    [
+        # The 17th's session opens at 15:00 on the 16th, and runs through its day session.
+        (
+            ("2026-11-16 13:44", "2026-11-16 15:00", "2026-11-17 04:59", "2026-11-17 13:44"),
+            [False, True, True, True],
+        ),
+        (("2026-11-18 08:45", "2026-11-16 08:45"), [False, False]),
+        # February's month rolls before the closure; the session after it holds March as well.
+        (("2026-02-10 15:00", "2026-02-11 08:45", "2026-02-23 08:45"), [True, True, False]),
+    ],
+)
+def test_a_bar_is_on_a_switch_session_when_its_session_first_holds_a_contract(
+    stamps: tuple[str, ...], expected: list[bool]
+) -> None:
+    assert on_switch_session(_taipei(*stamps), "TX").tolist() == expected
