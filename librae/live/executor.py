@@ -22,6 +22,7 @@ from librae.core.cost_model import CostModel
 from librae.core.executor import REASON_ROLL
 from librae.core.strategy import PositionEventType, TimeInForce
 from librae.core.utils import validate_contract_month
+from librae.live.interfaces import BrokerSessionLostError
 
 if TYPE_CHECKING:
     from librae.config.symbols import SymbolInfo
@@ -332,9 +333,10 @@ class OrderAdapter(Protocol):
     """Required live order lifecycle and position-reconciliation gateway.
 
     A read the venue left unanswered raises ``BrokerUnavailableError``, as
-    that error describes, and one on a session the adapter knows only a new
-    login restores may raise ``BrokerSessionLostError``, which ends the run
-    for one; every other failure keeps its own type.
+    that error describes. A read or ``prepare_order`` on a session the
+    adapter knows only a new login restores may raise
+    ``BrokerSessionLostError``, which ends the run for one. Every other
+    failure keeps its own type.
 
     An adapter whose venue cannot carry Librae's full client order id may
     additionally declare ``broker_client_order_id(client_order_id) -> str``.
@@ -694,6 +696,9 @@ class LiveExecutor:
             raise OrderBelowVenueMinimumError(
                 f"{request.symbol} order preparation failed: {exc}"
             ) from exc
+        except BrokerSessionLostError:
+            # Not a refusal of the order: the run ends for a new login.
+            raise
         except Exception as exc:
             raise ValueError(f"{request.symbol} order preparation failed: {exc}") from exc
         if not isinstance(prepared, dict):

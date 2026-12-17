@@ -2170,6 +2170,15 @@ class LiveTrader:
             logger.error("Broker session lost for %s: %s", symbol or "order adapter", error)
             self._session_lost = (error, self._utc_now())
 
+    def _note_order_session_lost(self, error: BaseException) -> bool:
+        """Lock the run onto the lost session ``error`` carries, raised or chained; return
+        whether it did."""
+        lost = _chained(error, (BrokerSessionLostError,))
+        if not isinstance(lost, BrokerSessionLostError):
+            return False
+        self._note_session_lost(None, lost)
+        return True
+
     def _exit_on_session_lost(self) -> None:
         """End the run with its locked lost broker session, once its state is written.
 
@@ -4036,9 +4045,7 @@ class LiveTrader:
                             "Error in poll cycle (%d consecutive), will retry next interval",
                             self._consecutive_errors,
                         )
-                        lost = _chained(exc, (BrokerSessionLostError,))
-                        if isinstance(lost, BrokerSessionLostError):
-                            self._note_session_lost(None, lost)
+                        self._note_order_session_lost(exc)
                         self._answer_poll_error(exc)
                     finally:
                         self._finish_cycle_diagnostics(cycle_started_at, cycle_started)
@@ -8382,6 +8389,10 @@ class LiveTrader:
                 free = float(balance["free"])
                 if not isfinite(free):
                     raise ValueError(f"free balance is not finite: {free}")
+            except BrokerSessionLostError:
+                # Not an unfunded entry: it stays queued, and the process that
+                # logs in next drops it as planned before the restart.
+                raise
             except Exception as exc:
                 free, error = None, exc
             else:
@@ -8923,7 +8934,12 @@ class LiveTrader:
             return
         client_order_id = tracked.request.client_order_id
         since = self._cancel_unconfirmed_since.setdefault(client_order_id, self._order_pass)
-        if since != self._order_pass and self._flatten_request is None:
+        # On a lost session the run ends instead, and the next login sends the cancel.
+        if (
+            since != self._order_pass
+            and self._flatten_request is None
+            and self._session_lost is None
+        ):
             self._alert_stuck(
                 tracked,
                 "the venue has not confirmed the engine's cancel",
@@ -8950,6 +8966,10 @@ class LiveTrader:
             except ValueError:
                 raise
             except Exception as exc:
+                if self._note_order_session_lost(exc):
+                    # No cancel goes through on it: the run ends this cycle,
+                    # and the next process sends the cancel it finds requested.
+                    return "the broker session is lost; the next login sends the cancel"
                 logger.exception(
                     "Failed to reconcile tracked order before cancellation %s",
                     request.client_order_id,

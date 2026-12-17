@@ -5682,6 +5682,47 @@ class TestLiveExecutionLifecycle:
         assert f"{type(balance).__name__}: {balance}" in alert["message"]
         assert runtime_events[-1].detail["reason"] == "free_balance_unavailable"
 
+    def test_a_preparation_that_lost_the_session_is_not_a_preflight_refusal(self):
+        adapter = _mock_order_adapter()
+        lost = BrokerSessionLostError("session gone")
+        adapter.prepare_order.side_effect = lost
+        runner = make_live_trader(_HoldStrategy(), adapter)
+        runner._last_prices = {"BTCUSDT": 100.0}
+
+        with pytest.raises(BrokerSessionLostError) as raised:
+            runner._execute_live_decision(
+                [OrderIntent(action="long", symbol="BTCUSDT", quantity=1.0)],
+                self._bars("BTCUSDT"),
+                TEST_CLOCK_NOW,
+            )
+
+        assert raised.value is lost
+        assert runner._halted is False
+        assert runner._active_orders == []
+
+    def test_a_free_balance_read_that_lost_the_session_keeps_the_entry_queued(self):
+        """The run ends for a new login, so nothing further goes out on the session."""
+        adapter = _mock_order_adapter()
+        lost = BrokerSessionLostError("session gone")
+        adapter.get_balance.side_effect = lost
+        runtime_events = []
+        runner = make_live_trader(_HoldStrategy(), adapter, on_runtime_event=runtime_events.append)
+        alerts = self._send_alerts(runner)
+        runner._last_prices = {"BTCUSDT": 100.0}
+
+        with pytest.raises(BrokerSessionLostError) as raised:
+            runner._execute_live_decision(
+                [OrderIntent(action="long", symbol="BTCUSDT", quantity=1.0)],
+                self._bars("BTCUSDT"),
+                TEST_CLOCK_NOW,
+            )
+
+        assert raised.value is lost
+        adapter.place_order.assert_not_called()
+        assert [tracked.placement_attempted for tracked in runner._active_orders] == [False]
+        assert alerts == []
+        assert not [event for event in runtime_events if event.event_type == "decision_skipped"]
+
     @pytest.mark.parametrize(
         "balance",
         [

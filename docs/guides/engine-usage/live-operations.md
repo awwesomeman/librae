@@ -216,8 +216,8 @@ down.
 A restart is the fetcher's call, or the order adapter's. One whose stateful
 session or stream is gone for good raises `BrokerSessionLostError`
 (`librae.integrations`): a fetcher from a fetch, an order adapter from a
-read, which fails the cycle instead of counting toward a reconciliation or
-order status halt. The first one, from the order adapter or a required
+read or an order's preparation, which fails the cycle instead of counting
+toward a halt. The first one, from the order adapter or a required
 symbol, primary or auxiliary, locks the run: no
 later answer unlocks it, since a cache, a warmup or a backoff says nothing
 about the session. From that cycle on no strategy decision is made and

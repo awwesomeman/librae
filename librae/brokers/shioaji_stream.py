@@ -54,8 +54,8 @@ invalid or expired token (HTTP 401), derives from it (shioaji 1.7.0 type
 stub); after a logout on the simulation venue on 2026-12-16 every contract
 lookup raised it. So it counts at once (``counts_as_lost``), though no
 sooner than ``_SESSION_LOST_AFTER_NS`` after the login, which keeps a
-restart loop as slow as that constant's comment says. The adapter's order
-and position reads apply the same rule, at any hour.
+restart loop as slow as that constant's comment says. The adapter's reads
+and order preparation apply the same rule, at any hour.
 
 The session is due while the contract's market is in session, and while a
 poll still owes one of its minutes: the last minutes of a closed segment,

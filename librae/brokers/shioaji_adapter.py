@@ -119,11 +119,33 @@ _UNANSWERED_ERRORS = ("ShioajiConnectionError", "ShioajiTimeoutError", "SystemMa
 _NO_SESSION_SUBCODE = "SubCode(SessionNotEstablished)"
 
 # The SDK's type for a call without a valid session, which only a new login
-# clears (``ShioajiBarStream.counts_as_lost``). Once the stream counts it as
-# the session lost, a read raises ``BrokerSessionLostError``, whatever the
-# hour, so the run ends for that login rather than skip reconciliation
-# rounds until it halts; until then, just after a login, it is unanswered.
+# clears (``ShioajiBarStream.counts_as_lost``). Just after a login a read that
+# raises it is unanswered; after that ``_lost_session_ends_the_run`` applies.
 _NO_SESSION_ERROR = "AuthError"
+
+
+def _lost_session_ends_the_run[**P, R](
+    call: Callable[Concatenate[ShioajiAdapter, P], R],
+) -> Callable[Concatenate[ShioajiAdapter, P], R]:
+    """Raise ``BrokerSessionLostError`` for an SDK error that says the session is gone.
+
+    That is ``ShioajiBarStream.counts_as_lost``, whatever the hour, so the
+    run ends for a new login rather than skip reconciliation rounds or refuse
+    an order until it halts. Every other error keeps its type.
+    """
+
+    @functools.wraps(call)
+    def wrapper(self: ShioajiAdapter, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return call(self, *args, **kwargs)
+        except Exception as exc:
+            if not self._bar_stream.counts_as_lost(exc):
+                raise
+            raise BrokerSessionLostError(
+                f"Shioaji session lost: {type(exc).__name__}: {exc}"
+            ) from exc
+
+    return wrapper
 
 
 def _unanswered_reads_unavailable[**P, R](
@@ -133,11 +155,12 @@ def _unanswered_reads_unavailable[**P, R](
 
     Every other SDK error keeps its type and fails closed.
     """
+    answered_or_lost = _lost_session_ends_the_run(read)
 
     @functools.wraps(read)
     def wrapper(self: ShioajiAdapter, /, *args: P.args, **kwargs: P.kwargs) -> R:
         try:
-            return read(self, *args, **kwargs)
+            return answered_or_lost(self, *args, **kwargs)
         except Exception as exc:
             # An SDK error implies the SDK is imported; without it nothing classifies.
             sdk = sys.modules.get("shioaji")
@@ -153,10 +176,6 @@ def _unanswered_reads_unavailable[**P, R](
             )
             if not (isinstance(exc, unanswered) or no_session):
                 raise
-            if self._bar_stream.counts_as_lost(exc):
-                raise BrokerSessionLostError(
-                    f"Shioaji session lost: {type(exc).__name__}: {exc}"
-                ) from exc
             raise BrokerUnavailableError(str(exc)) from exc
 
     return wrapper
@@ -533,6 +552,7 @@ class ShioajiAdapter:
                 "certificate was activated. Pass trading_enabled=True to place orders."
             )
 
+    @_lost_session_ends_the_run
     def prepare_order(self, signal: dict) -> dict:
         """Normalize quantity and validate known fixed-price constraints."""
         validate_order_signal(signal)

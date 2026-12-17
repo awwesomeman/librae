@@ -39,8 +39,8 @@ class BrokerSessionLostError(Exception):
     is written (``LiveTrader._exit_on_session_lost``): its supervisor starts
     a new process, which reconnects and recovers its state.
 
-    An order adapter's read may raise it too, for a session it knows only a
-    new login restores (``OrderAdapter``). The cycle fails, and the run ends
+    An order adapter's read or ``prepare_order`` may raise it too, for a
+    session it knows only a new login restores (``OrderAdapter``). The cycle fails, and the run ends
     the same way, at any hour, rather than halt on the reads that follow.
     """
 

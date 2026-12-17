@@ -583,6 +583,20 @@ def test_a_roll_the_venue_cannot_prepare_whole_halts_before_any_leg(prepare, cau
     assert live.placed()[1:] == [] and live.trader._active_orders == []
 
 
+def test_a_roll_whose_preparation_lost_the_session_waits_for_the_next_login() -> None:
+    """The lookup a preparation makes is not a refusal of the roll, so nothing halts."""
+    live = _holding()
+    lost = BrokerSessionLostError("session lost")
+    live.venue.prepare_order = lambda signal: (_ for _ in ()).throw(lost)  # type: ignore[method-assign]
+
+    with pytest.raises(BrokerSessionLostError) as raised:
+        live.poll(_close_of(BEFORE) + pd.Timedelta(minutes=2))
+
+    assert raised.value is lost
+    assert live.halts == []
+    assert live.placed()[1:] == [] and live.trader._active_orders == []
+
+
 def test_a_roll_with_no_price_to_size_it_halts() -> None:
     live = _holding()
     del live.trader._last_prices[SYMBOL]

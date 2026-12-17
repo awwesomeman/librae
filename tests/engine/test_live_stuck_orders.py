@@ -21,6 +21,7 @@ from datetime import timedelta
 import pytest
 from librae.core.strategy import OrderIntent, PortfolioWeights
 from librae.live.engine import ReportNotAppliedError
+from librae.live.interfaces import BrokerSessionLostError
 from librae.live.state import MemoryLiveStateStore, StateStoreUnavailableError
 
 from tests.engine.live_factories import TEST_CLOCK_NOW, exactly
@@ -113,6 +114,24 @@ def _restarted_mid_cancel(adapter, *, grouped: bool | None = None):
 
 
 class TestACancelTheVenueDoesNotConfirm:
+    def test_one_whose_status_read_lost_the_session_waits_for_the_next_login(self):
+        """No cancel goes through on it: the run ends, and the next login sends it."""
+        adapter = _resting_adapter()
+        adapter.get_order.side_effect = _unanswered
+        adapter.cancel_order.side_effect = _unanswered
+        trader, _, alerts, _, aaa = _restarted_mid_cancel(adapter)
+        cancels = adapter.cancel_order.call_count
+        adapter.get_order.side_effect = BrokerSessionLostError("session gone")
+
+        for _ in range(3):
+            trader._poll_cycle()
+
+        assert trader._session_lost is not None
+        assert adapter.cancel_order.call_count == cancels
+        assert _exactly(alerts, STUCK) == []
+        assert trader._active_orders == [aaa] and aaa.cancel_requested
+        assert trader._halted is False
+
     def test_one_the_venue_answers_neither_way_alerts_naming_it_then_on_the_repeat_schedule(self):
         adapter = _resting_adapter()
         adapter.get_order.side_effect = _unanswered

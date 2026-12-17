@@ -2215,6 +2215,33 @@ class TestUnansweredReads:
 
         assert raised.value is original
 
+    @pytest.mark.parametrize("since_login", [_SESSION_LOST_AFTER_NS, 0])
+    def test_a_preparation_whose_lookup_finds_no_session(self, monkeypatch, since_login):
+        """Past the login window it ends the run, as a read's does; within it, it stays an
+        error the engine refuses the order on."""
+        sdk = _sdk_errors()
+        monkeypatch.setitem(sys.modules, "shioaji", sdk)
+        adapter = _make_adapter(ca_activated=True)
+        adapter._bar_stream._login_ns -= since_login
+        original = sdk.AuthError("Not authenticated")
+        adapter._api.contracts.get.side_effect = original
+        expected = BrokerSessionLostError if since_login else sdk.AuthError
+
+        with pytest.raises(expected) as raised:
+            adapter.prepare_order(
+                {
+                    "symbol": "TXFR1",
+                    "side": "buy",
+                    "quantity": 1,
+                    "order_type": "market",
+                    "time_in_force": "ioc",
+                    "position_effect": "open",
+                    "continuous_alias": True,
+                }
+            )
+
+        assert original in (raised.value, raised.value.__cause__)
+
     def test_a_placement_without_a_session_keeps_its_error(self, monkeypatch):
         """The order may have gone out, so the engine looks it up rather than read it unsent."""
         sdk = _sdk_errors()
