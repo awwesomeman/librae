@@ -22,6 +22,7 @@ from librae.core.cost_model import CostModel
 from librae.core.executor import REASON_ROLL
 from librae.core.strategy import PositionEventType, TimeInForce
 from librae.core.utils import validate_contract_month
+from librae.live.interfaces import BrokerSessionLostError
 
 if TYPE_CHECKING:
     from librae.config.symbols import SymbolInfo
@@ -332,7 +333,10 @@ class OrderAdapter(Protocol):
     """Required live order lifecycle and position-reconciliation gateway.
 
     A read the venue left unanswered raises ``BrokerUnavailableError``, as
-    that error describes; every other failure keeps its own type.
+    that error describes. A read or ``prepare_order`` on a session the
+    adapter knows only a new login restores may raise
+    ``BrokerSessionLostError``, which ends the run for one. Every other
+    failure keeps its own type.
 
     An adapter whose venue cannot carry Librae's full client order id may
     additionally declare ``broker_client_order_id(client_order_id) -> str``.
@@ -397,8 +401,8 @@ class BrokerUnavailableError(Exception):
     open-order, balance and order status (``get_order``, ``find_order``)
     reads and the dated contract lookup (``dated_contract_symbol``), and only
     for failures they know are transient (timeouts,
-    connection loss, rate limits, venue maintenance). Anything else,
-    including authentication and permission errors, must propagate
+    connection loss, a lost session, rate limits, venue maintenance). Anything
+    else, including a refused credential or permission, must propagate
     unchanged: periodic reconciliation and the order poll tolerate this type
     for a bounded time, and both fail closed on every other exception.
     ``cancel_order`` raises it only when it sent no cancel; a read after a
@@ -692,6 +696,9 @@ class LiveExecutor:
             raise OrderBelowVenueMinimumError(
                 f"{request.symbol} order preparation failed: {exc}"
             ) from exc
+        except BrokerSessionLostError:
+            # Not a refusal of the order: the run ends for a new login.
+            raise
         except Exception as exc:
             raise ValueError(f"{request.symbol} order preparation failed: {exc}") from exc
         if not isinstance(prepared, dict):

@@ -59,6 +59,7 @@ from librae.live.executor import (
     OrderBelowVenueMinimumError,
     PositionRequest,
 )
+from librae.live.interfaces import BrokerSessionLostError
 
 from .base import (
     AdapterInfo,
@@ -117,24 +118,57 @@ _UNANSWERED_ERRORS = ("ShioajiConnectionError", "ShioajiTimeoutError", "SystemMa
 # "code: NotReady, SubCode(SessionNotEstablished)" (see ``shioaji_stream``).
 _NO_SESSION_SUBCODE = "SubCode(SessionNotEstablished)"
 
+# The SDK's type for a call without a valid session, which only a new login
+# clears (``ShioajiBarStream.counts_as_lost``). Just after a login a read that
+# raises it is unanswered; after that ``_lost_session_ends_the_run`` applies.
+_NO_SESSION_ERROR = "AuthError"
+
+
+def _lost_session_ends_the_run[**P, R](
+    call: Callable[Concatenate[ShioajiAdapter, P], R],
+) -> Callable[Concatenate[ShioajiAdapter, P], R]:
+    """Raise ``BrokerSessionLostError`` for an SDK error that says the session is gone.
+
+    That is ``ShioajiBarStream.counts_as_lost``, whatever the hour, so the
+    run ends for a new login rather than skip reconciliation rounds or refuse
+    an order until it halts. Every other error keeps its type.
+    """
+
+    @functools.wraps(call)
+    def wrapper(self: ShioajiAdapter, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return call(self, *args, **kwargs)
+        except Exception as exc:
+            if not self._bar_stream.counts_as_lost(exc):
+                raise
+            raise BrokerSessionLostError(
+                f"Shioaji session lost: {type(exc).__name__}: {exc}"
+            ) from exc
+
+    return wrapper
+
 
 def _unanswered_reads_unavailable[**P, R](
     read: Callable[Concatenate[ShioajiAdapter, P], R],
 ) -> Callable[Concatenate[ShioajiAdapter, P], R]:
-    """Classify a reconciliation or order status read Shioaji left unanswered.
+    """Classify a reconciliation or order status read Shioaji left unanswered or lost its session.
 
-    Every other SDK error, authentication and token errors included, keeps
-    its type and fails closed.
+    Every other SDK error keeps its type and fails closed.
     """
+    answered_or_lost = _lost_session_ends_the_run(read)
 
     @functools.wraps(read)
     def wrapper(self: ShioajiAdapter, /, *args: P.args, **kwargs: P.kwargs) -> R:
         try:
-            return read(self, *args, **kwargs)
+            return answered_or_lost(self, *args, **kwargs)
         except Exception as exc:
             # An SDK error implies the SDK is imported; without it nothing classifies.
             sdk = sys.modules.get("shioaji")
-            unanswered = tuple(getattr(sdk, name) for name in _UNANSWERED_ERRORS) if sdk else ()
+            unanswered = (
+                tuple(getattr(sdk, name) for name in (*_UNANSWERED_ERRORS, _NO_SESSION_ERROR))
+                if sdk
+                else ()
+            )
             no_session = (
                 sdk is not None
                 and isinstance(exc, getattr(sdk, "ShioajiError", ()))
@@ -518,6 +552,7 @@ class ShioajiAdapter:
                 "certificate was activated. Pass trading_enabled=True to place orders."
             )
 
+    @_lost_session_ends_the_run
     def prepare_order(self, signal: dict) -> dict:
         """Normalize quantity and validate known fixed-price constraints."""
         validate_order_signal(signal)

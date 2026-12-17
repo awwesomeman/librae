@@ -15,6 +15,7 @@ import pandas as pd
 import pytest
 from librae import OrderIntent, Strategy
 from librae.brokers.shioaji_adapter import _require_shioaji
+from librae.brokers.shioaji_stream import _SESSION_LOST_AFTER_NS
 from librae.brokers.shioaji_time import shioaji_kbar_starts
 from librae.core.cost_model import CostModel
 from librae.core.market_data import MarketDataSubscription, normalize_bar_times
@@ -29,6 +30,7 @@ from librae.live.executor import (
     OrderRequest,
     PositionRequest,
 )
+from librae.live.interfaces import BrokerSessionLostError
 from librae.live.state import MemoryLiveStateStore
 
 from tests.conftest import make_test_cfg
@@ -2041,7 +2043,13 @@ def _sdk_errors() -> SimpleNamespace:
     class SystemMaintenance(ShioajiError):
         pass
 
-    class TokenError(ShioajiError):
+    class AuthError(ShioajiError):
+        pass
+
+    class TokenError(AuthError):
+        pass
+
+    class BadRequestError(ShioajiError):
         pass
 
     class ShioajiValueError(ShioajiError, ValueError):
@@ -2052,7 +2060,9 @@ def _sdk_errors() -> SimpleNamespace:
         ShioajiConnectionError=ShioajiConnectionError,
         ShioajiTimeoutError=ShioajiTimeoutError,
         SystemMaintenance=SystemMaintenance,
+        AuthError=AuthError,
         TokenError=TokenError,
+        BadRequestError=BadRequestError,
         ShioajiValueError=ShioajiValueError,
         Action=SimpleNamespace(Buy="Buy", Sell="Sell"),
     )
@@ -2143,14 +2153,119 @@ class TestUnansweredReads:
         assert raised.value is original
 
     @pytest.mark.parametrize("read", _READS)
+    @pytest.mark.parametrize("error_name", ["AuthError", "TokenError"])
+    def test_a_read_without_a_valid_session_ends_the_run(self, monkeypatch, read, error_name):
+        """Only a new login clears it, so the run ends for one."""
+        sdk = _sdk_errors()
+        monkeypatch.setitem(sys.modules, "shioaji", sdk)
+        original = getattr(sdk, error_name)("Not authenticated")
+        adapter, call = _failing_read(read, original)
+        adapter._bar_stream._login_ns -= _SESSION_LOST_AFTER_NS
+
+        with pytest.raises(BrokerSessionLostError, match=error_name) as raised:
+            call()
+
+        assert raised.value.__cause__ is original
+
+    @pytest.mark.parametrize("read", _READS)
+    def test_a_read_without_a_session_just_after_the_login_is_unavailable(self, monkeypatch, read):
+        """A login whose session is refused at once would otherwise restart as fast as
+        the supervisor allows."""
+        sdk = _sdk_errors()
+        monkeypatch.setitem(sys.modules, "shioaji", sdk)
+        original = sdk.AuthError("Not authenticated")
+        _, call = _failing_read(read, original)
+
+        with pytest.raises(BrokerUnavailableError) as raised:
+            call()
+
+        assert raised.value.__cause__ is original
+
+    @pytest.mark.parametrize("read", sorted(set(_READS) - {"get_balance"}))
+    def test_a_contract_lookup_without_a_session_ends_the_run(self, monkeypatch, read):
+        """Logged out, the contract lookup each of these makes first raised AuthError."""
+        sdk = _sdk_errors()
+        monkeypatch.setitem(sys.modules, "shioaji", sdk)
+        adapter = _make_adapter(ca_activated=True)
+        adapter._bar_stream._login_ns -= _SESSION_LOST_AFTER_NS
+        original = sdk.AuthError("Not authenticated")
+        adapter._api.contracts.get.side_effect = original
+        call = {
+            "get_order": lambda: adapter.get_order("ord-1", "TXFR1"),
+            "find_order": lambda: adapter.find_order("strategy-1", "TXFR1"),
+            "list_open_orders": lambda: adapter.list_open_orders("TXFR1"),
+            "get_position": lambda: adapter.get_position(_position_request("TXFR1")),
+            "dated_contract_symbol": lambda: adapter.dated_contract_symbol("TXFR1", "202701"),
+        }[read]
+
+        with pytest.raises(BrokerSessionLostError) as raised:
+            call()
+
+        assert raised.value.__cause__ is original
+
+    @pytest.mark.parametrize("read", _READS)
     def test_an_answered_refusal_keeps_its_type(self, monkeypatch, read):
         sdk = _sdk_errors()
         monkeypatch.setitem(sys.modules, "shioaji", sdk)
-        original = sdk.TokenError("token expired")
+        original = sdk.BadRequestError("bad request")
         _, call = _failing_read(read, original)
 
-        with pytest.raises(sdk.TokenError) as raised:
+        with pytest.raises(sdk.BadRequestError) as raised:
             call()
+
+        assert raised.value is original
+
+    @pytest.mark.parametrize("since_login", [_SESSION_LOST_AFTER_NS, 0])
+    def test_a_preparation_whose_lookup_finds_no_session(self, monkeypatch, since_login):
+        """Past the login window it ends the run, as a read's does; within it, it stays an
+        error the engine refuses the order on."""
+        sdk = _sdk_errors()
+        monkeypatch.setitem(sys.modules, "shioaji", sdk)
+        adapter = _make_adapter(ca_activated=True)
+        adapter._bar_stream._login_ns -= since_login
+        original = sdk.AuthError("Not authenticated")
+        adapter._api.contracts.get.side_effect = original
+        expected = BrokerSessionLostError if since_login else sdk.AuthError
+
+        with pytest.raises(expected) as raised:
+            adapter.prepare_order(
+                {
+                    "symbol": "TXFR1",
+                    "side": "buy",
+                    "quantity": 1,
+                    "order_type": "market",
+                    "time_in_force": "ioc",
+                    "position_effect": "open",
+                    "continuous_alias": True,
+                }
+            )
+
+        assert original in (raised.value, raised.value.__cause__)
+
+    def test_a_placement_without_a_session_keeps_its_error(self, monkeypatch):
+        """The order may have gone out, so the engine looks it up rather than read it unsent."""
+        sdk = _sdk_errors()
+        sdk.FuturesPriceType = SimpleNamespace(LMT="LMT", MKT="MKT")
+        sdk.OrderType = SimpleNamespace(ROD="ROD", IOC="IOC", FOK="FOK")
+        sdk.FuturesOrder = MagicMock(return_value="order")
+        monkeypatch.setitem(sys.modules, "shioaji", sdk)
+        adapter = _make_adapter(ca_activated=True)
+        adapter._resolve_contract = MagicMock(return_value=_rolling_contract())
+        original = sdk.AuthError("Not authenticated")
+        adapter._api.place_order.side_effect = original
+
+        with pytest.raises(sdk.AuthError) as raised:
+            adapter.place_order(
+                {
+                    "symbol": "TXFR1",
+                    "side": "buy",
+                    "quantity": 1,
+                    "order_type": "market",
+                    "time_in_force": "ioc",
+                    "position_effect": "open",
+                    "continuous_alias": True,
+                }
+            )
 
         assert raised.value is original
 
@@ -2182,12 +2297,13 @@ class TestUnansweredReads:
 
     @pytest.mark.sdk_contract
     def test_the_classified_types_are_the_sdk_s_own(self):
-        from librae.brokers.shioaji_adapter import _UNANSWERED_ERRORS
+        from librae.brokers.shioaji_adapter import _NO_SESSION_ERROR, _UNANSWERED_ERRORS
 
         sj = _require_shioaji()
 
-        for name in _UNANSWERED_ERRORS:
+        for name in (*_UNANSWERED_ERRORS, _NO_SESSION_ERROR):
             assert issubclass(getattr(sj, name), sj.ShioajiError)
+        assert issubclass(sj.TokenError, getattr(sj, _NO_SESSION_ERROR))
         # The live stream counts every ShioajiError toward a lost session, and a
         # lost session raised ShioajiValueError on 2026-12-09.
         assert issubclass(sj.ShioajiValueError, sj.ShioajiError)
@@ -2237,6 +2353,25 @@ class TestInit:
         mock_api.login.assert_called_once_with(api_key="k", secret_key="s")
         mock_api.activate_ca.assert_not_called()
         assert adapter._read_only is True
+
+    def test_a_refused_login_fails_the_start_with_its_own_error(self):
+        """A refused key is not a lost session: the login's AuthError is left as it is."""
+        from librae.brokers.shioaji_adapter import ShioajiAdapter, ShioajiCredentials
+
+        sdk = _sdk_errors()
+        refused = sdk.AuthError("login refused")
+        mock_api = MagicMock()
+        mock_api.login.side_effect = refused
+        with (
+            patch(
+                "librae.brokers.shioaji_adapter._require_shioaji",
+                return_value=self._mock_sj(mock_api),
+            ),
+            pytest.raises(sdk.AuthError) as raised,
+        ):
+            ShioajiAdapter(credentials=ShioajiCredentials(api_key="k", secret_key="s"))
+
+        assert raised.value is refused
 
     def test_session_events_are_logged_without_info_from_before_login(self, caplog):
         from librae.brokers.shioaji_adapter import ShioajiAdapter, ShioajiCredentials

@@ -70,7 +70,9 @@ interval:
   Reconciliation Unavailable": every answered round runs a full reconcile, so
   intermittent skips thin coverage without removing it.
 - A mismatch, an orphan order, any other read error, and every startup or
-  restore read still halt immediately.
+  restore read still halt immediately; a periodic read that raises
+  `BrokerSessionLostError` ends the run for a new login instead
+  ([lost sessions](#data-readiness-and-staleness-live-and-sim)).
 - `reset_halt()` starts a fresh window and makes the next cycle run a round
   before any strategy decision, since the operator may have touched the
   account while halted. Decisions wait until a round answers and matches: a
@@ -211,9 +213,12 @@ down.
   alternates errors with its last good frame still reaches **Market Data
   Fetch Failed**.
 
-A restart is the fetcher's call. One whose stateful session or stream is
-gone for good raises `BrokerSessionLostError` (`librae.integrations`). The
-first one from a required symbol, primary or auxiliary, locks the run: no
+A restart is the fetcher's call, or the order adapter's. One whose stateful
+session or stream is gone for good raises `BrokerSessionLostError`
+(`librae.integrations`): a fetcher from a fetch, an order adapter from a
+read or an order's preparation, which fails the cycle instead of counting
+toward a halt. The first one, from the order adapter or a required
+symbol, primary or auxiliary, locks the run: no
 later answer unlocks it, since a cache, a warmup or a backoff says nothing
 about the session. From that cycle on no strategy decision is made and
 no order is placed: queued orders, and the exits of a flatten waiting on its

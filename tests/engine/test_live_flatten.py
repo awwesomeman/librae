@@ -21,6 +21,7 @@ from librae.core.executor import REASON_OPERATOR_FLATTEN
 from librae.core.run_config import RiskPolicy
 from librae.core.strategy import OrderIntent, PortfolioWeights, PositionState, Strategy
 from librae.live.executor import OrderBelowVenueMinimumError, OrderRejectedError, OrderRequest
+from librae.live.interfaces import BrokerSessionLostError
 from librae.live.state import LiveRebalance, MemoryLiveStateStore, TrackedOrder
 
 from tests.ccxt_standin import build_crypto_adapter, errors
@@ -398,6 +399,21 @@ class TestOperatorFlatten:
         [flatten] = _titled(alerts, "Operator Flatten")
         assert "desk asked to stop" in flatten["message"]
         assert "DUST" in flatten["message"]
+
+    def test_exits_whose_preparation_lost_the_session_halt_and_end_the_run(self):
+        """The halt it asked for stands; the cycle then fails for the run to end."""
+        adapter = _adapter()
+        lost = BrokerSessionLostError("session gone")
+        adapter.prepare_order.side_effect = lost
+        trader, _, _ = _trader(adapter)
+
+        trader.request_flatten("desk asked to stop")
+        with pytest.raises(BrokerSessionLostError) as raised:
+            trader._poll_cycle()
+
+        assert raised.value is lost
+        assert trader._halted is True
+        adapter.place_order.assert_not_called()
 
     def test_deferred_rebalance_does_not_survive_the_flatten(self):
         trader, _, _ = _trader(_adapter(below_minimum=""))
