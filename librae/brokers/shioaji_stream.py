@@ -659,7 +659,11 @@ class ShioajiBarStream:
         """kbars() of ``contract``, but of ``earlier``'s contract before its start.
 
         Asked of both only when the window reaches back to the start's day,
-        the second query spending the budget too.
+        the second query spending the budget too. The window then holds
+        session minutes on both sides, so one empty half is a query that went
+        unanswered (Shioaji answers empty once its traffic cap is spent):
+        it raises, settling nothing, rather than replace the minutes it
+        lacks. Both empty is one empty answer (``take_kbars``).
         """
         query = self._query_minutes
         if earlier is None:
@@ -671,6 +675,13 @@ class ShioajiBarStream:
         older = self._sdk_call(query, before, first_day, min(day, last_day), calendar_id)
         self._spend_query(stream_code)
         newer = self._sdk_call(query, contract, day, last_day, calendar_id)
+        if older.empty != newer.empty:
+            empty, other = (before, contract) if older.empty else (contract, before)
+            raise RuntimeError(
+                f"Shioaji kbars() of {getattr(empty, 'code', empty)} came back empty while "
+                f"{getattr(other, 'code', other)}'s did not; {stream_code}'s minutes wait "
+                "for the next query"
+            )
         switch = pd.Timestamp(start, tz=UTC)
         return pd.concat(
             [older.loc[older["ts"] < switch], newer.loc[newer["ts"] >= switch]],

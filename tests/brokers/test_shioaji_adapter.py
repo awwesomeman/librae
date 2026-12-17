@@ -811,6 +811,8 @@ class TestDatelessPoll:
         )
         dated = _kbars_by_date(_txfr1_kbars())
         today = now.tz_convert("Asia/Taipei").date()
+        # The minutes are one trading day's, so none reaches back to an expiry.
+        monkeypatch.setattr("librae.brokers.shioaji_adapter._latest_expiry", lambda _symbol: None)
 
         def kbars(*, contract, start=None, end=None):
             if start is None and end is None:
@@ -834,12 +836,11 @@ class TestDatelessPoll:
         pd.testing.assert_frame_equal(polled, whole, check_dtype=False)
         assert kbars.call_count == 1, "one kbars() query per poll"
 
-    def test_a_warmup_sized_daily_poll_stays_one_query_a_contract(self, monkeypatch):
-        """The alias before the 202610 expiry, its next month after it."""
+    def test_a_warmup_sized_daily_poll_stays_one_query(self, monkeypatch):
         polled, kbars = self._poll(monkeypatch, "1d", limit=5000)
 
         assert list(polled.index) == [_taipei("2026-10-30 15:00")]
-        assert kbars.call_count == 2
+        assert kbars.call_count == 1
 
     def test_an_intraday_poll_asks_for_the_dateless_window_by_date(self, monkeypatch):
         polled, kbars = self._poll(monkeypatch, "1h", limit=2)
@@ -1070,6 +1071,8 @@ class TestSimRestartQueryBudget:
         adapter = _make_adapter()
         adapter._api.kbars.side_effect = _kbars_by_date(_txfr1_kbars(through="2026-11-02 10:00"))
         adapter._resolve_contract = MagicMock(return_value=_rolling_contract())
+        # The minutes are one trading day's, so none reaches back to an expiry.
+        monkeypatch.setattr("librae.brokers.shioaji_adapter._latest_expiry", lambda _symbol: None)
         trader = LiveTrader(
             _Hold(),
             lambda history: history,
@@ -1099,10 +1102,9 @@ class TestSimRestartQueryBudget:
         assert "TXFR1" in trader._warmup_exhausted
         assert adapter._api.kbars.call_count == stream._queries_today
         assert seeded <= 5
-        # One refill settles the minutes before the subscription, asking the
-        # alias and its month apart as the window reaches the 202610 expiry;
-        # re-probes read the book the seeds left.
-        assert adapter._api.kbars.call_count <= seeded + 2 < _DAILY_KBARS_BUDGET
+        # One refill settles the minutes before the subscription; re-probes
+        # read the book the seeds left.
+        assert adapter._api.kbars.call_count <= seeded + 1 < _DAILY_KBARS_BUDGET
 
 
 class TestDatelessPollRefusal:

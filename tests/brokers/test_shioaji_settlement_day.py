@@ -47,6 +47,7 @@ class SettlementVenue(FakeSession):
         self.expiry = pd.Timestamp(expiry)
         self.alias_moves_at = _taipei(str(self.expiry + pd.Timedelta(minutes=25)))
         self.failing_lookups: dict[str, Exception] = {}
+        self.answering_empty: set[str] = set()  # codes whose kbars() come back empty
         self.contracts = SimpleNamespace(get=self._lookup, info=lambda contract: contract)
 
     def _lookup(self, symbol):
@@ -69,6 +70,8 @@ class SettlementVenue(FakeSession):
         return None
 
     def kbars(self, *, contract, start, end):
+        if contract.code in self.answering_empty:
+            return {column: [] for column in ("ts", "Open", "High", "Low", "Close", "Volume")}
         if contract.code != "MXFR1":
             return super().kbars(contract=contract, start=start, end=end)
         night = self.expiry.normalize() + pd.Timedelta(hours=15)
@@ -186,6 +189,40 @@ def test_a_stream_running_through_the_expiry_moves_to_the_new_month(clock):
         ("unsubscribe", EXPIRING),
         ("subscribe", NEW),
     ]
+
+
+@pytest.mark.parametrize("empty", ["MXFR1", NEW])
+def test_a_refill_with_one_side_empty_settles_nothing(clock, empty):
+    """An empty half is unanswered: the minutes it would replace stay, and
+    the next query settles them."""
+    session = SettlementVenue(clock)
+    session.trade_until("2026-12-15 15:00", "2026-12-16 13:44")
+    adapter = _adapter(session)
+    _poll(adapter, clock, "13:40:05")
+    session.answering_empty.add(empty)
+
+    with pytest.raises(RuntimeError, match=f"kbars\\(\\) of {empty} came back empty"):
+        _poll(adapter, clock, "13:46:05")
+    session.answering_empty.clear()
+    bars = _poll(adapter, clock, "14:00:05")
+
+    assert bars.loc["13:20":"13:29", "close"].tolist() == _closes(OLD_PRICE, 20, 29)
+    assert bars.loc["13:30":"13:44", "close"].tolist() == _closes(NEW_PRICE, 30, 44)
+
+
+def test_a_seed_with_the_alias_side_empty_is_asked_again(clock):
+    session = SettlementVenue(clock)
+    session.trade_until("2026-12-15 15:00", "2026-12-16 13:44")
+    adapter = _adapter(session)
+    session.answering_empty.add("MXFR1")
+
+    with pytest.raises(RuntimeError, match="came back empty"):
+        _poll(adapter, clock, "13:48:05")
+    session.answering_empty.clear()
+    bars = _poll(adapter, clock, "13:58:05")
+
+    assert bars.loc["13:20":"13:29", "close"].tolist() == _closes(OLD_PRICE, 20, 29)
+    assert bars.loc["13:30":"13:44", "close"].tolist() == _closes(NEW_PRICE, 30, 44)
 
 
 def test_a_poll_the_next_day_reads_the_expiring_month_before_its_last_trade(clock):
