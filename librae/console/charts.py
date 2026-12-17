@@ -33,28 +33,23 @@ _DRAWDOWN_COLOR = "#6b7f8c"
 _LINE_COLORS = (_ACCENT, "#33454f", "#8a9aa4", "#c2ccd2")
 _UP_COLOR = "#16a34a"
 _DOWN_COLOR = "#dc2626"
-# A fill uses hues the candles do not: buys blue, sells orange (the Okabe-Ito pair, the orange
-# darkened to keep 3:1 contrast on the white plot), so a marker is never read as a rising or
-# falling bar. The shape tells open from close: an opening fill is an arrow and the fill that
-# closes is a circle in the same colour. Buys sit below the bar and sells above it.
-_BUY = "#0072b2"
-_SELL = "#cc7a00"
-_BAND_ALPHA = 0.12
+# A fill uses hues the candles do not, as on TradingView's strategy tester: entries blue and
+# exits purple, the arrow pointing up for a buy (below its bar) and down for a sell (above it),
+# so no marker covers a candle or is read as a rising or falling bar. The ribbon along the
+# bottom of the price pane shows the side held: long blue, short orange. The orange is darkened
+# to keep 3:1 contrast on the white plot.
+_ENTRY = "#0072b2"
+_EXIT = "#9c27b0"
+_LONG = "#0072b2"
+_SHORT = "#cc7a00"
 _FILL_MARKERS = {
-    "Buy to open": ("arrowUp", _BUY),
-    "Buy to close": ("circle", _BUY),
-    "Sell to open": ("arrowDown", _SELL),
-    "Sell to close": ("circle", _SELL),
+    "Buy to open": ("arrowUp", _ENTRY),
+    "Buy to close": ("arrowUp", _EXIT),
+    "Sell to open": ("arrowDown", _ENTRY),
+    "Sell to close": ("arrowDown", _EXIT),
 }
 _OTHER_MARKERS = (("circle", _ACCENT), ("square", "#33454f"))
-# While fills are drawn the candles recede, so the trades read first.
-_CANDLE_ALPHA_WITH_FILLS = 0.55
 _POSITION_COLORS = {1: _UP_COLOR, -1: _DOWN_COLOR, 0: "#6b7f8c"}
-
-
-def _rgba(color: str, alpha: float) -> str:
-    red, green, blue = (int(color[i : i + 2], 16) for i in (1, 3, 5))
-    return f"rgba({red}, {green}, {blue}, {alpha})"
 
 
 def _seconds(ts: pd.Series) -> pd.Series:
@@ -221,14 +216,15 @@ def _placement(label: str) -> str:
     return "belowBar" if label.startswith("Buy") else "aboveBar"
 
 
-def _held_sides(times: pd.Series, fills: pd.DataFrame) -> list[list[int]]:
-    """``[bar time, side]`` for each bar a position was held in, ``1`` long and ``-1`` short.
+def _held_runs(times: pd.Series, fills: pd.DataFrame) -> list[list[int]]:
+    """``[first bar time, last bar time, side]`` for each stretch of bars a position was held.
 
-    The net quantity is the running sum of buys less sells, so ``fills`` must hold every fill
-    of the run's symbol up to the chart's last bar, not only those in view. A bar counts as held
-    when the position was non-zero at its start or after any fill in it, the later state winning,
-    so a position opened and closed within one bar is still shaded. Without a finite quantity on
-    every fill the net is unknown and nothing is shaded.
+    The side is ``1`` for long and ``-1`` for short; a stretch ends where the side changes or a
+    bar is flat. The net quantity is the running sum of buys less sells, so ``fills`` must hold
+    every fill of the run's symbol up to the chart's last bar, not only those in view. A bar
+    counts as held when the position was non-zero at its start or after any fill in it, the
+    later state winning, so a position opened and closed within one bar is still shown. Without
+    a finite quantity on every fill the net is unknown and nothing is shown.
     """
     if fills.empty or "quantity" not in fills:
         return []
@@ -242,7 +238,7 @@ def _held_sides(times: pd.Series, fills: pd.DataFrame) -> list[list[int]]:
     at = np.searchsorted(bars, ordered["seconds"].to_numpy(), side="right") - 1
     signed = ordered["signed"].to_numpy()
     flat = 1e-9 * max(1.0, float(quantity.abs().max()))
-    net, taken, held = 0.0, 0, []
+    net, taken, runs, previous = 0.0, 0, [], None
     while taken < len(at) and at[taken] < 0:
         net += signed[taken]
         taken += 1
@@ -253,9 +249,14 @@ def _held_sides(times: pd.Series, fills: pd.DataFrame) -> list[list[int]]:
             states.append(net)
             taken += 1
         side = next((int(np.sign(s)) for s in reversed(states) if abs(s) > flat), 0)
-        if side:
-            held.append([int(time), side])
-    return held
+        if not side:
+            continue
+        if runs and previous == index - 1 and runs[-1][2] == side:
+            runs[-1][1] = int(time)
+        else:
+            runs.append([int(time), int(time), side])
+        previous = index
+    return runs
 
 
 def candles_with_markers(
@@ -273,8 +274,8 @@ def candles_with_markers(
     and the text ``+1`` or ``\u22121``; any other label takes the next of
     ``_OTHER_MARKERS`` at its price. Markers from ``queries.fill_markers`` also
     carry the fill's own time, quantity and, for a close, what it realized, for
-    the chart's tooltip, and shade the bars a position was held in (long or short).
-    While fills are drawn the candles are drawn fainter.
+    the chart's tooltip, and a ribbon along the bottom of the chart marks the bars a position
+    was held in (long or short).
     The chart opens on the newest ``RECENT_POINTS`` bars, or on every bar given
     when ``fit_all``. A ``position`` (see ``open_position``) is drawn as a line and
     moves the opening view back to the bar it was entered on when that is older.
@@ -314,17 +315,15 @@ def candles_with_markers(
                 quantity = placed[-1].get("quantity")
                 placed[-1]["text"] = _marker_text(str(row.label), quantity)
         fills = markers[markers["label"].astype(str).isin(_FILL_MARKERS)]
-        held = _held_sides(candles["time"], fills)
-    drawn = any(marker["label"] in _FILL_MARKERS for marker in placed)
-    faded = _CANDLE_ALPHA_WITH_FILLS if drawn else 1.0
+        held = _held_runs(candles["time"], fills)
     return _spec(
         [
             {
                 "type": "candlestick",
                 "name": "Price",
                 "pane": 0,
-                "up": _rgba(_UP_COLOR, faded) if drawn else _UP_COLOR,
-                "down": _rgba(_DOWN_COLOR, faded) if drawn else _DOWN_COLOR,
+                "up": _UP_COLOR,
+                "down": _DOWN_COLOR,
                 "data": [
                     [int(t), float(o), float(h), float(lo), float(c)]
                     for t, o, h, lo, c in zip(
@@ -345,9 +344,9 @@ def candles_with_markers(
         focus_from=_entry_bar(candles["time"], position),
         held=(
             {
-                "data": held,
-                "long": {"color": _rgba(_BUY, _BAND_ALPHA), "line": _BUY, "label": "Long held"},
-                "short": {"color": _rgba(_SELL, _BAND_ALPHA), "line": _SELL, "label": "Short held"},
+                "runs": held,
+                "long": {"color": _LONG, "label": "Long held"},
+                "short": {"color": _SHORT, "label": "Short held"},
             }
             if held
             else None

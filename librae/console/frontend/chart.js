@@ -14,7 +14,7 @@
     area: LWC.AreaSeries,
   };
   const GLYPHS = { arrowUp: "▲", arrowDown: "▼", circle: "●", square: "■" };
-  // Below this many pixels per bar, fill markers run together and only the held bands are drawn.
+  // Below this many pixels per bar, fill markers run together and only the held ribbon is drawn.
   const MIN_MARKER_SPACING = 5;
 
   const frame = document.getElementById("frame");
@@ -27,7 +27,7 @@
   let layout = null;
   let current = null;
   let handles = [];
-  let band = null;
+  let ribbon = null;
   let fillsHidden = false;
   let markersByTime = new Map();
 
@@ -155,7 +155,7 @@
     if (held) {
       for (const side of [held.long, held.short]) {
         items.push(
-          `<span><span class="band" style="background:${side.color};border-color:${side.line}"></span>` +
+          `<span><span class="band" style="background:${side.color}"></span>` +
             `${escape(side.label)}</span>`,
         );
       }
@@ -247,7 +247,7 @@
         price: marker.price,
         shape: marker.shape,
         color: marker.color,
-        size: marker.text ? 2 : 1,
+        size: marker.quantity !== undefined ? 0.5 : 1,
       },
       text: marker.text ? `${marker.text} @ ${format(current.series[0], marker.price)}` : "",
     }));
@@ -291,8 +291,10 @@
       .filter(({ fill }) => !(fillsHidden && fill))
       .map(({ point, text }) => ({ ...point, text }));
     const target = handles[0];
+    // Markers beside a bar would otherwise pad the price axis to make room for them, squashing
+    // the candles; the axis's own margins leave room for them.
     if (target.markers) target.markers.setMarkers(points);
-    else target.markers = LWC.createSeriesMarkers(target.api, points);
+    else target.markers = LWC.createSeriesMarkers(target.api, points, { autoScale: false });
   }
 
   // The view opens on the newest bars, or from the bar an open position was
@@ -333,12 +335,46 @@
     });
   }
 
-  // While a position is held its bars are tinted behind the candles: one full-height column
-  // per held bar in a histogram on its own hidden price scale, added first so it draws underneath.
-  function setBand(held) {
-    band.setData(
-      held ? held.data.map(([time, side]) => ({ time, value: 1, color: (side > 0 ? held.long : held.short).color })) : [],
-    );
+  // While a position is held, a thin ribbon along the bottom of the price pane shows its side:
+  // one rectangle per stretch of held bars, from the left edge of the first to the right edge
+  // of the last, so it has no seams. A series primitive draws it over the plot rather than as a
+  // series, so it never takes part in the price axis's fit.
+  const RIBBON_HEIGHT = 5;
+  function ribbonPrimitive() {
+    let held = null;
+    let redraw = () => {};
+    const view = {
+      zOrder: () => "top",
+      renderer: () => ({
+        draw(target) {
+          if (!held) return;
+          target.useBitmapCoordinateSpace(({ context, bitmapSize, horizontalPixelRatio, verticalPixelRatio }) => {
+            const half = barSpacing() / 2;
+            const edge = isFinite(half) ? half : 0;
+            const height = Math.round(RIBBON_HEIGHT * verticalPixelRatio);
+            for (const [first, last, side] of held.runs) {
+              const [a, b] = [chart.timeScale().timeToCoordinate(first), chart.timeScale().timeToCoordinate(last)];
+              if (a === null || b === null) continue;
+              const left = Math.max(0, Math.round((a - edge) * horizontalPixelRatio));
+              const right = Math.min(bitmapSize.width, Math.round((b + edge) * horizontalPixelRatio));
+              if (right <= left) continue;
+              context.fillStyle = (side > 0 ? held.long : held.short).color;
+              context.fillRect(left, bitmapSize.height - height, right - left, height);
+            }
+          });
+        },
+      }),
+    };
+    return {
+      paneViews: () => [view],
+      attached: ({ requestUpdate }) => {
+        redraw = requestUpdate;
+      },
+      set(next) {
+        held = next;
+        redraw();
+      },
+    };
   }
 
   function build(spec) {
@@ -371,21 +407,12 @@
         if (chart === created) chart.applyOptions({ layout: { fontSize: 12 } });
       });
     }
-    band = chart.addSeries(
-      LWC.HistogramSeries,
-      {
-        priceScaleId: "held",
-        priceLineVisible: false,
-        lastValueVisible: false,
-        autoscaleInfoProvider: () => ({ priceRange: { minValue: 0, maxValue: 1 } }),
-      },
-      0,
-    );
-    chart.priceScale("held").applyOptions({ scaleMargins: { top: 0, bottom: 0 } });
     for (const series of spec.series) {
       const api = chart.addSeries(SERIES[series.type], options(series), series.pane);
       handles.push({ api, data: [] });
     }
+    ribbon = ribbonPrimitive();
+    handles[0].api.attachPrimitive(ribbon);
     chart.timeScale().subscribeVisibleLogicalRangeChange(placeMarkers);
     chart.subscribeCrosshairMove((param) => {
       showTip(param);
@@ -407,7 +434,7 @@
       handles[index].api.setData(data);
       handles[index].data = data;
     });
-    setBand(spec.held);
+    ribbon.set(spec.held);
     setMarkers(spec.markers);
     setPosition(spec.position);
     const panes = chart.panes();

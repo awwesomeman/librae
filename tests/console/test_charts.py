@@ -41,14 +41,13 @@ def test_fill_markers_stand_apart_from_the_candles() -> None:
     markers = {marker["label"]: marker for marker in spec["markers"]}
 
     assert not {candle["up"], candle["down"]} & {marker["color"] for marker in markers.values()}
-    # An open is an arrow and a close a circle in the same colour of its direction; buys sit
-    # below the bar and sells above it.
-    assert markers["Buy to open"]["shape"] == "arrowUp"
-    assert markers["Sell to open"]["shape"] == "arrowDown"
-    assert markers["Buy to close"]["shape"] == markers["Sell to close"]["shape"] == "circle"
-    assert markers["Buy to open"]["color"] == markers["Buy to close"]["color"]
-    assert markers["Sell to open"]["color"] == markers["Sell to close"]["color"]
-    assert markers["Buy to open"]["color"] != markers["Sell to open"]["color"]
+    # The arrow points the way of the side, an entry is one colour and an exit another; buys
+    # sit below the bar and sells above it.
+    assert {m["shape"] for label, m in markers.items() if label.startswith("Buy")} == {"arrowUp"}
+    assert {m["shape"] for label, m in markers.items() if label.startswith("Sell")} == {"arrowDown"}
+    assert markers["Buy to open"]["color"] == markers["Sell to open"]["color"]
+    assert markers["Buy to close"]["color"] == markers["Sell to close"]["color"]
+    assert markers["Buy to open"]["color"] != markers["Buy to close"]["color"]
     assert {m["placement"] for label, m in markers.items() if label.startswith("Buy")} == {
         "belowBar"
     }
@@ -80,11 +79,12 @@ def test_a_fill_is_written_on_the_chart_as_its_side_and_quantity() -> None:
     assert "text" not in charts.candles_with_markers(_bars(2), signals)["markers"][0]
 
 
-def test_the_chart_draws_the_placement_it_is_given_at_a_larger_size() -> None:
+def test_the_chart_draws_the_placement_it_is_given_at_a_small_size() -> None:
     script = (FRONTEND / "chart.js").read_text(encoding="utf-8")
 
     assert "position: marker.placement" in script
-    assert "size: marker.text ? 2 : 1" in script and "text: visible[index] ? text" in script
+    assert "size: marker.quantity !== undefined ? 0.5 : 1" in script
+    assert "text: visible[index] ? text" in script
     assert "createPriceLine" in script and "LWC.LineStyle.Dashed" in script
 
 
@@ -313,28 +313,28 @@ def _days(count: int) -> pd.DataFrame:
     )
 
 
-def _band(spec: dict) -> list[list[int]]:
+def _runs(spec: dict) -> list[list[int]]:
+    """The held runs as ``[first day, last day, side]`` counted from the first bar."""
+    start = _days(1)["ts"].iloc[0].value // 10**9
     return [
-        [(time - _days(1)["ts"].iloc[0].value // 10**9) // 86400, side]
-        for time, side in spec["held"]["data"]
+        [(a - start) // 86400, (b - start) // 86400, side] for a, b, side in spec["held"]["runs"]
     ]
 
 
-def test_fills_use_hues_the_candles_do_not_and_the_candles_fade_while_fills_are_drawn() -> None:
+def test_fills_use_hues_the_candles_do_not_and_leave_the_candles_alone() -> None:
     fills = _trades(("2026-07-02", "open", "long", 1.0), ("2026-07-03", "close", "long", 1.0))
     drawn = charts.candles_with_markers(_days(5), fills)
     plain = charts.candles_with_markers(_days(5), fills.iloc[0:0])
 
-    assert charts._BUY == "#0072b2" and charts._SELL == "#cc7a00"
-    assert [plain["series"][0]["up"], plain["series"][0]["down"]] == ["#16a34a", "#dc2626"]
+    assert charts._ENTRY == "#0072b2" and charts._EXIT == "#9c27b0"
     assert plain["held"] is None
-    assert drawn["series"][0]["up"].startswith("rgba(22, 163, 74,")
-    assert drawn["series"][0]["down"].startswith("rgba(220, 38, 38,")
-    signals = pd.DataFrame({"ts": [NOW], "price": [1.0], "label": ["Entry signal"]})
-    assert charts.candles_with_markers(_bars(2), signals)["series"][0]["up"] == "#16a34a"
+    for spec in (drawn, plain):
+        assert [spec["series"][0]["up"], spec["series"][0]["down"]] == ["#16a34a", "#dc2626"]
+    colors = {marker["color"] for marker in drawn["markers"]}
+    assert not colors & {"#16a34a", "#dc2626"}
 
 
-def test_a_held_position_is_shaded_from_its_entry_bar_through_its_exit_bar() -> None:
+def test_a_held_position_is_one_run_from_its_entry_bar_through_its_exit_bar() -> None:
     fills = _trades(
         ("2026-07-02 09:00", "open", "long", 1.0),
         ("2026-07-03 09:00", "close", "long", 1.0),  # a one-day hold: two bars
@@ -347,11 +347,11 @@ def test_a_held_position_is_shaded_from_its_entry_bar_through_its_exit_bar() -> 
 
     spec = charts.candles_with_markers(_days(10), fills)
 
-    assert _band(spec) == [[1, 1], [2, 1], [4, -1], [5, -1], [6, -1], [8, 1]]
+    assert _runs(spec) == [[1, 2, 1], [4, 6, -1], [8, 8, 1]]
     assert spec["held"]["long"]["color"] != spec["held"]["short"]["color"]
 
 
-def test_a_position_opened_before_the_chart_starts_is_shaded_from_its_first_bar() -> None:
+def test_a_position_opened_before_the_chart_starts_is_held_from_its_first_bar() -> None:
     fills = _trades(
         ("2026-06-20", "open", "short", 1.0),
         ("2026-07-03", "close", "short", 1.0),
@@ -361,23 +361,25 @@ def test_a_position_opened_before_the_chart_starts_is_shaded_from_its_first_bar(
 
     spec = charts.candles_with_markers(_days(6), fills)
 
-    assert _band(spec) == [[0, -1], [1, -1], [2, -1]]
+    assert _runs(spec) == [[0, 2, -1]]
     # Their own markers lie before the first bar and are not placed.
     assert [m["label"] for m in spec["markers"]] == ["Buy to close"]
 
 
-def test_nothing_is_shaded_when_a_fill_has_no_quantity() -> None:
+def test_nothing_is_held_when_a_fill_has_no_quantity() -> None:
     fills = _trades(("2026-07-02", "open", "long", np.nan), ("2026-07-03", "close", "long", 1.0))
 
     assert charts.candles_with_markers(_days(5), fills)["held"] is None
 
 
-def test_fill_markers_are_hidden_when_bars_are_too_narrow_and_the_bands_stay() -> None:
+def test_fill_markers_are_hidden_when_bars_are_too_narrow_and_the_ribbon_stays() -> None:
     script = (FRONTEND / "chart.js").read_text(encoding="utf-8")
 
     assert "const MIN_MARKER_SPACING" in script
     assert "tight && placed.some(({ fill }) => fill)" in script
     assert ".filter(({ fill }) => !(fillsHidden && fill))" in script
-    # The tooltip lists no hidden fill; the bands are set whatever the spacing.
+    # The tooltip lists no hidden fill; the ribbon is set whatever the spacing, and as a series
+    # primitive it takes no part in the price axis's fit.
     assert "found.filter((marker) => !isFill(marker))" in script
-    assert "LWC.HistogramSeries" in script and 'priceScaleId: "held"' in script
+    assert "attachPrimitive(ribbon)" in script and "HistogramSeries" not in script
+    assert "{ autoScale: false }" in script
