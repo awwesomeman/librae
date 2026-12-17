@@ -397,8 +397,8 @@ class BrokerUnavailableError(Exception):
     open-order, balance and order status (``get_order``, ``find_order``)
     reads and the dated contract lookup (``dated_contract_symbol``), and only
     for failures they know are transient (timeouts,
-    connection loss, rate limits, venue maintenance). Anything else,
-    including authentication and permission errors, must propagate
+    connection loss, a lost session, rate limits, venue maintenance). Anything
+    else, including a refused credential or permission, must propagate
     unchanged: periodic reconciliation and the order poll tolerate this type
     for a bounded time, and both fail closed on every other exception.
     ``cancel_order`` raises it only when it sent no cancel; a read after a

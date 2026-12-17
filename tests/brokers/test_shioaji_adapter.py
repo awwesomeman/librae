@@ -2041,7 +2041,13 @@ def _sdk_errors() -> SimpleNamespace:
     class SystemMaintenance(ShioajiError):
         pass
 
-    class TokenError(ShioajiError):
+    class AuthError(ShioajiError):
+        pass
+
+    class TokenError(AuthError):
+        pass
+
+    class BadRequestError(ShioajiError):
         pass
 
     class ShioajiValueError(ShioajiError, ValueError):
@@ -2052,7 +2058,9 @@ def _sdk_errors() -> SimpleNamespace:
         ShioajiConnectionError=ShioajiConnectionError,
         ShioajiTimeoutError=ShioajiTimeoutError,
         SystemMaintenance=SystemMaintenance,
+        AuthError=AuthError,
         TokenError=TokenError,
+        BadRequestError=BadRequestError,
         ShioajiValueError=ShioajiValueError,
         Action=SimpleNamespace(Buy="Buy", Sell="Sell"),
     )
@@ -2143,14 +2151,76 @@ class TestUnansweredReads:
         assert raised.value is original
 
     @pytest.mark.parametrize("read", _READS)
+    @pytest.mark.parametrize("error_name", ["AuthError", "TokenError"])
+    def test_a_read_without_a_valid_session_is_unavailable(self, monkeypatch, read, error_name):
+        """A new login clears it, which a lost session's restart brings."""
+        sdk = _sdk_errors()
+        monkeypatch.setitem(sys.modules, "shioaji", sdk)
+        original = getattr(sdk, error_name)("Not authenticated")
+        _, call = _failing_read(read, original)
+
+        with pytest.raises(BrokerUnavailableError) as raised:
+            call()
+
+        assert raised.value.__cause__ is original
+
+    @pytest.mark.parametrize("read", sorted(set(_READS) - {"get_balance"}))
+    def test_a_contract_lookup_without_a_session_is_unavailable(self, monkeypatch, read):
+        """Logged out, the contract lookup each of these makes first raised AuthError."""
+        sdk = _sdk_errors()
+        monkeypatch.setitem(sys.modules, "shioaji", sdk)
+        adapter = _make_adapter(ca_activated=True)
+        original = sdk.AuthError("Not authenticated")
+        adapter._api.contracts.get.side_effect = original
+        call = {
+            "get_order": lambda: adapter.get_order("ord-1", "TXFR1"),
+            "find_order": lambda: adapter.find_order("strategy-1", "TXFR1"),
+            "list_open_orders": lambda: adapter.list_open_orders("TXFR1"),
+            "get_position": lambda: adapter.get_position(_position_request("TXFR1")),
+            "dated_contract_symbol": lambda: adapter.dated_contract_symbol("TXFR1", "202701"),
+        }[read]
+
+        with pytest.raises(BrokerUnavailableError) as raised:
+            call()
+
+        assert raised.value.__cause__ is original
+
+    @pytest.mark.parametrize("read", _READS)
     def test_an_answered_refusal_keeps_its_type(self, monkeypatch, read):
         sdk = _sdk_errors()
         monkeypatch.setitem(sys.modules, "shioaji", sdk)
-        original = sdk.TokenError("token expired")
+        original = sdk.BadRequestError("bad request")
         _, call = _failing_read(read, original)
 
-        with pytest.raises(sdk.TokenError) as raised:
+        with pytest.raises(sdk.BadRequestError) as raised:
             call()
+
+        assert raised.value is original
+
+    def test_a_placement_without_a_session_keeps_its_error(self, monkeypatch):
+        """The order may have gone out, so the engine looks it up rather than read it unsent."""
+        sdk = _sdk_errors()
+        sdk.FuturesPriceType = SimpleNamespace(LMT="LMT", MKT="MKT")
+        sdk.OrderType = SimpleNamespace(ROD="ROD", IOC="IOC", FOK="FOK")
+        sdk.FuturesOrder = MagicMock(return_value="order")
+        monkeypatch.setitem(sys.modules, "shioaji", sdk)
+        adapter = _make_adapter(ca_activated=True)
+        adapter._resolve_contract = MagicMock(return_value=_rolling_contract())
+        original = sdk.AuthError("Not authenticated")
+        adapter._api.place_order.side_effect = original
+
+        with pytest.raises(sdk.AuthError) as raised:
+            adapter.place_order(
+                {
+                    "symbol": "TXFR1",
+                    "side": "buy",
+                    "quantity": 1,
+                    "order_type": "market",
+                    "time_in_force": "ioc",
+                    "position_effect": "open",
+                    "continuous_alias": True,
+                }
+            )
 
         assert raised.value is original
 
@@ -2182,12 +2252,13 @@ class TestUnansweredReads:
 
     @pytest.mark.sdk_contract
     def test_the_classified_types_are_the_sdk_s_own(self):
-        from librae.brokers.shioaji_adapter import _UNANSWERED_ERRORS
+        from librae.brokers.shioaji_adapter import _NO_SESSION_ERROR, _UNANSWERED_ERRORS
 
         sj = _require_shioaji()
 
-        for name in _UNANSWERED_ERRORS:
+        for name in (*_UNANSWERED_ERRORS, _NO_SESSION_ERROR):
             assert issubclass(getattr(sj, name), sj.ShioajiError)
+        assert issubclass(sj.TokenError, getattr(sj, _NO_SESSION_ERROR))
         # The live stream counts every ShioajiError toward a lost session, and a
         # lost session raised ShioajiValueError on 2026-12-09.
         assert issubclass(sj.ShioajiValueError, sj.ShioajiError)

@@ -498,8 +498,8 @@ def test_reads_on_a_logged_out_session_fail_rather_than_answer(venue):
     detail = _steps(report)["session_loss"]["detail"]
     for read in ("list_open_orders", "get_position", "get_order", "find_order"):
         assert detail[read]["raised"] is True
-        assert detail[read]["error"].startswith("AuthError")
-        assert detail[read]["read_as_unavailable"] is False
+        assert detail[read]["error"].startswith("BrokerUnavailableError")
+        assert detail[read]["read_as_unavailable"] is True
 
 
 def test_an_interrupt_while_holding_a_lot_trades_it_back_by_the_position(venue):

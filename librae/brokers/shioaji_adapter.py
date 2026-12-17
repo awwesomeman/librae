@@ -117,14 +117,21 @@ _UNANSWERED_ERRORS = ("ShioajiConnectionError", "ShioajiTimeoutError", "SystemMa
 # "code: NotReady, SubCode(SessionNotEstablished)" (see ``shioaji_stream``).
 _NO_SESSION_SUBCODE = "SubCode(SessionNotEstablished)"
 
+# The SDK's type for a call without a valid session, "session expired or
+# logged out"; ``TokenError``, an invalid or expired token, derives from it
+# (shioaji 1.7.0 type stub). After a logout on the simulation venue the
+# contract lookups and the position read raised it (2026-12-16). Only a new
+# login clears it: ``shioaji_stream`` says when a live poll ends the process
+# for one.
+_NO_SESSION_ERROR = "AuthError"
+
 
 def _unanswered_reads_unavailable[**P, R](
     read: Callable[Concatenate[ShioajiAdapter, P], R],
 ) -> Callable[Concatenate[ShioajiAdapter, P], R]:
     """Classify a reconciliation or order status read Shioaji left unanswered.
 
-    Every other SDK error, authentication and token errors included, keeps
-    its type and fails closed.
+    Every other SDK error keeps its type and fails closed.
     """
 
     @functools.wraps(read)
@@ -134,7 +141,11 @@ def _unanswered_reads_unavailable[**P, R](
         except Exception as exc:
             # An SDK error implies the SDK is imported; without it nothing classifies.
             sdk = sys.modules.get("shioaji")
-            unanswered = tuple(getattr(sdk, name) for name in _UNANSWERED_ERRORS) if sdk else ()
+            unanswered = (
+                tuple(getattr(sdk, name) for name in (*_UNANSWERED_ERRORS, _NO_SESSION_ERROR))
+                if sdk
+                else ()
+            )
             no_session = (
                 sdk is not None
                 and isinstance(exc, getattr(sdk, "ShioajiError", ()))
