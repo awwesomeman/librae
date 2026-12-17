@@ -54,7 +54,11 @@ Part of the [architecture](../../architecture.md).
   `BrokerSessionLostError` (`librae.integrations`), which
   ends `LiveTrader.run` without a clean stop, once its state is written, so the
   process supervisor starts it again with a new login
-  ([rules](../guides/engine-usage/live-operations.md#data-readiness-and-staleness-live-and-sim)). The rules and
+  ([rules](../guides/engine-usage/live-operations.md#data-readiness-and-staleness-live-and-sim)).
+  An R1/R2 alias is polled as the dated contract it names, and from that
+  month's last trade on as the next month, since the SDK's alias still
+  names the expiring month after it (`_streamed_contract` in
+  `librae/brokers/shioaji_adapter.py`). The rules and
   their evidence are in `librae/brokers/shioaji_stream.py`. That path is
   verified on TAIFEX futures only: a `fetch_ohlcv` without dates of any other
   contract (stock, index, option) raises `ValueError` rather than poll

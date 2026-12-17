@@ -37,6 +37,7 @@ import pandas as pd
 from librae.config.env import CredentialConfig, Secret
 from librae.config.symbols import (
     canonicalize_price_to_increment,
+    get_symbol,
 )
 from librae.core.trading_calendar import (
     TAIFEX_INDEX_CALENDAR,
@@ -468,11 +469,12 @@ class ShioajiAdapter:
             last_query_day = today
         if dateless:
             df, complete_through = self._bar_stream.minutes(
-                contract,
+                self._streamed_contract(contract, resolved_calendar),
                 first_query_day,
                 last_query_day,
                 resolved_calendar,
                 complete_only=drop_incomplete,
+                series=str(contract.code),
             )
         else:
             df = self._kbars_minutes(contract, first_query_day, last_query_day, resolved_calendar)
@@ -852,10 +854,7 @@ class ShioajiAdapter:
         assert month is not None
         alias = self._resolve_contract(venue_symbol)
         self._validate_contract_selection(alias, continuous_alias=True, contract_month=None)
-        root = str(alias.code)[:-2]
-        if not root or not str(alias.code).endswith(("R1", "R2")):
-            raise ValueError(f"Shioaji alias {alias.code!r} names no product root")
-        code = f"{root}{_MONTH_LETTERS[int(month[4:]) - 1]}{month[3]}"
+        code = _dated_code(alias, month)
         self._validate_contract_selection(
             self._resolve_contract(code), continuous_alias=False, contract_month=month
         )
@@ -923,6 +922,39 @@ class ShioajiAdapter:
             raise ValueError(f"Unknown symbol: {symbol}")
         return contract
 
+    def _streamed_contract(self, contract: object, calendar_id: str) -> object:
+        """The dated contract a live poll of ``contract`` subscribes to and asks ``kbars()`` for.
+
+        An R1/R2 alias stands for its ``target_code``, unless that month has
+        stopped trading (``SymbolInfo.last_trading_close``): then for the
+        next month, which trades on to the session's close. On the 202612
+        final settlement day (2026-12-16) the SDK's MXFR1 still named the
+        expiring MXFL6 at a 13:48 login, 18 minutes after its last trade, and
+        a run polling the alias served none of MXFA7's 13:30-13:44 minutes,
+        though the alias named MXFA7 and was seeded again from 13:55. The
+        dated contract is looked up once a session.
+        """
+        target = str(getattr(contract, "target_code", "") or "")
+        if not target:
+            return contract
+        month = _expired_month(str(contract.code))
+        if month is not None and target == _dated_code(contract, month):
+            index = int(month[:4]) * 12 + int(month[4:])
+            month = f"{index // 12}{index % 12 + 1:02d}"
+            target = _dated_code(contract, month)
+        else:
+            month = None
+
+        def lookup() -> object:
+            dated = self._resolve_contract(target)
+            if month is not None:
+                self._validate_contract_selection(
+                    dated, continuous_alias=False, contract_month=month
+                )
+            return dated
+
+        return self._bar_stream.contract(lookup, calendar_id, key=target)
+
     def _validate_contract_selection(
         self,
         contract: object,
@@ -987,6 +1019,28 @@ class ShioajiAdapter:
         if not codes:
             raise ValueError("Shioaji contract has no stable code")
         return codes
+
+
+def _dated_code(alias: object, contract_month: str) -> str:
+    """The code of ``contract_month`` of the future whose R1/R2 alias is ``alias`` (``_MONTH_LETTERS``)."""
+    code = str(getattr(alias, "code", ""))
+    root = code[:-2]
+    if not root or not code.endswith(("R1", "R2")):
+        raise ValueError(f"Shioaji alias {code!r} names no product root")
+    return f"{root}{_MONTH_LETTERS[int(contract_month[4:]) - 1]}{contract_month[3]}"
+
+
+def _expired_month(symbol: str) -> str | None:
+    """The current Taipei month once its contract of ``symbol``'s product has
+    stopped trading, or None (also for a symbol not in the registry)."""
+    try:
+        info = get_symbol(symbol)
+    except KeyError:
+        return None
+    now = pd.Timestamp.now(tz=_TAIPEI)
+    month = f"{now.year}{now.month:02d}"
+    last_trade = info.last_trading_close(month)
+    return month if last_trade is not None and now >= last_trade else None
 
 
 def _to_date(dt: datetime | str) -> date:

@@ -477,6 +477,7 @@ class ShioajiBarStream:
         self._inbox: deque[tuple] = deque(maxlen=_INBOX_SIZE)
         self._books: dict[str, _MinuteBook] = {}
         self._subscribed: dict[str, Any] = {}  # stream code -> contract it was asked with
+        self._contracts: dict[str, Any] = {}  # lookups kept for the session (contract())
         self._lost: set[str] = set()  # stream codes whose subscription a lost connection ended
         self._callbacks_set = False
         self._budget_day: date | None = None
@@ -520,10 +521,20 @@ class ShioajiBarStream:
 
     # -- polling -------------------------------------------------------------
 
-    def contract[R](self, lookup: Callable[[], R], calendar_id: str) -> R:
-        """``lookup()``, a live poll's contract lookup, counted toward a lost session."""
+    def contract[R](
+        self, lookup: Callable[[], R], calendar_id: str, *, key: str | None = None
+    ) -> R:
+        """``lookup()``, a live poll's contract lookup, counted toward a lost session.
+
+        With ``key``, the first answer is kept for the session under it.
+        """
         with self._lock, self._ending_lost_session(calendar_id):
-            return self._sdk_call(lookup, kind="lookup")
+            if key is not None and key in self._contracts:
+                return self._contracts[key]
+            found = self._sdk_call(lookup, kind="lookup")
+            if key is not None:
+                self._contracts[key] = found
+            return found
 
     def minutes(
         self,
@@ -533,17 +544,21 @@ class ShioajiBarStream:
         calendar_id: str,
         *,
         complete_only: bool,
+        series: str | None = None,
     ) -> tuple[pd.DataFrame, int | None]:
         """Minutes of ``contract`` stamped ``first_day`` to ``last_day``.
 
         Returns them start-stamped in UTC, as ``shioaji_kbar_starts`` leaves
         ``kbars()`` minutes, with the start before which every one is
-        complete (see ``_MinuteBook.frame``).
+        complete (see ``_MinuteBook.frame``). ``series`` is what was polled,
+        ``contract``'s code by default; for an alias, ``contract`` is the
+        dated contract it stands for, and a new one replaces the last's
+        minutes.
         """
         stream_code = str(getattr(contract, "target_code", "") or contract.code)
         with self._lock, self._ending_lost_session(calendar_id):
             self._drain()
-            book = self._book(contract, stream_code, calendar_id)
+            book = self._book(series or str(contract.code), stream_code, calendar_id)
             if stream_code not in self._subscribed:
                 self._subscribe(contract, stream_code)
             now = _now_ns()
@@ -678,8 +693,7 @@ class ShioajiBarStream:
             for book in self._books.values()
         )
 
-    def _book(self, contract: Any, stream_code: str, calendar_id: str) -> _MinuteBook:
-        code = str(contract.code)
+    def _book(self, code: str, stream_code: str, calendar_id: str) -> _MinuteBook:
         book = self._books.get(code)
         if book is not None and book.stream_code == stream_code and book.calendar_id == calendar_id:
             return book
