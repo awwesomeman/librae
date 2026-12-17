@@ -14,7 +14,8 @@
     area: LWC.AreaSeries,
   };
   const GLYPHS = { arrowUp: "▲", arrowDown: "▼", circle: "●", square: "■" };
-  const PLACEMENT = { arrowUp: "atPriceBottom", arrowDown: "atPriceTop" };
+  // Below this many pixels per bar, fill markers run together and only the held bands are drawn.
+  const MIN_MARKER_SPACING = 5;
 
   const frame = document.getElementById("frame");
   const plot = document.getElementById("plot");
@@ -26,6 +27,8 @@
   let layout = null;
   let current = null;
   let handles = [];
+  let band = null;
+  let fillsHidden = false;
   let markersByTime = new Map();
 
   function post(type, fields) {
@@ -148,6 +151,15 @@
         `<span><span class="mark" style="color:${marker.color}">${GLYPHS[marker.shape]}</span>` +
         `${escape(marker.label)}</span>`,
     );
+    const held = current.held;
+    if (held) {
+      for (const side of [held.long, held.short]) {
+        items.push(
+          `<span><span class="band" style="background:${side.color};border-color:${side.line}"></span>` +
+            `${escape(side.label)}</span>`,
+        );
+      }
+    }
     const position = current.position;
     if (position) {
       items.push(`<span><span class="mark" style="color:${position.color}">&#9548;</span>${escape(position.label)}</span>`);
@@ -183,6 +195,10 @@
     return rows.join("");
   }
 
+  function isFill(marker) {
+    return marker.quantity !== undefined;
+  }
+
   // Markers have no tooltip of their own: the crosshair snaps to the bar a
   // marker sits on, so the fills of the bar under it are listed beside it.
   function hideTip() {
@@ -193,8 +209,9 @@
     const point = param.point;
     const inside =
       point && point.x >= 0 && point.y >= 0 && point.x <= plot.clientWidth && point.y <= plot.clientHeight;
-    const hits = param.time === undefined || !inside ? undefined : markersByTime.get(param.time);
-    if (!hits) {
+    const found = param.time === undefined || !inside ? undefined : markersByTime.get(param.time);
+    const hits = found && (fillsHidden ? found.filter((marker) => !isFill(marker)) : found);
+    if (!hits || !hits.length) {
       hideTip();
       return;
     }
@@ -220,12 +237,13 @@
       markersByTime.get(marker.time).push(marker);
     }
     drawLegend(markers);
-    // A buy points up from below its price and a sell points down from above
-    // it, so no marker covers the price it marks; anything else sits on it.
+    // A buy sits below its bar and a sell above it, so no fill covers a candle;
+    // anything else sits on its price. The fill's own price stays in the tooltip.
     placed = markers.map((marker) => ({
+      fill: isFill(marker),
       point: {
         time: marker.time,
-        position: PLACEMENT[marker.shape] || "atPriceMiddle",
+        position: marker.placement,
         price: marker.price,
         shape: marker.shape,
         color: marker.color,
@@ -244,8 +262,16 @@
   // time order, so only the neighbours are compared, and the series is touched only when the
   // set of texts drawn changes. Run whenever the view or the plot's size changes.
   const CHAR_WIDTH = 7;
+  function barSpacing() {
+    const scale = chart.timeScale();
+    const [a, b] = [scale.logicalToCoordinate(0), scale.logicalToCoordinate(1)];
+    return a === null || b === null ? Infinity : Math.abs(b - a);
+  }
+
   function placeMarkers() {
     if (!handles.length || !placed.length) return;
+    const tight = barSpacing() < MIN_MARKER_SPACING;
+    fillsHidden = tight && placed.some(({ fill }) => fill);
     const xs = placed.map(({ point }) => chart.timeScale().timeToCoordinate(point.time));
     const edge = chart.timeScale().width();
     const visible = placed.map(({ text }, index) => {
@@ -257,10 +283,13 @@
       }
       return text.length * CHAR_WIDTH <= room;
     });
-    const key = visible.map(Number).join("");
+    const key = visible.map(Number).join("") + (fillsHidden ? "|" : "");
     if (key === shown) return;
     shown = key;
-    const points = placed.map(({ point, text }, index) => ({ ...point, text: visible[index] ? text : "" }));
+    const points = placed
+      .map(({ point, text, fill }, index) => ({ point, fill, text: visible[index] ? text : "" }))
+      .filter(({ fill }) => !(fillsHidden && fill))
+      .map(({ point, text }) => ({ ...point, text }));
     const target = handles[0];
     if (target.markers) target.markers.setMarkers(points);
     else target.markers = LWC.createSeriesMarkers(target.api, points);
@@ -304,6 +333,14 @@
     });
   }
 
+  // While a position is held its bars are tinted behind the candles: one full-height column
+  // per held bar in a histogram on its own hidden price scale, added first so it draws underneath.
+  function setBand(held) {
+    band.setData(
+      held ? held.data.map(([time, side]) => ({ time, value: 1, color: (side > 0 ? held.long : held.short).color })) : [],
+    );
+  }
+
   function build(spec) {
     hideTip();
     if (chart) chart.remove();
@@ -334,6 +371,17 @@
         if (chart === created) chart.applyOptions({ layout: { fontSize: 12 } });
       });
     }
+    band = chart.addSeries(
+      LWC.HistogramSeries,
+      {
+        priceScaleId: "held",
+        priceLineVisible: false,
+        lastValueVisible: false,
+        autoscaleInfoProvider: () => ({ priceRange: { minValue: 0, maxValue: 1 } }),
+      },
+      0,
+    );
+    chart.priceScale("held").applyOptions({ scaleMargins: { top: 0, bottom: 0 } });
     for (const series of spec.series) {
       const api = chart.addSeries(SERIES[series.type], options(series), series.pane);
       handles.push({ api, data: [] });
@@ -355,10 +403,11 @@
   function fill(spec) {
     spec.series.forEach((series, index) => {
       const data = rows(series);
-      handles[index].api.applyOptions({ priceFormat: priceFormat(series) });
+      handles[index].api.applyOptions(options(series));
       handles[index].api.setData(data);
       handles[index].data = data;
     });
+    setBand(spec.held);
     setMarkers(spec.markers);
     setPosition(spec.position);
     const panes = chart.panes();
