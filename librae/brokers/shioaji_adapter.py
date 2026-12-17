@@ -468,13 +468,15 @@ class ShioajiAdapter:
             first_query_day = _dateless_first_intraday_day(limit, timeframe, resolved_calendar)
             last_query_day = today
         if dateless:
+            streamed, earlier = self._streamed_contract(contract, resolved_calendar)
             df, complete_through = self._bar_stream.minutes(
-                self._streamed_contract(contract, resolved_calendar),
+                streamed,
                 first_query_day,
                 last_query_day,
                 resolved_calendar,
                 complete_only=drop_incomplete,
                 series=str(contract.code),
+                earlier=earlier,
             )
         else:
             df = self._kbars_minutes(contract, first_query_day, last_query_day, resolved_calendar)
@@ -922,38 +924,50 @@ class ShioajiAdapter:
             raise ValueError(f"Unknown symbol: {symbol}")
         return contract
 
-    def _streamed_contract(self, contract: object, calendar_id: str) -> object:
-        """The dated contract a live poll of ``contract`` subscribes to and asks ``kbars()`` for.
+    def _streamed_contract(
+        self, contract: object, calendar_id: str
+    ) -> tuple[object, tuple[int, object] | None]:
+        """What a live poll of ``contract`` streams, and where its minutes switch.
 
-        An R1/R2 alias stands for its ``target_code``, unless that month has
-        stopped trading (``SymbolInfo.last_trading_close``): then for the
-        next month, which trades on to the session's close. On the 202612
-        final settlement day (2026-12-16) the SDK's MXFR1 still named the
-        expiring MXFL6 at a 13:48 login, 18 minutes after its last trade, and
-        a run polling the alias served none of MXFA7's 13:30-13:44 minutes,
-        though the alias named MXFA7 and was seeded again from 13:55. The
-        dated contract is looked up once a session.
+        A registered R1 alias reads as the venue's stored R1: a month through
+        its last trade (``SymbolInfo.last_trading_close``, 13:30 on a TAIFEX
+        index future's final settlement day), the next month from then on,
+        which trades to the session's close. So from the latest last trade on
+        the poll subscribes to, and asks ``kbars()`` for, the dated contract
+        the alias stands for, and the next month while the alias still names
+        the one that stopped; minutes before it are the alias's ``kbars()``.
+        Returned as the dated contract, looked up once a session, and the
+        switch's start with the alias. On the 202612 final settlement day
+        (2026-12-16) the SDK's MXFR1 still named the expiring MXFL6 at a 13:48
+        login, 18 minutes after its last trade, and a run polling the alias
+        served none of MXFA7's 13:30-13:44 minutes, though the alias named
+        MXFA7 and was seeded again from 13:55. Any other contract, R2
+        included, is polled as itself.
         """
+        code = str(getattr(contract, "code", ""))
         target = str(getattr(contract, "target_code", "") or "")
-        if not target:
-            return contract
-        month = _expired_month(str(contract.code))
-        if month is not None and target == _dated_code(contract, month):
+        expiry = _latest_expiry(code) if target and code.endswith("R1") else None
+        if expiry is None:
+            return contract, None
+        month, switch = expiry
+        if target == _dated_code(contract, month):
             index = int(month[:4]) * 12 + int(month[4:])
             month = f"{index // 12}{index % 12 + 1:02d}"
             target = _dated_code(contract, month)
+            following: str | None = month
         else:
-            month = None
+            following = None
 
         def lookup() -> object:
             dated = self._resolve_contract(target)
-            if month is not None:
+            if following is not None:
                 self._validate_contract_selection(
-                    dated, continuous_alias=False, contract_month=month
+                    dated, continuous_alias=False, contract_month=following
                 )
             return dated
 
-        return self._bar_stream.contract(lookup, calendar_id, key=target)
+        dated = self._bar_stream.contract(lookup, calendar_id, key=target)
+        return dated, (switch.value, contract)
 
     def _validate_contract_selection(
         self,
@@ -1030,17 +1044,23 @@ def _dated_code(alias: object, contract_month: str) -> str:
     return f"{root}{_MONTH_LETTERS[int(contract_month[4:]) - 1]}{contract_month[3]}"
 
 
-def _expired_month(symbol: str) -> str | None:
-    """The current Taipei month once its contract of ``symbol``'s product has
-    stopped trading, or None (also for a symbol not in the registry)."""
+def _latest_expiry(symbol: str) -> tuple[str, pd.Timestamp] | None:
+    """The month of registered ``symbol``'s product that last stopped trading, and
+    when: this Taipei month's or the last one's, whose last trading day a
+    closure can move into this one. None for any other symbol or month."""
     try:
         info = get_symbol(symbol)
     except KeyError:
         return None
     now = pd.Timestamp.now(tz=_TAIPEI)
-    month = f"{now.year}{now.month:02d}"
-    last_trade = info.last_trading_close(month)
-    return month if last_trade is not None and now >= last_trade else None
+    index = now.year * 12 + now.month - 1
+    for month in (f"{i // 12}{i % 12 + 1:02d}" for i in (index, index - 1)):
+        last_trade = info.last_trading_close(month)
+        if last_trade is None:
+            return None
+        if last_trade <= now:
+            return month, last_trade
+    return None
 
 
 def _to_date(dt: datetime | str) -> date:

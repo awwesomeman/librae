@@ -55,10 +55,14 @@ Part of the [architecture](../../architecture.md).
   ends `LiveTrader.run` without a clean stop, once its state is written, so the
   process supervisor starts it again with a new login
   ([rules](../guides/engine-usage/live-operations.md#data-readiness-and-staleness-live-and-sim)).
-  An R1/R2 alias is polled as the dated contract it names, and from that
-  month's last trade on as the next month, since the SDK's alias still
-  names the expiring month after it (`_streamed_contract` in
-  `librae/brokers/shioaji_adapter.py`). The rules and
+  A registered R1 alias reads as the venue's stored R1: the expiring month
+  through its last trade, the next month from then on. From the latest last
+  trade the poll streams the dated contract the alias names, or the next
+  month while the SDK's alias still names the one that stopped, and earlier
+  minutes are the alias's `kbars()` (`_streamed_contract` in
+  `librae/brokers/shioaji_adapter.py`); so R1 and R2 both read the new month
+  until the SDK moves R2. Other contracts, R2 included, are polled as
+  themselves. The rules and
   their evidence are in `librae/brokers/shioaji_stream.py`. That path is
   verified on TAIFEX futures only: a `fetch_ohlcv` without dates of any other
   contract (stock, index, option) raises `ValueError` rather than poll

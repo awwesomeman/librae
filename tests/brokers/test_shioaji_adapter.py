@@ -834,11 +834,12 @@ class TestDatelessPoll:
         pd.testing.assert_frame_equal(polled, whole, check_dtype=False)
         assert kbars.call_count == 1, "one kbars() query per poll"
 
-    def test_a_warmup_sized_daily_poll_stays_one_query(self, monkeypatch):
+    def test_a_warmup_sized_daily_poll_stays_one_query_a_contract(self, monkeypatch):
+        """The alias before the 202610 expiry, its next month after it."""
         polled, kbars = self._poll(monkeypatch, "1d", limit=5000)
 
         assert list(polled.index) == [_taipei("2026-10-30 15:00")]
-        assert kbars.call_count == 1
+        assert kbars.call_count == 2
 
     def test_an_intraday_poll_asks_for_the_dateless_window_by_date(self, monkeypatch):
         polled, kbars = self._poll(monkeypatch, "1h", limit=2)
@@ -887,10 +888,11 @@ class TestDatelessWarmupPoll:
         assert bars.index[0] < _taipei("2026-10-22 13:45")
         assert queries == [("2026-10-22", "2026-10-27")]
 
-    def test_a_poll_reaching_past_a_month_stays_one_query(self, monkeypatch):
+    def test_a_poll_reaching_past_a_month_stays_one_query_a_contract(self, monkeypatch):
+        """The alias before the 202610 expiry, its next month after it."""
         bars, queries = self._poll(monkeypatch, "2026-11-04 10:00:30", limit=50_000)
 
-        assert queries == [("2026-10-06", "2026-11-04")]
+        assert queries == [("2026-10-06", "2026-10-21"), ("2026-10-21", "2026-11-04")]
         assert bars.index[0] == _taipei("2026-10-21 15:00")
 
     def test_a_coarse_poll_past_the_calendar_stays_within_a_month(self, monkeypatch):
@@ -942,7 +944,11 @@ class TestDatelessWarmupPoll:
                 )
         queries = [(c.kwargs["start"], c.kwargs["end"]) for c in adapter._api.kbars.call_args_list]
 
-        assert queries == [("2026-10-06", "2026-11-04"), ("2026-11-04", "2026-11-05")]
+        assert queries == [
+            ("2026-10-06", "2026-10-21"),
+            ("2026-10-21", "2026-11-04"),
+            ("2026-11-04", "2026-11-05"),
+        ]
         assert adapter._bar_stream._queries_today == 1
 
     def test_a_short_poll_keeps_yesterday_and_today(self, monkeypatch):
@@ -1093,9 +1099,10 @@ class TestSimRestartQueryBudget:
         assert "TXFR1" in trader._warmup_exhausted
         assert adapter._api.kbars.call_count == stream._queries_today
         assert seeded <= 5
-        # One refill settles the minutes before the subscription; re-probes
-        # read the book the seeds left.
-        assert adapter._api.kbars.call_count <= seeded + 1 < _DAILY_KBARS_BUDGET
+        # One refill settles the minutes before the subscription, asking the
+        # alias and its month apart as the window reaches the 202610 expiry;
+        # re-probes read the book the seeds left.
+        assert adapter._api.kbars.call_count <= seeded + 2 < _DAILY_KBARS_BUDGET
 
 
 class TestDatelessPollRefusal:
