@@ -33,20 +33,26 @@ _DRAWDOWN_COLOR = "#6b7f8c"
 _LINE_COLORS = (_ACCENT, "#33454f", "#8a9aa4", "#c2ccd2")
 _UP_COLOR = "#16a34a"
 _DOWN_COLOR = "#dc2626"
-# A fill uses hues the candles do not, as on TradingView's strategy tester: entries blue and
-# exits purple, the arrow pointing up for a buy (below its bar) and down for a sell (above it),
-# so no marker covers a candle or is read as a rising or falling bar. The ribbon along the
-# bottom of the price pane shows the side held: long blue, short orange. The orange is darkened
-# to keep 3:1 contrast on the white plot.
-_ENTRY = "#0072b2"
-_EXIT = "#9c27b0"
+# A fill uses hues the candles do not, and the colour follows the side of the position, as the
+# held ribbon along the bottom of the price pane does: long blue, short orange (darkened to keep
+# 3:1 contrast on the white plot). An exit is a neutral grey so it reads as secondary. The
+# arrow points up below its bar for a buy and down above it for a sell, so no marker covers a
+# candle or is read as a rising or falling bar.
 _LONG = "#0072b2"
 _SHORT = "#cc7a00"
+_EXIT = "#6b7280"
 _FILL_MARKERS = {
-    "Buy to open": ("arrowUp", _ENTRY),
+    "Buy to open": ("arrowUp", _LONG),
+    "Sell to open": ("arrowDown", _SHORT),
     "Buy to close": ("arrowUp", _EXIT),
-    "Sell to open": ("arrowDown", _ENTRY),
     "Sell to close": ("arrowDown", _EXIT),
+}
+# What the legend calls each fill; the two exits share a colour and one entry.
+_FILL_LEGEND = {
+    "Buy to open": "Long entry",
+    "Sell to open": "Short entry",
+    "Buy to close": "Exit",
+    "Sell to close": "Exit",
 }
 _OTHER_MARKERS = (("circle", _ACCENT), ("square", "#33454f"))
 _POSITION_COLORS = {1: _UP_COLOR, -1: _DOWN_COLOR, 0: "#6b7f8c"}
@@ -180,12 +186,12 @@ def _number(value: float) -> str:
 
 
 def _marker_text(label: str, quantity: float | None) -> str:
-    """A fill's signed quantity, ``+1`` for a buy and ``\u22120.25`` for a sell.
+    """A fill's text on the chart: ``Long 1`` or ``Short 0.25`` for an entry, ``Close 1`` for an exit.
 
-    The chart appends `` @ price`` at its own price precision.
+    The quantity is the transaction size, unsigned; the price is in the tooltip.
     """
-    sign = "+" if label.startswith("Buy") else "\u2212"
-    return sign if quantity is None else f"{sign}{_number(quantity)}"
+    word = {"Buy to open": "Long", "Sell to open": "Short"}.get(label, "Close")
+    return word if quantity is None else f"{word} {_number(abs(quantity))}"
 
 
 def open_position(
@@ -271,7 +277,7 @@ def candles_with_markers(
     A marker sits on the bar whose period holds its time; one before the first
     bar is left out. Fill labels get a fixed shape and color (see
     ``_FILL_MARKERS``), a place below the bar for a buy and above it for a sell,
-    and the text ``+1`` or ``\u22121``; any other label takes the next of
+    and the text ``Long 1``, ``Short 1`` or ``Close 1``; any other label takes the next of
     ``_OTHER_MARKERS`` at its price. Markers from ``queries.fill_markers`` also
     carry the fill's own time, quantity and, for a close, what it realized, for
     the chart's tooltip, and a ribbon along the bottom of the chart marks the bars a position
@@ -314,6 +320,7 @@ def candles_with_markers(
             if fill and str(row.label) in _FILL_MARKERS:
                 quantity = placed[-1].get("quantity")
                 placed[-1]["text"] = _marker_text(str(row.label), quantity)
+                placed[-1]["legend"] = _FILL_LEGEND[str(row.label)]
         fills = markers[markers["label"].astype(str).isin(_FILL_MARKERS)]
         held = _held_runs(candles["time"], fills)
     return _spec(

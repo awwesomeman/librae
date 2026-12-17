@@ -249,11 +249,12 @@ delayed bar; an
 engine that stopped reporting is Stalled whether the market is open or not. Positions
 draws an open position as a dashed line at its entry price, titled with its size and
 unrealized P&L, and opens the price chart from the bar it was entered on. Fills are
-marked with small arrows, blue for an entry and purple for an exit, pointing up and drawn
-below the bar for a buy and pointing down above it for a sell, with their quantity; the exact
-price is in the tooltip. A thin ribbon along the bottom of the chart marks the bars a position
-was held in, blue for long and orange for short. When bars are too narrow to tell markers
-apart, only the ribbon stays; zooming in brings the markers back.
+marked with small arrows, pointing up below the bar for a buy and down above it for a sell:
+blue for a long entry, orange for a short entry and grey for an exit, each with its side and
+size (`Long 1`, `Short 1`, `Close 1`) where it fits; the exact price is in the tooltip. A thin
+ribbon along the bottom of the chart marks the bars a position was held in, in the same blue
+(long) and orange (short). When bars are too narrow to tell markers apart, only the ribbon
+stays; zooming in brings the markers back.
 Performance shows a bankrupt account, and Runtime Events spell out each margin call.
 
 Time-series charts use TradingView Lightweight Charts, bundled in the package

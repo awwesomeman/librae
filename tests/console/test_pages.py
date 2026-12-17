@@ -1875,7 +1875,7 @@ def test_the_open_position_is_a_line_and_the_view_opens_from_its_entry(monkeypat
     data = eth["series"][0]["data"]
     assert data[-1 - 840][0] == eth["focus_from"]
     assert len(data) - 840 - 1 < len(data) - charts.RECENT_POINTS
-    assert any(m["text"] == "\u22124" for m in eth["markers"])
+    assert any(m["text"] == "Short 4" for m in eth["markers"])
 
     # A chosen closed trade is charted on its own: no position line.
     symbol.set_value("BTCUSDT").run()

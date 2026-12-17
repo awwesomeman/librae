@@ -41,13 +41,19 @@ def test_fill_markers_stand_apart_from_the_candles() -> None:
     markers = {marker["label"]: marker for marker in spec["markers"]}
 
     assert not {candle["up"], candle["down"]} & {marker["color"] for marker in markers.values()}
-    # The arrow points the way of the side, an entry is one colour and an exit another; buys
-    # sit below the bar and sells above it.
+    # The arrow points the way of the side; buys sit below the bar and sells above it.
     assert {m["shape"] for label, m in markers.items() if label.startswith("Buy")} == {"arrowUp"}
     assert {m["shape"] for label, m in markers.items() if label.startswith("Sell")} == {"arrowDown"}
-    assert markers["Buy to open"]["color"] == markers["Sell to open"]["color"]
-    assert markers["Buy to close"]["color"] == markers["Sell to close"]["color"]
-    assert markers["Buy to open"]["color"] != markers["Buy to close"]["color"]
+    # The colour follows the side of the position, as the held ribbon's does; exits are grey.
+    assert markers["Buy to open"]["color"] == charts._LONG
+    assert markers["Sell to open"]["color"] == charts._SHORT
+    assert markers["Buy to close"]["color"] == markers["Sell to close"]["color"] == charts._EXIT
+    assert [m["legend"] for m in spec["markers"]] == [
+        "Long entry",
+        "Exit",
+        "Short entry",
+        "Exit",
+    ]
     assert {m["placement"] for label, m in markers.items() if label.startswith("Buy")} == {
         "belowBar"
     }
@@ -57,7 +63,7 @@ def test_fill_markers_stand_apart_from_the_candles() -> None:
     assert [marker["price"] for marker in spec["markers"]] == [1.0, 1.2, 1.4, 1.6]
 
 
-def test_a_fill_is_written_on_the_chart_as_its_side_and_quantity() -> None:
+def test_a_fill_is_written_on_the_chart_as_its_side_and_size() -> None:
     events = pd.DataFrame(
         {
             "ts": [NOW, NOW + pd.Timedelta(minutes=1), NOW + pd.Timedelta(minutes=2)],
@@ -73,7 +79,7 @@ def test_a_fill_is_written_on_the_chart_as_its_side_and_quantity() -> None:
 
     spec = charts.candles_with_markers(_bars(2), queries.fill_markers(events))
 
-    assert [m["text"] for m in spec["markers"]] == ["+1", "\u22120.25", "+1,234.5"]
+    assert [m["text"] for m in spec["markers"]] == ["Long 1", "Close 0.25", "Close 1,234.5"]
     # Signals carry no quantity, so they have no text.
     signals = pd.DataFrame({"ts": [NOW], "price": [1.0], "label": ["Entry signal"]})
     assert "text" not in charts.candles_with_markers(_bars(2), signals)["markers"][0]
@@ -91,7 +97,7 @@ def test_the_chart_draws_the_placement_it_is_given_at_a_small_size() -> None:
 def test_marker_text_is_drawn_only_where_it_fits_and_the_position_title_never() -> None:
     script = (FRONTEND / "chart.js").read_text(encoding="utf-8")
 
-    assert "} @ ${format(" in script and "text.length * CHAR_WIDTH <= room" in script
+    assert 'text: marker.text ?? ""' in script and "text.length * CHAR_WIDTH <= room" in script
     # Only neighbours are compared, and the series is touched only when the drawn texts change.
     assert "index - 1, index + 1" in script and "if (key === shown) return;" in script
     # The text is placed again when the view moves or the plot is resized.
@@ -326,7 +332,7 @@ def test_fills_use_hues_the_candles_do_not_and_leave_the_candles_alone() -> None
     drawn = charts.candles_with_markers(_days(5), fills)
     plain = charts.candles_with_markers(_days(5), fills.iloc[0:0])
 
-    assert charts._ENTRY == "#0072b2" and charts._EXIT == "#9c27b0"
+    assert charts._LONG == "#0072b2" and charts._SHORT == "#cc7a00" and charts._EXIT == "#6b7280"
     assert plain["held"] is None
     for spec in (drawn, plain):
         assert [spec["series"][0]["up"], spec["series"][0]["down"]] == ["#16a34a", "#dc2626"]

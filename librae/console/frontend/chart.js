@@ -142,14 +142,16 @@
   }
 
   function drawLegend(markers) {
+    // One entry per legend name; the two exits share one, shown with both arrows.
     const seen = new Map();
     for (const marker of markers) {
-      if (!seen.has(marker.label)) seen.set(marker.label, marker);
+      const name = marker.legend ?? marker.label;
+      if (!seen.has(name)) seen.set(name, { color: marker.color, glyphs: new Set() });
+      seen.get(name).glyphs.add(GLYPHS[marker.shape]);
     }
-    const items = [...seen.values()].map(
-      (marker) =>
-        `<span><span class="mark" style="color:${marker.color}">${GLYPHS[marker.shape]}</span>` +
-        `${escape(marker.label)}</span>`,
+    const items = [...seen].map(
+      ([name, { color, glyphs }]) =>
+        `<span><span class="mark" style="color:${color}">${[...glyphs].join("")}</span>${escape(name)}</span>`,
     );
     const held = current.held;
     if (held) {
@@ -249,13 +251,13 @@
         color: marker.color,
         size: marker.quantity !== undefined ? 0.5 : 1,
       },
-      text: marker.text ? `${marker.text} @ ${format(current.series[0], marker.price)}` : "",
+      text: marker.text ?? "",
     }));
     shown = null;
     if (!placed.length && handles.length && handles[0].markers) handles[0].markers.setMarkers([]);
   }
 
-  // A fill's text is signed quantity and price. It is drawn only where it fits: when the
+  // A fill's text is its side and size. It is drawn only where it fits: when the
   // nearest other marker, on either side, is farther away than the text is wide and the text
   // stays inside the plot, so it never covers a neighbouring marker or its text. A phone-width
   // plot shows fewer of them, or none; the fill's details stay in the tooltip. Markers are in
