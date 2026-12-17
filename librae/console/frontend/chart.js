@@ -14,7 +14,11 @@
     area: LWC.AreaSeries,
   };
   const GLYPHS = { arrowUp: "▲", arrowDown: "▼", circle: "●", square: "■" };
-  const PLACEMENT = { arrowUp: "atPriceBottom", arrowDown: "atPriceTop" };
+  // Below this many pixels per bar, fill markers run together and only the held ribbon is drawn.
+  const MIN_MARKER_SPACING = 5;
+  // A fill's text runs past its marker into the neighbouring bars, so it is drawn only when bars
+  // are at least this wide.
+  const MIN_TEXT_SPACING = 20;
 
   const frame = document.getElementById("frame");
   const plot = document.getElementById("plot");
@@ -26,6 +30,8 @@
   let layout = null;
   let current = null;
   let handles = [];
+  let ribbon = null;
+  let fillsHidden = false;
   let markersByTime = new Map();
 
   function post(type, fields) {
@@ -139,15 +145,26 @@
   }
 
   function drawLegend(markers) {
+    // One entry per legend name; the two exits share one, shown with both arrows.
     const seen = new Map();
     for (const marker of markers) {
-      if (!seen.has(marker.label)) seen.set(marker.label, marker);
+      const name = marker.legend ?? marker.label;
+      if (!seen.has(name)) seen.set(name, { color: marker.color, glyphs: new Set() });
+      seen.get(name).glyphs.add(GLYPHS[marker.shape]);
     }
-    const items = [...seen.values()].map(
-      (marker) =>
-        `<span><span class="mark" style="color:${marker.color}">${GLYPHS[marker.shape]}</span>` +
-        `${escape(marker.label)}</span>`,
+    const items = [...seen].map(
+      ([name, { color, glyphs }]) =>
+        `<span><span class="mark" style="color:${color}">${[...glyphs].join("")}</span>${escape(name)}</span>`,
     );
+    const held = current.held;
+    if (held) {
+      for (const side of [held.long, held.short]) {
+        items.push(
+          `<span><span class="band" style="background:${side.color}"></span>` +
+            `${escape(side.label)}</span>`,
+        );
+      }
+    }
     const position = current.position;
     if (position) {
       items.push(`<span><span class="mark" style="color:${position.color}">&#9548;</span>${escape(position.label)}</span>`);
@@ -183,6 +200,10 @@
     return rows.join("");
   }
 
+  function isFill(marker) {
+    return marker.quantity !== undefined;
+  }
+
   // Markers have no tooltip of their own: the crosshair snaps to the bar a
   // marker sits on, so the fills of the bar under it are listed beside it.
   function hideTip() {
@@ -193,8 +214,9 @@
     const point = param.point;
     const inside =
       point && point.x >= 0 && point.y >= 0 && point.x <= plot.clientWidth && point.y <= plot.clientHeight;
-    const hits = param.time === undefined || !inside ? undefined : markersByTime.get(param.time);
-    if (!hits) {
+    const found = param.time === undefined || !inside ? undefined : markersByTime.get(param.time);
+    const hits = found && (fillsHidden ? found.filter((marker) => !isFill(marker)) : found);
+    if (!hits || !hits.length) {
       hideTip();
       return;
     }
@@ -220,36 +242,46 @@
       markersByTime.get(marker.time).push(marker);
     }
     drawLegend(markers);
-    // A buy points up from below its price and a sell points down from above
-    // it, so no marker covers the price it marks; anything else sits on it.
+    // A buy sits below its bar and a sell above it, so no fill covers a candle;
+    // anything else sits on its price. The fill's own price stays in the tooltip.
     placed = markers.map((marker) => ({
+      fill: isFill(marker),
       point: {
         time: marker.time,
-        position: PLACEMENT[marker.shape] || "atPriceMiddle",
+        position: marker.placement,
         price: marker.price,
         shape: marker.shape,
         color: marker.color,
-        size: marker.text ? 2 : 1,
+        size: marker.quantity !== undefined ? 0.5 : 1,
       },
-      text: marker.text ? `${marker.text} @ ${format(current.series[0], marker.price)}` : "",
+      text: marker.text ?? "",
     }));
     shown = null;
     if (!placed.length && handles.length && handles[0].markers) handles[0].markers.setMarkers([]);
   }
 
-  // A fill's text is signed quantity and price. It is drawn only where it fits: when the
+  // A fill's text is its side and size. It is drawn only where it fits: when the
   // nearest other marker, on either side, is farther away than the text is wide and the text
   // stays inside the plot, so it never covers a neighbouring marker or its text. A phone-width
   // plot shows fewer of them, or none; the fill's details stay in the tooltip. Markers are in
   // time order, so only the neighbours are compared, and the series is touched only when the
   // set of texts drawn changes. Run whenever the view or the plot's size changes.
   const CHAR_WIDTH = 7;
+  function barSpacing() {
+    const scale = chart.timeScale();
+    const [a, b] = [scale.logicalToCoordinate(0), scale.logicalToCoordinate(1)];
+    return a === null || b === null ? Infinity : Math.abs(b - a);
+  }
+
   function placeMarkers() {
     if (!handles.length || !placed.length) return;
+    const spacing = barSpacing();
+    const tight = spacing < MIN_MARKER_SPACING;
+    fillsHidden = tight && placed.some(({ fill }) => fill);
     const xs = placed.map(({ point }) => chart.timeScale().timeToCoordinate(point.time));
     const edge = chart.timeScale().width();
     const visible = placed.map(({ text }, index) => {
-      if (!text || xs[index] === null) return false;
+      if (!text || xs[index] === null || spacing < MIN_TEXT_SPACING) return false;
       // Centred on its marker, the text needs half its width to each edge of the plot.
       let room = 2 * Math.min(xs[index], edge - xs[index]);
       for (const at of [index - 1, index + 1]) {
@@ -257,13 +289,18 @@
       }
       return text.length * CHAR_WIDTH <= room;
     });
-    const key = visible.map(Number).join("");
+    const key = visible.map(Number).join("") + (fillsHidden ? "|" : "");
     if (key === shown) return;
     shown = key;
-    const points = placed.map(({ point, text }, index) => ({ ...point, text: visible[index] ? text : "" }));
+    const points = placed
+      .map(({ point, text, fill }, index) => ({ point, fill, text: visible[index] ? text : "" }))
+      .filter(({ fill }) => !(fillsHidden && fill))
+      .map(({ point, text }) => ({ ...point, text }));
     const target = handles[0];
+    // Markers beside a bar would otherwise pad the price axis to make room for them, squashing
+    // the candles; the axis's own margins leave room for them.
     if (target.markers) target.markers.setMarkers(points);
-    else target.markers = LWC.createSeriesMarkers(target.api, points);
+    else target.markers = LWC.createSeriesMarkers(target.api, points, { autoScale: false });
   }
 
   // The view opens on the newest bars, or from the bar an open position was
@@ -304,6 +341,48 @@
     });
   }
 
+  // While a position is held, a thin ribbon along the bottom of the price pane shows its side:
+  // one rectangle per stretch of held bars, from the left edge of the first to the right edge
+  // of the last, so it has no seams. A series primitive draws it over the plot rather than as a
+  // series, so it never takes part in the price axis's fit.
+  const RIBBON_HEIGHT = 5;
+  function ribbonPrimitive() {
+    let held = null;
+    let redraw = () => {};
+    const view = {
+      zOrder: () => "top",
+      renderer: () => ({
+        draw(target) {
+          if (!held) return;
+          target.useBitmapCoordinateSpace(({ context, bitmapSize, horizontalPixelRatio, verticalPixelRatio }) => {
+            const half = barSpacing() / 2;
+            const edge = isFinite(half) ? half : 0;
+            const height = Math.round(RIBBON_HEIGHT * verticalPixelRatio);
+            for (const [first, last, side] of held.runs) {
+              const [a, b] = [chart.timeScale().timeToCoordinate(first), chart.timeScale().timeToCoordinate(last)];
+              if (a === null || b === null) continue;
+              const left = Math.max(0, Math.round((a - edge) * horizontalPixelRatio));
+              const right = Math.min(bitmapSize.width, Math.round((b + edge) * horizontalPixelRatio));
+              if (right <= left) continue;
+              context.fillStyle = (side > 0 ? held.long : held.short).color;
+              context.fillRect(left, bitmapSize.height - height, right - left, height);
+            }
+          });
+        },
+      }),
+    };
+    return {
+      paneViews: () => [view],
+      attached: ({ requestUpdate }) => {
+        redraw = requestUpdate;
+      },
+      set(next) {
+        held = next;
+        redraw();
+      },
+    };
+  }
+
   function build(spec) {
     hideTip();
     if (chart) chart.remove();
@@ -338,6 +417,8 @@
       const api = chart.addSeries(SERIES[series.type], options(series), series.pane);
       handles.push({ api, data: [] });
     }
+    ribbon = ribbonPrimitive();
+    handles[0].api.attachPrimitive(ribbon);
     chart.timeScale().subscribeVisibleLogicalRangeChange(placeMarkers);
     chart.subscribeCrosshairMove((param) => {
       showTip(param);
@@ -355,10 +436,11 @@
   function fill(spec) {
     spec.series.forEach((series, index) => {
       const data = rows(series);
-      handles[index].api.applyOptions({ priceFormat: priceFormat(series) });
+      handles[index].api.applyOptions(options(series));
       handles[index].api.setData(data);
       handles[index].data = data;
     });
+    ribbon.set(spec.held);
     setMarkers(spec.markers);
     setPosition(spec.position);
     const panes = chart.panes();
