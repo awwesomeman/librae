@@ -16,6 +16,9 @@
   const GLYPHS = { arrowUp: "▲", arrowDown: "▼", circle: "●", square: "■" };
   // Below this many pixels per bar, fill markers run together and only the held ribbon is drawn.
   const MIN_MARKER_SPACING = 5;
+  // A fill's text runs past its marker into the neighbouring bars, so it is drawn only when bars
+  // are at least this wide.
+  const MIN_TEXT_SPACING = 20;
 
   const frame = document.getElementById("frame");
   const plot = document.getElementById("plot");
@@ -272,12 +275,13 @@
 
   function placeMarkers() {
     if (!handles.length || !placed.length) return;
-    const tight = barSpacing() < MIN_MARKER_SPACING;
+    const spacing = barSpacing();
+    const tight = spacing < MIN_MARKER_SPACING;
     fillsHidden = tight && placed.some(({ fill }) => fill);
     const xs = placed.map(({ point }) => chart.timeScale().timeToCoordinate(point.time));
     const edge = chart.timeScale().width();
     const visible = placed.map(({ text }, index) => {
-      if (!text || xs[index] === null) return false;
+      if (!text || xs[index] === null || spacing < MIN_TEXT_SPACING) return false;
       // Centred on its marker, the text needs half its width to each edge of the plot.
       let room = 2 * Math.min(xs[index], edge - xs[index]);
       for (const at of [index - 1, index + 1]) {

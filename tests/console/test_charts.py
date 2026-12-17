@@ -98,6 +98,8 @@ def test_marker_text_is_drawn_only_where_it_fits_and_the_position_title_never() 
     script = (FRONTEND / "chart.js").read_text(encoding="utf-8")
 
     assert 'text: marker.text ?? ""' in script and "text.length * CHAR_WIDTH <= room" in script
+    # No text at all on narrow bars, where it would run into the neighbouring candles.
+    assert "const MIN_TEXT_SPACING = 20" in script and "spacing < MIN_TEXT_SPACING" in script
     # Only neighbours are compared, and the series is touched only when the drawn texts change.
     assert "index - 1, index + 1" in script and "if (key === shown) return;" in script
     # The text is placed again when the view moves or the plot is resized.
