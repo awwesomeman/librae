@@ -39,7 +39,11 @@ class FakeValueError(FakeSdkError, ValueError):
     """Stands in for shioaji.ShioajiValueError."""
 
 
-class FakeTokenError(FakeSdkError):
+class FakeAuthError(FakeSdkError):
+    """Stands in for shioaji.AuthError, a call without a valid session."""
+
+
+class FakeTokenError(FakeAuthError):
     """Stands in for shioaji.TokenError."""
 
 
@@ -203,7 +207,9 @@ def sdk(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "shioaji",
-        SimpleNamespace(ShioajiError=FakeSdkError, TokenError=FakeTokenError),
+        SimpleNamespace(
+            ShioajiError=FakeSdkError, AuthError=FakeAuthError, TokenError=FakeTokenError
+        ),
     )
 
 
@@ -946,6 +952,14 @@ class TestLostSession:
 
         # The adapter logged in at 09:00, the clock's start.
         with pytest.raises(BrokerSessionLostError, match="since 2026-11-05T01:20:05"):
+            _poll(adapter, clock, "2026-11-05 09:20:05")
+
+    def test_a_lookup_without_a_session_ends_the_process_at_once(self, adapter, session, clock):
+        """A logout made every contract lookup raise AuthError, not TokenError."""
+        _poll(adapter, clock, "2026-11-05 09:19:05")
+        session.lookup_error = FakeAuthError("Not authenticated")
+
+        with pytest.raises(BrokerSessionLostError, match="FakeAuthError: Not authenticated"):
             _poll(adapter, clock, "2026-11-05 09:20:05")
 
     def test_a_token_refused_soon_after_login_waits_out_the_window(

@@ -38,6 +38,10 @@ class BrokerSessionLostError(Exception):
     for a required symbol, ends the run between poll cycles once its state
     is written (``LiveTrader._exit_on_session_lost``): its supervisor starts
     a new process, which reconnects and recovers its state.
+
+    An order adapter's read may raise it too, for a session it knows only a
+    new login restores (``OrderAdapter``). The cycle fails, and the run ends
+    the same way, at any hour, rather than halt on the reads that follow.
     """
 
 

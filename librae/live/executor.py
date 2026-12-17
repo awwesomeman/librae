@@ -332,7 +332,9 @@ class OrderAdapter(Protocol):
     """Required live order lifecycle and position-reconciliation gateway.
 
     A read the venue left unanswered raises ``BrokerUnavailableError``, as
-    that error describes; every other failure keeps its own type.
+    that error describes, and one on a session the adapter knows only a new
+    login restores may raise ``BrokerSessionLostError``, which ends the run
+    for one; every other failure keeps its own type.
 
     An adapter whose venue cannot carry Librae's full client order id may
     additionally declare ``broker_client_order_id(client_order_id) -> str``.

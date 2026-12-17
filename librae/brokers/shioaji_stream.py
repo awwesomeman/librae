@@ -48,10 +48,14 @@ restarted, eight hours later, and on 2026-12-09 every poll raised
 for eight and a half hours. Once calls have kept failing for
 ``_SESSION_LOST_AFTER_NS`` with none going through, the first poll that
 fails while the session is due ends the process with
-``BrokerSessionLostError``. A ``TokenError`` does say: the session's token
-is invalid or expired (HTTP 401, shioaji 1.7.0 type stub), so it counts at
-once, though no sooner than ``_SESSION_LOST_AFTER_NS`` after the login,
-which keeps a restart loop as slow as that constant's comment says.
+``BrokerSessionLostError``. An ``AuthError`` does say: the call had no
+valid session, "session expired or logged out", and ``TokenError``, an
+invalid or expired token (HTTP 401), derives from it (shioaji 1.7.0 type
+stub); after a logout on the simulation venue on 2026-12-16 every contract
+lookup raised it. So it counts at once (``counts_as_lost``), though no
+sooner than ``_SESSION_LOST_AFTER_NS`` after the login, which keeps a
+restart loop as slow as that constant's comment says. The adapter's order
+and position reads apply the same rule, at any hour.
 
 The session is due while the contract's market is in session, and while a
 poll still owes one of its minutes: the last minutes of a closed segment,
@@ -171,9 +175,9 @@ def _is_sdk_error(error: Exception) -> bool:
     return sdk is not None and isinstance(error, sdk.ShioajiError)
 
 
-def _is_token_error(error: Exception) -> bool:
+def _is_auth_error(error: Exception) -> bool:
     sdk = sys.modules.get("shioaji")
-    return sdk is not None and isinstance(error, sdk.TokenError)
+    return sdk is not None and isinstance(error, sdk.AuthError)
 
 
 def _in_session(at_ns: int, calendar_id: str) -> bool:
@@ -624,6 +628,10 @@ class ShioajiBarStream:
                 )
             return book.frame(first_day, complete_only=complete_only)
 
+    def counts_as_lost(self, error: Exception) -> bool:
+        """Whether ``error`` alone says this login's session is gone (see the module docstring)."""
+        return _is_auth_error(error) and _now_ns() >= self._login_ns + _SESSION_LOST_AFTER_NS
+
     def _sdk_call[R](
         self, call: Callable[..., R], *args: Any, kind: Literal["session", "lookup"] = "session"
     ) -> R:
@@ -634,11 +642,7 @@ class ShioajiBarStream:
             if _is_sdk_error(error):
                 now = _now_ns()
                 first, _, lost = self._failing.get(kind, (now, "", False))
-                lost = (
-                    lost
-                    or now >= first + _SESSION_LOST_AFTER_NS
-                    or (_is_token_error(error) and now >= self._login_ns + _SESSION_LOST_AFTER_NS)
-                )
+                lost = lost or now >= first + _SESSION_LOST_AFTER_NS or self.counts_as_lost(error)
                 self._failing[kind] = (first, f"{type(error).__name__}: {error}", lost)
             raise
         if kind == "session":

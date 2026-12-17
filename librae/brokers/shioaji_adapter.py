@@ -59,6 +59,7 @@ from librae.live.executor import (
     OrderBelowVenueMinimumError,
     PositionRequest,
 )
+from librae.live.interfaces import BrokerSessionLostError
 
 from .base import (
     AdapterInfo,
@@ -117,19 +118,18 @@ _UNANSWERED_ERRORS = ("ShioajiConnectionError", "ShioajiTimeoutError", "SystemMa
 # "code: NotReady, SubCode(SessionNotEstablished)" (see ``shioaji_stream``).
 _NO_SESSION_SUBCODE = "SubCode(SessionNotEstablished)"
 
-# The SDK's type for a call without a valid session, "session expired or
-# logged out"; ``TokenError``, an invalid or expired token, derives from it
-# (shioaji 1.7.0 type stub). After a logout on the simulation venue the
-# contract lookups and the position read raised it (2026-12-16). Only a new
-# login clears it: ``shioaji_stream`` says when a live poll ends the process
-# for one.
+# The SDK's type for a call without a valid session, which only a new login
+# clears (``ShioajiBarStream.counts_as_lost``). Once the stream counts it as
+# the session lost, a read raises ``BrokerSessionLostError``, whatever the
+# hour, so the run ends for that login rather than skip reconciliation
+# rounds until it halts; until then, just after a login, it is unanswered.
 _NO_SESSION_ERROR = "AuthError"
 
 
 def _unanswered_reads_unavailable[**P, R](
     read: Callable[Concatenate[ShioajiAdapter, P], R],
 ) -> Callable[Concatenate[ShioajiAdapter, P], R]:
-    """Classify a reconciliation or order status read Shioaji left unanswered.
+    """Classify a reconciliation or order status read Shioaji left unanswered or lost its session.
 
     Every other SDK error keeps its type and fails closed.
     """
@@ -153,6 +153,10 @@ def _unanswered_reads_unavailable[**P, R](
             )
             if not (isinstance(exc, unanswered) or no_session):
                 raise
+            if self._bar_stream.counts_as_lost(exc):
+                raise BrokerSessionLostError(
+                    f"Shioaji session lost: {type(exc).__name__}: {exc}"
+                ) from exc
             raise BrokerUnavailableError(str(exc)) from exc
 
     return wrapper
