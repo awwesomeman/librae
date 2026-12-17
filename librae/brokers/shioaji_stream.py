@@ -477,15 +477,18 @@ class ShioajiBarStream:
         self._inbox: deque[tuple] = deque(maxlen=_INBOX_SIZE)
         self._books: dict[str, _MinuteBook] = {}
         self._subscribed: dict[str, Any] = {}  # stream code -> contract it was asked with
+        self._contracts: dict[str, Any] = {}  # lookups kept for the session (contract())
         self._lost: set[str] = set()  # stream codes whose subscription a lost connection ended
         self._callbacks_set = False
         self._budget_day: date | None = None
         self._queries_today = 0
         self._login_ns = _now_ns()  # the adapter builds the stream on login
         # Of the session's calls ("session": kbars(), subscribe(),
-        # unsubscribe()) and of contract lookups ("lookup"): when the first
-        # error since one went through came, what the latest said, and
-        # whether the session counts as lost by now.
+        # unsubscribe()), of a poll's contract lookups ("lookup") and of those
+        # kept for the session ("kept"), each its own, so a lookup that goes
+        # through does not clear one that keeps failing: when the first error
+        # since one went through came, what the latest said, and whether the
+        # session counts as lost by now.
         self._failing: dict[str, tuple[int, str, bool]] = {}
 
     # -- SDK callbacks: they only append, as Shioaji asks of quote callbacks.
@@ -520,10 +523,20 @@ class ShioajiBarStream:
 
     # -- polling -------------------------------------------------------------
 
-    def contract[R](self, lookup: Callable[[], R], calendar_id: str) -> R:
-        """``lookup()``, a live poll's contract lookup, counted toward a lost session."""
+    def contract[R](
+        self, lookup: Callable[[], R], calendar_id: str, *, key: str | None = None
+    ) -> R:
+        """``lookup()``, a live poll's contract lookup, counted toward a lost session.
+
+        With ``key``, the first answer is kept for the session under it.
+        """
         with self._lock, self._ending_lost_session(calendar_id):
-            return self._sdk_call(lookup, kind="lookup")
+            if key is not None and key in self._contracts:
+                return self._contracts[key]
+            found = self._sdk_call(lookup, kind="lookup" if key is None else "kept")
+            if key is not None:
+                self._contracts[key] = found
+            return found
 
     def minutes(
         self,
@@ -533,17 +546,23 @@ class ShioajiBarStream:
         calendar_id: str,
         *,
         complete_only: bool,
+        series: str | None = None,
+        earlier: tuple[int, Any] | None = None,
     ) -> tuple[pd.DataFrame, int | None]:
         """Minutes of ``contract`` stamped ``first_day`` to ``last_day``.
 
         Returns them start-stamped in UTC, as ``shioaji_kbar_starts`` leaves
         ``kbars()`` minutes, with the start before which every one is
-        complete (see ``_MinuteBook.frame``).
+        complete (see ``_MinuteBook.frame``). ``series`` is what was polled,
+        ``contract``'s code by default; for an alias, ``contract`` is the
+        dated contract it stands for, and a new one replaces the last's
+        minutes. ``earlier``, a start and a contract, has ``kbars()`` of that
+        contract answer for the minutes before the start.
         """
         stream_code = str(getattr(contract, "target_code", "") or contract.code)
         with self._lock, self._ending_lost_session(calendar_id):
             self._drain()
-            book = self._book(contract, stream_code, calendar_id)
+            book = self._book(series or str(contract.code), stream_code, calendar_id)
             if stream_code not in self._subscribed:
                 self._subscribe(contract, stream_code)
             now = _now_ns()
@@ -576,8 +595,8 @@ class ShioajiBarStream:
                 if due:
                     book.last_refill_ns = now
                 try:
-                    answer = self._sdk_call(
-                        self._query_minutes, contract, query_from, last_day, calendar_id
+                    answer = self._ask_kbars(
+                        stream_code, contract, query_from, last_day, calendar_id, earlier
                     )
                 except Exception:
                     # A failed query settles nothing either, and still
@@ -628,12 +647,56 @@ class ShioajiBarStream:
                 )
             return book.frame(first_day, complete_only=complete_only)
 
+    def _ask_kbars(
+        self,
+        stream_code: str,
+        contract: Any,
+        first_day: date,
+        last_day: date,
+        calendar_id: str,
+        earlier: tuple[int, Any] | None,
+    ) -> pd.DataFrame:
+        """kbars() of ``contract``, but of ``earlier``'s contract before its start.
+
+        Asked of both only when the window reaches back to the start's day,
+        the second query spending the budget too. The window then holds
+        session minutes on both sides, so one empty half is a query that went
+        unanswered (Shioaji answers empty once its traffic cap is spent):
+        it raises, settling nothing, rather than replace the minutes it
+        lacks. Both empty is one empty answer (``take_kbars``).
+        """
+        query = self._query_minutes
+        if earlier is None:
+            return self._sdk_call(query, contract, first_day, last_day, calendar_id)
+        start, before = earlier
+        day = pd.Timestamp(start, tz=UTC).tz_convert(_TAIPEI).date()
+        if first_day > day:
+            return self._sdk_call(query, contract, first_day, last_day, calendar_id)
+        older = self._sdk_call(query, before, first_day, min(day, last_day), calendar_id)
+        self._spend_query(stream_code)
+        newer = self._sdk_call(query, contract, day, last_day, calendar_id)
+        if older.empty != newer.empty:
+            empty, other = (before, contract) if older.empty else (contract, before)
+            raise RuntimeError(
+                f"Shioaji kbars() of {getattr(empty, 'code', empty)} came back empty while "
+                f"{getattr(other, 'code', other)}'s did not; {stream_code}'s minutes wait "
+                "for the next query"
+            )
+        switch = pd.Timestamp(start, tz=UTC)
+        return pd.concat(
+            [older.loc[older["ts"] < switch], newer.loc[newer["ts"] >= switch]],
+            ignore_index=True,
+        )
+
     def counts_as_lost(self, error: Exception) -> bool:
         """Whether ``error`` alone says this login's session is gone (see the module docstring)."""
         return _is_auth_error(error) and _now_ns() >= self._login_ns + _SESSION_LOST_AFTER_NS
 
     def _sdk_call[R](
-        self, call: Callable[..., R], *args: Any, kind: Literal["session", "lookup"] = "session"
+        self,
+        call: Callable[..., R],
+        *args: Any,
+        kind: Literal["session", "lookup", "kept"] = "session",
     ) -> R:
         """``call(*args)``, recording whether the SDK answered it (see the module docstring)."""
         try:
@@ -678,8 +741,7 @@ class ShioajiBarStream:
             for book in self._books.values()
         )
 
-    def _book(self, contract: Any, stream_code: str, calendar_id: str) -> _MinuteBook:
-        code = str(contract.code)
+    def _book(self, code: str, stream_code: str, calendar_id: str) -> _MinuteBook:
         book = self._books.get(code)
         if book is not None and book.stream_code == stream_code and book.calendar_id == calendar_id:
             return book

@@ -37,6 +37,7 @@ import pandas as pd
 from librae.config.env import CredentialConfig, Secret
 from librae.config.symbols import (
     canonicalize_price_to_increment,
+    get_symbol,
 )
 from librae.core.trading_calendar import (
     TAIFEX_INDEX_CALENDAR,
@@ -467,12 +468,15 @@ class ShioajiAdapter:
             first_query_day = _dateless_first_intraday_day(limit, timeframe, resolved_calendar)
             last_query_day = today
         if dateless:
+            streamed, earlier = self._streamed_contract(contract, resolved_calendar)
             df, complete_through = self._bar_stream.minutes(
-                contract,
+                streamed,
                 first_query_day,
                 last_query_day,
                 resolved_calendar,
                 complete_only=drop_incomplete,
+                series=str(contract.code),
+                earlier=earlier,
             )
         else:
             df = self._kbars_minutes(contract, first_query_day, last_query_day, resolved_calendar)
@@ -852,10 +856,7 @@ class ShioajiAdapter:
         assert month is not None
         alias = self._resolve_contract(venue_symbol)
         self._validate_contract_selection(alias, continuous_alias=True, contract_month=None)
-        root = str(alias.code)[:-2]
-        if not root or not str(alias.code).endswith(("R1", "R2")):
-            raise ValueError(f"Shioaji alias {alias.code!r} names no product root")
-        code = f"{root}{_MONTH_LETTERS[int(month[4:]) - 1]}{month[3]}"
+        code = _dated_code(alias, month)
         self._validate_contract_selection(
             self._resolve_contract(code), continuous_alias=False, contract_month=month
         )
@@ -923,6 +924,51 @@ class ShioajiAdapter:
             raise ValueError(f"Unknown symbol: {symbol}")
         return contract
 
+    def _streamed_contract(
+        self, contract: object, calendar_id: str
+    ) -> tuple[object, tuple[int, object] | None]:
+        """What a live poll of ``contract`` streams, and where its minutes switch.
+
+        A registered R1 alias reads as the venue's stored R1: a month through
+        its last trade (``SymbolInfo.last_trading_close``, 13:30 on a TAIFEX
+        index future's final settlement day), the next month from then on,
+        which trades to the session's close. So from the latest last trade on
+        the poll subscribes to, and asks ``kbars()`` for, the dated contract
+        the alias stands for, and the next month while the alias still names
+        the one that stopped; minutes before it are the alias's ``kbars()``.
+        Returned as the dated contract, looked up once a session, and the
+        switch's start with the alias. On the 202612 final settlement day
+        (2026-12-16) the SDK's MXFR1 still named the expiring MXFL6 at a 13:48
+        login, 18 minutes after its last trade, and a run polling the alias
+        served none of MXFA7's 13:30-13:44 minutes, though the alias named
+        MXFA7 and was seeded again from 13:55. Any other contract, R2
+        included, is polled as itself.
+        """
+        code = str(getattr(contract, "code", ""))
+        target = str(getattr(contract, "target_code", "") or "")
+        expiry = _latest_expiry(code) if target and code.endswith("R1") else None
+        if expiry is None:
+            return contract, None
+        month, switch = expiry
+        if target == _dated_code(contract, month):
+            index = int(month[:4]) * 12 + int(month[4:])
+            month = f"{index // 12}{index % 12 + 1:02d}"
+            target = _dated_code(contract, month)
+            following: str | None = month
+        else:
+            following = None
+
+        def lookup() -> object:
+            dated = self._resolve_contract(target)
+            if following is not None:
+                self._validate_contract_selection(
+                    dated, continuous_alias=False, contract_month=following
+                )
+            return dated
+
+        dated = self._bar_stream.contract(lookup, calendar_id, key=target)
+        return dated, (switch.value, contract)
+
     def _validate_contract_selection(
         self,
         contract: object,
@@ -987,6 +1033,34 @@ class ShioajiAdapter:
         if not codes:
             raise ValueError("Shioaji contract has no stable code")
         return codes
+
+
+def _dated_code(alias: object, contract_month: str) -> str:
+    """The code of ``contract_month`` of the future whose R1/R2 alias is ``alias`` (``_MONTH_LETTERS``)."""
+    code = str(getattr(alias, "code", ""))
+    root = code[:-2]
+    if not root or not code.endswith(("R1", "R2")):
+        raise ValueError(f"Shioaji alias {code!r} names no product root")
+    return f"{root}{_MONTH_LETTERS[int(contract_month[4:]) - 1]}{contract_month[3]}"
+
+
+def _latest_expiry(symbol: str) -> tuple[str, pd.Timestamp] | None:
+    """The month of registered ``symbol``'s product that last stopped trading, and
+    when: this Taipei month's or the last one's, whose last trading day a
+    closure can move into this one. None for any other symbol or month."""
+    try:
+        info = get_symbol(symbol)
+    except KeyError:
+        return None
+    now = pd.Timestamp.now(tz=_TAIPEI)
+    index = now.year * 12 + now.month - 1
+    for month in (f"{i // 12}{i % 12 + 1:02d}" for i in (index, index - 1)):
+        last_trade = info.last_trading_close(month)
+        if last_trade is None:
+            return None
+        if last_trade <= now:
+            return month, last_trade
+    return None
 
 
 def _to_date(dt: datetime | str) -> date:

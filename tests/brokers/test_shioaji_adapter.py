@@ -811,6 +811,8 @@ class TestDatelessPoll:
         )
         dated = _kbars_by_date(_txfr1_kbars())
         today = now.tz_convert("Asia/Taipei").date()
+        # The minutes are one trading day's, so none reaches back to an expiry.
+        monkeypatch.setattr("librae.brokers.shioaji_adapter._latest_expiry", lambda _symbol: None)
 
         def kbars(*, contract, start=None, end=None):
             if start is None and end is None:
@@ -887,10 +889,11 @@ class TestDatelessWarmupPoll:
         assert bars.index[0] < _taipei("2026-10-22 13:45")
         assert queries == [("2026-10-22", "2026-10-27")]
 
-    def test_a_poll_reaching_past_a_month_stays_one_query(self, monkeypatch):
+    def test_a_poll_reaching_past_a_month_stays_one_query_a_contract(self, monkeypatch):
+        """The alias before the 202610 expiry, its next month after it."""
         bars, queries = self._poll(monkeypatch, "2026-11-04 10:00:30", limit=50_000)
 
-        assert queries == [("2026-10-06", "2026-11-04")]
+        assert queries == [("2026-10-06", "2026-10-21"), ("2026-10-21", "2026-11-04")]
         assert bars.index[0] == _taipei("2026-10-21 15:00")
 
     def test_a_coarse_poll_past_the_calendar_stays_within_a_month(self, monkeypatch):
@@ -942,7 +945,11 @@ class TestDatelessWarmupPoll:
                 )
         queries = [(c.kwargs["start"], c.kwargs["end"]) for c in adapter._api.kbars.call_args_list]
 
-        assert queries == [("2026-10-06", "2026-11-04"), ("2026-11-04", "2026-11-05")]
+        assert queries == [
+            ("2026-10-06", "2026-10-21"),
+            ("2026-10-21", "2026-11-04"),
+            ("2026-11-04", "2026-11-05"),
+        ]
         assert adapter._bar_stream._queries_today == 1
 
     def test_a_short_poll_keeps_yesterday_and_today(self, monkeypatch):
@@ -1064,6 +1071,8 @@ class TestSimRestartQueryBudget:
         adapter = _make_adapter()
         adapter._api.kbars.side_effect = _kbars_by_date(_txfr1_kbars(through="2026-11-02 10:00"))
         adapter._resolve_contract = MagicMock(return_value=_rolling_contract())
+        # The minutes are one trading day's, so none reaches back to an expiry.
+        monkeypatch.setattr("librae.brokers.shioaji_adapter._latest_expiry", lambda _symbol: None)
         trader = LiveTrader(
             _Hold(),
             lambda history: history,
