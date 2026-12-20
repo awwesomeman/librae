@@ -154,6 +154,46 @@ def test_strategy_sections_keep_account_data_and_charts_available(section, monke
         assert app.metric[0].value == "25,000.00"
 
 
+@pytest.mark.parametrize("mode", ["sim", "live"])
+def test_performance_opens_on_deployment_pnl_for_the_selected_account(mode, monkeypatch) -> None:
+    from tests.console.sample_data import query
+
+    calls = []
+
+    def read(sql, params=()):
+        if sql == queries.DEPLOYMENT_HISTORY:
+            calls.append(params)
+        return query(sql, params)
+
+    monkeypatch.setattr(db, "query", read)
+    app = _strategy_app()
+    app.session_state[common.MODE_KEY] = mode
+    app.run()
+    assert not app.exception
+    assert calls == [("USD-main", mode, queries.DEPLOYMENT_RUNS)]
+    spec = json.loads(app.get("component_instance")[0].proto.json_args)["spec"]
+    assert spec["fit_all"] and spec["series"][0]["name"] == "Cumulative P&L (USD)"
+    if mode == "sim":
+        (change,) = spec["boundaries"]
+        points = dict(spec["series"][0]["data"])
+        assert points[change["time"]] == 2600
+        assert list(points.values())[-1] == 15800
+        assert change["kind"] == "Settings change"
+        lines = change["lines"]
+        assert lines[:3] == [
+            "Config bbbbbbbb → aaaaaaaa",
+            "Image sha256:bbbb2222 → sha256:aaaa1111",
+            "Version 9f8e7d6c → 1a2b3c4d",
+        ]
+        assert lines[3].startswith("Start ") and lines[4].startswith("Through ")
+        assert lines[5] == "Return +13.20%"
+    else:
+        assert spec["boundaries"] == []
+    app.segmented_control(key=common.ACCOUNT_KEY).set_value("USD-secondary").run()
+    assert not app.exception
+    assert calls[-1] == ("USD-secondary", mode, queries.DEPLOYMENT_RUNS)
+
+
 def _gap_chip(app: AppTest) -> list[str]:
     return [e.proto.body for e in app.get("html") if "Data: " in e.proto.body]
 
@@ -175,6 +215,7 @@ def test_a_backtest_with_data_gaps_shows_a_badge_listing_them(monkeypatch) -> No
         assert f"BTCUSDT {(today - pd.Timedelta(days=days)):%Y-%m-%d} (All sessions)" in chip
     assert "No bars for these trading sessions" in chip
     specs = [json.loads(e.proto.json_args)["spec"] for e in app.get("component_instance")]
+    assert [series["name"] for series in specs[0]["series"]] == ["Equity", "Drawdown"]
     assert [spec["gaps"]["note"] for spec in specs if spec["gaps"]] == [queries.DATA_GAP_NOTE]
 
 

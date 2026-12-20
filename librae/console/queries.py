@@ -43,6 +43,7 @@ RECENT_EVENTS = 1_000
 # Runs of one strategy offered for comparison: the newest ones, by name rather than
 # among the RECENT_RUNS of every strategy.
 COMPARE_RUNS = 100
+DEPLOYMENT_RUNS = 100
 # The Price And Fills chart loads bars by time, not by count: the newest
 # DEFAULT_WINDOW_BARS bar lengths, or a trade with TRADE_PAD_BARS either side.
 DEFAULT_WINDOW_BARS = 1_000
@@ -160,6 +161,64 @@ RUN_ACCOUNT_CASH = """
     WHERE run_id = %s
     ORDER BY account_id
 """
+
+# Seek on (run_id, account_id, ts) at daily intervals, wider for long runs.
+# UNION keeps the first point and collapses repeated samples over market closures.
+DEPLOYMENT_HISTORY = """
+    WITH matching AS (
+      SELECT r.run_id, r.config_hash, r.strategy_version, r.code_revision, first_point.account_id,
+             COALESCE(r.started_at, r.run_at) AS started_at,
+             COALESCE(r.ended_at, CASE WHEN r.last_heartbeat_at IS NULL
+                       OR r.stopped_at >= r.last_heartbeat_at THEN r.stopped_at END) AS ended_at,
+             first_point.ts AS first_ts, first_point.equity AS first_equity
+      FROM backtest_runs r
+      JOIN LATERAL (
+        SELECT account_id, ts, equity FROM equity_curve e
+        WHERE e.run_id = r.run_id AND e.account_id = %s
+        ORDER BY ts LIMIT 1
+      ) first_point ON true
+      WHERE r.mode = %s
+      ORDER BY started_at DESC, r.run_id LIMIT %s
+    )
+    SELECT m.run_id, m.config_hash, m.strategy_version, m.code_revision, m.started_at, m.ended_at,
+           points.ts, points.equity
+    FROM matching m
+    JOIN LATERAL (
+      SELECT ts FROM equity_curve e
+      WHERE e.run_id = m.run_id AND e.account_id = m.account_id
+      ORDER BY ts DESC LIMIT 1
+    ) latest ON true
+    JOIN LATERAL (
+      SELECT m.first_ts AS ts, m.first_equity AS equity
+      UNION
+      SELECT sample.ts, sample.equity
+      FROM generate_series(latest.ts, m.first_ts,
+             -GREATEST(interval '24 hours', (latest.ts - m.first_ts) / 365)) AS ticks(at_ts)
+      JOIN LATERAL (
+        SELECT ts, equity FROM equity_curve e
+        WHERE e.run_id = m.run_id AND e.account_id = m.account_id
+          AND ts <= ticks.at_ts
+        ORDER BY ts DESC LIMIT 1
+      ) sample ON true
+    ) points ON true
+"""
+
+
+def deployment_history(rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Chain cash changes within each run so restarted capital contributes no P&L."""
+    ordered = rows.sort_values(["started_at", "run_id", "ts"])
+    if not ordered["ts"].is_monotonic_increasing:
+        raise ValueError("Run periods overlap. Their P&L cannot be chained.")
+    if not np.isfinite(ordered["equity"].astype(float)).all():
+        raise ValueError("Missing equity prevents chaining these runs.")
+    by_run = ordered.groupby("run_id", sort=False)
+    runs = ordered.drop_duplicates("run_id").set_index("run_id")
+    runs["last_ts"] = by_run["ts"].last()
+    runs["total_return"] = by_run["equity"].last() / runs["equity"].where(runs["equity"] > 0) - 1
+    # At a shared timestamp the new run contributes zero, so one point serves both.
+    curve = ordered[["ts"]].assign(pnl=by_run["equity"].diff().fillna(0).cumsum())
+    return curve.drop_duplicates("ts"), runs
+
 
 # The latest equity snapshot of each recent run's accounts, its first equity
 # point, and the positions open at that snapshot. Every account takes its own latest row, so one that
@@ -1263,6 +1322,11 @@ def version_code(version: object) -> str | None:
 def version_label(version: object) -> str:
     """A run's short version code, or ``Unversioned`` where it has none."""
     return version_code(version) or UNVERSIONED
+
+
+def image_label(code_revision: object) -> str:
+    """The image digest with its first twelve digits, or a dash if absent."""
+    return _text(code_revision)[: len("sha256:") + 12]
 
 
 def default_comparison(run_id: str, version: object, runs: pd.DataFrame) -> str | None:

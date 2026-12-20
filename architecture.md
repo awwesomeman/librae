@@ -127,8 +127,10 @@ the edge would mean the caller supplying the tables, which silently drops the
 check for anyone constructing `Backtest` or `LiveTrader` directly.
 
 The read-only console owns its presentation assets and launcher theme defaults
-within the optional package. Strategy names group runs without combining their
-results. Signal analysis has its own selection and entry point; it does not
+within the optional package. Strategy names group runs for navigation. The
+sim and live performance chart groups runs by account and mode, summing
+each run's change from its own starting equity.
+Signal analysis has its own selection and entry point; it does not
 require account data. Runtime events belong to the run; financial panels also
 require an account. See [Optional infrastructure](docs/guides/optional-infrastructure.md)
 for navigation and data availability.

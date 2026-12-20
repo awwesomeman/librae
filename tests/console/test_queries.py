@@ -1170,3 +1170,50 @@ def test_data_gaps_stored_as_json_text_are_read() -> None:
 
 def test_the_data_gap_statement_reads_the_runs_stored_gaps() -> None:
     assert "data_gaps" in queries.RUN_DATA_GAPS and "WHERE run_id = %s" in queries.RUN_DATA_GAPS
+
+
+def test_deployment_filters_only_account_and_mode_before_limiting_and_sampling() -> None:
+    group, samples = " ".join(queries.DEPLOYMENT_HISTORY.split()).split("LIMIT %s")
+    assert "WHERE e.run_id = r.run_id AND e.account_id = %s ORDER BY ts LIMIT 1" in group
+    assert "WHERE r.mode = %s ORDER BY started_at DESC" in group
+    assert group.count("%s") == 2
+    assert "r.config_hash" in group and "m.config_hash" in samples
+    assert samples.count("e.account_id = m.account_id") == 2
+    assert "generate_series" in samples and "interval '24 hours'" in samples
+    assert queries.DEPLOYMENT_RUNS == 100
+
+
+def test_deployment_chains_cash_changes_across_resets_and_shared_timestamps() -> None:
+    times = pd.date_range(NOW, periods=4, freq="h")
+    rows = pd.DataFrame(
+        {
+            "run_id": ["b", "b", "a", "a", "a"],
+            "started_at": [times[2]] * 2 + [times[0]] * 3,
+            "ts": [times[3], times[2], *times[:3]],
+            "equity": [450, 500, 100, 90, 130],
+        }
+    )
+    curve, runs = queries.deployment_history(rows)
+    assert curve["ts"].tolist() == list(times)
+    assert curve["pnl"].tolist() == [0, -10, 30, -20]
+    assert runs.index.tolist() == ["a", "b"]
+    assert runs["total_return"].tolist() == pytest.approx([0.3, -0.1])
+    with pytest.raises(ValueError, match="Missing equity"):
+        queries.deployment_history(rows.assign(equity=np.nan))
+    rows.loc[1, "ts"] = times[1]
+    with pytest.raises(ValueError, match="overlap"):
+        queries.deployment_history(rows)
+
+
+def test_single_run_preserves_its_own_pnl_and_return() -> None:
+    rows = pd.DataFrame(
+        {
+            "run_id": "a",
+            "started_at": NOW,
+            "ts": pd.date_range(NOW, periods=3),
+            "equity": [200, 230, 190],
+        }
+    )
+    curve, runs = queries.deployment_history(rows)
+    assert curve["pnl"].tolist() == [0, 30, -10]
+    assert runs["total_return"].item() == pytest.approx(-0.05)

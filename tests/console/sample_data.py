@@ -33,6 +33,7 @@ VERSIONS = {
     "run-trend-backtest": "1a2b3c4d5e6f708192a3b4c5d6e7f801",
     "run-trend-2": "9f8e7d6c5b4a39281706f5e4d3c2b1a0",
 }
+CONFIG_HASHES = {"run-trend": "a" * 32, "run-trend-2": "b" * 32, "run-carry": "c" * 32}
 CODE_REVISIONS = {
     "run-trend": "sha256:aaaa1111",
     "run-trend-backtest": "sha256:aaaa1111",
@@ -423,6 +424,37 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
                 }
             ]
         )
+    if sql == queries.DEPLOYMENT_HISTORY:
+        account, mode, limit = params
+        if account not in ("USD-main", "USD-secondary"):
+            return pd.DataFrame()
+        # Sample one deployment per mode, with a capital reset between the two sim runs.
+        matches = runs[runs.run_id.isin(["run-trend", "run-trend-2", "run-carry"])]
+        matches = matches[matches["mode"] == mode].head(limit)
+        history = []
+        end = times[-1]
+        for run in matches.itertuples():
+            start = run.started_at
+            samples = pd.date_range(end=end, start=start, freq="24h").union(pd.DatetimeIndex([end]))
+            final = FINAL_EQUITY[run.run_id] if account == "USD-main" else 25000.0
+            history.append(
+                pd.DataFrame(
+                    {
+                        "run_id": run.run_id,
+                        "started_at": start,
+                        "ended_at": end if history else pd.NaT,
+                        "config_hash": CONFIG_HASHES[run.run_id],
+                        "strategy_version": run.strategy_version,
+                        "code_revision": run.code_revision,
+                        "ts": samples,
+                        "equity": np.linspace(
+                            100000 if account == "USD-main" else 26000, final, len(samples)
+                        ),
+                    }
+                )
+            )
+            end = start - pd.Timedelta(hours=1)
+        return pd.concat(history, ignore_index=True)
     if sql == queries.STRATEGY_RUNS:
         of_strategy = runs[runs["strategy_name"] == params[0]]
         return of_strategy[
