@@ -1860,9 +1860,16 @@ def test_a_fill_is_marked_on_the_last_bar_and_not_beyond_it(monkeypatch) -> None
 
     from tests.console.sample_data import query
 
-    last = query(queries.LATEST_MARKS, ("run-trend",))["ts"].max()
+    # Cross an hourly boundary between preparing the fills and rendering the chart.
+    now = pd.Timestamp("2026-12-20 14:59:59", tz="UTC")
+    monkeypatch.setattr(pd.Timestamp, "now", lambda tz=None: now.tz_convert(tz))
+    marks = query(queries.LATEST_MARKS, ("run-trend",))
+    last = marks["ts"].max()
+    now += pd.Timedelta(seconds=1)
 
     def reshape(sql, frame):
+        if sql == queries.LATEST_MARKS:
+            return marks  # Keep the chart window anchored to the fills' snapshot.
         if sql != queries.POSITION_EVENTS:
             return frame
         # The newest round trip again: opened on the newest bar, closed on the bar after it.
@@ -1879,6 +1886,7 @@ def test_a_fill_is_marked_on_the_last_bar_and_not_beyond_it(monkeypatch) -> None
     on_last, after = (
         int(charts._seconds(pd.Series([t])).iloc[0]) for t in (last, last + pd.Timedelta(hours=1))
     )
+    assert specs[-1]["series"][0]["data"][-1][0] == on_last
     assert times.count(on_last) == 1 and after not in times
 
 
