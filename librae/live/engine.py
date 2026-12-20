@@ -4166,7 +4166,7 @@ class LiveTrader:
             )
         except Exception:
             # A summary must not cost a cycle.
-            logger.exception("Daily summary not sent")
+            logger.exception("Weekly summary not sent")
         self._status_window_equity = equity
         self._status_period_count = 0
 

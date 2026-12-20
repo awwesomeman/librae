@@ -945,6 +945,26 @@ def test_a_summary_sent_on_saturday_starts_a_window_that_ends_the_next_saturday(
     assert run.alerts.summary_due()
 
 
+def test_a_run_started_on_sunday_gets_its_first_summary_the_next_saturday():
+    run = _Run(tz="Asia/Taipei")
+    run.now = datetime(2026, 1, 3, 16, 0, tzinfo=UTC)  # Sunday 00:00 UTC+8
+    assert not run.alerts.summary_due()
+    run.now = datetime(2026, 1, 9, 16, 0, tzinfo=UTC)  # Saturday 00:00 UTC+8, six days on
+    assert not run.alerts.summary_due()
+    run.now = datetime(2026, 1, 10, 1, 0, tzinfo=UTC)  # Saturday 09:00 UTC+8
+    assert run.alerts.summary_due()
+
+
+def test_the_summary_hour_holds_across_a_daylight_saving_change():
+    run = _Run(tz="America/New_York")
+    run.now = datetime(2026, 3, 7, 15, 0, tzinfo=UTC)  # Saturday 10:00 EST, after 09:00
+    assert not run.alerts.summary_due()
+    run.now = datetime(2026, 3, 14, 12, 59, tzinfo=UTC)  # Saturday 08:59 EDT, clocks went forward
+    assert not run.alerts.summary_due()
+    run.now = datetime(2026, 3, 14, 13, 0, tzinfo=UTC)  # Saturday 09:00 EDT
+    assert run.alerts.summary_due()
+
+
 def test_the_summary_reports_the_weeks_trades_to_the_strategy_chat_only():
     run = _Run(tz="Asia/Taipei")
     assert not run.alerts.summary_due()

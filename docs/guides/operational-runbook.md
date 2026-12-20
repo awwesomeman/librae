@@ -140,7 +140,9 @@ number.
   every time shown is local to it, with no zone label), on the first poll cycle at or after it. The title is the
   realized P&L of the week; its fields are the entries and exits, equity and positions. The ops chat has no
   routine summary: a problem is pushed when it opens, and a 🔴 one repeats until it clears. Trade counts and
-  P&L are the process's own, so the first summary after a restart covers only the time since it.
+  P&L are the process's own, so the first summary after a restart covers only the time since it. A process
+  that is stopped across Saturday 09:00 skips that week's summary: the next window starts at the following
+  Saturday after the restart.
 
 `deploy/trade.sh` passes `TELEGRAM_CHAT_ID`, `TELEGRAM_OPS_CHAT_ID` and
 `NOTIFY_TZ` from the host `.env` into the container; unset, each takes the
