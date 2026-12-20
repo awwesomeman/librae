@@ -33,16 +33,26 @@ _DRAWDOWN_COLOR = "#6b7f8c"
 _LINE_COLORS = (_ACCENT, "#33454f", "#8a9aa4", "#c2ccd2")
 _UP_COLOR = "#16a34a"
 _DOWN_COLOR = "#dc2626"
-# A fill is coloured by its direction, as on broker and charting platforms: buys green, sells
-# red, in the console's gain and loss tones (darker than the candles, so an arrow beside a bar
-# stays distinct). An entry is the full tone and the fill that closes is a lighter shade of it.
-_BUY, _BUY_CLOSE = "#15803d", "#74b98f"
-_SELL, _SELL_CLOSE = "#b91c1c", "#dd8f89"
+# A fill uses hues the candles do not, and the colour follows the side of the position, as the
+# held ribbon along the bottom of the price pane does: long blue, short orange (darkened to keep
+# 3:1 contrast on the white plot). An exit is a neutral grey so it reads as secondary. The
+# arrow points up below its bar for a buy and down above it for a sell, so no marker covers a
+# candle or is read as a rising or falling bar.
+_LONG = "#0072b2"
+_SHORT = "#cc7a00"
+_EXIT = "#6b7280"
 _FILL_MARKERS = {
-    "Buy to open": ("arrowUp", _BUY),
-    "Buy to close": ("arrowUp", _BUY_CLOSE),
-    "Sell to open": ("arrowDown", _SELL),
-    "Sell to close": ("arrowDown", _SELL_CLOSE),
+    "Buy to open": ("arrowUp", _LONG),
+    "Sell to open": ("arrowDown", _SHORT),
+    "Buy to close": ("arrowUp", _EXIT),
+    "Sell to close": ("arrowDown", _EXIT),
+}
+# What the legend calls each fill; the two exits share a colour and one entry.
+_FILL_LEGEND = {
+    "Buy to open": "Long entry",
+    "Sell to open": "Short entry",
+    "Buy to close": "Exit",
+    "Sell to close": "Exit",
 }
 _OTHER_MARKERS = (("circle", _ACCENT), ("square", "#33454f"))
 _POSITION_COLORS = {1: _UP_COLOR, -1: _DOWN_COLOR, 0: "#6b7f8c"}
@@ -84,6 +94,7 @@ def _spec(
     pane_heights: list[int | None] | None = None,
     position: dict | None = None,
     focus_from: int | None = None,
+    held: list[list[int]] | None = None,
 ) -> dict:
     return {
         "height": height,
@@ -93,6 +104,7 @@ def _spec(
         "series": series,
         "markers": markers or [],
         "position": position,
+        "held": held,
         "pane_heights": pane_heights or [],
         "timezone": tz.NAME,
     }
@@ -174,12 +186,12 @@ def _number(value: float) -> str:
 
 
 def _marker_text(label: str, quantity: float | None) -> str:
-    """A fill's signed quantity, ``+1`` for a buy and ``\u22120.25`` for a sell.
+    """A fill's text on the chart: ``Long 1`` or ``Short 0.25`` for an entry, ``Close 1`` for an exit.
 
-    The chart appends `` @ price`` at its own price precision.
+    The quantity is the transaction size, unsigned; the price is in the tooltip.
     """
-    sign = "+" if label.startswith("Buy") else "\u2212"
-    return sign if quantity is None else f"{sign}{_number(quantity)}"
+    word = {"Buy to open": "Long", "Sell to open": "Short"}.get(label, "Close")
+    return word if quantity is None else f"{word} {_number(abs(quantity))}"
 
 
 def open_position(
@@ -203,6 +215,56 @@ def open_position(
     }
 
 
+def _placement(label: str) -> str:
+    """Where the chart puts a marker: a buy below its bar, a sell above, any other at its price."""
+    if label not in _FILL_MARKERS:
+        return "atPriceMiddle"
+    return "belowBar" if label.startswith("Buy") else "aboveBar"
+
+
+def _held_runs(times: pd.Series, fills: pd.DataFrame) -> list[list[int]]:
+    """``[first bar time, last bar time, side]`` for each stretch of bars a position was held.
+
+    The side is ``1`` for long and ``-1`` for short; a stretch ends where the side changes or a
+    bar is flat. The net quantity is the running sum of buys less sells, so ``fills`` must hold
+    every fill of the run's symbol up to the chart's last bar, not only those in view. A bar
+    counts as held when the position was non-zero at its start or after any fill in it, the
+    later state winning, so a position opened and closed within one bar is still shown. Without
+    a finite quantity on every fill the net is unknown and nothing is shown.
+    """
+    if fills.empty or "quantity" not in fills:
+        return []
+    quantity = fills["quantity"].astype(float)
+    if not np.isfinite(quantity).all():
+        return []
+    sign = np.where(fills["label"].astype(str).str.startswith("Buy"), 1.0, -1.0)
+    ordered = fills.assign(signed=sign * quantity, seconds=_seconds(fills["ts"]))
+    ordered = ordered.sort_values("seconds", kind="stable")
+    bars = times.to_numpy()
+    at = np.searchsorted(bars, ordered["seconds"].to_numpy(), side="right") - 1
+    signed = ordered["signed"].to_numpy()
+    flat = 1e-9 * max(1.0, float(quantity.abs().max()))
+    net, taken, runs, previous = 0.0, 0, [], None
+    while taken < len(at) and at[taken] < 0:
+        net += signed[taken]
+        taken += 1
+    for index, time in enumerate(bars):
+        states = [net]
+        while taken < len(at) and at[taken] <= index:
+            net += signed[taken]
+            states.append(net)
+            taken += 1
+        side = next((int(np.sign(s)) for s in reversed(states) if abs(s) > flat), 0)
+        if not side:
+            continue
+        if runs and previous == index - 1 and runs[-1][2] == side:
+            runs[-1][1] = int(time)
+        else:
+            runs.append([int(time), int(time), side])
+        previous = index
+    return runs
+
+
 def candles_with_markers(
     bars: pd.DataFrame,
     markers: pd.DataFrame,
@@ -214,10 +276,12 @@ def candles_with_markers(
 
     A marker sits on the bar whose period holds its time; one before the first
     bar is left out. Fill labels get a fixed shape and color (see
-    ``_FILL_MARKERS``) and the text ``+1`` or ``\u22121``; any other label takes
-    the next of ``_OTHER_MARKERS``. Markers from ``queries.fill_markers`` also
+    ``_FILL_MARKERS``), a place below the bar for a buy and above it for a sell,
+    and the text ``Long 1``, ``Short 1`` or ``Close 1``; any other label takes the next of
+    ``_OTHER_MARKERS`` at its price. Markers from ``queries.fill_markers`` also
     carry the fill's own time, quantity and, for a close, what it realized, for
-    the chart's tooltip.
+    the chart's tooltip, and a ribbon along the bottom of the chart marks the bars a position
+    was held in (long or short).
     The chart opens on the newest ``RECENT_POINTS`` bars, or on every bar given
     when ``fit_all``. A ``position`` (see ``open_position``) is drawn as a line and
     moves the opening view back to the bar it was entered on when that is older.
@@ -230,6 +294,7 @@ def candles_with_markers(
         for index, label in enumerate(labels)
     }
     placed = []
+    held: list[list[int]] = []
     if not candles.empty and not markers.empty:
         seconds = _seconds(markers["ts"])
         located = pd.merge_asof(
@@ -247,6 +312,7 @@ def candles_with_markers(
                     "price": float(row.price),
                     "shape": shape,
                     "color": color,
+                    "placement": _placement(str(row.label)),
                     "label": str(row.label),
                     **(_fill_detail(row) if fill else {}),
                 }
@@ -254,6 +320,9 @@ def candles_with_markers(
             if fill and str(row.label) in _FILL_MARKERS:
                 quantity = placed[-1].get("quantity")
                 placed[-1]["text"] = _marker_text(str(row.label), quantity)
+                placed[-1]["legend"] = _FILL_LEGEND[str(row.label)]
+        fills = markers[markers["label"].astype(str).isin(_FILL_MARKERS)]
+        held = _held_runs(candles["time"], fills)
     return _spec(
         [
             {
@@ -280,6 +349,15 @@ def candles_with_markers(
         markers=placed,
         position=position,
         focus_from=_entry_bar(candles["time"], position),
+        held=(
+            {
+                "runs": held,
+                "long": {"color": _LONG, "label": "Long held"},
+                "short": {"color": _SHORT, "label": "Short held"},
+            }
+            if held
+            else None
+        ),
     )
 
 

@@ -279,9 +279,9 @@ def _fills(selected: common.Selection) -> None:
         else:
             step = interval_to_timedelta(selected.run["timeframe"])
             markers = queries.fill_markers(_fills_of(events, symbol))
-            markers = markers[
-                (markers["ts"] >= bars["ts"].min()) & (markers["ts"] < bars["ts"].max() + step)
-            ]
+            # Fills before the first bar stay: the chart drops their markers but needs them
+            # to know what was held when the window opens.
+            markers = markers[markers["ts"] < bars["ts"].max() + step]
             # Reduces and the final close of one position share an entry time, so the exit
             # is part of the key: each trade gets its own chart and is fitted to the view.
             span = "latest" if trade is None else f"{trade['entry_at']}_{trade['exit_at']}"
