@@ -155,7 +155,7 @@ def test_strategy_sections_keep_account_data_and_charts_available(section, monke
 
 
 def _gap_chip(app: AppTest) -> list[str]:
-    return [e.proto.body for e in app.get("html") if "state-gaps" in e.proto.body]
+    return [e.proto.body for e in app.get("html") if "Data: " in e.proto.body]
 
 
 def test_a_backtest_with_data_gaps_shows_a_badge_listing_them(monkeypatch) -> None:
@@ -169,7 +169,7 @@ def test_a_backtest_with_data_gaps_shows_a_badge_listing_them(monkeypatch) -> No
 
     assert not app.exception
     (chip,) = _gap_chip(app)
-    assert "Missing source data: 2 session(s)" in chip
+    assert "Data: 2 sessions missing" in chip and "strategy-head-meta" in chip
     today = pd.Timestamp.now(tz="UTC")
     for days in (5, 3):
         assert f"BTCUSDT {(today - pd.Timedelta(days=days)):%Y-%m-%d} (All sessions)" in chip

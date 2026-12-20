@@ -30,8 +30,6 @@ _BANKRUPT = ui.tip(
     "Return and drawdown: can go below −100%",
     "Sharpe and Sortino: stop at the last positive equity",
 )
-# Data gaps the hover lists before it only counts the rest.
-_GAPS_LISTED = 10
 _PER_TRADE = "Each partial or full exit counts as one trade"
 _LEGS = "Legs of one multi-leg order count as one trade"
 _TRADES = ui.tip("Number of closed trades", _PER_TRADE, _LEGS)
@@ -99,19 +97,6 @@ def _summary(run_id: str, account_id: str, currency: str | None) -> None:
         ui.state_note(
             ui.status_chip("bankrupt", ui.STATE_LABELS["bankrupt"], _BANKRUPT),
             "Equity reached zero or below.",
-        )
-    gaps = queries.data_gaps(db.query(queries.RUN_DATA_GAPS, (run_id,)))
-    if gaps:
-        listed = [line for _, line in gaps[:_GAPS_LISTED]]
-        if len(gaps) > _GAPS_LISTED:
-            listed.append(f"and {len(gaps) - _GAPS_LISTED} more")
-        ui.state_note(
-            ui.status_chip(
-                "gaps",
-                f"Missing source data: {len(gaps)} session(s)",
-                ui.tip(queries.DATA_GAP_NOTE, *listed),
-            ),
-            "",
         )
     ui.run_summary(
         [
