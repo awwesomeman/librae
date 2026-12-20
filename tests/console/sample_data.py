@@ -172,6 +172,60 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
     return _query(sql, params)
 
 
+def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
+    """A fresh sim or live run after two runs with different starting capital."""
+    latest = ("run-trend", "run-carry")
+    end = pd.Timestamp.now(tz="UTC").floor("h") - pd.Timedelta(hours=1)
+    days = pd.date_range(end=end.normalize(), periods=4)
+    if sql == queries.DEPLOYMENT_HISTORY and params[0] == "USD-main":
+        current = "run-trend" if params[1] == "sim" else "run-carry"
+        return pd.DataFrame(
+            {
+                "run_id": ["first", "first", "second", "second", "second", current],
+                "ts": [days[0], days[1], days[1], days[2], days[3], end],
+                "equity": [100000, 110000, 200000, 170000, 175000, FINAL_EQUITY[current]],
+                "started_at": [days[0]] * 2 + [days[1]] * 3 + [end],
+                "ended_at": [days[1]] * 2 + [days[3]] * 3 + [pd.NaT],
+                "config_hash": ["b" * 32] * 2 + ["a" * 32] * 4,
+                "strategy_version": VERSIONS["run-trend"],
+                "code_revision": [CODE_REVISIONS["run-trend-2"]] * 5
+                + [CODE_REVISIONS["run-trend"]],
+            }
+        )
+    frame = query(sql, params)
+    if sql == queries.DEPLOYMENT_EVENTS and params[1] == "USD-main":
+        return (
+            frame[frame.event_type == "close"]
+            .iloc[:3]
+            .assign(
+                run_id=["first", "second", "second"],
+                realized_pnl=[10000, -30000, 5000],
+                ts=days[1:],
+                entry_at=days[:-1],
+            )
+        )
+    if sql in (queries.RUNS, queries.RUN_INFO, queries.STRATEGY_RUNS):
+        frame.loc[frame.run_id.isin(latest), "started_at"] = end
+    if sql == queries.ACCOUNT_OVERVIEW:
+        fresh = frame.run_id.isin(latest)
+        frame.loc[fresh, "first_equity"] = frame.loc[fresh, "equity"]
+        frame.loc[fresh, "open_positions"] = 0
+    if sql == queries.RUN_ACCOUNT_CASH and params[0] in latest:
+        return frame.assign(initial_cash=FINAL_EQUITY[params[0]])
+    if len(params) >= 2 and params[0] in latest and params[1] == "USD-main":
+        if sql == queries.FIRST_EQUITY:
+            return frame.assign(equity=FINAL_EQUITY[params[0]])
+        if sql in (queries.POSITION_EVENTS, queries.FINANCING_CASH_FLOWS, queries.OPEN_POSITIONS):
+            return frame.iloc[:0]
+        if sql == queries.EQUITY:
+            return frame.iloc[:1].assign(gross_exposure=0, net_exposure=0, concentration=0)
+        if sql == queries.PERFORMANCE:
+            return frame.assign(
+                trades=0, profit_factor=None, win_rate=None, total_return=0, net_pnl=0
+            )
+    return frame
+
+
 def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
     current = pd.Timestamp.now(tz="UTC").floor("min")
     times = pd.date_range(end=current.floor("h") - pd.Timedelta(hours=1), periods=240, freq="h")
@@ -611,6 +665,10 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
         return pd.concat(
             [marks_of(run_id).assign(run_id=run_id) for run_id in polling], ignore_index=True
         )[["run_id", "symbol", "ts", "calendar_id", "session_mode"]]
+    if sql == queries.DEPLOYMENT_EVENTS:
+        return events.assign(run_id=params[0][0])
+    if sql == queries.DEPLOYMENT_FINANCING:
+        return financing.iloc[:0].assign(run_id=None)
     if sql == queries.POSITION_EVENTS:
         return events.iloc[::-1].reset_index(drop=True)
     if sql == queries.FINANCING_CASH_FLOWS:

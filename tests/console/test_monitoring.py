@@ -4,10 +4,10 @@ from xml.etree.ElementTree import fromstring
 
 import pandas as pd
 import pytest
-from librae.console import db, queries
+from librae.console import common, db, queries
 from streamlit.testing.v1 import AppTest
 
-from tests.console.sample_data import query
+from tests.console.sample_data import preview_query, query
 from tests.console.test_pages import _strategy_app
 
 
@@ -46,7 +46,48 @@ def test_account_snapshot_distinguishes_flat_from_incomplete(case, monkeypatch) 
         assert metrics["Unrealized P&L"].value != "–"
 
 
-def test_risk_figures_come_from_the_loaded_equity_and_trade_figures_from_the_summary(
+def _results(app: AppTest) -> dict[str, str]:
+    strip = next(item.proto.body for item in app.get("html") if 'class="kpis"' in item.proto.body)
+    return {
+        kpi.find(".//span[@class='detail-hint help-icon']/span").text: kpi.find(
+            "./div[@class='kpi-value']"
+        ).text
+        for kpi in fromstring(strip).iter("div")
+        if (kpi.get("class") or "").split()[:1] == ["kpi"]
+    }
+
+
+@pytest.mark.parametrize("mode", ["sim", "live"])
+def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
+    def read(sql, params=()):
+        if sql in (queries.DEPLOYMENT_EVENTS, queries.DEPLOYMENT_FINANCING):
+            current = "run-trend" if mode == "sim" else "run-carry"
+            assert params == (["first", "second", current], "USD-main")
+        return preview_query(sql, params)
+
+    monkeypatch.setattr(db, "query", read)
+    app = _strategy_app()
+    app.session_state[common.MODE_KEY] = mode
+    app.run()
+    assert not app.exception
+    # UTC daily changes in thousands are 0, +10, −30, +5 across two capital resets.
+    assert _results(app) == {
+        "Total Return": "-15.00%",
+        "Net P&L (USD)": "-15,000",
+        "Max Drawdown": "-30.00%",
+        "Period Sharpe": "-0.21",
+        "Period Sortino": "-0.25",
+        "Trades": "3",
+        "Win Rate": "66.7%",
+        "Profit Factor": "0.50",
+    }
+    assert app.metric[0].value == ("113,200.00" if mode == "sim" else "105,400.00")
+    assert app.metric[1].value == "0"
+    html = "".join(item.proto.body for item in app.get("html"))
+    assert ">Deployment<" in html and ">Current run<" in html
+
+
+def test_backtest_risk_figures_come_from_the_loaded_equity_and_trade_figures_from_the_summary(
     monkeypatch,
 ) -> None:
     calls = []
@@ -57,18 +98,13 @@ def test_risk_figures_come_from_the_loaded_equity_and_trade_figures_from_the_sum
         return query(sql, params)
 
     monkeypatch.setattr(db, "query", read)
-    app = _strategy_app().run()
+    app = _strategy_app()
+    app.session_state[common.MODE_KEY] = "backtest"
+    app.run()
     assert not app.exception
-    strip = next(item.proto.body for item in app.get("html") if 'class="kpis"' in item.proto.body)
-    rows = {
-        kpi.find(".//span[@class='detail-hint label-hint']/span").text: kpi.find(
-            "./div[@class='kpi-value']"
-        ).text
-        for kpi in fromstring(strip).iter("div")
-        if (kpi.get("class") or "").split()[:1] == ["kpi"]
-    }
+    rows = _results(app)
     equity = queries.oldest_first(
-        query(queries.EQUITY, ("run-trend", "USD-main", queries.HISTORY_ROWS))
+        query(queries.EQUITY, ("run-trend-backtest", "USD-main", queries.HISTORY_ROWS))
     )
     curve = queries.with_drawdown(equity)
     assert rows["Max Drawdown"] == f"{curve['drawdown'].min():.2%}"
@@ -86,7 +122,11 @@ def test_risk_figures_come_from_the_loaded_equity_and_trade_figures_from_the_sum
         "Win Rate",
         "Profit Factor",
     ]
-    first = query(queries.ACCOUNT_OVERVIEW).set_index("run_id").loc["run-trend", "first_equity"]
+    first = (
+        query(queries.ACCOUNT_OVERVIEW)
+        .set_index("run_id")
+        .loc["run-trend-backtest", "first_equity"]
+    )
     latest = equity["equity"].iloc[-1]
     assert rows["Total Return"] == f"{latest / first - 1:+.2%}"
     assert rows["Net P&L (USD)"] == f"{latest - first:+,.0f}"
@@ -94,7 +134,7 @@ def test_risk_figures_come_from_the_loaded_equity_and_trade_figures_from_the_sum
     assert rows["Win Rate"] == "58.6%"
     assert rows["Profit Factor"] == "1.72"
     app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
-    assert calls[-1] == ("run-trend", "USD-secondary")
+    assert calls[-1] == ("run-trend-backtest", "USD-secondary")
 
 
 def test_signal_snapshot_reads_new_prices_without_loading_history(monkeypatch) -> None:
@@ -151,6 +191,7 @@ def test_manual_history_refresh_keeps_selection_and_clears_query_cache(monkeypat
     assert cleared == [True]
     assert queries.LATEST_EQUITY in calls
     assert queries.PERFORMANCE in calls
+    assert queries.DEPLOYMENT_HISTORY in calls
     assert queries.EQUITY in calls
     assert app.segmented_control(key="librae_account_id").value == "USD-secondary"
     assert app.metric[0].value == "25,000.00"

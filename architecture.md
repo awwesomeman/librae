@@ -128,8 +128,8 @@ check for anyone constructing `Backtest` or `LiveTrader` directly.
 
 The read-only console owns its presentation assets and launcher theme defaults
 within the optional package. Strategy names group runs for navigation. The
-sim and live performance chart groups runs by account and mode, summing
-each run's change from its own starting equity.
+sim and live performance figures and chart group runs by account and mode,
+summing each run's change from its own starting equity.
 Signal analysis has its own selection and entry point; it does not
 require account data. Runtime events belong to the run; financial panels also
 require an account. See [Optional infrastructure](docs/guides/optional-infrastructure.md)

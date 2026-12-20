@@ -83,7 +83,14 @@ def section_header(title: str, note: str = "", *, inline: bool = False) -> None:
 
 
 def tip(summary: str, *bullets: str) -> str:
-    """Hover text for ``hint``: the summary line, then each bullet on its own line."""
+    """Hover text for every help marker: the summary line, then each bullet on its own line.
+
+    One style for custom hovers and Streamlit ``help=`` alike (``help_tip``): a summary of
+    about 60 characters or fewer, no trailing period, then at most three bullets, the most
+    important first; no paragraphs. Where the marker sits follows three tiers:
+    ``label_hint`` for a KPI tile, ``hint`` for a
+    table header or inline label, ``plain_hint`` for a status chip or chart element.
+    """
     return "\n".join([summary, *(f"\u2022 {bullet}" for bullet in bullets)])
 
 
@@ -92,45 +99,33 @@ def help_tip(summary: str, *bullets: str) -> str:
     return "  \n".join([summary, *(f"\u2022 {bullet}" for bullet in bullets)])
 
 
-def hint(label: str, explanation: str) -> str:
-    """Expose a short definition on hover, keyboard focus and touch.
-
-    One style for every hover in the console, ``hint`` and ``help=`` alike: one summary
-    line (a plain sentence of about 60 characters or fewer, no trailing period), then at
-    most three bullets (``Label: value`` or a short phrase), the most important first; no
-    paragraphs. Build them with ``tip`` or ``help_tip``.
-
-    Where the hover sits depends on what carries it. A label of something else (a KPI
-    title, a setting's name, a control's label) shows the "?" marker after it: Streamlit's
-    own ``help=`` on a metric or widget, ``label_hint`` in custom HTML, drawn like it.
-    An inline chip, tag or fact (run state, version tag, the header's freshness facts,
-    the strategy name) is itself the target: ``hint``, with no marker, a help cursor
-    and a dotted underline.
-    """
+def _hint(tier: str, label: str, explanation: str) -> str:
     return (
-        '<span class="detail-hint"><button type="button" '
+        f'<span class="detail-hint {tier}"><button type="button" '
         f'aria-label="{escape(label + ". " + explanation)}">{escape(label)}</button>'
         f'<span class="detail-tooltip" role="tooltip">{escape(explanation)}</span></span>'
     )
 
 
-# Streamlit's help icon (Feather's help-circle), which the stylesheet sizes and colours as
-# Streamlit draws it beside a metric's or a widget's label.
-_HELP_ICON = (
-    '<svg class="icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
-    'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" '
-    'aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10"></circle>'
-    '<path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path>'
-    '<line x1="12" y1="17" x2="12.01" y2="17"></line></svg>'
-)
+def hint(label: str, explanation: str) -> str:
+    """Tier 2: an inline text label or fact with help, marked by a dotted underline."""
+    return _hint("help-label", label, explanation)
+
+
+def plain_hint(label: str, explanation: str) -> str:
+    """Tier 3: a status chip, tag or title whose hover carries no marker."""
+    return _hint("help-plain", label, explanation)
 
 
 def label_hint(label: str, explanation: str) -> str:
-    """A label followed by the "?" marker that opens ``explanation``; see ``hint``."""
+    """Tier 1: a KPI tile's label followed by an ⓘ that opens ``explanation``.
+
+    A text marker, because Streamlit sanitizes inline SVG out of ``st.html``.
+    """
     return (
-        f'<span class="detail-hint label-hint"><span>{escape(label)}</span>'
+        f'<span class="detail-hint help-icon"><span>{escape(label)}</span>'
         '<button type="button" class="hint-icon" '
-        f'aria-label="{escape("Help for " + label + ". " + explanation)}">{_HELP_ICON}</button>'
+        f'aria-label="{escape("Help for " + label + ". " + explanation)}">ⓘ</button>'
         f'<span class="detail-tooltip" role="tooltip">{escape(explanation)}</span></span>'
     )
 
@@ -164,12 +159,12 @@ def version_tag(version: object, code_revision: object) -> str:
             f"Version: {version}",
             f"Code image: {queries.image_label(code_revision)}",
         )
-    return f'<span class="mode-badge">{hint(label, detail)}</span>'
+    return f'<span class="mode-badge">{plain_hint(label, detail)}</span>'
 
 
 def status_chip(state: str, label: str, detail: str) -> str:
     """A run's state as a dot and its words, with what it means on hover or focus."""
-    return f'<span class="run-state state-{state}">{hint(label, detail)}</span>'
+    return f'<span class="run-state state-{state}">{plain_hint(label, detail)}</span>'
 
 
 def state_note(chip: str, text: str) -> None:
@@ -192,10 +187,10 @@ def field(label: str, value: str, *, stacked: bool = False) -> None:
 def control_label(text: str, explanation: str | None = None) -> None:
     """The label of a control drawn beside it, at the size every field label has.
 
-    ``explanation`` adds the "?" marker: Streamlit hides a widget's own ``help=`` with its
+    ``explanation`` adds a dotted underline with the help on hover: Streamlit hides a widget's own ``help=`` with its
     collapsed label.
     """
-    label = escape(text) if explanation is None else label_hint(text, explanation)
+    label = escape(text) if explanation is None else hint(text, explanation)
     st.html(f'<span class="field-label">{label}</span>', width="content")
 
 
@@ -286,7 +281,7 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
 def run_summary(items: list[tuple[str, str, str, str]]) -> None:
     """Headline figures in one row; each is a label, value, tone and definition."""
     st.html(
-        '<div class="kpis" aria-label="Run Summary"><div class="kpi-row">'
+        '<div class="kpis" aria-label="Performance Summary"><div class="kpi-row">'
         + "".join(
             f'<div class="kpi{" " + tone if tone else ""}"><div class="kpi-label">'
             + label_hint(label, explanation)
@@ -327,7 +322,7 @@ SETTINGS_SHOWN = 8
 def _settings_rows(rows: list[tuple[str, str]], hints: dict[str, str]) -> str:
     return "".join(
         '<div class="kv"><span class="kv-key">'
-        + (label_hint(key, hints[key]) if key in hints else escape(key))
+        + (hint(key, hints[key]) if key in hints else escape(key))
         + f'</span><span class="kv-value">{escape(value)}</span></div>'
         for key, value in rows
     )

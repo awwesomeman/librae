@@ -28,7 +28,7 @@ _MAX_DRAWDOWN = ui.tip(
 _BANKRUPT = ui.tip(
     "Equity fell to zero or below",
     "Return and drawdown: can go below −100%",
-    "Sharpe and Sortino: stop at the last positive equity",
+    "Backtest Sharpe and Sortino stop at the last positive equity",
 )
 _PER_TRADE = "Each partial or full exit counts as one trade"
 _LEGS = "Legs of one multi-leg order count as one trade"
@@ -53,6 +53,26 @@ _SORTINO = ui.tip(
     "Mean bar return ÷ downside deviation of losing bars",
     _WINDOW,
 )
+_CAPITAL = "Initial capital is the first run’s starting equity"
+_DAILY = "Change in cumulative P&L through each observed UTC day, starting from zero"
+_DEPLOYMENT_RETURN = ui.tip("Deployment net P&L ÷ initial capital", _CAPITAL)
+_DEPLOYMENT_PNL = ui.tip(
+    "Sum of each run’s last equity minus its first equity", _UNREALIZED, _AFTER_COSTS
+)
+_DEPLOYMENT_DRAWDOWN = ui.tip(
+    "Worst drop in cumulative P&L ÷ initial capital",
+    "Measured from the running peak on the deployment chart",
+    _CAPITAL,
+)
+_DEPLOYMENT_SHARPE = ui.tip(
+    "Mean daily P&L ÷ its sample standard deviation", _DAILY, "Risk-free rate zero, unannualized"
+)
+_DEPLOYMENT_SORTINO = ui.tip(
+    "Mean daily P&L ÷ downside deviation",
+    _DAILY,
+    "Root mean square of daily P&L with gains set to zero",
+    "Target zero, unannualized",
+)
 
 
 def _fmt(value: object, spec: str) -> str:
@@ -66,7 +86,7 @@ def render(selected: common.Selection) -> None:
     if selected.account_id is None:
         st.info("This run has not written an equity curve yet.")
         return
-    _summary(run["run_id"], selected.account_id, selected.currency)
+    _summary(selected)
     _account_now(run["run_id"], selected.account_id, selected.currency)
     _history(selected)
 
@@ -76,62 +96,76 @@ def _tone(value: float) -> str:
 
 
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
-def _summary(run_id: str, account_id: str, currency: str | None) -> None:
-    """The account's results in one row, each figure once and current.
-
-    Return, net P&L, drawdown, Sharpe and Sortino come from the equity curve, refreshed
-    with the charts; trade counts and rates only change when a trade closes, which is
-    when the stored summary is rewritten, so they are read from it.
-    """
-    equity = queries.oldest_first(
-        db.query(queries.EQUITY, (run_id, account_id, queries.HISTORY_ROWS))
-    )
-    result = queries.equity_result(
-        queries.with_drawdown(equity), common.first_equity(run_id, account_id)
-    )
-    risk = queries.period_risk(equity)
+def _summary(selected: common.Selection) -> None:
+    run_id, account_id = selected.run["run_id"], selected.account_id
+    deployment = selected.run["mode"] in ("sim", "live")
+    if deployment:
+        _deployment(selected)
+        ui.section_header("Current run")
     stored = db.query(queries.PERFORMANCE, (run_id, account_id))
-    kpi = stored.iloc[0] if not stored.empty else pd.Series(dtype=object)
+    kpi = stored.iloc[0].to_dict() if not stored.empty else {}
     bankrupt = kpi.get("bankrupt")
     if pd.notna(bankrupt) and bankrupt:
         ui.state_note(
             ui.status_chip("bankrupt", ui.STATE_LABELS["bankrupt"], _BANKRUPT),
             "Equity reached zero or below.",
         )
+    if not deployment:
+        equity = queries.oldest_first(
+            db.query(queries.EQUITY, (run_id, account_id, queries.HISTORY_ROWS))
+        )
+        kpi.update(
+            queries.equity_result(
+                queries.with_drawdown(equity), common.first_equity(run_id, account_id)
+            )
+        )
+        kpi.update(queries.period_risk(equity))
+        _results(kpi, selected.currency, deployment=False)
+
+
+def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
+    def trade_tip(text: str) -> str:
+        return text + "\n• Across all runs in the deployment chart" if deployment else text
+
     ui.run_summary(
         [
             (
                 "Total Return",
-                _fmt(result["total_return"], "+.2%"),
-                _tone(result["total_return"]),
-                _TOTAL_RETURN,
+                _fmt(kpi["total_return"], "+.2%"),
+                _tone(kpi["total_return"]),
+                _DEPLOYMENT_RETURN if deployment else _TOTAL_RETURN,
             ),
             (
                 f"Net P&L ({currency})" if currency else "Net P&L",
-                _fmt(result["net_pnl"], "+,.0f"),
-                _tone(result["net_pnl"]),
-                _NET_PNL,
+                _fmt(kpi["net_pnl"], "+,.0f"),
+                _tone(kpi["net_pnl"]),
+                _DEPLOYMENT_PNL if deployment else _NET_PNL,
             ),
-            ("Max Drawdown", _fmt(result["max_drawdown"], ".2%"), "", _MAX_DRAWDOWN),
+            (
+                "Max Drawdown",
+                _fmt(kpi["max_drawdown"], ".2%"),
+                "",
+                _DEPLOYMENT_DRAWDOWN if deployment else _MAX_DRAWDOWN,
+            ),
             (
                 "Period Sharpe",
-                _fmt(risk["period_sharpe"], ".2f"),
+                _fmt(kpi["period_sharpe"], ".2f"),
                 "",
-                _SHARPE,
+                _DEPLOYMENT_SHARPE if deployment else _SHARPE,
             ),
             (
                 "Period Sortino",
-                _fmt(risk["period_sortino"], ".2f"),
+                _fmt(kpi["period_sortino"], ".2f"),
                 "",
-                _SORTINO,
+                _DEPLOYMENT_SORTINO if deployment else _SORTINO,
             ),
-            ("Trades", _fmt(kpi.get("trades"), "d"), "", _TRADES),
-            ("Win Rate", _fmt(kpi.get("win_rate"), ".1%"), "", _WIN_RATE),
+            ("Trades", _fmt(kpi.get("trades"), "d"), "", trade_tip(_TRADES)),
+            ("Win Rate", _fmt(kpi.get("win_rate"), ".1%"), "", trade_tip(_WIN_RATE)),
             (
                 "Profit Factor",
                 _fmt(kpi.get("profit_factor"), ".2f"),
                 "",
-                _PROFIT_FACTOR,
+                trade_tip(_PROFIT_FACTOR),
             ),
         ]
     )
@@ -150,8 +184,16 @@ def _account_now(run_id: str, account_id: str, currency: str | None) -> None:
     denominator = latest_equity if latest_equity and latest_equity > 0 else float("nan")
     unit = f" {currency}" if currency else ""
     cols = st.columns(4)
-    cols[0].metric(f"Equity ({currency})" if currency else "Equity", _fmt(latest_equity, ",.2f"))
-    cols[1].metric("Open Positions", len(positions))
+    cols[0].metric(
+        f"Equity ({currency})" if currency else "Equity",
+        _fmt(latest_equity, ",.2f"),
+        help=ui.help_tip("Latest account equity recorded by this run", _UNREALIZED, _AFTER_COSTS),
+    )
+    cols[1].metric(
+        "Open Positions",
+        len(positions),
+        help=ui.help_tip("Symbols whose latest fill leaves a positive quantity in this run"),
+    )
     cols[2].metric(
         "Unrealized P&L",
         _fmt(unrealized, ",.2f"),
@@ -180,7 +222,7 @@ def _account_now(run_id: str, account_id: str, currency: str | None) -> None:
         st.caption("Some positions lack a price or margin value; incomplete totals show —.")
 
 
-def _deployment_chart(selected: common.Selection) -> None:
+def _deployment(selected: common.Selection) -> None:
     account, mode = selected.account_id, selected.run["mode"]
     rows = db.query(queries.DEPLOYMENT_HISTORY, (account, mode, queries.DEPLOYMENT_RUNS))
     if rows.empty:
@@ -191,8 +233,21 @@ def _deployment_chart(selected: common.Selection) -> None:
     except ValueError as exc:
         st.error(str(exc))
         return
+    params = (runs.index.tolist(), account)
+    kpi = queries.deployment_result(curve, runs)
+    ui.section_header("Deployment", f"Up to {queries.DEPLOYMENT_RUNS} most recent runs")
+    try:
+        kpi.update(
+            queries.deployment_trades(
+                db.query(queries.DEPLOYMENT_EVENTS, params),
+                db.query(queries.DEPLOYMENT_FINANCING, params),
+            )
+        )
+    except ValueError as exc:
+        st.error(queries.trades_refused(exc))
+    _results(kpi, selected.currency, deployment=True)
     spec = charts.deployment_pnl(curve, runs, selected.currency)
-    caption = f"Up to {queries.DEPLOYMENT_RUNS} most recent runs"
+    caption = "Run starts and daily closes (UTC)"
     if spec["boundaries"]:
         caption += " · Hover over a vertical line to see what changed"
     ui.section_header("Deployment P&L", caption)
@@ -209,19 +264,17 @@ def _history(selected: common.Selection) -> None:
         st.info("No equity points for this account.")
         return
 
-    if selected.run["mode"] in ("sim", "live"):
-        _deployment_chart(selected)
-    else:
+    if selected.run["mode"] == "backtest":
         gaps = queries.data_gaps(db.query(queries.RUN_DATA_GAPS, (run_id,)))
         ui.section_header("Account Equity")
         charts.show(
             charts.equity_and_drawdown(queries.with_drawdown(equity), gaps),
             key=f"equity_{run_id}_{account_id}",
         )
-    if len(equity) == queries.HISTORY_ROWS:
-        st.caption(
-            "Drawdown, Period Sharpe and Sortino cover only the latest equity points of the selected run."
-        )
+        if len(equity) == queries.HISTORY_ROWS:
+            st.caption(
+                "Drawdown, Period Sharpe and Sortino cover only the latest equity points of the selected run."
+            )
 
     left, right = st.columns(2)
     with left:

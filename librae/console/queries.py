@@ -162,7 +162,7 @@ RUN_ACCOUNT_CASH = """
     ORDER BY account_id
 """
 
-# Seek on (run_id, account_id, ts) at daily intervals, wider for long runs.
+# Seek on (run_id, account_id, ts) for each UTC day's last equity.
 # UNION keeps the first point and collapses repeated samples over market closures.
 DEPLOYMENT_HISTORY = """
     WITH matching AS (
@@ -192,12 +192,12 @@ DEPLOYMENT_HISTORY = """
       SELECT m.first_ts AS ts, m.first_equity AS equity
       UNION
       SELECT sample.ts, sample.equity
-      FROM generate_series(latest.ts, m.first_ts,
-             -GREATEST(interval '24 hours', (latest.ts - m.first_ts) / 365)) AS ticks(at_ts)
+      FROM generate_series(date_trunc('day', m.first_ts, 'UTC'),
+             date_trunc('day', latest.ts, 'UTC'), interval '24 hours') AS days(start_ts)
       JOIN LATERAL (
         SELECT ts, equity FROM equity_curve e
         WHERE e.run_id = m.run_id AND e.account_id = m.account_id
-          AND ts <= ticks.at_ts
+          AND ts < days.start_ts + interval '24 hours'
         ORDER BY ts DESC LIMIT 1
       ) sample ON true
     ) points ON true
@@ -218,6 +218,41 @@ def deployment_history(rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     # At a shared timestamp the new run contributes zero, so one point serves both.
     curve = ordered[["ts"]].assign(pnl=by_run["equity"].diff().fillna(0).cumsum())
     return curve.drop_duplicates("ts"), runs
+
+
+def deployment_result(curve: pd.DataFrame, runs: pd.DataFrame) -> dict[str, float]:
+    """Cash changes share a fixed base even when later runs reset capital."""
+    capital = float(runs["equity"].iloc[0])
+    pnl = curve["pnl"]
+    # A restart can give a day several samples. Its last one includes every run.
+    closes = pnl.groupby(pd.to_datetime(curve["ts"], utc=True).dt.normalize()).last()
+    daily = closes - closes.shift(fill_value=0)
+    volatility = daily.std(ddof=1)
+    downside = np.sqrt(daily.clip(upper=0).pow(2).mean())
+    return {
+        "net_pnl": pnl.iloc[-1],
+        "total_return": pnl.iloc[-1] / capital if capital > 0 else np.nan,
+        "max_drawdown": (pnl - pnl.cummax()).min() / capital if capital > 0 else np.nan,
+        "period_sharpe": daily.mean() / volatility if volatility > 0 else np.nan,
+        "period_sortino": daily.mean() / downside if downside > 0 else np.nan,
+    }
+
+
+def deployment_trades(events: pd.DataFrame, financing: pd.DataFrame) -> dict[str, float]:
+    """Attribute financing and group legs within each run before pooling net outcomes."""
+    flows = {key: rows for key, rows in financing.groupby("run_id")} if not financing.empty else {}
+    outcomes = []
+    if not events.empty:
+        for run_id, rows in events.groupby("run_id"):
+            trades = closed_trades(rows, flows.get(run_id, pd.DataFrame()))
+            outcomes.extend(trades["net_pnl"])
+    pnl = np.asarray(outcomes, dtype=float)
+    wins, losses = pnl[pnl > 0], -pnl[pnl < 0]
+    return {
+        "trades": len(pnl),
+        "win_rate": len(wins) / len(pnl) if len(pnl) else np.nan,
+        "profit_factor": wins.sum() / losses.sum() if len(losses) else np.nan,
+    }
 
 
 # The latest equity snapshot of each recent run's accounts, its first equity
@@ -457,24 +492,46 @@ OPEN_POSITIONS = """
     WHERE remaining_quantity > 0
 """
 
-POSITION_EVENTS = """
-    SELECT ts, symbol, event_type, side, fill_quantity, price, notional, cash_flow,
+_EVENT_FIELDS = """
+           ts, symbol, event_type, side, fill_quantity, price, notional, cash_flow,
            realized_pnl, net_return, entry_price, entry_at,
            remaining_quantity, commission, slippage, tax, entry_commission, entry_slippage,
            entry_tax, group_id, periods_held, reason
+"""
+_FINANCING_FIELDS = """
+           ts, symbol, kind, side, quantity, mark_price, multiplier, rate, cash_flow,
+           group_id, entry_at
+"""
+
+POSITION_EVENTS = f"""
+    SELECT {_EVENT_FIELDS}
     FROM position_events
     WHERE run_id = %s AND account_id = %s
     ORDER BY ts DESC, length(event_id) DESC, event_id DESC
     LIMIT %s
 """
 
-FINANCING_CASH_FLOWS = """
-    SELECT ts, symbol, kind, side, quantity, mark_price, multiplier, rate, cash_flow,
-           group_id, entry_at
+FINANCING_CASH_FLOWS = f"""
+    SELECT {_FINANCING_FIELDS}
     FROM financing_cash_flows
     WHERE run_id = %s AND account_id = %s
     ORDER BY ts DESC, symbol DESC, kind DESC
     LIMIT %s
+"""
+
+# Limit by the chart's run IDs. Cutting rows can split a trade or its financing.
+DEPLOYMENT_EVENTS = f"""
+    SELECT run_id, {_EVENT_FIELDS}
+    FROM position_events
+    WHERE run_id = ANY(%s) AND account_id = %s
+    ORDER BY run_id, ts, length(event_id), event_id
+"""
+
+DEPLOYMENT_FINANCING = f"""
+    SELECT run_id, {_FINANCING_FIELDS}
+    FROM financing_cash_flows
+    WHERE run_id = ANY(%s) AND account_id = %s
+    ORDER BY run_id, ts, symbol, kind
 """
 
 # run_bars keeps every version of a bar it received; a run used the last one.
