@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 from librae.console import charts, queries
 
 NOW = pd.Timestamp("2026-03-01 12:00", tz="UTC")
@@ -391,3 +392,70 @@ def test_fill_markers_are_hidden_when_bars_are_too_narrow_and_the_ribbon_stays()
     assert "found.filter((marker) => !isFill(marker))" in script
     assert "attachPrimitive(ribbon)" in script and "HistogramSeries" not in script
     assert "{ autoScale: false }" in script
+
+
+def _curve_without(*days: str) -> pd.DataFrame:
+    """Hourly equity from 2026-02-25 to 2026-03-01, with the given whole days missing."""
+    times = pd.date_range("2026-02-25", "2026-03-01 23:00", freq="h", tz="UTC")
+    times = times[~times.strftime("%Y-%m-%d").isin(days)]
+    return queries.with_drawdown(
+        pd.DataFrame({"ts": times, "equity": np.linspace(1e5, 1.1e5, len(times))})
+    )
+
+
+def _second(stamp: str) -> int:
+    return int(pd.Timestamp(stamp, tz="UTC").timestamp())
+
+
+def test_a_gap_is_a_band_between_the_equity_points_around_it() -> None:
+    curve = _curve_without("2026-02-27")
+    gaps = [("2026-02-27", "2026-02-27 Regular hours TXR1")]
+
+    bands = charts.equity_and_drawdown(curve, gaps)["gaps"]["bands"]
+
+    assert bands == [
+        [
+            _second("2026-02-26 23:00"),
+            _second("2026-02-28 00:00"),
+            ["2026-02-27 Regular hours TXR1"],
+        ]
+    ]
+
+
+def test_gaps_with_the_same_points_around_them_share_one_band() -> None:
+    curve = _curve_without("2026-02-27", "2026-02-28")
+    gaps = [
+        ("2026-02-27", "2026-02-27 Regular hours TXR1"),
+        ("2026-02-28", "2026-02-28 Regular hours TXR1"),
+    ]
+
+    (band,) = charts.equity_and_drawdown(curve, gaps)["gaps"]["bands"]
+
+    assert band[2] == ["2026-02-27 Regular hours TXR1", "2026-02-28 Regular hours TXR1"]
+
+
+def test_a_gap_outside_the_curve_has_no_band() -> None:
+    curve = _curve_without()
+
+    spec = charts.equity_and_drawdown(curve, [("2026-02-20", "x"), ("2026-03-05", "y")])
+
+    assert spec["gaps"]["bands"] == []
+
+
+def test_the_gap_note_travels_with_the_bands_and_a_curve_without_gaps_has_none() -> None:
+    curve = _curve_without("2026-02-27")
+
+    spec = charts.equity_and_drawdown(curve, [("2026-02-27", "x")])
+    json.dumps(spec, allow_nan=False)
+
+    assert spec["gaps"]["note"] == queries.DATA_GAP_NOTE
+    assert charts.equity_and_drawdown(curve)["gaps"]["bands"] == []
+
+
+@pytest.mark.parametrize("day", ["", "not a date", "NaT", None])
+def test_a_malformed_gap_date_is_skipped_not_drawn(day: object) -> None:
+    curve = _curve_without("2026-02-27")
+
+    spec = charts.equity_and_drawdown(curve, [(day, "x"), ("2026-02-27", "kept")])
+
+    assert [band[2] for band in spec["gaps"]["bands"]] == [["kept"]]

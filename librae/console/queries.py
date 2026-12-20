@@ -96,6 +96,44 @@ RUN_INFO = """
     WHERE run_id = %s
 """
 
+# The trading sessions a backtest's data source had no bars for, as it saved them.
+RUN_DATA_GAPS = """
+    SELECT session_mode, data_gaps
+    FROM backtest_runs
+    WHERE run_id = %s
+"""
+
+DATA_GAP_NOTE = (
+    "No bars for these trading sessions although the exchange calendar has them open; "
+    "a position held across them takes the move at the next bar, "
+    "which can bias overnight holds"
+)
+
+
+def data_gaps(row: pd.DataFrame) -> list[tuple[str, str]]:
+    """``(date, text)`` of each stored data gap of ``RUN_DATA_GAPS``'s row; none when unset or unreadable.
+
+    The text is the symbol, the date and the bar sessions the run covers.
+    """
+    if row.empty:
+        return []
+    stored = row["data_gaps"].iloc[0]
+    if isinstance(stored, str):
+        try:
+            stored = json.loads(stored)
+        except ValueError:
+            return []
+    if not isinstance(stored, list):
+        return []
+    mode = row["session_mode"].iloc[0]
+    session = _BAR_SESSIONS.get(mode, str(mode))
+    return [
+        (gap["date"], f"{gap['symbol']} {gap['date']} ({session})")
+        for gap in stored
+        if isinstance(gap, dict) and {"date", "symbol"} <= gap.keys()
+    ]
+
+
 # The runs of one strategy a run can be compared with, newest first.
 STRATEGY_RUNS = """
     SELECT run_id, mode, strategy_version, code_revision, run_at, started_at

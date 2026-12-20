@@ -109,7 +109,7 @@ def test_run_metadata_persists_execution_policy_separately_from_params(_mock_sch
         "max_bar_volume_participation_rate": 0.1,
     }
     assert json.loads(values[15]) == {"max_drawdown_rate": 0.2}
-    assert values[16:] == ("config-a", "revision-a", "cache-a", None, None, None, None, None)
+    assert values[16:] == ("config-a", "revision-a", "cache-a", None, None, None, None, None, None)
     assert "backtest_runs.primary_subscriptions = EXCLUDED.primary_subscriptions" in sql
 
 
@@ -185,6 +185,47 @@ def test_run_metadata_stores_the_strategy_version_and_never_changes_it(_mock_sch
     for column in ("strategy_version", "code_revision"):
         assert f"backtest_runs.{column} IS NOT DISTINCT FROM EXCLUDED.{column}" in condition
         assert f"{column}=EXCLUDED.{column}" not in update
+
+
+@patch("librae.db.timescale_writer.require_current_schema")
+def test_run_metadata_stores_the_data_gaps_and_a_rewrite_replaces_them(_mock_schema) -> None:
+    cursor = MagicMock(rowcount=1)
+    gaps = [{"symbol": "BTCUSDT", "date": "2024-01-02"}]
+
+    write_run_metadata(
+        "run-1",
+        "strategy",
+        ["BTCUSDT"],
+        "H1",
+        "backtest",
+        data_source="test",
+        primary_subscriptions=(_subscription(),),
+        data_gaps=gaps,
+        cur=cursor,
+    )
+
+    assert json.loads(_stored_run(cursor)["data_gaps"]) == gaps
+    update, condition = cursor.execute.call_args.args[0].split("WHERE", 1)
+    assert "data_gaps=EXCLUDED.data_gaps" in update
+    assert "data_gaps" not in condition
+
+
+@patch("librae.db.timescale_writer.require_current_schema")
+def test_a_run_without_data_gaps_stores_null(_mock_schema) -> None:
+    cursor = MagicMock(rowcount=1)
+
+    write_run_metadata(
+        "run-1",
+        "strategy",
+        ["BTCUSDT"],
+        "H1",
+        "backtest",
+        data_source="test",
+        primary_subscriptions=(_subscription(),),
+        cur=cursor,
+    )
+
+    assert _stored_run(cursor)["data_gaps"] is None
 
 
 @patch("librae.db.timescale_writer.require_current_schema")
@@ -839,6 +880,40 @@ def test_a_backtest_is_versioned_by_its_backtest_revision(
 
     assert write_run.call_args.kwargs["version_settings"] == version_settings(config)
     assert write_run.call_args.kwargs["code_revision"] == backtest_revision
+
+
+@patch("librae.db.timescale_writer.write_strategy_performance")
+@patch("librae.db.timescale_writer.write_run_metadata")
+@patch("librae.db.timescale_writer.psycopg2.extras.execute_values")
+@patch("librae.db.timescale_writer.get_conn")
+def test_a_backtest_stores_the_data_gaps_it_is_given(
+    mock_conn_ctx, _exec_values, write_run, _performance
+) -> None:
+    from librae import Backtest, Context, OrderIntent, Strategy
+
+    class Hold(Strategy):
+        def on_bar(self, ctx: Context) -> list[OrderIntent]:
+            return []
+
+    config = _test_cfg()
+    timestamps = pd.date_range("2024-01-01", periods=4, freq="1h", tz="UTC")
+    frame = pd.DataFrame(
+        {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1_000.0},
+        index=pd.MultiIndex.from_arrays(
+            [["BTCUSDT"] * 4, timestamps], names=["symbol", "datetime"]
+        ),
+    )
+    backtest = Backtest(frame, Hold(), config=config)
+    backtest.run()
+    connection = MagicMock()
+    connection.__enter__ = MagicMock(return_value=connection)
+    connection.__exit__ = MagicMock(return_value=False)
+    mock_conn_ctx.return_value = connection
+    gaps = [{"symbol": "BTCUSDT", "date": "2024-01-02"}]
+
+    save_strategy_results(backtest.build_output(), frame, config, data_gaps=gaps)
+
+    assert write_run.call_args.kwargs["data_gaps"] == gaps
 
 
 class TestPersistBacktest:

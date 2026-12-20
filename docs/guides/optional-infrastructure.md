@@ -221,7 +221,10 @@ applies to Performance and Positions. Performance leads with one row of the acco
 P&L, drawdown, Period Sharpe and Period Sortino from the equity curve (return
 against the first equity point; the figures cover the latest
 `queries.HISTORY_ROWS` rows), then trade count, win rate and profit factor from
-the stored summary, which changes only when a trade closes. Settings groups the run's configuration, params and
+the stored summary, which changes only when a trade closes. A backtest whose
+history source reported trading sessions without bars (`HistorySource`) saved
+them in `backtest_runs.data_gaps`; the row then carries a warning chip with
+their dates, and the equity curve shades each one. Settings groups the run's configuration, params and
 policies; Bar Sessions is the sessions the bars cover, not when the strategy
 trades, which Decides shows: every bar, or the `decide_at` times as clock
 times of the calendar's time zone.

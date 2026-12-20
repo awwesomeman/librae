@@ -18,7 +18,7 @@ import argparse
 import logging
 import os
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from pathlib import Path
@@ -793,6 +793,21 @@ def _history_frame(
     return bars
 
 
+def _days_within(
+    days: Iterable[str], start: datetime, end: datetime, calendar_id: str | None
+) -> list[str]:
+    """The ``YYYY-MM-DD`` session dates from ``days`` that fall in ``[start, end]``, dated in the
+    calendar's own time zone, which is the zone a session's date is given in."""
+    from zoneinfo import ZoneInfo
+
+    from librae.core.trading_calendar import calendar_timezone
+
+    zone = ZoneInfo(calendar_timezone(calendar_id))
+    first = start.astimezone(zone).date().isoformat()
+    last = end.astimezone(zone).date().isoformat()
+    return [day for day in days if first <= day <= last]
+
+
 def _run_backtest(config: RunConfig, options: RunOptions, spec: StrategySpec) -> None:
     import pandas as pd
 
@@ -821,6 +836,8 @@ def _run_backtest(config: RunConfig, options: RunOptions, spec: StrategySpec) ->
     if start > end:
         raise ValueError(f"backtest start {config.start} is after its end {config.end}")
 
+    data_gaps: list[dict[str, str]] | None = None
+
     def fetch(symbol: str, timeframe: str, *, primary: bool = True) -> pd.DataFrame:
         frame = history(
             symbol,
@@ -830,6 +847,13 @@ def _run_backtest(config: RunConfig, options: RunOptions, spec: StrategySpec) ->
             history_periods=config.execution.history_periods,
             session_mode=config.session_mode,
         )
+        nonlocal data_gaps
+        if primary and "data_gaps" in frame.attrs:  # the window's sessions, not the warmup's
+            calendar_id = resolve_symbol(config, symbol).calendar_id
+            data_gaps = (data_gaps or []) + [
+                {"symbol": symbol, "date": day}
+                for day in _days_within(frame.attrs["data_gaps"], start, end, calendar_id)
+            ]
         return _history_frame(frame, f"{symbol} {timeframe}", start, end, primary=primary)
 
     data = pd.concat(
@@ -873,6 +897,7 @@ def _run_backtest(config: RunConfig, options: RunOptions, spec: StrategySpec) ->
         replace_existing=options.replace_existing,
         backtest_revision=options.backtest_revision,
         store_bars=True,
+        data_gaps=data_gaps,
     )
     logger.info("Saved backtest run_id=%s", output.run_metadata.run_id)
 

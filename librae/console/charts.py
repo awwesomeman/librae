@@ -17,7 +17,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit.components.v1 as components
 
-from librae.console import tz
+from librae.console import queries, tz
 
 # The most of the newest points in view when a candle chart opens, or after
 # Latest (a narrow chart shows fewer); dragging left reaches every point loaded.
@@ -95,6 +95,7 @@ def _spec(
     position: dict | None = None,
     focus_from: int | None = None,
     held: list[list[int]] | None = None,
+    gaps: dict | None = None,
 ) -> dict:
     return {
         "height": height,
@@ -105,6 +106,7 @@ def _spec(
         "markers": markers or [],
         "position": position,
         "held": held,
+        "gaps": gaps,
         "pane_heights": pane_heights or [],
         "timezone": tz.NAME,
     }
@@ -114,8 +116,34 @@ def show(spec: dict, *, key: str) -> None:
     _component(spec=spec, key=key, default=None)
 
 
-def equity_and_drawdown(equity: pd.DataFrame) -> dict:
-    """Equity above, drawdown below in its own pane; opens on the whole curve."""
+def _gap_bands(times: pd.Series, gaps: list[tuple[str, str]]) -> list[list]:
+    """``[from, to, lines]`` for each stretch of equity points a data gap falls in.
+
+    A gap date has no point, so the band runs from the last point before the date to the
+    first at or after it, where the position's P&L lands; gaps between the same two points
+    share a band. A date outside the curve has none.
+    """
+    seconds = _seconds(times).to_numpy()
+    bands: dict[tuple[int, int], list[str]] = {}
+    for day, line in gaps:
+        try:
+            stamp = pd.Timestamp(day)
+        except (ValueError, TypeError):
+            continue
+        if pd.isna(stamp):
+            continue
+        start = (stamp.tz_localize(None) - pd.Timestamp(0)) // pd.Timedelta(seconds=1)
+        at = int(np.searchsorted(seconds, start, side="left"))
+        if 0 < at < len(seconds):
+            bands.setdefault((int(seconds[at - 1]), int(seconds[at])), []).append(line)
+    return [[first, last, lines] for (first, last), lines in bands.items()]
+
+
+def equity_and_drawdown(equity: pd.DataFrame, gaps: list[tuple[str, str]] | None = None) -> dict:
+    """Equity above, drawdown below in its own pane; opens on the whole curve.
+
+    ``gaps`` are a backtest's ``queries.data_gaps``, drawn as bands on the equity pane.
+    """
     return _spec(
         [
             {
@@ -139,6 +167,7 @@ def equity_and_drawdown(equity: pd.DataFrame) -> dict:
         height=380,
         fit_all=True,
         pane_heights=[None, 96],
+        gaps={"note": queries.DATA_GAP_NOTE, "bands": _gap_bands(equity["ts"], gaps or [])},
     )
 
 

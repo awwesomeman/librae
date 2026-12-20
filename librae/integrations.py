@@ -57,6 +57,10 @@ class HistorySource(Protocol):
     before ``start``; only the source knows how far back that many bars
     reach across its calendar and gaps. A date-only ``--end`` reaches the end
     of that UTC day.
+
+    A source that knows trading sessions it had no bars for lists their
+    ``YYYY-MM-DD`` dates in ``frame.attrs["data_gaps"]``; the run saves those
+    inside its window, for the console to flag.
     """
 
     def __call__(

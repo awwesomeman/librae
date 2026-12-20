@@ -383,6 +383,20 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
                 }
             ]
         )
+    if sql == queries.RUN_DATA_GAPS:
+        # Two sessions the source had no bars for in one backtest's window; every other run has none.
+        gaps = [
+            {"symbol": "BTCUSDT", "date": (current - pd.Timedelta(days=days)).strftime("%Y-%m-%d")}
+            for days in (5, 3)
+        ]
+        return pd.DataFrame(
+            [
+                {
+                    "session_mode": "extended",
+                    "data_gaps": gaps if params[0] == "run-backtest" else None,
+                }
+            ]
+        )
     if sql == queries.RUN_INFO:
         mode = runs.loc[runs["run_id"] == params[0], "mode"].iloc[0]
         live = mode != "backtest"

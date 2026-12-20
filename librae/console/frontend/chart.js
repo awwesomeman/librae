@@ -31,6 +31,7 @@
   let current = null;
   let handles = [];
   let ribbon = null;
+  let gapBands = null;
   let fillsHidden = false;
   let markersByTime = new Map();
 
@@ -216,11 +217,16 @@
       point && point.x >= 0 && point.y >= 0 && point.x <= plot.clientWidth && point.y <= plot.clientHeight;
     const found = param.time === undefined || !inside ? undefined : markersByTime.get(param.time);
     const hits = found && (fillsHidden ? found.filter((marker) => !isFill(marker)) : found);
-    if (!hits || !hits.length) {
+    const band = inside && param.paneIndex === 0 ? gapAt(param.point.x) : undefined;
+    if ((!hits || !hits.length) && !band) {
       hideTip();
       return;
     }
-    tip.innerHTML = hits.map(fillHtml).join('<hr class="tip-rule">');
+    tip.innerHTML =
+      hits && hits.length
+        ? hits.map(fillHtml).join('<hr class="tip-rule">')
+        : band.lines.map((line) => `<div class="tip-title">${escape(line)}</div>`).join("") +
+          `<div class="tip-note">${escape(current.gaps.note)}</div>`;
     tip.style.display = "block";
     const gap = 14;
     const room = plot.clientWidth - tip.offsetWidth;
@@ -228,6 +234,17 @@
     const top = param.point.y - tip.offsetHeight / 2;
     tip.style.left = `${Math.max(0, Math.min(room, left))}px`;
     tip.style.top = `${Math.max(0, Math.min(plot.clientHeight - tip.offsetHeight, top))}px`;
+  }
+
+  // A data gap's band under the pointer, as its lines; the band is drawn between the equity
+  // points around the missing sessions.
+  function gapAt(x) {
+    if (!current.gaps) return undefined;
+    for (const [from, to, lines] of current.gaps.bands) {
+      const [a, b] = [chart.timeScale().timeToCoordinate(from), chart.timeScale().timeToCoordinate(to)];
+      if (a !== null && b !== null && x >= a && x <= Math.max(b, a + 2)) return { lines };
+    }
+    return undefined;
   }
 
   // The markers as the series takes them, with the text each would show, formatted once.
@@ -383,6 +400,40 @@
     };
   }
 
+  // Each data gap is a faint full-height band between the two equity points around it. A series
+  // primitive behind the series draws it, so it never takes part in the price axis's fit.
+  function gapPrimitive() {
+    let bands = [];
+    let redraw = () => {};
+    const view = {
+      zOrder: () => "bottom",
+      renderer: () => ({
+        draw(target) {
+          target.useBitmapCoordinateSpace(({ context, bitmapSize, horizontalPixelRatio }) => {
+            context.fillStyle = "rgba(197, 138, 27, 0.16)";
+            for (const [from, to] of bands) {
+              const [a, b] = [chart.timeScale().timeToCoordinate(from), chart.timeScale().timeToCoordinate(to)];
+              if (a === null || b === null) continue;
+              const left = Math.round(a * horizontalPixelRatio);
+              const right = Math.max(left + 2, Math.round(b * horizontalPixelRatio));
+              context.fillRect(left, 0, Math.min(bitmapSize.width, right) - left, bitmapSize.height);
+            }
+          });
+        },
+      }),
+    };
+    return {
+      paneViews: () => [view],
+      attached: ({ requestUpdate }) => {
+        redraw = requestUpdate;
+      },
+      set(next) {
+        bands = next ? next.bands : [];
+        redraw();
+      },
+    };
+  }
+
   function build(spec) {
     hideTip();
     if (chart) chart.remove();
@@ -419,6 +470,8 @@
     }
     ribbon = ribbonPrimitive();
     handles[0].api.attachPrimitive(ribbon);
+    gapBands = gapPrimitive();
+    handles[0].api.attachPrimitive(gapBands);
     chart.timeScale().subscribeVisibleLogicalRangeChange(placeMarkers);
     chart.subscribeCrosshairMove((param) => {
       showTip(param);
@@ -441,6 +494,7 @@
       handles[index].data = data;
     });
     ribbon.set(spec.held);
+    gapBands.set(spec.gaps);
     setMarkers(spec.markers);
     setPosition(spec.position);
     const panes = chart.panes();

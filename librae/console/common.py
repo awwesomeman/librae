@@ -602,6 +602,23 @@ def freshness_line(run_id: str, mode: str) -> None:
     st.html(f'<div class="strategy-head-meta">{meta}</div>', width="content")
 
 
+# Data gaps the hover lists before it only counts the rest.
+_GAPS_LISTED = 10
+
+
+def data_gaps_line(run_id: str) -> None:
+    """The run's data gaps beside its other header facts, with their dates on hover; nothing without any."""
+    gaps = queries.data_gaps(db.query(queries.RUN_DATA_GAPS, (run_id,)))
+    if not gaps:
+        return
+    listed = [line for _, line in gaps[:_GAPS_LISTED]]
+    if len(gaps) > _GAPS_LISTED:
+        listed.append(f"and {len(gaps) - _GAPS_LISTED} more")
+    label = f"Data: {len(gaps)} session{'s' if len(gaps) > 1 else ''} missing \u24d8"
+    meta = ui.hint(label, ui.tip(queries.DATA_GAP_NOTE, *listed))
+    st.html(f'<div class="strategy-head-meta">{meta}</div>', width="content")
+
+
 def _no_bars_tip(mode: str) -> str:
     """The hover text of a run with no stored bar."""
     return ui.tip(

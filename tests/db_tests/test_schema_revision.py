@@ -178,6 +178,7 @@ NULLABLE_COLUMNS = {
         "strategy_version": "VARCHAR(32)",
         "version_settings": "JSONB",
         "code_revision": "TEXT",
+        "data_gaps": "JSONB",
     },
     "position_events": {"contract": "TEXT"},
 }
@@ -188,6 +189,7 @@ RUN_CONSTRAINTS = {
     "chk_strategy_version_code_revision": (
         "CHECK ((strategy_version IS NULL) = (code_revision IS NULL))"
     ),
+    "chk_data_gaps_array": "CHECK (data_gaps IS NULL OR jsonb_typeof(data_gaps) = 'array')",
 }
 
 
@@ -195,7 +197,7 @@ RUN_CONSTRAINTS = {
     ("table", "column", "sql_type"),
     [(t, c, sql_type) for t, cols in NULLABLE_COLUMNS.items() for c, sql_type in cols.items()],
 )
-def test_bootstrap_declares_each_revision_15_column_nullable(
+def test_bootstrap_declares_each_revision_16_column_nullable(
     table: str, column: str, sql_type: str
 ) -> None:
     body = _table_body(BOOTSTRAP.read_text(encoding="utf-8"), table)
@@ -220,7 +222,7 @@ def test_bootstrap_indexes_runs_by_strategy_version() -> None:
     ) in schema
 
 
-def test_integrity_check_refuses_a_bootstrap_without_a_revision_15_part() -> None:
+def test_integrity_check_refuses_a_bootstrap_without_a_revision_16_part() -> None:
     check = _integrity_check(BOOTSTRAP.read_text(encoding="utf-8"))
 
     assert "column_name IN ('strategy_version', 'version_settings', 'code_revision')" in check
@@ -230,3 +232,5 @@ def test_integrity_check_refuses_a_bootstrap_without_a_revision_15_part() -> Non
     )
     assert ") <> 2" in check
     assert "AND table_name = 'position_events'\n             AND column_name = 'contract'" in check
+    assert "AND table_name = 'backtest_runs'\n             AND column_name = 'data_gaps'" in check
+    assert "AND conname = 'chk_data_gaps_array'" in check

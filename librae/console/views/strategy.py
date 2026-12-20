@@ -131,6 +131,7 @@ def render() -> None:
     signal_runs = db.query(queries.SIGNAL_RUNS, (queries.RECENT_RUNS,))
     with header.facts:
         common.freshness_line(run["run_id"], run["mode"])
+        common.data_gaps_line(run["run_id"])
         if run["run_id"] in signal_runs["run_id"].values:
             st.button(
                 "View Signals",

@@ -1312,6 +1312,13 @@ def decision_time_problem(
     return None
 
 
+def calendar_timezone(calendar_id: str | None) -> str:
+    """The IANA time zone a calendar's sessions are dated in; UTC for round-the-clock or none."""
+    if calendar_id is None or calendar_id == ALWAYS_OPEN_CALENDAR:
+        return "UTC"
+    return str(_exchange_calendar(calendar_id).tz)
+
+
 def decision_clock_text(decide_at: Iterable[DecideAt], calendar_id: str, on: date) -> str:
     """The decision times as local clock times, for example
     ``13:44 and 08:45 Asia/Taipei, every session``.
@@ -1320,9 +1327,7 @@ def decision_clock_text(decide_at: Iterable[DecideAt], calendar_id: str, on: dat
     hours, such as an early close, decides at other clock times.
     """
     label = _first_session_on_or_after(on, calendar_id)
-    timezone = (
-        "UTC" if calendar_id == ALWAYS_OPEN_CALENDAR else str(_exchange_calendar(calendar_id).tz)
-    )
+    timezone = calendar_timezone(calendar_id)
     clocks: list[str] = []
     for entry in decide_at:
         (at,) = decision_times((entry,), label, label, calendar_id)

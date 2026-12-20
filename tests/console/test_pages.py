@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import importlib
+import json
 import re
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
-from librae.console import db, queries
+from librae.console import common, db, queries
 from streamlit.testing.v1 import AppTest
 
 APP = Path(__file__).resolve().parents[2] / "librae" / "console" / "app.py"
@@ -151,6 +152,40 @@ def test_strategy_sections_keep_account_data_and_charts_available(section, monke
         app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
         assert not app.exception
         assert app.metric[0].value == "25,000.00"
+
+
+def _gap_chip(app: AppTest) -> list[str]:
+    return [e.proto.body for e in app.get("html") if "Data: " in e.proto.body]
+
+
+def test_a_backtest_with_data_gaps_shows_a_badge_listing_them(monkeypatch) -> None:
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app()
+    app.session_state[common.STRATEGY_KEY] = "Mean Reversion"
+    app.session_state[common.MODE_KEY] = "backtest"
+    app.run()
+
+    assert not app.exception
+    (chip,) = _gap_chip(app)
+    assert "Data: 2 sessions missing" in chip and "strategy-head-meta" in chip
+    today = pd.Timestamp.now(tz="UTC")
+    for days in (5, 3):
+        assert f"BTCUSDT {(today - pd.Timedelta(days=days)):%Y-%m-%d} (All sessions)" in chip
+    assert "No bars for these trading sessions" in chip
+    specs = [json.loads(e.proto.json_args)["spec"] for e in app.get("component_instance")]
+    assert [spec["gaps"]["note"] for spec in specs if spec["gaps"]] == [queries.DATA_GAP_NOTE]
+
+
+def test_a_run_without_data_gaps_shows_no_badge(monkeypatch) -> None:
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app().run()
+
+    assert not app.exception
+    assert _gap_chip(app) == []
 
 
 def _title(app: AppTest) -> str:

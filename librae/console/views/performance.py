@@ -187,8 +187,9 @@ def _history(selected: common.Selection) -> None:
     events = common.history(queries.POSITION_EVENTS, (run_id, account_id))
     financing = common.history(queries.FINANCING_CASH_FLOWS, (run_id, account_id))
     curve = queries.with_drawdown(equity)
+    gaps = queries.data_gaps(db.query(queries.RUN_DATA_GAPS, (run_id,)))
 
-    _account_charts(curve, events, financing, run_id, account_id)
+    _account_charts(curve, events, financing, run_id, account_id, gaps)
 
 
 def _account_charts(
@@ -197,6 +198,7 @@ def _account_charts(
     financing: pd.DataFrame,
     run_id: str,
     account_id: str | None,
+    gaps: list[tuple[str, str]],
 ) -> None:
     """``equity`` carries the drawdown columns ``queries.with_drawdown`` adds."""
     if equity.empty:
@@ -204,7 +206,7 @@ def _account_charts(
         return
     ui.section_header("Account Equity")
     charts.show(
-        charts.equity_and_drawdown(equity),
+        charts.equity_and_drawdown(equity, gaps),
         key=f"equity_{run_id}_{account_id}",
     )
     if len(equity) == queries.HISTORY_ROWS:
