@@ -1,4 +1,4 @@
-"""One account's results strip, equity now, equity curve and drawdown, exposure, and trade returns."""
+"""One account's results strip, equity now, performance chart, exposure, and trade returns."""
 
 from __future__ import annotations
 
@@ -180,39 +180,47 @@ def _account_now(run_id: str, account_id: str, currency: str | None) -> None:
         st.caption("Some positions lack a price or margin value; incomplete totals show —.")
 
 
+def _deployment_chart(selected: common.Selection) -> None:
+    account, mode = selected.account_id, selected.run["mode"]
+    rows = db.query(queries.DEPLOYMENT_HISTORY, (account, mode, queries.DEPLOYMENT_RUNS))
+    if rows.empty:
+        st.info("No equity points for this deployment.")
+        return
+    try:
+        curve, runs = queries.deployment_history(rows)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    spec = charts.deployment_pnl(curve, runs, selected.currency)
+    caption = f"Up to {queries.DEPLOYMENT_RUNS} most recent runs"
+    if spec["boundaries"]:
+        caption += " · Hover over a vertical line to see what changed"
+    ui.section_header("Deployment P&L", caption)
+    charts.show(spec, key=f"pnl_{mode}_{account}")
+
+
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
 def _history(selected: common.Selection) -> None:
     run_id, account_id = selected.run["run_id"], selected.account_id
     equity = common.history(queries.EQUITY, (run_id, account_id))
     events = common.history(queries.POSITION_EVENTS, (run_id, account_id))
     financing = common.history(queries.FINANCING_CASH_FLOWS, (run_id, account_id))
-    curve = queries.with_drawdown(equity)
-    gaps = queries.data_gaps(db.query(queries.RUN_DATA_GAPS, (run_id,)))
-
-    _account_charts(curve, events, financing, run_id, account_id, gaps)
-
-
-def _account_charts(
-    equity: pd.DataFrame,
-    events: pd.DataFrame,
-    financing: pd.DataFrame,
-    run_id: str,
-    account_id: str | None,
-    gaps: list[tuple[str, str]],
-) -> None:
-    """``equity`` carries the drawdown columns ``queries.with_drawdown`` adds."""
     if equity.empty:
         st.info("No equity points for this account.")
         return
-    ui.section_header("Account Equity")
-    charts.show(
-        charts.equity_and_drawdown(equity, gaps),
-        key=f"equity_{run_id}_{account_id}",
-    )
+
+    if selected.run["mode"] in ("sim", "live"):
+        _deployment_chart(selected)
+    else:
+        gaps = queries.data_gaps(db.query(queries.RUN_DATA_GAPS, (run_id,)))
+        ui.section_header("Account Equity")
+        charts.show(
+            charts.equity_and_drawdown(queries.with_drawdown(equity), gaps),
+            key=f"equity_{run_id}_{account_id}",
+        )
     if len(equity) == queries.HISTORY_ROWS:
         st.caption(
-            "Drawdown, here and in the results row, and Period Sharpe and Sortino are "
-            "measured only within the rows shown, from their own peak."
+            "Drawdown, Period Sharpe and Sortino cover only the latest equity points of the selected run."
         )
 
     left, right = st.columns(2)

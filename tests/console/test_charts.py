@@ -23,6 +23,38 @@ def _bars(count: int) -> pd.DataFrame:
     )
 
 
+def test_deployment_marks_changes_only_and_emphasizes_settings() -> None:
+    times = pd.date_range(NOW, periods=5, freq="D")
+    runs = pd.DataFrame(
+        {
+            "ts": times,
+            "started_at": times,
+            "ended_at": times + pd.Timedelta(hours=12),
+            "total_return": [0, -0.02, 0, 0.05, 0],
+            "config_hash": ["a" * 32] * 3 + ["a" * 31 + "b"] * 2,
+            "code_revision": ["sha256:" + "1" * 64] + ["sha256:" + "2" * 64] * 4,
+            "strategy_version": [None, pd.NA, np.nan, "v1", "v2"],
+        }
+    )
+    curve = pd.DataFrame({"ts": times, "pnl": [0, -2, -2, 3, 3]})
+    spec = charts.deployment_pnl(curve, runs, None)
+    image, settings, version = spec["boundaries"]
+    assert [b["time"] for b in spec["boundaries"]] == [
+        spec["series"][0]["data"][i][0] for i in (1, 3, 4)
+    ]
+    assert image["kind"] == version["kind"] == "Version update"
+    assert settings["kind"] == "Settings change"
+    assert settings["width"] > image["width"] == 1
+    assert settings["color"] != image["color"] == "#8a9aa4"
+    assert image["lines"][:2] == [
+        "Config aaaaaaaa → aaaaaaaa",
+        "Image sha256:111111111111 → sha256:222222222222",
+    ]
+    assert image["lines"][-2].startswith("End ")
+    assert image["lines"][-1] == "Return -2.00%"
+    assert settings["lines"][-1] == "Return +5.00%"
+
+
 def test_fill_markers_stand_apart_from_the_candles() -> None:
     events = pd.DataFrame(
         {

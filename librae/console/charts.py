@@ -10,6 +10,7 @@ Distributions stay on Plotly.
 
 from __future__ import annotations
 
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -188,6 +189,52 @@ def lines(frame: pd.DataFrame, columns: dict[str, str], *, percent: bool = False
         height=260,
         fit_all=True,
     )
+
+
+def deployment_pnl(curve: pd.DataFrame, runs: pd.DataFrame, currency: str | None) -> dict:
+    """Mark changes at the new run's first equity point without breaking the curve."""
+    unit = f" ({currency})" if currency else ""
+    spec = lines(curve, {"pnl": f"Cumulative P&L{unit}"})
+    boundaries = []
+    runs = runs.assign(time=_seconds(runs["ts"])).fillna(
+        {"config_hash": "", "strategy_version": "", "code_revision": ""}
+    )
+    for previous, run in pairwise(runs.itertuples()):
+        settings = previous.config_hash != run.config_hash
+        if (
+            not settings
+            and previous.code_revision == run.code_revision
+            and previous.strategy_version == run.strategy_version
+        ):
+            continue
+        end = (
+            f"End {tz.label(run.ended_at)}"
+            if pd.notna(run.ended_at)
+            else f"Through {tz.label(run.last_ts)}"
+        )
+        result = f"{run.total_return:+.2%}" if pd.notna(run.total_return) else queries.EMPTY
+        old_config = queries.version_code(previous.config_hash) or queries.EMPTY
+        new_config = queries.version_code(run.config_hash) or queries.EMPTY
+        boundaries.append(
+            {
+                "time": int(run.time),
+                "kind": "Settings change" if settings else "Version update",
+                "color": "#33454f" if settings else "#8a9aa4",
+                "width": 2 if settings else 1,
+                "lines": [
+                    f"Config {old_config} → {new_config}",
+                    f"Image {queries.image_label(previous.code_revision)} → "
+                    f"{queries.image_label(run.code_revision)}",
+                    f"Version {queries.version_label(previous.strategy_version)} → "
+                    f"{queries.version_label(run.strategy_version)}",
+                    f"Start {tz.label(run.started_at)}",
+                    end,
+                    f"Return {result}",
+                ],
+            }
+        )
+    spec["boundaries"] = boundaries
+    return spec
 
 
 def _fill_detail(row: object) -> dict:

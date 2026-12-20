@@ -180,7 +180,7 @@ docker exec -i quant_timescaledb psql -U quant -d quant < librae/db/timescale_in
 ## Console
 
 `librae/console/` is a read-only Streamlit app over the engine tables: every
-run's latest account state, one run's performance, its positions and fills,
+run's latest account state, performance, positions and fills,
 its signals against the bars it stored, and its runtime events. Nothing in
 `deploy/` starts it: run it on any machine that can reach the database.
 
@@ -215,9 +215,17 @@ everything that belongs to the whole run, once: the name, timeframe and one
 status chip; the Mode, Run and Account controls; when the run last updated, its
 newest stored bar and the bar its signals were last checked on; and View Signals
 and the whole-page Refresh. A run's description, when it stores one, follows as
-written; then come Performance, Positions, Runtime Events and Settings, whose
-own controls sit at the top of their sections. The account chosen in the header
-applies to Performance and Positions. Performance leads with one row of the account's results: return, net
+written. The selected account applies to Performance and Positions.
+Runtime Events and Settings cover the whole run.
+
+In sim and live, the main Performance chart shows cumulative P&L across
+the deployment's latest runs, sampled daily or less often for long runs.
+Dark lines mark settings changes and faint lines mark version updates.
+Hover for the old and new config hashes, image revisions and versions,
+plus the new run's period and return. Backtests show the selected run's
+equity and drawdown.
+
+The results row covers the selected run's return, net
 P&L, drawdown, Period Sharpe and Period Sortino from the equity curve (return
 against the first equity point; the figures cover the latest
 `queries.HISTORY_ROWS` rows), then trade count, win rate and profit factor from
@@ -262,8 +270,8 @@ Performance shows a bankrupt account, and Runtime Events spell out each margin c
 
 Time-series charts use TradingView Lightweight Charts, bundled in the package
 with its license and notice, so the browser loads no chart code from the
-network. A candle chart opens on its newest bars and an equity curve on the
-whole run; dragging pans, the price axis fits the visible range, and
+network. A candle chart opens on its newest bars and a performance chart on the
+whole curve. Dragging pans, the price axis fits the visible range, and
 **Latest** returns to the newest bars.
 
 **Signal** uses the same list and header over runs with recorded signals,

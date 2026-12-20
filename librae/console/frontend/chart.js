@@ -218,15 +218,26 @@
     const found = param.time === undefined || !inside ? undefined : markersByTime.get(param.time);
     const hits = found && (fillsHidden ? found.filter((marker) => !isFill(marker)) : found);
     const band = inside && param.paneIndex === 0 ? gapAt(param.point.x) : undefined;
-    if ((!hits || !hits.length) && !band) {
+    // Several daily samples can share a pixel when the whole deployment fits on screen.
+    const boundaries = inside && current.boundaries?.filter(({ time }) => {
+      const x = chart.timeScale().timeToCoordinate(time);
+      return x !== null && Math.abs(x - point.x) <= 3;
+    });
+    if ((!hits || !hits.length) && !band && !boundaries?.length) {
       hideTip();
       return;
     }
-    tip.innerHTML =
-      hits && hits.length
-        ? hits.map(fillHtml).join('<hr class="tip-rule">')
-        : band.lines.map((line) => `<div class="tip-title">${escape(line)}</div>`).join("") +
-          `<div class="tip-note">${escape(current.gaps.note)}</div>`;
+    if (boundaries?.length) {
+      tip.innerHTML = boundaries.map(({ kind, lines }) =>
+        `<div class="tip-title">${escape(kind)}</div>` +
+        `<div class="tip-note" style="overflow-wrap:anywhere">${lines.map(escape).join("<br>")}</div>`
+      ).join('<hr class="tip-rule">');
+    } else if (hits?.length) {
+      tip.innerHTML = hits.map(fillHtml).join('<hr class="tip-rule">');
+    } else {
+      tip.innerHTML = band.lines.map((line) => `<div class="tip-title">${escape(line)}</div>`).join("") +
+        `<div class="tip-note">${escape(current.gaps.note)}</div>`;
+    }
     tip.style.display = "block";
     const gap = 14;
     const room = plot.clientWidth - tip.offsetWidth;
@@ -400,8 +411,7 @@
     };
   }
 
-  // Each data gap is a faint full-height band between the two equity points around it. A series
-  // primitive behind the series draws it, so it never takes part in the price axis's fit.
+  // Data gaps and run boundaries sit behind the series and never affect the price axis's fit.
   function gapPrimitive() {
     let bands = [];
     let redraw = () => {};
@@ -410,6 +420,13 @@
       renderer: () => ({
         draw(target) {
           target.useBitmapCoordinateSpace(({ context, bitmapSize, horizontalPixelRatio }) => {
+            for (const { time, color, width } of current.boundaries ?? []) {
+              const x = chart.timeScale().timeToCoordinate(time);
+              if (x === null) continue;
+              context.fillStyle = color;
+              context.fillRect(Math.round(x * horizontalPixelRatio), 0,
+                Math.ceil(width * horizontalPixelRatio), bitmapSize.height);
+            }
             context.fillStyle = "rgba(197, 138, 27, 0.16)";
             for (const [from, to] of bands) {
               const [a, b] = [chart.timeScale().timeToCoordinate(from), chart.timeScale().timeToCoordinate(to)];
@@ -452,7 +469,13 @@
       localization: { locale: "en-US" },
       grid: { vertLines: { color: "#f1f4f6" }, horzLines: { color: "#f1f4f6" } },
       rightPriceScale: { borderColor: "#e3e9ed" },
-      timeScale: { borderColor: "#e3e9ed", timeVisible: true, secondsVisible: false },
+      timeScale: {
+        borderColor: "#e3e9ed",
+        timeVisible: true,
+        secondsVisible: false,
+        // Daily points across many runs can exceed the default fit of two points per pixel.
+        ...(spec.boundaries ? { minBarSpacing: 0.001 } : {}),
+      },
       crosshair: { mode: LWC.CrosshairMode.Normal },
       // A vertical swipe scrolls the page; a horizontal one pans the chart.
       handleScroll: { vertTouchDrag: false },

@@ -159,11 +159,10 @@ def version_tag(version: object, code_revision: object) -> str:
             "Run predates versions, or ran outside a container image",
         )
     else:
-        image = str(code_revision)[: len("sha256:") + 12]
         detail = tip(
             "Version of the strategy's code and settings",
             f"Version: {version}",
-            f"Code image: {image}",
+            f"Code image: {queries.image_label(code_revision)}",
         )
     return f'<span class="mode-badge">{hint(label, detail)}</span>'
 
