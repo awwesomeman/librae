@@ -516,7 +516,7 @@ def title_line(
     tags = f'<span class="mode-badge">{escape(str(timeframe))}</span>' + ui.version_tag(
         strategy_version, code_revision
     )
-    title = f'<h1 class="strategy-title">{ui.hint(name, f"Run ID: {run_id}")}</h1>'
+    title = f'<h1 class="strategy-title">{ui.plain_hint(name, f"Run ID: {run_id}")}</h1>'
     state = None if mode == "backtest" else db.query(queries.RUN_STATE, (run_id,))
     chip = ""
     if state is not None and not state.empty:
@@ -614,7 +614,7 @@ def data_gaps_line(run_id: str) -> None:
     listed = [line for _, line in gaps[:_GAPS_LISTED]]
     if len(gaps) > _GAPS_LISTED:
         listed.append(f"and {len(gaps) - _GAPS_LISTED} more")
-    label = f"Data: {len(gaps)} session{'s' if len(gaps) > 1 else ''} missing \u24d8"
+    label = f"Data: {len(gaps)} session{'s' if len(gaps) > 1 else ''} missing"
     meta = ui.hint(label, ui.tip(queries.DATA_GAP_NOTE, *listed))
     st.html(f'<div class="strategy-head-meta">{meta}</div>', width="content")
 

@@ -1180,6 +1180,7 @@ def test_deployment_filters_only_account_and_mode_before_limiting_and_sampling()
     assert "r.config_hash" in group and "m.config_hash" in samples
     assert samples.count("e.account_id = m.account_id") == 2
     assert "generate_series" in samples and "interval '24 hours'" in samples
+    assert "UTC" in samples and "/ 365" not in samples and "8760 hours" in samples
     assert queries.DEPLOYMENT_RUNS == 100
 
 
@@ -1217,3 +1218,54 @@ def test_single_run_preserves_its_own_pnl_and_return() -> None:
     curve, runs = queries.deployment_history(rows)
     assert curve["pnl"].tolist() == [0, 30, -10]
     assert runs["total_return"].item() == pytest.approx(-0.05)
+
+
+def test_deployment_result_measures_every_run_against_the_first_runs_capital() -> None:
+    day = pd.Timestamp("2026-01-05", tz="UTC")
+    rows = pd.DataFrame(
+        {
+            "run_id": ["a", "a", "b", "b", "c"],
+            "started_at": [day] * 2
+            + [day + pd.Timedelta(days=1)] * 2
+            + [day + pd.Timedelta(days=2)],
+            "ts": [
+                day,
+                day + pd.Timedelta(hours=12),
+                day + pd.Timedelta(days=1),
+                day + pd.Timedelta(days=1, hours=12),
+                day + pd.Timedelta(days=2),
+            ],
+            "equity": [1000, 1100, 5000, 4700, 300],
+        }
+    )
+    curve, runs = queries.deployment_history(rows)
+    result = queries.deployment_result(curve, runs)
+    # Run a +100, run b −300, run c has not moved: −200 on 1,000 of initial capital.
+    assert result["net_pnl"] == pytest.approx(-200)
+    assert result["total_return"] == pytest.approx(-0.2)
+    assert result["max_drawdown"] == pytest.approx(-0.3)
+    # Each UTC day's last cumulative P&L gives daily changes of +100, −300 and 0.
+    assert result["period_sharpe"] == pytest.approx(-200 / 3 / np.std([100, -300, 0], ddof=1))
+    assert result["period_sortino"] == pytest.approx(-200 / 3 / np.sqrt(30000))
+
+
+def test_deployment_trades_pool_every_run_and_stay_empty_before_the_first_exit() -> None:
+    empty = queries.deployment_trades(pd.DataFrame(), pd.DataFrame())
+    assert empty["trades"] == 0
+    assert np.isnan(empty["win_rate"]) and np.isnan(empty["profit_factor"])
+
+
+def test_deployment_daily_changes_skip_a_first_day_with_only_the_starting_point() -> None:
+    day = pd.Timestamp("2026-01-05", tz="UTC")
+    rows = pd.DataFrame(
+        {
+            "run_id": "a",
+            "started_at": day,
+            "ts": [day, day + pd.Timedelta(days=1), day + pd.Timedelta(days=2)],
+            "equity": [1000, 1100, 1050],
+        }
+    )
+    result = queries.deployment_result(*queries.deployment_history(rows))
+    # Daily changes are +100 and −50; a zero for the starting day would lower both figures' spread.
+    assert result["period_sharpe"] == pytest.approx(25 / np.std([100, -50], ddof=1))
+    assert result["period_sortino"] == pytest.approx(25 / np.sqrt(1250))

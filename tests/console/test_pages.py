@@ -259,9 +259,9 @@ def _settings(app: AppTest) -> dict[str, dict[str, str]]:
     section = fromstring(_html(app, 'class="settings"'))
     return {
         card.find("h4").text: {
-            (row[0].findtext(".//span[@class='detail-hint label-hint']/span") or row[0].text): row[
-                1
-            ].text
+            (
+                row[0].findtext(".//span[@class='detail-hint help-label']/button") or row[0].text
+            ): row[1].text
             for row in card.iter("div")
             if row.get("class") == "kv"
         }
@@ -781,11 +781,14 @@ def test_title_line_carries_the_tag_and_one_status_chip_and_the_freshness_line_t
         "\u2022 Reason: Contract Bars Ended\n\u2022 Detail: TXFL6 (contract month 202612)" in main
     )
     assert "Run ID: run-carry" in main and 'class="mode-badge mode-' not in main
+    # Chips and the title hover plainly; the header's facts carry the dotted underline.
+    assert main.count("detail-hint help-plain") == 3 and "help-label" not in main
     assert "strategy-head-meta" not in main
     meta = _html(app, 'class="strategy-head-meta"')
     assert "Reported within the last 90 s" in meta and "Checked: " in meta
     assert "Updated " in meta and "Latest bar " in meta and "Signals checked on the " in meta
     assert "Resulting orders: see Positions and Runtime Events" in meta
+    assert meta.count("detail-hint help-label") == 3 and "help-plain" not in meta
     assert not app.metric
 
 
@@ -1214,7 +1217,8 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     assert "Momentum Trend" in backtest and "Funding Carry" not in backtest
 
 
-def test_results_strip_tops_performance_with_each_figure_once(monkeypatch) -> None:
+@pytest.mark.parametrize("mode", ["sim", "live", "backtest"])
+def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch) -> None:
     from xml.etree.ElementTree import fromstring
 
     from librae.console import common
@@ -1222,7 +1226,9 @@ def test_results_strip_tops_performance_with_each_figure_once(monkeypatch) -> No
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
-    app = _strategy_app().run()
+    app = _strategy_app()
+    app.session_state[common.MODE_KEY] = mode
+    app.run()
     assert not app.exception
     bodies = [e.proto.body for e in app.get("html")]
     strip = next(b for b in bodies if 'class="kpis"' in b)
@@ -1230,7 +1236,7 @@ def test_results_strip_tops_performance_with_each_figure_once(monkeypatch) -> No
     assert app.radio(key=common.SECTION_KEY).value == "Performance"
     assert "kpi-group" not in strip and "kpi-group-title" not in strip
     labels = [
-        kpi.find(".//span[@class='detail-hint label-hint']/span").text
+        kpi.find(".//span[@class='detail-hint help-icon']/span").text
         for kpi in fromstring(strip).iter("div")
         if (kpi.get("class") or "").split()[:1] == ["kpi"]
     ]
@@ -1244,6 +1250,13 @@ def test_results_strip_tops_performance_with_each_figure_once(monkeypatch) -> No
         "Win Rate",
         "Profit Factor",
     ]
+    icons = fromstring(strip).findall(".//button[@class='hint-icon']")
+    assert len(icons) == len(labels)
+    for icon, label in zip(icons, labels, strict=True):
+        assert icon.text == "ⓘ" and icon.get("aria-label").startswith(f"Help for {label}. ")
+    tips = fromstring(strip).findall(".//span[@role='tooltip']")
+    assert len(tips) == len(labels) and all(tip.text for tip in tips)
+    assert len(app.metric) == 4 and all(metric.help for metric in app.metric)
     assert len(labels) == len(set(labels))
     assert not [m for m in app.metric if m.label in labels]
 
@@ -1273,8 +1286,8 @@ def test_run_level_things_sit_in_the_header_once_and_no_section_repeats_them(mon
             assert f"every {common.REFRESH_SECONDS} s" in refresh[0].help
             assert "every 5 min" in refresh[0].help and "whole page now" in refresh[0].help
             bodies = " ".join(e.proto.body for e in app.get("html"))
-            # One account is plain text; a choice of several carries the "?" marker.
-            label = r'field-label">(<span class="detail-hint label-hint"><span>)?Account</span>'
+            # One account is plain text; a choice of several is a dotted-underline label.
+            label = r'field-label">(<span class="detail-hint help-label"><button [^>]*>)?Account</button>|field-label">Account</span>'
             assert len(re.findall(label, bodies)) == 1
             assert len([c for c in app.segmented_control if c.key == common.ACCOUNT_KEY]) == (
                 0 if read is one_account else 1
@@ -2477,7 +2490,7 @@ def _drawn_hovers(app: AppTest) -> list[str]:
     return helps + re.findall(r'<span class="detail-tooltip" role="tooltip">([^<]*)</span>', html)
 
 
-def test_a_label_carries_the_help_marker_and_a_chip_is_its_own_target() -> None:
+def test_each_help_tier_has_one_class_and_one_marker() -> None:
     from librae.console import ui
 
     css = (Path(ui.__file__).with_name("style.css")).read_text(encoding="utf-8")
@@ -2485,15 +2498,24 @@ def test_a_label_carries_the_help_marker_and_a_chip_is_its_own_target() -> None:
         ui.status_chip("running", "Running", ui.tip("Reported within the last 90 s")),
         ui.version_tag("1a2b3c4d5e6f708192a3b4c5d6e7f801", "sha256:" + "ab12" * 16),
         ui.version_tag(None, None),
+        ui.plain_hint("Momentum Trend", "Run ID: run-trend"),
     ]
-    assert all("hint-icon" not in chip and "label-hint" not in chip for chip in chips)
-    label = ui.label_hint("Total Return", ui.tip("Return since the run started"))
-    assert '<span>Total Return</span><button type="button" class="hint-icon"' in label
-    assert 'aria-label="Help for Total Return. Return since the run started"' in label
-    assert "M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" in label
-    # Drawn as Streamlit's own help icon, and every inline target is underlined alike.
-    assert ".label-hint > .hint-icon svg { width: 1rem; height: 1rem; stroke-width: 2.25; }" in css
-    assert ".detail-hint:not(.label-hint) > button { text-decoration: underline dotted" in css
+    assert all("help-plain" in chip and "hint-icon" not in chip for chip in chips)
+    assert all("help-label" not in chip and "help-icon" not in chip for chip in chips)
+    tile = ui.label_hint("Total Return", ui.tip("Return since the run started"))
+    assert 'class="detail-hint help-icon"' in tile
+    assert '<span>Total Return</span><button type="button" class="hint-icon"' in tile
+    assert 'aria-label="Help for Total Return. Return since the run started"' in tile
+    assert ">ⓘ</button>" in tile
+    label = ui.hint("Updated 1 min ago", ui.tip("Last report"))
+    assert 'class="detail-hint help-label"' in label and "hint-icon" not in label
+    assert ".detail-hint.help-label > button { text-decoration: underline dotted" in css
+    # Streamlit's own help= on a metric is restyled; widget labels keep the native marker.
+    assert (
+        '[data-testid="stMetricLabel"] [data-testid="stTooltipHoverTarget"]::after { content: "ⓘ"'
+        in css
+    )
+    assert 'stWidgetLabel"]:has' not in css
 
 
 def test_the_run_directory_shows_each_strategys_newest_run_per_mode_by_default(
