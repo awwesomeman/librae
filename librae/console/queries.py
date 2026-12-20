@@ -96,6 +96,43 @@ RUN_INFO = """
     WHERE run_id = %s
 """
 
+# The trading sessions a backtest's data source had no bars for, as it saved them.
+RUN_DATA_GAPS = """
+    SELECT session_mode, data_gaps
+    FROM backtest_runs
+    WHERE run_id = %s
+"""
+
+DATA_GAP_NOTE = (
+    "期交所當天有成交，但資料來源沒有這段 K 線；跨過這段的部位，損益會併到下一根 K 線，"
+    "持有隔夜的策略可能偏誤"
+)
+_GAP_SESSIONS = {"regular": "日盤", "overnight": "夜盤", "extended": "日夜盤"}
+
+
+def data_gaps(row: pd.DataFrame) -> list[tuple[str, str]]:
+    """``(date, text)`` of each stored data gap of ``RUN_DATA_GAPS``'s row; none when unset or unreadable.
+
+    The text is the date, the session the run trades and the symbol.
+    """
+    if row.empty:
+        return []
+    stored = row["data_gaps"].iloc[0]
+    if isinstance(stored, str):
+        try:
+            stored = json.loads(stored)
+        except ValueError:
+            return []
+    if not isinstance(stored, list):
+        return []
+    session = _GAP_SESSIONS.get(row["session_mode"].iloc[0], "")
+    return [
+        (gap["date"], f"{gap['date']} {session} {gap['symbol']}")
+        for gap in stored
+        if isinstance(gap, dict) and {"date", "symbol"} <= gap.keys()
+    ]
+
+
 # The runs of one strategy a run can be compared with, newest first.
 STRATEGY_RUNS = """
     SELECT run_id, mode, strategy_version, code_revision, run_at, started_at

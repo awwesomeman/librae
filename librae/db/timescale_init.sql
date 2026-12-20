@@ -31,12 +31,12 @@ CREATE TABLE IF NOT EXISTS librae_schema_revision (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 INSERT INTO librae_schema_revision (singleton, revision)
-VALUES (TRUE, 15)
+VALUES (TRUE, 16)
 ON CONFLICT (singleton) DO NOTHING;
 DO $$
 BEGIN
-    IF (SELECT revision FROM librae_schema_revision WHERE singleton = TRUE) <> 15 THEN
-        RAISE EXCEPTION 'database schema revision does not match bootstrap revision 15';
+    IF (SELECT revision FROM librae_schema_revision WHERE singleton = TRUE) <> 16 THEN
+        RAISE EXCEPTION 'database schema revision does not match bootstrap revision 16';
     END IF;
 END
 $$;
@@ -149,6 +149,10 @@ CREATE TABLE IF NOT EXISTS backtest_runs (
     strategy_version VARCHAR(32),
     version_settings JSONB,
     code_revision   TEXT,
+    -- Trading sessions the data source had no bars for inside the run's window,
+    -- as [{"symbol": ..., "date": "YYYY-MM-DD"}]: a position held across one has its
+    -- P&L land on the next bar. NULL where the run did not record them.
+    data_gaps       JSONB,
     CONSTRAINT chk_mode CHECK (mode IN ('backtest', 'sim', 'live')),
     CONSTRAINT chk_run_data_sources_object
         CHECK (jsonb_typeof(data_source_by_symbol) = 'object'),
@@ -166,7 +170,9 @@ CREATE TABLE IF NOT EXISTS backtest_runs (
     CONSTRAINT chk_version_settings_object
         CHECK (version_settings IS NULL OR jsonb_typeof(version_settings) = 'object'),
     CONSTRAINT chk_strategy_version_code_revision
-        CHECK ((strategy_version IS NULL) = (code_revision IS NULL))
+        CHECK ((strategy_version IS NULL) = (code_revision IS NULL)),
+    CONSTRAINT chk_data_gaps_array
+        CHECK (data_gaps IS NULL OR jsonb_typeof(data_gaps) = 'array')
 );
 CREATE INDEX IF NOT EXISTS idx_backtest_runs_config_hash
     ON backtest_runs(config_hash) WHERE config_hash IS NOT NULL;
@@ -532,12 +538,25 @@ BEGIN
              AND table_name = 'backtest_runs'
              AND column_name IN ('strategy_version', 'version_settings', 'code_revision')
        ) <> 3
+       OR NOT EXISTS (
+           SELECT 1
+           FROM information_schema.columns
+           WHERE table_schema = current_schema()
+             AND table_name = 'backtest_runs'
+             AND column_name = 'data_gaps'
+       )
        OR (
            SELECT count(*)
            FROM pg_constraint
            WHERE conrelid = to_regclass(target || '.backtest_runs')
              AND conname IN ('chk_version_settings_object', 'chk_strategy_version_code_revision')
        ) <> 2
+       OR NOT EXISTS (
+           SELECT 1
+           FROM pg_constraint
+           WHERE conrelid = to_regclass(target || '.backtest_runs')
+             AND conname = 'chk_data_gaps_array'
+       )
        OR NOT EXISTS (
            SELECT 1
            FROM information_schema.columns
@@ -586,7 +605,7 @@ BEGIN
            WHERE indexrelid = to_regclass(target || '.idx_run_bars_unique')
              AND indnullsnotdistinct
        ) THEN
-        RAISE EXCEPTION 'bootstrap did not produce the complete Librae schema revision 15';
+        RAISE EXCEPTION 'bootstrap did not produce the complete Librae schema revision 16';
     END IF;
 END
 $$;

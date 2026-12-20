@@ -1135,3 +1135,38 @@ def test_the_comparison_reads_runs_by_strategy_name_not_the_recent_run_limit() -
     assert queries.COMPARE_RUNS != queries.RECENT_RUNS
     for sql in (queries.RUNS, queries.SIGNAL_RUNS, queries.ACCOUNT_OVERVIEW):
         assert "strategy_version" in sql and "code_revision" in sql
+
+
+def _gap_row(gaps: object, session_mode: str = "regular") -> pd.DataFrame:
+    return pd.DataFrame([{"session_mode": session_mode, "data_gaps": gaps}])
+
+
+def test_data_gaps_read_back_as_dates_with_the_session_the_run_trades() -> None:
+    row = _gap_row(
+        [{"symbol": "TXR1", "date": "2026-12-16"}, {"symbol": "TXR1", "date": "2026-12-17"}]
+    )
+
+    assert queries.data_gaps(row) == [
+        ("2026-12-16", "2026-12-16 日盤 TXR1"),
+        ("2026-12-17", "2026-12-17 日盤 TXR1"),
+    ]
+    night = _gap_row([{"symbol": "TXR1", "date": "2026-12-16"}], "overnight")
+    assert queries.data_gaps(night) == [("2026-12-16", "2026-12-16 夜盤 TXR1")]
+    whole = _gap_row([{"symbol": "TXR1", "date": "2026-12-16"}], "extended")
+    assert queries.data_gaps(whole) == [("2026-12-16", "2026-12-16 日夜盤 TXR1")]
+
+
+@pytest.mark.parametrize("stored", [None, [], float("nan"), "not json", '{"date": "2026-12-16"}'])
+def test_a_run_without_readable_data_gaps_has_none(stored: object) -> None:
+    assert queries.data_gaps(_gap_row(stored)) == []
+    assert queries.data_gaps(pd.DataFrame()) == []
+
+
+def test_data_gaps_stored_as_json_text_are_read() -> None:
+    row = _gap_row('[{"symbol": "TXR1", "date": "2026-12-16"}]')
+
+    assert queries.data_gaps(row) == [("2026-12-16", "2026-12-16 日盤 TXR1")]
+
+
+def test_the_data_gap_statement_reads_the_runs_stored_gaps() -> None:
+    assert "data_gaps" in queries.RUN_DATA_GAPS and "WHERE run_id = %s" in queries.RUN_DATA_GAPS

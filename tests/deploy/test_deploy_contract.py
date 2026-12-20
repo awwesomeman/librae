@@ -2235,7 +2235,7 @@ def test_a_second_backtest_on_the_host_is_refused(tmp_path: Path) -> None:
 
 
 def test_an_incompatible_image_stops_a_backtest_before_it_runs(tmp_path: Path) -> None:
-    failure = "Incompatible image: its librae has schema revision 15 and deploy protocol 0"
+    failure = "Incompatible image: its librae has schema revision 16 and deploy protocol 0"
 
     result, calls = _run_trade_script(
         tmp_path,

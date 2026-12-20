@@ -284,6 +284,7 @@ def test_a_backtest_reads_its_window_with_warmup_and_saves_it() -> None:
         "replace_existing": False,
         "backtest_revision": _REVISION,
         "store_bars": True,
+        "data_gaps": [],
     }
     stored_ts = stored.index.get_level_values("datetime")
     assert stored_ts.min() == pd.Timestamp(start)
@@ -355,6 +356,28 @@ def test_a_perpetual_without_funding_is_refused_before_it_trades_or_saves() -> N
 
     assert strategy.calls == []
     save.assert_not_called()
+
+
+def test_the_sessions_a_history_found_without_bars_are_saved_with_the_run() -> None:
+    """Only those in the run's window count: the warmup before ``start`` is not the run."""
+
+    def gappy(*args: object, **kwargs: object) -> pd.DataFrame:
+        bars = _History()(*args, **kwargs)
+        bars.attrs["data_gaps"] = ["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"]
+        return bars
+
+    _, save = _run(_spec(gappy), _config(), RunOptions(backtest_revision=_REVISION))
+
+    assert save.call_args.kwargs["data_gaps"] == [
+        {"symbol": "BTCUSDT", "date": "2024-01-02"},
+        {"symbol": "BTCUSDT", "date": "2024-01-03"},
+    ]
+
+
+def test_a_history_that_reports_no_gaps_saves_none() -> None:
+    _, save = _run(_spec(_History()), _config(), RunOptions(backtest_revision=_REVISION))
+
+    assert save.call_args.kwargs["data_gaps"] == []
 
 
 def test_a_perpetual_with_funding_runs() -> None:

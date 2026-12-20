@@ -177,8 +177,8 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .run-state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--state-wait); flex-shrink: 0; }
 .state-running { --tag-bg: var(--ok-bg); --tag-border: var(--ok-border); --tag-text: var(--ok-text); }
 .state-running::before { background: var(--state-ok); }
-.state-stalled { --tag-bg: var(--warn-bg); --tag-border: var(--warn-border); --tag-text: var(--warn-text); }
-.state-stalled::before { background: var(--state-warn); }
+.state-stalled, .state-gaps { --tag-bg: var(--warn-bg); --tag-border: var(--warn-border); --tag-text: var(--warn-text); }
+.state-stalled::before, .state-gaps::before { background: var(--state-warn); }
 .state-halted, .state-bankrupt { --tag-bg: var(--bad-bg); --tag-border: var(--bad-border); --tag-text: var(--bad-text); }
 .state-halted::before, .state-bankrupt::before { background: var(--state-bad); }
 .state-closed::before { background: var(--state-wait); }

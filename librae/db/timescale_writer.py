@@ -234,6 +234,7 @@ def write_run_metadata(
     execution_identity: dict[str, str] | None = None,
     version_settings: Mapping[str, object] | None = None,
     code_revision: str | None = None,
+    data_gaps: Sequence[Mapping[str, str]] | None = None,
     cur: PgCursor | None = None,
     dsn: str | None = None,
 ) -> None:
@@ -289,9 +290,9 @@ def write_run_metadata(
                 started_at, ended_at, run_at, mode, poll_seconds,
                 params, execution_policy, risk_policy, config_hash,
                 backtest_revision, backtest_cache_key, execution_identity, description,
-                strategy_version, version_settings, code_revision)
+                strategy_version, version_settings, code_revision, data_gaps)
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                       %s,%s,%s)
+                       %s,%s,%s,%s)
                ON CONFLICT (run_id) DO UPDATE SET
                  strategy_name=EXCLUDED.strategy_name,
                  run_at=EXCLUDED.run_at,
@@ -304,7 +305,8 @@ def write_run_metadata(
                  backtest_revision=EXCLUDED.backtest_revision,
                  backtest_cache_key=EXCLUDED.backtest_cache_key,
                  execution_identity=EXCLUDED.execution_identity,
-                 version_settings=EXCLUDED.version_settings
+                 version_settings=EXCLUDED.version_settings,
+                 data_gaps=EXCLUDED.data_gaps
                WHERE backtest_runs.mode IS NOT DISTINCT FROM EXCLUDED.mode
                  AND backtest_runs.symbols = EXCLUDED.symbols
                  AND backtest_runs.timeframe = EXCLUDED.timeframe
@@ -347,6 +349,7 @@ def write_run_metadata(
             else None
         ),
         code_revision,
+        json.dumps(list(data_gaps)) if data_gaps is not None else None,
     )
     if cur is not None:
         require_current_schema(cur)
@@ -458,6 +461,7 @@ def save_backtest_output(
     replace_existing: bool = False,
     bars_by_symbol: Mapping[str, pd.DataFrame] | None = None,
     version_settings: Mapping[str, object] | None = None,
+    data_gaps: Sequence[Mapping[str, str]] | None = None,
     dsn: str | None = None,
 ) -> dict:
     """Write a complete BacktestOutput to TimescaleDB.
@@ -484,6 +488,9 @@ def save_backtest_output(
         version_settings: The config's ``version_settings``. With it, a
             ``backtest_revision`` is the run's code revision and the run gets
             a strategy version; without either, the run is unversioned.
+        data_gaps: Trading sessions the data source had no bars for inside the
+            run's window, each ``{"symbol": ..., "date": "YYYY-MM-DD"}``, for
+            the console to flag. Omitted, the run records none.
         dsn: TimescaleDB DSN.
 
     Returns:
@@ -570,6 +577,7 @@ def save_backtest_output(
             backtest_cache_key=backtest_cache_key,
             version_settings=version_settings,
             code_revision=revision if version_settings is not None else None,
+            data_gaps=data_gaps,
             cur=cur,
         )
         counts["backtest_runs"] = 1
@@ -1590,6 +1598,7 @@ def save_strategy_results(
     replace_existing: bool = False,
     backtest_revision: str | None = None,
     store_bars: bool = False,
+    data_gaps: Sequence[Mapping[str, str]] | None = None,
 ) -> dict:
     """Write strategy_name backtest results + signal history to DB.
 
@@ -1597,6 +1606,7 @@ def save_strategy_results(
     strategy_performance, signal_events. The input bars are not copied: the
     run's metadata names the exact subscriptions and range it used.
     ``store_bars=True`` also keeps them in ``run_bars``, for price charts.
+    ``data_gaps`` is stored as ``save_backtest_output`` takes it.
     """
     from librae.config.symbols import resolve_symbol
 
@@ -1656,4 +1666,5 @@ def save_strategy_results(
             else None
         ),
         version_settings=run_config.version_settings(config),
+        data_gaps=data_gaps,
     )

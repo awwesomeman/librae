@@ -821,6 +821,8 @@ def _run_backtest(config: RunConfig, options: RunOptions, spec: StrategySpec) ->
     if start > end:
         raise ValueError(f"backtest start {config.start} is after its end {config.end}")
 
+    data_gaps: list[dict[str, str]] = []
+
     def fetch(symbol: str, timeframe: str, *, primary: bool = True) -> pd.DataFrame:
         frame = history(
             symbol,
@@ -830,6 +832,12 @@ def _run_backtest(config: RunConfig, options: RunOptions, spec: StrategySpec) ->
             history_periods=config.execution.history_periods,
             session_mode=config.session_mode,
         )
+        if primary:  # the sessions the run's window lacks, not its warmup
+            data_gaps.extend(
+                {"symbol": symbol, "date": day}
+                for day in frame.attrs.get("data_gaps", ())
+                if start.date().isoformat() <= day <= end.date().isoformat()
+            )
         return _history_frame(frame, f"{symbol} {timeframe}", start, end, primary=primary)
 
     data = pd.concat(
@@ -873,6 +881,7 @@ def _run_backtest(config: RunConfig, options: RunOptions, spec: StrategySpec) ->
         replace_existing=options.replace_existing,
         backtest_revision=options.backtest_revision,
         store_bars=True,
+        data_gaps=data_gaps,
     )
     logger.info("Saved backtest run_id=%s", output.run_metadata.run_id)
 

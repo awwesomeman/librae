@@ -30,6 +30,8 @@ _BANKRUPT = ui.tip(
     "Return and drawdown: can go below −100%",
     "Sharpe and Sortino: stop at the last positive equity",
 )
+# Data gaps the hover lists before it only counts the rest.
+_GAPS_LISTED = 10
 _PER_TRADE = "Each partial or full exit counts as one trade"
 _LEGS = "Legs of one multi-leg order count as one trade"
 _TRADES = ui.tip("Number of closed trades", _PER_TRADE, _LEGS)
@@ -97,6 +99,17 @@ def _summary(run_id: str, account_id: str, currency: str | None) -> None:
         ui.state_note(
             ui.status_chip("bankrupt", ui.STATE_LABELS["bankrupt"], _BANKRUPT),
             "Equity reached zero or below.",
+        )
+    gaps = queries.data_gaps(db.query(queries.RUN_DATA_GAPS, (run_id,)))
+    if gaps:
+        listed = [line for _, line in gaps[:_GAPS_LISTED]]
+        if len(gaps) > _GAPS_LISTED:
+            listed.append(f"…另 {len(gaps) - _GAPS_LISTED} 段")
+        ui.state_note(
+            ui.status_chip(
+                "gaps", f"⚠ 來源缺資料 {len(gaps)} 段", ui.tip(queries.DATA_GAP_NOTE, *listed)
+            ),
+            "",
         )
     ui.run_summary(
         [
@@ -187,8 +200,9 @@ def _history(selected: common.Selection) -> None:
     events = common.history(queries.POSITION_EVENTS, (run_id, account_id))
     financing = common.history(queries.FINANCING_CASH_FLOWS, (run_id, account_id))
     curve = queries.with_drawdown(equity)
+    gaps = queries.data_gaps(db.query(queries.RUN_DATA_GAPS, (run_id,)))
 
-    _account_charts(curve, events, financing, run_id, account_id)
+    _account_charts(curve, events, financing, run_id, account_id, gaps)
 
 
 def _account_charts(
@@ -197,6 +211,7 @@ def _account_charts(
     financing: pd.DataFrame,
     run_id: str,
     account_id: str | None,
+    gaps: list[tuple[str, str]],
 ) -> None:
     """``equity`` carries the drawdown columns ``queries.with_drawdown`` adds."""
     if equity.empty:
@@ -204,7 +219,7 @@ def _account_charts(
         return
     ui.section_header("Account Equity")
     charts.show(
-        charts.equity_and_drawdown(equity),
+        charts.equity_and_drawdown(equity, gaps),
         key=f"equity_{run_id}_{account_id}",
     )
     if len(equity) == queries.HISTORY_ROWS:
