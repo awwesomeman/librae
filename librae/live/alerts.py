@@ -18,8 +18,9 @@ Stopped Trading is an action and Resumed Trading its ✅; neither repeats.
 A simulation never rings. One sender thread delivers: a lone push goes out
 at once, and pushes for one audience that queue up meanwhile, in a burst or
 behind a slow send, go out as one message. Data-class notices are held back
-while the account is halted or its broker session is lost, and a daily
-summary goes to both audiences at ``SUMMARY_HOUR`` in the configured time zone.
+while the account is halted or its broker session is lost, and a weekly
+summary goes to the strategy chat at ``SUMMARY_HOUR`` on ``SUMMARY_WEEKDAY`` in
+the configured time zone.
 Nothing here reads the engine: ``LiveTrader`` binds its identity, clock and
 halt state.
 
@@ -101,8 +102,7 @@ EVENTS: Mapping[str, EventKind] = {
     "trading_resumed": EventKind(
         "Resumed Trading", Level.NOTICE, "strategy", glyph=RESOLVED_GLYPH, reason_label=""
     ),
-    "strategy_summary": EventKind("Daily Summary", Level.NOTICE, "strategy", glyph=""),
-    "ops_summary": EventKind("Daily Summary", Level.NOTICE, glyph=""),
+    "strategy_summary": EventKind("Weekly Summary", Level.NOTICE, "strategy", glyph=""),
     # Ops channel, needs a person.
     "halted": EventKind(
         "Halted",
@@ -250,11 +250,10 @@ _LOG_LEVELS = {
 
 @dataclass(frozen=True)
 class SummarySnapshot:
-    """The account as the daily summary reports it, supplied by the engine."""
+    """The account as the weekly summary reports it, supplied by the engine."""
 
     positions: Mapping[str, float]
     equity: float
-    state: str
 
 
 @dataclass(frozen=True)
@@ -297,7 +296,8 @@ class Alerts:
     # A reason in the details; the title's key result is cut shorter.
     REASON_CHARS = 300
     KEY_CHARS = 32
-    SUMMARY_HOUR = 8
+    SUMMARY_HOUR = 9
+    SUMMARY_WEEKDAY = 5  # Saturday: after the week's last session, TAIFEX night included
 
     def __init__(
         self,
@@ -567,10 +567,10 @@ class Alerts:
         logger.info("%s; %s", title, "; ".join(fields))
         return _Line("", title, fields, item=item, fill=True)
 
-    # --- Daily summary ---
+    # --- Weekly summary ---
 
     def summary_due(self) -> bool:
-        """Whether the daily summary is due; the first call starts its window."""
+        """Whether the weekly summary is due; the first call starts its window."""
         now = self._clock()
         if self._next_summary is None:
             self._next_summary = self._summary_after(now)
@@ -578,7 +578,7 @@ class Alerts:
         return now >= self._next_summary
 
     def send_summary(self, snapshot: SummarySnapshot) -> None:
-        """Push both summaries for the window since the last one, then start the next."""
+        """Push the strategy chat's summary for the window since the last one, then start the next."""
         with self._lock:
             entries, exits, realized = self._entries, self._exits, self._realized_pnl
             self._entries = self._exits = 0
@@ -588,9 +588,9 @@ class Alerts:
             f"{symbol} {format_exact(quantity, signed=True)}"
             for symbol, quantity in snapshot.positions.items()
         ]
-        strategy_line = _Line(
+        line = _Line(
             _glyph(EVENTS["strategy_summary"]),
-            f"Daily Summary · {_num(realized, signed=True)} {self._currency}",
+            f"Weekly Summary · {_num(realized, signed=True)} {self._currency}",
             (
                 f"Trades: {entries} {'entry' if entries == 1 else 'entries'}"
                 f" · {exits} {'exit' if exits == 1 else 'exits'}",
@@ -598,31 +598,17 @@ class Alerts:
                 f"Position: {', '.join(held) or 'flat'}",
             ),
         )
-        # One entry per kind, naming its symbols: several orders stuck on one
-        # symbol read as one problem to look at.
-        open_now = []
-        for kind, tracker in self._problems.items():
-            keys = list(tracker)
-            if EVENTS[kind].audience != "ops" or not keys:
-                continue
-            symbols = sorted({symbol for symbol, _subject in keys if symbol})
-            open_now.append(EVENTS[kind].name + (f" ({', '.join(symbols)})" if symbols else ""))
-        ops_line = _Line(
-            _glyph(EVENTS["ops_summary"]),
-            f"Daily Summary · {snapshot.state}",
-            (f"Unresolved: {_names(open_now) or 'none'}",),
-        )
-        self._post(_Out("strategy", text=self._compose("strategy", [strategy_line])))
-        self._post(_Out("ops", text=self._compose("ops", [ops_line])))
+        self._post(_Out("strategy", text=self._compose("strategy", [line])))
 
     def _summary_after(self, now: datetime) -> datetime:
+        """The next ``SUMMARY_WEEKDAY`` at ``SUMMARY_HOUR`` local time after ``now``."""
         local = now.astimezone(self._tz)
-        day = local.date()
-        due = datetime.combine(day, time(self.SUMMARY_HOUR), tzinfo=self._tz)
+        ahead = (self.SUMMARY_WEEKDAY - local.weekday()) % 7
+        due = datetime.combine(
+            local.date() + timedelta(days=ahead), time(self.SUMMARY_HOUR), tzinfo=self._tz
+        )
         if due <= local:
-            due = datetime.combine(
-                day + timedelta(days=1), time(self.SUMMARY_HOUR), tzinfo=self._tz
-            )
+            due += timedelta(days=7)
         return due.astimezone(UTC)
 
     def format_time(self, ts: datetime) -> str:
@@ -882,12 +868,6 @@ def _trimmed(value: float, places: int, signed: bool) -> str:
     return text.rstrip("0").rstrip(".")
 
 
-def _names(names: Sequence[str]) -> str:
-    """At most ``SUMMARY_NAMES`` of ``names``, then how many more."""
-    shown = ", ".join(names[:SUMMARY_NAMES])
-    return f"{shown} +{len(names) - SUMMARY_NAMES} more" if len(names) > SUMMARY_NAMES else shown
-
-
 def _span(elapsed: timedelta) -> str:
     """``elapsed`` as its largest unit and the next when it is not zero: ``2d 4h``, ``1h``, ``42m``."""
     minutes = max(int(elapsed.total_seconds()) // 60, 0)
@@ -899,9 +879,6 @@ def _span(elapsed: timedelta) -> str:
         return f"{hours}h {minutes}m" if minutes else f"{hours}h"
     return f"{minutes}m" if minutes else "<1m"
 
-
-# The ops summary names this many unresolved problems, then how many more.
-SUMMARY_NAMES = 5
 
 # A leading ``Code Name: `` or ``SYMBOL: `` of a reason, which the title says already.
 _CODE_PREFIX = re.compile(r"(?:[A-Z][A-Za-z0-9-]*(?: [A-Z][A-Za-z0-9-]*)*: )+")

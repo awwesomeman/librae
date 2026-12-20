@@ -19,7 +19,7 @@ engine.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Container, Hashable, Iterator
+from collections.abc import Callable, Container, Hashable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -80,10 +80,6 @@ class PersistentAlerts:
         self._clock = clock
         self._repeat = repeat
         self._open: dict[Hashable, _Open] = {}
-
-    def __iter__(self) -> Iterator[Hashable]:
-        """The keys of the problems open now."""
-        return iter(list(self._open))
 
     def fire(
         self, key: Hashable, message: str, *, content: str | None = None, short: str = ""

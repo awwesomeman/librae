@@ -90,7 +90,7 @@ A simulation never rings: every push is silent. Two audiences:
   `TELEGRAM_CHAT_ID`; off when the strategy sets `telegram.enabled: false`): each order as it fills (Open, Add, Close with its P&L,
   Reduce), several at once as one message, 🔴 Stopped Trading (the cause, what became of the positions and that an
   operator reset resumes it, one per line; it rings in live but never
-  repeats), ✅ Resumed Trading, and the Daily Summary. All but Stopped
+  repeats), ✅ Resumed Trading, and the Weekly Summary. All but Stopped
   Trading silent.
 - **Ops chat** (`TELEGRAM_OPS_CHAT_ID`, else the strategy chat while it is
   on): every operational alert.
@@ -136,13 +136,13 @@ number.
   way, so **Startup Failed** goes out.
 - **Inhibition**: while the account is halted or its broker session is
   lost, data and fetch notices are not pushed.
-- **Daily summary**: at 08:00 in `NOTIFY_TZ` (an IANA name, UTC when unset;
-  every time shown is local to it, with no zone label), on the first poll
-  cycle at or after it. The strategy chat's title is the realized P&L; its
-  fields are the entries and exits, equity and positions. The ops chat's title
-  is the run state; its field lists up to five problems still open, then `+N more`. Trade counts and
-  P&L are the process's own, so the first summary after a restart covers only
-  the time since it.
+- **Weekly summary** (strategy chat only): Saturday 09:00 in `NOTIFY_TZ` (an IANA name, UTC when unset;
+  every time shown is local to it, with no zone label), on the first poll cycle at or after it. The title is the
+  realized P&L of the week; its fields are the entries and exits, equity and positions. The ops chat has no
+  routine summary: a problem is pushed when it opens, and a 🔴 one repeats until it clears. Trade counts and
+  P&L are the process's own, so the first summary after a restart covers only the time since it. A process
+  that is stopped across Saturday 09:00 skips that week's summary: the next window starts at the following
+  Saturday after the restart.
 
 `deploy/trade.sh` passes `TELEGRAM_CHAT_ID`, `TELEGRAM_OPS_CHAT_ID` and
 `NOTIFY_TZ` from the host `.env` into the container; unset, each takes the
@@ -151,8 +151,8 @@ default above.
 ### Rehearsal
 
 **Rehearsal script:** `scripts/rehearse_alerts.py`. With no arguments it
-prints one message per event kind, a grouped burst, a resolution and both
-summaries, as Telegram shows them and marked ringing or silent; `--live`
+prints one message per event kind, a grouped burst, a resolution and the
+weekly summary, as Telegram shows them and marked ringing or silent; `--live`
 renders them as a live run, and `--send` also pushes them to the configured
 chats. `--scenario` instead drives a real `LiveTrader` (mode=sim, no broker
 or DB required) through the production staleness and poll-error paths, plus

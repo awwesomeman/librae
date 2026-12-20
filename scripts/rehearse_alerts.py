@@ -2,7 +2,7 @@
 """Notification rehearsal: what every event kind looks like, and that delivery works.
 
 By default it renders one message per event kind in ``librae/live/alerts.py``,
-plus a grouped burst, a resolution and both daily summaries, as Telegram would
+plus a grouped burst, a resolution and the weekly summary, as Telegram would
 show them (the HTML it is sent as), each marked as ringing or silent. It needs no credentials;
 ``--send`` also pushes them through the configured Telegram chats.
 
@@ -224,7 +224,7 @@ KEYS: dict[str, str] = {
     "decision_bar_missing": "decided without its bar",
 }
 # Kinds with calls of their own rather than ``fire``.
-OWN_CALLS = frozenset({"strategy_summary", "ops_summary"})
+OWN_CALLS = frozenset({"strategy_summary"})
 
 
 class _PrintNotifier:
@@ -287,7 +287,7 @@ def _sample_alerts(strategy, account, live, notifier, now) -> Alerts:
 
 
 def print_samples(*, strategy: str, account: str, live: bool, forward=None) -> None:
-    """Render one message per event kind, a resolution, both summaries and a grouped burst."""
+    """Render one message per event kind, a resolution, the weekly summary and a grouped burst."""
     missing = set(EVENTS) - set(SAMPLES) - OWN_CALLS
     if missing:
         raise SystemExit(f"no sample for {sorted(missing)}")
@@ -368,14 +368,13 @@ def print_samples(*, strategy: str, account: str, live: bool, forward=None) -> N
     now[0] += timedelta(minutes=12)
     alerts.resolve("order_stuck", symbol=stuck_symbol)
 
-    _heading(alerts, "Both daily summaries")
+    _heading(alerts, "The weekly summary")
     now[0] = SAMPLE_NOW + timedelta(days=1)
     alerts.summary_due()
     alerts.send_summary(
         SummarySnapshot(
             positions={"TXFR1": -1.0},
             equity=1_003_200.0,
-            state="halted",
         )
     )
     _taken(alerts)

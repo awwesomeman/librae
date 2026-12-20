@@ -70,7 +70,7 @@ class Notifier(Protocol):
     """Delivers a rendered operator message; ``LiveTrader`` decides what, to whom, how loud.
 
     ``audience`` is ``"strategy"`` for the strategy's own followers (trades,
-    stops, the daily summary) or ``"ops"`` for whoever runs the platform.
+    stops, the weekly summary) or ``"ops"`` for whoever runs the platform.
     ``silent`` asks for delivery without a sound. ``text`` is Telegram HTML
     (``<b>``, ``<blockquote expandable>``) with ``&``, ``<`` and ``>`` in values escaped.
     """

@@ -4,7 +4,7 @@ Every event kind has one level, audience and name; a message is Telegram HTML
 with one fact a line; only an action rings, and never in a simulation; a
 condition pushes once and pairs a cleared action with one resolved message;
 pushes queued together go out as one; data notices hold back while the
-account is halted; and the daily summary reaches both audiences at its hour.
+account is halted; and the weekly summary reaches the strategy chat on Saturday morning.
 """
 
 from __future__ import annotations
@@ -653,11 +653,9 @@ def test_a_small_quantity_and_a_sub_cent_price_are_not_rounded_away():
         quantity=0.004,
     )
     run.settle()
-    run.alerts.send_summary(
-        SummarySnapshot(positions={"BTCUSDT": 0.004}, equity=1.0, state="running")
-    )
+    run.alerts.send_summary(SummarySnapshot(positions={"BTCUSDT": 0.004}, equity=1.0))
 
-    entry, exit_, summary, _ops = run.sent()
+    entry, exit_, summary = run.sent()
     assert title(entry[1]) == "<b>Open Long 0.004 BTCUSDT @ 0.00001234</b>"
     assert title(exit_[1]) == "<b>Close Long 0.004 BTCUSDT @ 0.00001301</b>"
     assert "Open price: 0.00001234" in fields(exit_[1])
@@ -920,20 +918,54 @@ def test_data_notices_are_held_back_while_halted():
     assert "Stale Data" not in text
 
 
-# --- Daily summary ---
+# --- Weekly summary ---
 
 
-def test_the_summary_is_due_at_eight_in_the_notification_time_zone():
+def test_the_summary_is_due_on_saturday_at_nine_in_the_notification_time_zone():
     run = _Run(tz="Asia/Taipei")
-    run.now = datetime(2026, 1, 5, 1, 0, tzinfo=UTC)  # 09:00 UTC+8
+    run.now = datetime(2026, 1, 5, 1, 0, tzinfo=UTC)  # Monday 09:00 UTC+8
     assert not run.alerts.summary_due()
-    run.now = datetime(2026, 1, 5, 23, 59, tzinfo=UTC)  # 07:59 UTC+8 next day
+    run.now = datetime(2026, 1, 9, 16, 59, tzinfo=UTC)  # Saturday 00:59 UTC+8
     assert not run.alerts.summary_due()
-    run.now = datetime(2026, 1, 6, 0, 0, tzinfo=UTC)  # 08:00 UTC+8
+    run.now = datetime(2026, 1, 10, 0, 59, tzinfo=UTC)  # Saturday 08:59 UTC+8
+    assert not run.alerts.summary_due()
+    run.now = datetime(2026, 1, 10, 1, 0, tzinfo=UTC)  # Saturday 09:00 UTC+8
     assert run.alerts.summary_due()
 
 
-def test_the_summaries_report_trades_to_the_strategy_and_events_to_ops():
+def test_a_summary_sent_on_saturday_starts_a_window_that_ends_the_next_saturday():
+    run = _Run(tz="Asia/Taipei")
+    run.alerts.summary_due()
+    run.now = datetime(2026, 1, 10, 1, 5, tzinfo=UTC)  # Saturday 09:05 UTC+8
+    assert run.alerts.summary_due()
+    run.alerts.send_summary(SummarySnapshot(positions={}, equity=1.0))
+    run.now = datetime(2026, 1, 16, 16, 0, tzinfo=UTC)  # Saturday 00:00 UTC+8
+    assert not run.alerts.summary_due()
+    run.now = datetime(2026, 1, 17, 1, 0, tzinfo=UTC)
+    assert run.alerts.summary_due()
+
+
+def test_a_run_started_on_sunday_gets_its_first_summary_the_next_saturday():
+    run = _Run(tz="Asia/Taipei")
+    run.now = datetime(2026, 1, 3, 16, 0, tzinfo=UTC)  # Sunday 00:00 UTC+8
+    assert not run.alerts.summary_due()
+    run.now = datetime(2026, 1, 9, 16, 0, tzinfo=UTC)  # Saturday 00:00 UTC+8, six days on
+    assert not run.alerts.summary_due()
+    run.now = datetime(2026, 1, 10, 1, 0, tzinfo=UTC)  # Saturday 09:00 UTC+8
+    assert run.alerts.summary_due()
+
+
+def test_the_summary_hour_holds_across_a_daylight_saving_change():
+    run = _Run(tz="America/New_York")
+    run.now = datetime(2026, 3, 7, 15, 0, tzinfo=UTC)  # Saturday 10:00 EST, after 09:00
+    assert not run.alerts.summary_due()
+    run.now = datetime(2026, 3, 14, 12, 59, tzinfo=UTC)  # Saturday 08:59 EDT, clocks went forward
+    assert not run.alerts.summary_due()
+    run.now = datetime(2026, 3, 14, 13, 0, tzinfo=UTC)  # Saturday 09:00 EDT
+    assert run.alerts.summary_due()
+
+
+def test_the_summary_reports_the_weeks_trades_to_the_strategy_chat_only():
     run = _Run(tz="Asia/Taipei")
     assert not run.alerts.summary_due()
     run.alerts.entry(symbol="TXFR1", side="LONG", price=100.0, quantity=1.0, notional=None)
@@ -951,52 +983,40 @@ def test_the_summaries_report_trades_to_the_strategy_and_events_to_ops():
     run.alerts.resolve("stale_data", symbol="TXFR1")
     run.alerts.fire("order_stuck", "stuck", symbol="TXFR1", subject="c1")
     run.settle()
-    run.now = datetime(2026, 1, 6, 0, 0, tzinfo=UTC)
+    run.now = datetime(2026, 1, 10, 1, 0, tzinfo=UTC)
     assert run.alerts.summary_due()
-    run.alerts.send_summary(
-        SummarySnapshot(
-            positions={"TXFR1": -1.0},
-            equity=1_002_000.0,
-            state="running",
-        )
-    )
+    run.alerts.send_summary(SummarySnapshot(positions={"TXFR1": -1.0}, equity=1_002_000.0))
 
-    *_, (strategy_audience, strategy, silent_a), (ops_audience, ops, silent_b) = run.sent()
-    assert (strategy_audience, ops_audience) == ("strategy", "ops")
-    assert silent_a and silent_b
+    *_, (audience, strategy, silent) = run.sent()
+    assert audience == "strategy"
+    assert silent
     assert strategy.split("\n") == [
-        "<b>Daily Summary · +2,000 TWD</b>",
+        "<b>Weekly Summary · +2,000 TWD</b>",
         "<blockquote expandable>Strategy: demo_strategy",
         "Mode: LIVE",
         "Trades: 1 entry · 1 exit",
         "Equity: 1,002,000 TWD",
         "Position: TXFR1 -1</blockquote>",
     ]
-    assert ops.split("\n") == [
-        "<b>Daily Summary · running</b>",
-        "<blockquote expandable>Strategy: demo_strategy",
-        "Mode: LIVE",
-        "Unresolved: Order Stuck (TXFR1)</blockquote>",
-    ]
+    assert not [text for aud, text, _ in run.sent() if aud == "ops" and "Summary" in text]
     assert not run.alerts.summary_due(), "the next window starts"
 
 
-def test_a_quiet_day_reads_flat_with_nothing_unresolved():
+def test_a_quiet_week_reads_flat():
     run = _Run(tz="Asia/Taipei")
     run.alerts.summary_due()
-    run.now = START + timedelta(days=1)
-    run.alerts.send_summary(SummarySnapshot(positions={}, equity=1_000_000.0, state="running"))
+    run.now = START + timedelta(days=7)
+    run.alerts.send_summary(SummarySnapshot(positions={}, equity=1_000_000.0))
 
-    *_, (_a, strategy, _s), (_b, ops, _t) = run.sent()
+    *_, (_a, strategy, _s) = run.sent()
     assert strategy.split("\n") == [
-        "<b>Daily Summary · +0 TWD</b>",
+        "<b>Weekly Summary · +0 TWD</b>",
         "<blockquote expandable>Strategy: demo_strategy",
         "Mode: LIVE",
         "Trades: 0 entries · 0 exits",
         "Equity: 1,000,000 TWD",
         "Position: flat</blockquote>",
     ]
-    assert fields(ops)[2:] == ["Unresolved: none"]
 
 
 def test_the_rehearsal_script_has_a_sample_of_every_event_kind(capsys):
@@ -1017,26 +1037,6 @@ def test_the_rehearsal_script_has_a_sample_of_every_event_kind(capsys):
         assert spec_.name in printed
     assert "Open Long" in printed and "Close Long" in printed
     assert "RINGS" in printed
-
-
-def test_the_ops_summary_names_five_unresolved_problems_then_how_many_more():
-    run = _Run()
-    run.alerts.summary_due()
-    for symbol in ("A", "B", "C"):
-        run.alerts.fire("stale_data", "late", symbol=symbol)
-        run.alerts.fire("exit_skipped", "x", symbol=symbol)
-    run.alerts.fire("poll_failing", "failing")
-    for kind in ("fetch_failed", "fetch_degraded", "reconciliation_skipped", "entries_paused"):
-        run.alerts.fire(kind, "x")
-    run.settle()
-    run.now = START + timedelta(days=1)
-    run.alerts.send_summary(SummarySnapshot(positions={}, equity=1.0, state="running"))
-
-    *_, (_audience, ops, _silent) = run.sent()
-    assert fields(ops)[2:] == [
-        "Unresolved: Stale Data (A, B, C), Poll Failing, Fetch Failed, Fetch Degraded, "
-        "Reconciliation Skipped +1 more"
-    ]
 
 
 @pytest.mark.parametrize(

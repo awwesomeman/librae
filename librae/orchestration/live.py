@@ -66,7 +66,7 @@ _READY_FILE_ENV = "LIBRAE_READY_FILE"
 _READY_TOKEN_ENV = "LIBRAE_READY_TOKEN"
 # Where a live halt is written before it acts (LiveTrader's halt_file).
 _HALT_FILE_ENV = "LIBRAE_HALT_FILE"
-# The IANA time zone notifications show times in and schedule the daily
+# The IANA time zone notifications show times in and schedule the weekly
 # summary by.
 _NOTIFY_TZ_ENV = "NOTIFY_TZ"
 
