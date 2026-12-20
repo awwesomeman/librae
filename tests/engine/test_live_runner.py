@@ -3399,10 +3399,10 @@ class TestLiveTrader:
         assert runner._positions == {}
         assert runner._trade_count == 1
 
-    def test_the_daily_summary_reports_the_equity_window_once_its_hour_passes(self):
+    def test_the_weekly_summary_reports_the_equity_window_once_its_hour_passes(self):
         """The summary reports the equity as of its hour, none before it; a summary
         starts the next window."""
-        now = [datetime(2025, 1, 1, 7, tzinfo=UTC)]
+        now = [datetime(2025, 1, 4, 8, tzinfo=UTC)]  # Saturday
         notifier = _RecordingNotifier()
         runner = make_live_runner(alerts=Alerts(notifier), clock=lambda: now[0])
         equity_sequence = iter([100_010.0, 100_005.0, 100_030.0])
@@ -3414,15 +3414,14 @@ class TestLiveTrader:
         runner._send_summary_if_due()
         assert notifier.sent == []
 
-        now[0] = datetime(2025, 1, 1, 8, tzinfo=UTC)
+        now[0] = datetime(2025, 1, 4, 9, tzinfo=UTC)
         runner._send_summary_if_due()
         runner._alerts.close()
 
-        [(strategy_audience, strategy, _), (ops_audience, ops, _)] = notifier.sent
-        assert (strategy_audience, ops_audience) == ("strategy", "ops")
-        assert "Daily Summary" in strategy.split("\n")[0]
+        [(strategy_audience, strategy, _)] = notifier.sent
+        assert strategy_audience == "strategy"
+        assert "Weekly Summary" in strategy.split("\n")[0]
         assert "Equity: 100,030 " in strategy
-        assert "Daily Summary · running" in ops.split("\n")[0]
         assert runner._status_window_equity == pytest.approx(100_030.0)
         assert runner._status_period_count == 0
 
