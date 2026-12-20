@@ -25,7 +25,7 @@ _COLUMNS = {
         help=ui.help_tip(
             "Return since the run started",
             "Latest equity ÷ initial cash − 1",
-            "Same as Total Return on the Strategy page",
+            "Backtest: as on the Strategy page; sim and live: this run only",
         ),
     ),
     "max_drawdown_pct": st.column_config.NumberColumn(
@@ -33,7 +33,7 @@ _COLUMNS = {
         format="%.2f%%",
         help=ui.help_tip(
             "Largest fall in equity from a previous high",
-            "Same as Max Drawdown on the Strategy page",
+            "Backtest: as on the Strategy page; sim and live: this run only",
             f"Window: the latest {queries.HISTORY_ROWS:,} equity points at most",
         ),
     ),

@@ -88,8 +88,9 @@ def tip(summary: str, *bullets: str) -> str:
     One style for custom hovers and Streamlit ``help=`` alike (``help_tip``): a summary of
     about 60 characters or fewer, no trailing period, then at most three bullets, the most
     important first; no paragraphs. Where the marker sits follows three tiers:
-    ``label_hint`` for a KPI tile, ``hint`` for a
-    table header or inline label, ``plain_hint`` for a status chip or chart element.
+    ``label_hint`` for a KPI tile, ``hint`` for an
+    inline label, ``plain_hint`` for a status chip or chart element. A table header and a
+    widget label keep Streamlit's own help marker, which cannot be restyled.
     """
     return "\n".join([summary, *(f"\u2022 {bullet}" for bullet in bullets)])
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pandas as pd
 import streamlit as st
+from psycopg2.errors import QueryCanceled
 
 from librae.console import charts, common, db, queries, ui
 
@@ -64,14 +65,18 @@ _DEPLOYMENT_DRAWDOWN = ui.tip(
     "Measured from the running peak on the deployment chart",
     _CAPITAL,
 )
+_MONEY = "In money across the deployment, not rescaled by later runs’ capital"
 _DEPLOYMENT_SHARPE = ui.tip(
-    "Mean daily P&L ÷ its sample standard deviation", _DAILY, "Risk-free rate zero, unannualized"
+    "Mean daily P&L ÷ its sample standard deviation",
+    _DAILY,
+    "Risk-free rate zero, unannualized",
+    _MONEY,
 )
 _DEPLOYMENT_SORTINO = ui.tip(
     "Mean daily P&L ÷ downside deviation",
     _DAILY,
     "Root mean square of daily P&L with gains set to zero",
-    "Target zero, unannualized",
+    "Target zero, unannualized, in money across the deployment",
 )
 
 
@@ -125,7 +130,7 @@ def _summary(selected: common.Selection) -> None:
 
 def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
     def trade_tip(text: str) -> str:
-        return text + "\n• Across all runs in the deployment chart" if deployment else text
+        return text + "\n• Across all runs in the deployment, in money" if deployment else text
 
     ui.run_summary(
         [
@@ -237,14 +242,23 @@ def _deployment(selected: common.Selection) -> None:
     kpi = queries.deployment_result(curve, runs)
     ui.section_header("Deployment", f"Up to {queries.DEPLOYMENT_RUNS} most recent runs")
     try:
-        kpi.update(
-            queries.deployment_trades(
-                db.query(queries.DEPLOYMENT_EVENTS, params),
-                db.query(queries.DEPLOYMENT_FINANCING, params),
+        cap = queries.DEPLOYMENT_TRADE_ROWS
+        events = db.query(queries.DEPLOYMENT_EVENTS, (*params, cap + 1))
+        financing = db.query(queries.DEPLOYMENT_FINANCING, (*params, cap + 1))
+        if max(len(events), len(financing)) > cap:
+            st.caption(
+                f"Trades, Win Rate and Profit Factor are not shown: the deployment has more "
+                f"than {cap:,} event or financing rows."
             )
-        )
+        else:
+            kpi.update(queries.deployment_trades(events, financing))
     except ValueError as exc:
         st.error(queries.trades_refused(exc))
+    except QueryCanceled:
+        st.caption(
+            "Trades, Win Rate and Profit Factor are not shown: reading the deployment's "
+            "trades took too long."
+        )
     _results(kpi, selected.currency, deployment=True)
     spec = charts.deployment_pnl(curve, runs, selected.currency)
     caption = "Run starts and daily closes (UTC)"

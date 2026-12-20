@@ -44,6 +44,9 @@ RECENT_EVENTS = 1_000
 # among the RECENT_RUNS of every strategy.
 COMPARE_RUNS = 100
 DEPLOYMENT_RUNS = 100
+# Rows of position events, and again of financing, the deployment's trade figures read. A
+# deployment with more shows no trade figures: cutting rows could split a trade.
+DEPLOYMENT_TRADE_ROWS = 50_000
 # The Price And Fills chart loads bars by time, not by count: the newest
 # DEFAULT_WINDOW_BARS bar lengths, or a trade with TRADE_PAD_BARS either side.
 DEFAULT_WINDOW_BARS = 1_000
@@ -162,7 +165,8 @@ RUN_ACCOUNT_CASH = """
     ORDER BY account_id
 """
 
-# Seek on (run_id, account_id, ts) for each UTC day's last equity.
+# Seek on (run_id, account_id, ts) for each UTC day's last equity, over each run's latest
+# 365 days; a longer run keeps its first point and the P&L between stays chained.
 # UNION keeps the first point and collapses repeated samples over market closures.
 DEPLOYMENT_HISTORY = """
     WITH matching AS (
@@ -192,7 +196,9 @@ DEPLOYMENT_HISTORY = """
       SELECT m.first_ts AS ts, m.first_equity AS equity
       UNION
       SELECT sample.ts, sample.equity
-      FROM generate_series(date_trunc('day', m.first_ts, 'UTC'),
+      FROM generate_series(
+             GREATEST(date_trunc('day', m.first_ts, 'UTC'),
+                      date_trunc('day', latest.ts, 'UTC') - interval '8760 hours'),
              date_trunc('day', latest.ts, 'UTC'), interval '24 hours') AS days(start_ts)
       JOIN LATERAL (
         SELECT ts, equity FROM equity_curve e
@@ -225,8 +231,13 @@ def deployment_result(curve: pd.DataFrame, runs: pd.DataFrame) -> dict[str, floa
     capital = float(runs["equity"].iloc[0])
     pnl = curve["pnl"]
     # A restart can give a day several samples. Its last one includes every run.
-    closes = pnl.groupby(pd.to_datetime(curve["ts"], utc=True).dt.normalize()).last()
-    daily = closes - closes.shift(fill_value=0)
+    days = pd.to_datetime(curve["ts"], utc=True).dt.normalize()
+    closes = pnl.groupby(days).last()
+    daily = closes.diff()
+    # P&L starts at zero on the first point. Its day is a change only if it holds more points.
+    if (days == days.iloc[0]).sum() > 1:
+        daily.iloc[0] = closes.iloc[0]
+    daily = daily.dropna()
     volatility = daily.std(ddof=1)
     downside = np.sqrt(daily.clip(upper=0).pow(2).mean())
     return {
@@ -519,12 +530,14 @@ FINANCING_CASH_FLOWS = f"""
     LIMIT %s
 """
 
-# Limit by the chart's run IDs. Cutting rows can split a trade or its financing.
+# Limit by the chart's run IDs, plus one row past DEPLOYMENT_TRADE_ROWS to tell a cut from a
+# fit. Never use a cut result: it can split a trade or its financing.
 DEPLOYMENT_EVENTS = f"""
     SELECT run_id, {_EVENT_FIELDS}
     FROM position_events
     WHERE run_id = ANY(%s) AND account_id = %s
     ORDER BY run_id, ts, length(event_id), event_id
+    LIMIT %s
 """
 
 DEPLOYMENT_FINANCING = f"""
@@ -532,6 +545,7 @@ DEPLOYMENT_FINANCING = f"""
     FROM financing_cash_flows
     WHERE run_id = ANY(%s) AND account_id = %s
     ORDER BY run_id, ts, symbol, kind
+    LIMIT %s
 """
 
 # run_bars keeps every version of a bar it received; a run used the last one.

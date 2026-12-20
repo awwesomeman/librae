@@ -220,13 +220,15 @@ Runtime Events and Settings cover the whole run.
 
 In sim and live, Performance has two groups. **Deployment** covers the latest
 runs of the same account and mode (up to `queries.DEPLOYMENT_RUNS`): a results
-row and a cumulative P&L chart sampled at each UTC day's last point. Each run's
+row and a cumulative P&L chart sampled at each UTC day's last point (each
+run's latest 365 days). Each run's
 P&L counts from its own first equity, and runs are summed, so a restart with
 new capital does not move earlier results. Total return and max drawdown are
 measured against the first run's starting equity; Period Sharpe and Sortino
 use the daily changes of that cumulative P&L (zero risk-free rate and target,
 unannualized); trades, win rate and profit factor pool every run's closed
-trades. Dark lines on the chart mark settings changes and faint lines mark
+trades, and are left out above `queries.DEPLOYMENT_TRADE_ROWS` event or
+financing rows, because a cut could split a trade. Dark lines on the chart mark settings changes and faint lines mark
 version updates; hover for the old and new config hashes, image revisions and
 versions, plus the new run's period and return. **Current run** holds the
 account's equity, open positions, unrealized P&L and initial margin, which
@@ -283,12 +285,13 @@ whole curve. Dragging pans, the price axis fits the visible range, and
 **Latest** returns to the newest bars.
 
 Help text follows three tiers, one CSS class each in `style.css`. A KPI tile
-marks its definition with an ⓘ (`help-icon`). A table header or inline label
-with help is underlined with dots and has no icon (`help-label`). A status chip,
-tag or chart element shows its text on plain hover with no marker
-(`help-plain`); a chart keeps a short "Hover over … to see …" caption where
-hover carries information. Streamlit's own `help=` on metrics and widget labels
-is restyled to match; a table header uses Streamlit's native header tooltip.
+marks its definition with an ⓘ (`help-icon`). An inline label with help is
+underlined with dots and has no icon (`help-label`). A status chip, tag or chart
+element shows its text on plain hover with no marker (`help-plain`); a chart
+keeps a short "Hover over … to see …" caption where hover carries information.
+Streamlit's own `help=` on a metric is restyled to the KPI tile's ⓘ. A table
+header and a widget label keep Streamlit's native help marker and tooltip, which
+cannot be restyled.
 
 **Signal** uses the same list and header over runs with recorded signals,
 without the account control, and shares the chosen strategy and mode with Strategy. **View Signals** in Strategy opens

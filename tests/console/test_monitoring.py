@@ -62,7 +62,11 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
     def read(sql, params=()):
         if sql in (queries.DEPLOYMENT_EVENTS, queries.DEPLOYMENT_FINANCING):
             current = "run-trend" if mode == "sim" else "run-carry"
-            assert params == (["first", "second", current], "USD-main")
+            assert params == (
+                ["first", "second", current],
+                "USD-main",
+                queries.DEPLOYMENT_TRADE_ROWS + 1,
+            )
         return preview_query(sql, params)
 
     monkeypatch.setattr(db, "query", read)
@@ -70,13 +74,14 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
     app.session_state[common.MODE_KEY] = mode
     app.run()
     assert not app.exception
-    # UTC daily changes in thousands are 0, +10, −30, +5 across two capital resets.
+    # UTC daily changes in thousands are +10, −30, +5 across two capital resets; the first
+    # day holds only the starting point, so it is no observation.
     assert _results(app) == {
         "Total Return": "-15.00%",
         "Net P&L (USD)": "-15,000",
         "Max Drawdown": "-30.00%",
-        "Period Sharpe": "-0.21",
-        "Period Sortino": "-0.25",
+        "Period Sharpe": "-0.23",
+        "Period Sortino": "-0.29",
         "Trades": "3",
         "Win Rate": "66.7%",
         "Profit Factor": "0.50",
@@ -85,6 +90,44 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
     assert app.metric[1].value == "0"
     html = "".join(item.proto.body for item in app.get("html"))
     assert ">Deployment<" in html and ">Current run<" in html
+
+
+def _sim_results(monkeypatch, read) -> tuple[AppTest, dict[str, str]]:
+    monkeypatch.setattr(db, "query", read)
+    app = _strategy_app()
+    app.session_state[common.MODE_KEY] = "sim"
+    app.run()
+    assert not app.exception
+    return app, _results(app)
+
+
+def test_deployment_trade_figures_are_left_out_rather_than_cut(monkeypatch) -> None:
+    # The preview deployment has three closing events; with room for two, one row past the cap
+    # shows the deployment does not fit.
+    monkeypatch.setattr(queries, "DEPLOYMENT_TRADE_ROWS", 2)
+
+    def read(sql, params=()):
+        if sql in (queries.DEPLOYMENT_EVENTS, queries.DEPLOYMENT_FINANCING):
+            assert params[-1] == 3
+        return preview_query(sql, params)
+
+    app, rows = _sim_results(monkeypatch, read)
+    assert rows["Trades"] == rows["Win Rate"] == rows["Profit Factor"] == "–"
+    assert rows["Net P&L (USD)"] == "-15,000"
+    assert any("not shown" in caption.value for caption in app.caption)
+
+
+def test_a_timed_out_deployment_trade_query_leaves_the_rest_of_the_page(monkeypatch) -> None:
+    from psycopg2.errors import QueryCanceled
+
+    def read(sql, params=()):
+        if sql == queries.DEPLOYMENT_EVENTS:
+            raise QueryCanceled("canceling statement due to statement timeout")
+        return preview_query(sql, params)
+
+    app, rows = _sim_results(monkeypatch, read)
+    assert rows["Trades"] == "–" and rows["Net P&L (USD)"] == "-15,000"
+    assert any("took too long" in caption.value for caption in app.caption)
 
 
 def test_backtest_risk_figures_come_from_the_loaded_equity_and_trade_figures_from_the_summary(

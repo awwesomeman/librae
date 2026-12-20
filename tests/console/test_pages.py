@@ -2502,15 +2502,12 @@ def test_each_help_tier_has_one_class_and_one_marker() -> None:
     label = ui.hint("Updated 1 min ago", ui.tip("Last report"))
     assert 'class="detail-hint help-label"' in label and "hint-icon" not in label
     assert ".detail-hint.help-label > button { text-decoration: underline dotted" in css
-    # Streamlit's own help= is restyled to the same tiers.
+    # Streamlit's own help= on a metric is restyled; widget labels keep the native marker.
     assert (
         '[data-testid="stMetricLabel"] [data-testid="stTooltipHoverTarget"]::after { content: "ⓘ"'
         in css
     )
-    assert (
-        '[data-testid="stWidgetLabel"]:has([data-testid="stTooltipIcon"]) p { text-decoration: underline dotted'
-        in css
-    )
+    assert 'stWidgetLabel"]:has' not in css
 
 
 def test_the_run_directory_shows_each_strategys_newest_run_per_mode_by_default(

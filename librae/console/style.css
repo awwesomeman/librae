@@ -175,15 +175,9 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 [data-testid="stMetricDelta"], [data-testid="stMetricDelta"] div { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); background: transparent; padding-left: 0; }
 [data-testid="stMetric"] > div { display: grid; grid-template-columns: auto 1fr; align-items: baseline; gap: var(--space-1) var(--space-2); }
 [data-testid="stMetricLabel"] { grid-column: 1 / -1; }
-/* Streamlit's own help= follows the same tiers. A metric (tier 1) swaps its "?" for the ⓘ of a KPI tile. */
+/* Streamlit's own help= follows the same tiers. A metric (tier 1) swaps its "?" for the ⓘ of a KPI tile; table headers and widget labels keep the native marker. */
 [data-testid="stMetricLabel"] [data-testid="stTooltipHoverTarget"] svg { display: none; }
 [data-testid="stMetricLabel"] [data-testid="stTooltipHoverTarget"]::after { content: "ⓘ"; color: var(--help-icon); font-size: var(--fs-section); line-height: 1; cursor: help; }
-/* A widget label (tier 2) loses the icon: the whole label is the hover target, dotted like help-label. */
-[data-testid="stWidgetLabel"]:has([data-testid="stTooltipIcon"]) { position: relative; width: fit-content; }
-[data-testid="stWidgetLabel"] [data-testid="stTooltipIcon"] { position: static; margin: 0; }
-[data-testid="stWidgetLabel"] [data-testid="stTooltipHoverTarget"] { position: absolute; inset: 0; cursor: help; }
-[data-testid="stWidgetLabel"] [data-testid="stTooltipHoverTarget"] svg { display: none; }
-[data-testid="stWidgetLabel"]:has([data-testid="stTooltipIcon"]) p { text-decoration: underline dotted 1px; text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: 3px; }
 [data-testid="stMetricDelta"] { padding: 0; }
 .st-key-librae_strategy_head { min-width: 0; gap: 0; }
 .strategy-head-main { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; min-width: 0; }
@@ -204,7 +198,7 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .state-stopped::before { background: transparent; box-shadow: inset 0 0 0 2px var(--state-wait); }
 .detail-hint { position: relative; display: inline-flex; max-width: 100%; }
 .detail-hint > button { border: 0; padding: 2px 0; background: transparent; font: inherit; color: inherit; text-align: left; cursor: help; overflow-wrap: anywhere; }
-/* Three help tiers. help-icon: a KPI tile's ⓘ. help-label: a table header or inline label, dotted underline. help-plain: a chip, tag or chart element, no marker. */
+/* Three help tiers. help-icon: a KPI tile's ⓘ. help-label: an inline label, dotted underline. help-plain: a chip, tag or chart element, no marker. */
 .detail-hint.help-label > button { text-decoration: underline dotted 1px; text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: 3px; }
 .detail-hint > button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 3px; }
 .help-icon { align-items: center; }
