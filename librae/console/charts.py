@@ -212,7 +212,7 @@ def deployment_pnl(curve: pd.DataFrame, runs: pd.DataFrame, currency: str | None
             if pd.notna(run.ended_at)
             else f"Through {tz.label(run.last_ts)}"
         )
-        result = f"{run.total_return:+.2%}" if pd.notna(run.total_return) else "—"
+        result = f"{run.total_return:+.2%}" if pd.notna(run.total_return) else queries.EMPTY
         old_config = queries.version_code(previous.config_hash) or queries.EMPTY
         new_config = queries.version_code(run.config_hash) or queries.EMPTY
         boundaries.append(
