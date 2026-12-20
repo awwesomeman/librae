@@ -4146,23 +4146,13 @@ class LiveTrader:
             )
 
     def _send_summary_if_due(self) -> None:
-        """Push the daily summaries once due, then start the next window.
+        """Push the weekly summary once due, then start the next window.
 
         The equity window lives in the checkpoint, so a restart keeps it;
-        trade and event counts are the process's own.
+        trade counts and realized P&L are the process's own.
         """
         if not self._alerts.summary_due():
             return
-        if self._halted:
-            state = "halted"
-        elif self._session_lost is not None:
-            state = "broker session lost"
-        elif self._entries_paused:
-            state = "entries paused"
-        elif self._margin_call_active:
-            state = "margin call"
-        else:
-            state = "running"
         equity = self._prev_equity
         try:
             self._alerts.send_summary(
@@ -4172,7 +4162,6 @@ class LiveTrader:
                         for symbol, position in sorted(self._positions.items())
                     },
                     equity=equity,
-                    state=state,
                 )
             )
         except Exception:
@@ -10801,7 +10790,7 @@ class LiveTrader:
         # The current equity point must exist before KPI recomputation.
         self._refresh_performance()
 
-        # Bars in the daily summary's window (_send_summary_if_due).
+        # Bars in the weekly summary's window (_send_summary_if_due).
         self._status_period_count += 1
 
     def _refresh_performance(self) -> None:
