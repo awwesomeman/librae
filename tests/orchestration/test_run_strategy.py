@@ -284,7 +284,7 @@ def test_a_backtest_reads_its_window_with_warmup_and_saves_it() -> None:
         "replace_existing": False,
         "backtest_revision": _REVISION,
         "store_bars": True,
-        "data_gaps": [],
+        "data_gaps": None,
     }
     stored_ts = stored.index.get_level_values("datetime")
     assert stored_ts.min() == pd.Timestamp(start)
@@ -377,7 +377,29 @@ def test_the_sessions_a_history_found_without_bars_are_saved_with_the_run() -> N
 def test_a_history_that_reports_no_gaps_saves_none() -> None:
     _, save = _run(_spec(_History()), _config(), RunOptions(backtest_revision=_REVISION))
 
+    assert save.call_args.kwargs["data_gaps"] is None
+
+
+def test_a_history_that_reports_an_empty_list_saves_an_empty_list() -> None:
+    def checked(*args: object, **kwargs: object) -> pd.DataFrame:
+        bars = _History()(*args, **kwargs)
+        bars.attrs["data_gaps"] = []
+        return bars
+
+    _, save = _run(_spec(checked), _config(), RunOptions(backtest_revision=_REVISION))
+
     assert save.call_args.kwargs["data_gaps"] == []
+
+
+def test_gap_dates_are_kept_by_the_calendars_local_date_not_the_utc_one() -> None:
+    from librae.orchestration.cli import _days_within
+
+    days = ["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"]
+    start = datetime(2024, 1, 1, 20, tzinfo=UTC)  # 04:00 on 2 January in Taipei
+    end = datetime(2024, 1, 3, 10, tzinfo=UTC)
+
+    assert _days_within(days, start, end, "XTAIFEX") == ["2024-01-02", "2024-01-03"]
+    assert _days_within(days, start, end, None) == ["2024-01-01", "2024-01-02", "2024-01-03"]
 
 
 def test_a_perpetual_with_funding_runs() -> None:

@@ -104,16 +104,16 @@ RUN_DATA_GAPS = """
 """
 
 DATA_GAP_NOTE = (
-    "期交所當天有成交，但資料來源沒有這段 K 線；跨過這段的部位，損益會併到下一根 K 線，"
-    "持有隔夜的策略可能偏誤"
+    "No bars for these trading sessions although the exchange calendar has them open; "
+    "a position held across them takes the move at the next bar, "
+    "which can bias overnight holds"
 )
-_GAP_SESSIONS = {"regular": "日盤", "overnight": "夜盤", "extended": "日夜盤"}
 
 
 def data_gaps(row: pd.DataFrame) -> list[tuple[str, str]]:
     """``(date, text)`` of each stored data gap of ``RUN_DATA_GAPS``'s row; none when unset or unreadable.
 
-    The text is the date, the session the run trades and the symbol.
+    The text is the symbol, the date and the bar sessions the run covers.
     """
     if row.empty:
         return []
@@ -125,9 +125,10 @@ def data_gaps(row: pd.DataFrame) -> list[tuple[str, str]]:
             return []
     if not isinstance(stored, list):
         return []
-    session = _GAP_SESSIONS.get(row["session_mode"].iloc[0], "")
+    mode = row["session_mode"].iloc[0]
+    session = _BAR_SESSIONS.get(mode, str(mode))
     return [
-        (gap["date"], f"{gap['date']} {session} {gap['symbol']}")
+        (gap["date"], f"{gap['symbol']} {gap['date']} ({session})")
         for gap in stored
         if isinstance(gap, dict) and {"date", "symbol"} <= gap.keys()
     ]

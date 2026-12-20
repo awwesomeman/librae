@@ -104,10 +104,12 @@ def _summary(run_id: str, account_id: str, currency: str | None) -> None:
     if gaps:
         listed = [line for _, line in gaps[:_GAPS_LISTED]]
         if len(gaps) > _GAPS_LISTED:
-            listed.append(f"…另 {len(gaps) - _GAPS_LISTED} 段")
+            listed.append(f"and {len(gaps) - _GAPS_LISTED} more")
         ui.state_note(
             ui.status_chip(
-                "gaps", f"⚠ 來源缺資料 {len(gaps)} 段", ui.tip(queries.DATA_GAP_NOTE, *listed)
+                "gaps",
+                f"Missing source data: {len(gaps)} session(s)",
+                ui.tip(queries.DATA_GAP_NOTE, *listed),
             ),
             "",
         )

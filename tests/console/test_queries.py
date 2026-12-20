@@ -1147,13 +1147,13 @@ def test_data_gaps_read_back_as_dates_with_the_session_the_run_trades() -> None:
     )
 
     assert queries.data_gaps(row) == [
-        ("2026-12-16", "2026-12-16 日盤 TXR1"),
-        ("2026-12-17", "2026-12-17 日盤 TXR1"),
+        ("2026-12-16", "TXR1 2026-12-16 (Regular hours only)"),
+        ("2026-12-17", "TXR1 2026-12-17 (Regular hours only)"),
     ]
     night = _gap_row([{"symbol": "TXR1", "date": "2026-12-16"}], "overnight")
-    assert queries.data_gaps(night) == [("2026-12-16", "2026-12-16 夜盤 TXR1")]
+    assert queries.data_gaps(night) == [("2026-12-16", "TXR1 2026-12-16 (Overnight session only)")]
     whole = _gap_row([{"symbol": "TXR1", "date": "2026-12-16"}], "extended")
-    assert queries.data_gaps(whole) == [("2026-12-16", "2026-12-16 日夜盤 TXR1")]
+    assert queries.data_gaps(whole) == [("2026-12-16", "TXR1 2026-12-16 (All sessions)")]
 
 
 @pytest.mark.parametrize("stored", [None, [], float("nan"), "not json", '{"date": "2026-12-16"}'])
@@ -1165,7 +1165,7 @@ def test_a_run_without_readable_data_gaps_has_none(stored: object) -> None:
 def test_data_gaps_stored_as_json_text_are_read() -> None:
     row = _gap_row('[{"symbol": "TXR1", "date": "2026-12-16"}]')
 
-    assert queries.data_gaps(row) == [("2026-12-16", "2026-12-16 日盤 TXR1")]
+    assert queries.data_gaps(row) == [("2026-12-16", "TXR1 2026-12-16 (Regular hours only)")]
 
 
 def test_the_data_gap_statement_reads_the_runs_stored_gaps() -> None:

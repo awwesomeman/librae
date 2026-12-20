@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 from librae.console import charts, queries
 
 NOW = pd.Timestamp("2026-03-01 12:00", tz="UTC")
@@ -408,22 +409,29 @@ def _second(stamp: str) -> int:
 
 def test_a_gap_is_a_band_between_the_equity_points_around_it() -> None:
     curve = _curve_without("2026-02-27")
-    gaps = [("2026-02-27", "2026-02-27 日盤 TXR1")]
+    gaps = [("2026-02-27", "2026-02-27 Regular hours TXR1")]
 
     bands = charts.equity_and_drawdown(curve, gaps)["gaps"]["bands"]
 
     assert bands == [
-        [_second("2026-02-26 23:00"), _second("2026-02-28 00:00"), ["2026-02-27 日盤 TXR1"]]
+        [
+            _second("2026-02-26 23:00"),
+            _second("2026-02-28 00:00"),
+            ["2026-02-27 Regular hours TXR1"],
+        ]
     ]
 
 
 def test_gaps_with_the_same_points_around_them_share_one_band() -> None:
     curve = _curve_without("2026-02-27", "2026-02-28")
-    gaps = [("2026-02-27", "2026-02-27 日盤 TXR1"), ("2026-02-28", "2026-02-28 日盤 TXR1")]
+    gaps = [
+        ("2026-02-27", "2026-02-27 Regular hours TXR1"),
+        ("2026-02-28", "2026-02-28 Regular hours TXR1"),
+    ]
 
     (band,) = charts.equity_and_drawdown(curve, gaps)["gaps"]["bands"]
 
-    assert band[2] == ["2026-02-27 日盤 TXR1", "2026-02-28 日盤 TXR1"]
+    assert band[2] == ["2026-02-27 Regular hours TXR1", "2026-02-28 Regular hours TXR1"]
 
 
 def test_a_gap_outside_the_curve_has_no_band() -> None:
@@ -442,3 +450,12 @@ def test_the_gap_note_travels_with_the_bands_and_a_curve_without_gaps_has_none()
 
     assert spec["gaps"]["note"] == queries.DATA_GAP_NOTE
     assert charts.equity_and_drawdown(curve)["gaps"]["bands"] == []
+
+
+@pytest.mark.parametrize("day", ["", "not a date", "NaT", None])
+def test_a_malformed_gap_date_is_skipped_not_drawn(day: object) -> None:
+    curve = _curve_without("2026-02-27")
+
+    spec = charts.equity_and_drawdown(curve, [(day, "x"), ("2026-02-27", "kept")])
+
+    assert [band[2] for band in spec["gaps"]["bands"]] == [["kept"]]

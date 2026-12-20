@@ -169,11 +169,11 @@ def test_a_backtest_with_data_gaps_shows_a_badge_listing_them(monkeypatch) -> No
 
     assert not app.exception
     (chip,) = _gap_chip(app)
-    assert "⚠ 來源缺資料 2 段" in chip
+    assert "Missing source data: 2 session(s)" in chip
     today = pd.Timestamp.now(tz="UTC")
     for days in (5, 3):
-        assert f"{(today - pd.Timedelta(days=days)):%Y-%m-%d} 日夜盤 BTCUSDT" in chip
-    assert "期交所當天有成交" in chip
+        assert f"BTCUSDT {(today - pd.Timedelta(days=days)):%Y-%m-%d} (All sessions)" in chip
+    assert "No bars for these trading sessions" in chip
     specs = [json.loads(e.proto.json_args)["spec"] for e in app.get("component_instance")]
     assert [spec["gaps"]["note"] for spec in specs if spec["gaps"]] == [queries.DATA_GAP_NOTE]
 

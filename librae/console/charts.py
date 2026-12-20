@@ -126,7 +126,13 @@ def _gap_bands(times: pd.Series, gaps: list[tuple[str, str]]) -> list[list]:
     seconds = _seconds(times).to_numpy()
     bands: dict[tuple[int, int], list[str]] = {}
     for day, line in gaps:
-        start = (pd.Timestamp(day) - pd.Timestamp(0)) // pd.Timedelta(seconds=1)
+        try:
+            stamp = pd.Timestamp(day)
+        except (ValueError, TypeError):
+            continue
+        if pd.isna(stamp):
+            continue
+        start = (stamp.tz_localize(None) - pd.Timestamp(0)) // pd.Timedelta(seconds=1)
         at = int(np.searchsorted(seconds, start, side="left"))
         if 0 < at < len(seconds):
             bands.setdefault((int(seconds[at - 1]), int(seconds[at])), []).append(line)
