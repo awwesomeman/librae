@@ -20,7 +20,7 @@ repository's `uv` environment: `python -m pip install --editable .`
 Run before every commit, through `uv run`:
 
 ```bash
-uv run pytest -q -m "not sdk_contract" tests/
+uv run pytest -q -n auto -m "not sdk_contract" tests/
 uv run ruff check .
 uv run ruff format --check .
 uv run python scripts/check_docs.py
