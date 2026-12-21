@@ -251,11 +251,13 @@ capital change marks its start with a dark line that gives the old and new
 starting capital. **Current run** holds the
 account's equity, open positions, unrealized P&L and initial margin, which
 describe the selected run only. A backtest has no Deployment group: its results
-row covers the selected run's return, net P&L, drawdown, Period Sharpe and
-Period Sortino from the equity curve (return against the first equity point;
-the figures cover the latest `queries.HISTORY_ROWS` rows), then trade count,
-win rate and profit factor from the stored summary, which changes only when a
-trade closes.
+row covers the whole run whatever its chart draws. Return and net P&L compare
+the latest equity with the first equity point; max drawdown, trade count, win
+rate and profit factor come from the stored summary, which covers every equity
+point; Period Sharpe and Sortino use the daily returns of each UTC day's last
+equity (unannualized), since per-bar returns of minute bars read 0.00 whatever
+the strategy earned. The Overview's Max Drawdown of a backtest is the stored one
+too.
 
 A backtest whose
 history source reported trading sessions without bars (`HistorySource`) saved
@@ -302,8 +304,24 @@ Performance shows a bankrupt account, and Runtime Events spell out each margin c
 Time-series charts use TradingView Lightweight Charts, bundled in the package
 with its license and notice, so the browser loads no chart code from the
 network. A candle chart opens on its newest bars and a performance chart on the
-whole curve. Dragging pans, the price axis fits the visible range, and
-**Latest** returns to the newest bars.
+whole curve. Dragging pans, scrolling zooms, the price axis fits the visible
+range, and **Latest** returns to the newest bars.
+
+A chart's display resolution is apart from the resolution the run executes on.
+Each chart reads at most `queries.MAX_POINTS` UTC-aligned buckets (as
+TimescaleDB `time_bucket` places them, weeks from Monday), aggregated in the
+database, and its **Bars** control offers Auto or any resolution from the run's
+own timeframe up. Account Equity and Exposure take each bucket's last equity
+point, one index seek per bucket, so a backtest of years of minute bars is drawn
+whole on daily bars; the drawdown pane is then at bucket closes, while the Max
+Drawdown figure covers every point. A resolution finer than the span allows
+shows its latest `queries.MAX_POINTS` buckets. Price And Fills builds each bar
+from the run's bars in it (first open, highest high, lowest low, last close),
+in a window of at most `queries.MAX_POINTS` buckets and
+`queries.MAX_SOURCE_BARS` stored bars, ending at the newest bar or around the
+chosen trade. Auto there leaves about `queries.BARS_BETWEEN_TRADES` bars between
+the typical consecutive entries, so a strategy that trades once a day on minute
+bars is drawn on hourly ones, and each fill sits on the bar that holds it.
 
 Help text follows three tiers, one CSS class each in `style.css`. A KPI tile
 marks its definition with an ⓘ (`help-icon`). An inline label with help is

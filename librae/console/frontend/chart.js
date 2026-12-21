@@ -473,8 +473,9 @@
         borderColor: "#e3e9ed",
         timeVisible: true,
         secondsVisible: false,
-        // Daily points across many runs can exceed the default fit of two points per pixel.
-        ...(spec.boundaries ? { minBarSpacing: 0.001 } : {}),
+        // A chart that opens on its whole curve can hold more points than the default fit of
+        // two per pixel: daily points across many runs, or years of daily buckets.
+        ...(spec.boundaries || spec.fit_all ? { minBarSpacing: 0.001 } : {}),
       },
       crosshair: { mode: LWC.CrosshairMode.Normal },
       // A vertical swipe scrolls the page; a horizontal one pans the chart.

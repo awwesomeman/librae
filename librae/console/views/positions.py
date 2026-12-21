@@ -230,6 +230,7 @@ def _fills(selected: common.Selection) -> None:
     except ValueError as exc:
         trades, refused = queries.trade_list(events.iloc[:0], financing.iloc[:0]), exc
 
+    timeframe = selected.run["timeframe"]
     # One read names the symbols with bars and their newest bar, so the two cannot disagree.
     marks = db.query(queries.LATEST_MARKS, (run_id,))
     bar_symbols = marks["symbol"].tolist()
@@ -253,6 +254,17 @@ def _fills(selected: common.Selection) -> None:
             )
         elif symbol is not None:
             ui.field("Symbol", symbol)
+        # A strategy that trades once a day on minute bars reads on hourly ones.
+        entries = _fills_of(events, symbol)
+        entries = entries.loc[entries["event_type"] == "open", "ts"] if not entries.empty else None
+        auto = (
+            queries.trade_resolution(timeframe, entries) if entries is not None else None
+        ) or timeframe
+        resolution = common.resolution_control(
+            f"librae_positions_bars_{run_id}",
+            queries.resolution_options(timeframe),
+            auto,
+        )
 
     own = _trades_of(trades, symbol)
     table = own.assign(costs=own["commission"] + own["slippage"] + own["tax"])[list(_TRADE_COLUMNS)]
@@ -267,17 +279,25 @@ def _fills(selected: common.Selection) -> None:
     else:
         # A chosen trade is the subject, so the open position matters only on the latest view.
         held = None if trade is not None else _held(run_id, account_id, symbol, marks)
-        start, end = queries.bar_window(
-            selected.run["timeframe"],
+        start, end = queries.price_window(
+            timeframe,
+            resolution,
             marks.loc[marks["symbol"] == symbol, "ts"].max(),
             None if trade is None else (trade["entry_at"], trade["exit_at"]),
             None if held is None else held["entry_at"],
         )
-        bars = common.history(queries.RUN_BARS_BETWEEN, (run_id, symbol, start, end))
+        if resolution == timeframe:
+            bars = common.history(queries.RUN_BARS_BETWEEN, (run_id, symbol, start, end))
+        else:
+            step = interval_to_timedelta(resolution).to_pytimedelta()
+            bars = db.query(
+                queries.RUN_BARS_BUCKETS,
+                (step, queries.BUCKET_ORIGIN, run_id, symbol, start, end),
+            )
         if bars.empty:
             st.info(f"No stored bars for {symbol} in this window.")
         else:
-            step = interval_to_timedelta(selected.run["timeframe"])
+            step = interval_to_timedelta(resolution)
             markers = queries.fill_markers(_fills_of(events, symbol))
             # Fills before the first bar stay: the chart drops their markers but needs them
             # to know what was held when the window opens.
@@ -298,8 +318,13 @@ def _fills(selected: common.Selection) -> None:
                 charts.candles_with_markers(
                     bars, markers, fit_all=trade is not None, position=line
                 ),
-                key=f"fills_{run_id}_{account_id}_{symbol}_{span}",
+                key=f"fills_{run_id}_{account_id}_{symbol}_{span}_{resolution}",
             )
+            if resolution != timeframe:
+                st.caption(
+                    f"{resolution} bars built from the run's {timeframe} bars, in UTC-aligned "
+                    "buckets; each fill sits on the bar that holds it."
+                )
 
     ui.section_header(
         "Closed Trades",

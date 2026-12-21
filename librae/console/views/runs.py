@@ -34,8 +34,8 @@ _COLUMNS = {
         format="%.2f%%",
         help=ui.help_tip(
             "Largest fall in equity from a previous high",
-            "Backtest: as on the Strategy page; sim and live: this run only",
-            f"Window: the latest {queries.HISTORY_ROWS:,} equity points at most",
+            "Backtest: over every equity point, as on the Strategy page",
+            f"Sim and live: this run's latest {queries.HISTORY_ROWS:,} equity points",
         ),
     ),
     "since": st.column_config.DatetimeColumn(

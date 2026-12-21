@@ -224,14 +224,14 @@ def test_a_timed_out_deployment_trade_query_leaves_the_rest_of_the_page(monkeypa
     assert any("took too long" in caption.value for caption in app.caption)
 
 
-def test_backtest_risk_figures_come_from_the_loaded_equity_and_trade_figures_from_the_summary(
+def test_backtest_results_cover_the_whole_run_whatever_resolution_the_chart_draws(
     monkeypatch,
 ) -> None:
     calls = []
 
     def read(sql, params=()):
-        if sql == queries.EQUITY:
-            calls.append(params[:2])
+        if sql == queries.EQUITY_BUCKETS:
+            calls.append(params)
         return query(sql, params)
 
     monkeypatch.setattr(db, "query", read)
@@ -240,13 +240,15 @@ def test_backtest_risk_figures_come_from_the_loaded_equity_and_trade_figures_fro
     app.run()
     assert not app.exception
     rows = _results(app)
-    equity = queries.oldest_first(
-        query(queries.EQUITY, ("run-trend-backtest", "USD-main", queries.HISTORY_ROWS))
-    )
-    curve = queries.with_drawdown(equity)
-    assert rows["Max Drawdown"] == f"{curve['drawdown'].min():.2%}"
-    assert "Max Equity Drawdown" not in rows
-    risk = queries.period_risk(equity)
+    first_ts = query(queries.FIRST_EQUITY, ("run-trend-backtest", "USD-main"))["ts"].iloc[0]
+    last_ts = query(queries.LATEST_EQUITY, ("run-trend-backtest", "USD-main"))["ts"].iloc[0]
+    whole = queries.equity_bucket_params("run-trend-backtest", "USD-main", first_ts, last_ts, "D1")
+    assert whole in calls
+    daily = query(queries.EQUITY_BUCKETS, whole)
+    # Drawdown is the stored summary's, over every equity point; the ratios use daily returns.
+    stored = query(queries.PERFORMANCE, ("run-trend-backtest", "USD-main"))
+    assert rows["Max Drawdown"] == f"{stored['max_drawdown'].iloc[0]:.2%}"
+    risk = queries.period_risk(daily)
     assert rows["Period Sharpe"] == f"{risk['period_sharpe']:.2f}"
     assert rows["Period Sortino"] == f"{risk['period_sortino']:.2f}"
     assert list(rows) == [
@@ -259,19 +261,20 @@ def test_backtest_risk_figures_come_from_the_loaded_equity_and_trade_figures_fro
         "Win Rate",
         "Profit Factor",
     ]
-    first = (
-        query(queries.ACCOUNT_OVERVIEW)
-        .set_index("run_id")
-        .loc["run-trend-backtest", "first_equity"]
-    )
-    latest = equity["equity"].iloc[-1]
+    first = common.first_equity("run-trend-backtest", "USD-main")
+    latest = daily["equity"].iloc[-1]
     assert rows["Total Return"] == f"{latest / first - 1:+.2%}"
     assert rows["Net P&L (USD)"] == f"{latest - first:+,.0f}"
+    # Another resolution redraws the chart and leaves every figure as it was.
+    control = next(c for c in app.segmented_control if c.key.startswith("librae_equity_bars_"))
+    for resolution in ("H1", "D1"):
+        control.set_value(resolution).run()
+        assert not app.exception and _results(app) == rows
     assert rows["Trades"] == "128"
     assert rows["Win Rate"] == "58.6%"
     assert rows["Profit Factor"] == "1.72"
     app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
-    assert calls[-1] == ("run-trend-backtest", "USD-secondary")
+    assert calls[-1][:2] == ("run-trend-backtest", "USD-secondary")
 
 
 def test_signal_snapshot_reads_new_prices_without_loading_history(monkeypatch) -> None:
@@ -329,6 +332,100 @@ def test_manual_history_refresh_keeps_selection_and_clears_query_cache(monkeypat
     assert queries.LATEST_EQUITY in calls
     assert queries.PERFORMANCE in calls
     assert queries.DEPLOYMENT_HISTORY in calls
-    assert queries.EQUITY in calls
+    assert queries.EQUITY_BUCKETS in calls
     assert app.segmented_control(key="librae_account_id").value == "USD-secondary"
     assert app.metric[0].value == "25,000.00"
+
+
+def _long_app(section: str) -> AppTest:
+    return AppTest.from_string(
+        "import streamlit as st\n"
+        "from librae.console import common\n"
+        "from librae.console.views import strategy\n"
+        f"st.session_state.setdefault(common.SECTION_KEY, {section!r})\n"
+        "st.session_state.setdefault(common.STRATEGY_KEY, 'Night Long')\n"
+        "st.session_state.setdefault(common.MODE_KEY, 'backtest')\n"
+        "common.sidebar()\nstrategy.render()",
+        default_timeout=60,
+    )
+
+
+def _specs(app: AppTest) -> list[dict]:
+    import json
+
+    return [json.loads(c.proto.json_args)["spec"] for c in app.get("component_instance")]
+
+
+def test_a_long_minute_backtest_is_drawn_whole_and_its_figures_cover_every_bar(
+    monkeypatch,
+) -> None:
+    from librae.console import charts
+
+    from tests.console.sample_data import LONG_START
+
+    calls = []
+
+    def read(sql, params=()):
+        calls.append(sql)
+        return preview_query(sql, params)
+
+    monkeypatch.setattr(db, "query", read)
+    app = _long_app("Performance").run()
+    assert not app.exception
+    equity = _specs(app)[0]["series"][0]["data"]
+    # Twelve years on daily bars, from the run's first point.
+    assert equity[0][0] == charts._seconds(pd.Series([LONG_START])).iloc[0]
+    assert len(equity) <= queries.MAX_POINTS
+    assert any("D1 bar (UTC), the whole run" in c.value for c in app.caption)
+    assert not any("latest 50,000" in c.value for c in app.caption)
+    rows = _results(app)
+    # Daily returns, not per-minute ones, which read 0.00; the stored drawdown covers every bar.
+    assert rows["Period Sharpe"] not in ("0.00", "–") and rows["Max Drawdown"] == "-22.61%"
+    control = next(c for c in app.segmented_control if c.key.startswith("librae_equity_bars_"))
+    control.set_value("M1").run()
+    assert not app.exception and _results(app) == rows
+    minutes = _specs(app)[0]["series"][0]["data"]
+    assert len(minutes) <= queries.MAX_POINTS + 1 and minutes[-1][0] == equity[-1][0]
+    assert any(f"its latest {queries.MAX_POINTS:,} bars" in c.value for c in app.caption)
+
+
+def test_a_strategy_trading_once_a_day_on_minute_bars_charts_hourly_bars(monkeypatch) -> None:
+    from librae.console import charts
+
+    from tests.console.sample_data import _long_end, long_bars
+
+    calls = []
+
+    def read(sql, params=()):
+        calls.append((sql, params))
+        return preview_query(sql, params)
+
+    monkeypatch.setattr(db, "query", read)
+    app = _long_app("Positions").run()
+    assert not app.exception
+    ((_, params),) = [c for c in calls if c[0] == queries.RUN_BARS_BUCKETS]
+    assert pd.Timedelta(params[0]) == pd.Timedelta(hours=1)
+    assert not [c for c in calls if c[0] == queries.RUN_BARS_BETWEEN]
+    (spec,) = _specs(app)
+    candles = spec["series"][0]["data"]
+    assert len(candles) <= queries.MAX_POINTS
+    # The last hourly bar closes on the run's last minute bar.
+    end = _long_end()
+    assert candles[-1][4] == pytest.approx(
+        long_bars(end - pd.Timedelta(hours=2), end)["close"].iloc[-1]
+    )
+    times = {row[0] for row in candles}
+    # Each fill sits on the hourly bar that holds it.
+    fills = [m for m in spec["markers"] if "at" in m]
+    assert fills and all(m["time"] in times for m in fills)
+    for marker in fills:
+        at = pd.Timestamp(marker["at"], unit="s")
+        assert marker["time"] == (at.floor("h") - pd.Timestamp(0)) // pd.Timedelta(seconds=1)
+    assert any("H1 bars built from the run's M1 bars" in c.value for c in app.caption)
+    # The run's own bars stay one click away, in a bounded window.
+    control = next(c for c in app.segmented_control if c.key.startswith("librae_positions_bars_"))
+    control.set_value("M1").run()
+    assert not app.exception
+    ((_, params),) = [c for c in calls if c[0] == queries.RUN_BARS_BETWEEN]
+    assert params[3] - params[2] <= queries.MAX_POINTS * pd.Timedelta(minutes=1)
+    assert charts.RECENT_POINTS <= len(_specs(app)[0]["series"][0]["data"]) <= queries.MAX_POINTS

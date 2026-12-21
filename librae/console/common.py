@@ -684,6 +684,47 @@ def first_equity(run_id: str, account_id: str) -> float | None:
     )
 
 
+def run_span(run_id: str, account_id: str) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    """When the account's first and latest equity points fall; None before the first."""
+    first = db.query(queries.FIRST_EQUITY, (run_id, account_id))
+    latest = db.query(queries.LATEST_EQUITY, (run_id, account_id))
+    if first.empty or latest.empty:
+        return None
+    return pd.Timestamp(first["ts"].iloc[0]), pd.Timestamp(latest["ts"].iloc[0])
+
+
+def equity_buckets(
+    run_id: str, account_id: str, first: pd.Timestamp, last: pd.Timestamp, resolution: str
+) -> pd.DataFrame:
+    """``queries.EQUITY_BUCKETS`` for the account from ``first`` to ``last``."""
+    params = queries.equity_bucket_params(run_id, account_id, first, last, resolution)
+    return db.query(queries.EQUITY_BUCKETS, params)
+
+
+AUTO = "Auto"
+
+
+def resolution_control(key: str, options: list[str], auto: str) -> str:
+    """A chart's resolution: Auto, which is ``auto``, or one of ``options`` the reader picks."""
+    ui.control_label(
+        "Bars",
+        ui.tip(
+            "Resolution the chart draws; the run's own bars are the finest",
+            f"{AUTO}: {auto}, chosen for what the chart shows",
+            "Each bar spans a UTC-aligned bucket",
+        ),
+    )
+    st.session_state.setdefault(key, AUTO)
+    chosen = st.segmented_control(
+        "Bars",
+        [AUTO, *options],
+        key=key,
+        required=True,
+        label_visibility="collapsed",
+    )
+    return auto if chosen in (None, AUTO) else chosen
+
+
 def history(sql: str, params: tuple) -> pd.DataFrame:
     """The newest ``HISTORY_ROWS`` rows of a run in time order, saying so when that cut it."""
     frame = queries.oldest_first(db.query(sql, (*params, queries.HISTORY_ROWS)))

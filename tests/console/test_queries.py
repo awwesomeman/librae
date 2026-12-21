@@ -420,15 +420,15 @@ def test_the_default_bar_window_ends_at_the_latest_bar_and_a_trade_gets_padding(
     latest = pd.Timestamp("2026-03-10 12:00", tz="UTC")
     entry, exit_ = latest - pd.Timedelta(days=3), latest - pd.Timedelta(days=2)
 
-    start, end = queries.bar_window("H1", latest)
+    start, end = queries.price_window("H1", "H1", latest)
     assert end == latest
     assert start == latest - pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS)
 
     pad = pd.Timedelta(hours=queries.TRADE_PAD_BARS)
-    assert queries.bar_window("H1", latest, (entry, exit_)) == (entry - pad, exit_ + pad)
-    assert queries.bar_window("D1", latest, (entry, exit_))[0] == entry - queries.TRADE_PAD_BARS * (
-        pd.Timedelta(days=1)
-    )
+    assert queries.price_window("H1", "H1", latest, (entry, exit_)) == (entry - pad, exit_ + pad)
+    assert queries.price_window("D1", "D1", latest, (entry, exit_))[
+        0
+    ] == entry - queries.TRADE_PAD_BARS * (pd.Timedelta(days=1))
 
 
 def test_bars_are_read_by_time_range_not_sliced_from_a_full_load() -> None:
@@ -663,18 +663,18 @@ def test_equity_result_measures_return_against_the_accounts_first_equity() -> No
 
 def test_the_bar_window_reaches_back_to_a_position_still_open() -> None:
     latest = pd.Timestamp("2026-12-05 12:00", tz="UTC")
-    default = queries.bar_window("H1", latest)
+    default = queries.price_window("H1", "H1", latest)
     assert default == (latest - pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS), latest)
 
     recent = latest - pd.Timedelta(hours=30)
-    assert queries.bar_window("H1", latest, held_since=recent) == default
+    assert queries.price_window("H1", "H1", latest, held_since=recent) == default
     old = latest - pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS + 400)
-    start, end = queries.bar_window("H1", latest, held_since=old)
+    start, end = queries.price_window("H1", "H1", latest, held_since=old)
     assert (start, end) == (old - pd.Timedelta(hours=queries.TRADE_PAD_BARS), latest)
     # A chosen trade is the subject: the open position does not widen its window.
     trade = (latest - pd.Timedelta(hours=60), latest - pd.Timedelta(hours=50))
-    assert queries.bar_window("H1", latest, trade, held_since=old) == queries.bar_window(
-        "H1", latest, trade
+    assert queries.price_window("H1", "H1", latest, trade, held_since=old) == queries.price_window(
+        "H1", "H1", latest, trade
     )
 
 
@@ -1382,3 +1382,103 @@ def test_deployment_daily_changes_skip_a_first_day_with_only_the_starting_point(
     # Daily changes are +100 and −50; a zero for the starting day would lower both figures' spread.
     assert result["period_sharpe"] == pytest.approx(25 / np.std([100, -50], ddof=1))
     assert result["period_sortino"] == pytest.approx(25 / np.sqrt(1250))
+
+
+def test_buckets_start_where_time_bucket_puts_them() -> None:
+    ts = pd.Timestamp("2026-12-17 13:47", tz="UTC")  # a Thursday
+    assert queries.bucket_start(ts, "H1") == pd.Timestamp("2026-12-17 13:00", tz="UTC")
+    assert queries.bucket_start(ts, "H4") == pd.Timestamp("2026-12-17 12:00", tz="UTC")
+    assert queries.bucket_start(ts, "D1") == pd.Timestamp("2026-12-17", tz="UTC")
+    assert queries.bucket_start(ts, "W1") == pd.Timestamp("2026-12-14", tz="UTC")  # Monday
+    # Buckets are UTC-aligned whatever zone the time is given in.
+    assert queries.bucket_start(ts.tz_convert("Asia/Taipei"), "D1") == queries.bucket_start(
+        ts, "D1"
+    )
+    assert queries.bucket_count(ts, ts + pd.Timedelta(hours=2), "H1") == 3
+    assert queries.resolution_options("M1") == list(queries.RESOLUTIONS)
+    assert queries.resolution_options("H1") == ["H1", "H4", "D1", "W1"]
+    assert queries.resolution_options("M3")[:2] == ["M3", "M5"]
+
+
+def test_a_chart_reads_a_bounded_number_of_buckets_however_long_the_run() -> None:
+    first = pd.Timestamp("2014-03-21 00:45", tz="UTC")
+    last = pd.Timestamp("2026-12-18 10:39", tz="UTC")
+    # Twelve years of minute bars are drawn whole on daily ones.
+    assert queries.span_resolution("M1", first, last) == "D1"
+    assert queries.bucket_count(first, last, "D1") <= queries.MAX_POINTS
+    assert queries.equity_window(first, last, "D1") == (first, last)
+    assert queries.span_resolution("M1", last - pd.Timedelta(days=2), last) == "M1"
+    assert queries.span_resolution("M1", last - pd.Timedelta(days=10), last) == "M5"
+    # A finer resolution than the span allows reads the latest MAX_POINTS buckets.
+    start, end = queries.equity_window(first, last, "M1")
+    assert end == last and queries.bucket_count(start, end, "M1") == queries.MAX_POINTS
+    params = queries.equity_bucket_params("r", "a", start, end, "M1")
+    assert len(params) == queries.EQUITY_BUCKETS.count("%s")
+    assert (params[4] - params[3]) / params[5] + 1 == queries.MAX_POINTS
+    # A price window holds at most MAX_POINTS buckets and MAX_SOURCE_BARS of the run's bars.
+    start, end = queries.price_window("M1", "D1", last)
+    assert end == last
+    assert end - start == queries.MAX_SOURCE_BARS * pd.Timedelta(minutes=1)
+    start, end = queries.price_window("M1", "M5", last, (first, last))
+    assert end == last + queries.TRADE_PAD_BARS * pd.Timedelta(minutes=5)
+    assert (end - start) / pd.Timedelta(minutes=5) == queries.MAX_POINTS
+
+
+def test_a_strategy_that_trades_once_a_day_on_minute_bars_is_drawn_on_hourly_ones() -> None:
+    days = pd.bdate_range("2026-11-02", periods=30, tz="UTC")
+    entries = pd.Series(days + pd.Timedelta(hours=7))
+    assert queries.trade_resolution("M1", entries) == "H1"
+    # Entries an hour apart leave nothing coarser than the run's own bars.
+    hourly = pd.Series(pd.date_range("2026-11-02", periods=30, freq="h", tz="UTC"))
+    assert queries.trade_resolution("M1", hourly) == "M5"
+    assert queries.trade_resolution("H1", hourly) == "H1"
+    assert queries.trade_resolution("M1", entries.iloc[:1]) is None
+
+
+def test_bucket_queries_aggregate_in_the_database_and_seek_one_point_per_bucket() -> None:
+    bars = " ".join(queries.RUN_BARS_BUCKETS.split())
+    assert "time_bucket(%s::interval, ts, %s::timestamptz)" in bars
+    for aggregate in ("first(open, ts)", "max(high)", "min(low)", "last(close, ts)"):
+        assert aggregate in bars
+    # Each bar counts once, at its last stored version.
+    assert "DISTINCT ON (ts)" in bars
+    assert "ORDER BY ts, observed_at DESC NULLS LAST, available_at DESC" in bars
+    equity = " ".join(queries.EQUITY_BUCKETS.split())
+    assert "generate_series(%s::timestamptz, %s::timestamptz, %s::interval)" in equity
+    assert "e.ts >= k.start_ts AND e.ts < k.start_ts + %s::interval ORDER BY e.ts DESC LIMIT 1" in (
+        equity
+    )
+    # A backtest's drawdown on the Overview is its stored one, over every equity point.
+    for sql in (queries.RECENT_DRAWDOWNS, queries.RECENT_DRAWDOWNS_LATEST):
+        flat = " ".join(sql.split())
+        assert "JOIN strategy_performance sp ON sp.run_id = r.run_id" in flat
+        assert "WHERE r.mode = 'backtest'" in flat and "WHERE r.mode <> 'backtest'" in flat
+
+
+def test_backtest_ratios_come_from_daily_returns_of_the_whole_run() -> None:
+    from tests.console.sample_data import equity_buckets
+
+    # Thirty days of minute equity gaining 0.1% a day under minute noise.
+    times = pd.date_range("2026-11-01", periods=30 * 1440, freq="min", tz="UTC")
+    rng = np.random.default_rng(1)
+    drift = 0.001 / 1440 + rng.normal(0, 4e-5, len(times))
+    minutes = pd.DataFrame(
+        {
+            "ts": times,
+            "equity": 1_000_000 * np.cumprod(1 + drift),
+            "gross_exposure": 0.0,
+            "net_exposure": 0.0,
+            "concentration": 0.0,
+        }
+    )
+    # Per-minute ratios read 0.00 whatever the strategy earned.
+    assert abs(queries.period_risk(minutes)["period_sharpe"]) < 0.05
+    params = queries.equity_bucket_params("r", "a", times[0], times[-1], "D1")
+    daily = equity_buckets(minutes, params)
+    assert len(daily) == 31  # the first point, then each day's last
+    result = queries.backtest_result(daily, 1_000_000.0, -0.05)
+    assert result["period_sharpe"] > 0.3 and result["period_sortino"] > 0.3
+    assert result["max_drawdown"] == -0.05
+    assert result["total_return"] == pytest.approx(minutes["equity"].iloc[-1] / 1e6 - 1)
+    # Without a stored drawdown, the daily closes give one.
+    assert result["max_drawdown"] != queries.backtest_result(daily, 1e6, None)["max_drawdown"]

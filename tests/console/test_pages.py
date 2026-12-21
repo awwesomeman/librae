@@ -464,7 +464,8 @@ def test_switching_sections_preserves_run_and_account_scope(monkeypatch) -> None
     assert app.segmented_control(key=common.ACCOUNT_KEY).value == "USD-secondary"
     assert app.session_state[common.RUN_KEY] == "run-trend-backtest"
     assert not any(
-        sql in (queries.PERFORMANCE, queries.EQUITY, queries.OPEN_POSITIONS) for sql, _ in calls
+        sql in (queries.PERFORMANCE, queries.EQUITY_BUCKETS, queries.OPEN_POSITIONS)
+        for sql, _ in calls
     )
     assert (queries.RUNTIME_EVENTS, ("run-trend-backtest", queries.RECENT_EVENTS)) in calls
     app.radio(key=common.SECTION_KEY).set_value("Positions").run()

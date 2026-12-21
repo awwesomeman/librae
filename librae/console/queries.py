@@ -47,6 +47,19 @@ DEPLOYMENT_RUNS = 100
 # Rows of position events, and again of financing, the deployment's trade figures read. A
 # deployment with more shows no trade figures: cutting rows could split a trade.
 DEPLOYMENT_TRADE_ROWS = 50_000
+# Charts draw a series at a display resolution chosen from the span shown, apart from the
+# resolution a run executes on. Buckets start at BUCKET_ORIGIN, a Monday at UTC midnight and
+# TimescaleDB time_bucket's default origin, so a week starts on Monday and every shorter bucket
+# at a whole multiple from it.
+RESOLUTIONS = ("M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1")
+BUCKET_ORIGIN = pd.Timestamp("2000-01-03", tz="UTC")
+# A chart reads at most MAX_POINTS buckets; a longer span is drawn at a coarser resolution or
+# in a window of that many buckets. A price bucket aggregates every stored bar in it, so a
+# price window also holds at most MAX_SOURCE_BARS of the run's own bars.
+MAX_POINTS = 5_000
+MAX_SOURCE_BARS = 200_000
+# About this many bars between consecutive entries make a trade pattern readable.
+BARS_BETWEEN_TRADES = 12
 # The Price And Fills chart loads bars by time, not by count: the newest
 # DEFAULT_WINDOW_BARS bar lengths, or a trade with TRADE_PAD_BARS either side.
 DEFAULT_WINDOW_BARS = 1_000
@@ -456,14 +469,15 @@ ACCOUNT_OVERVIEW = """
     ORDER BY le.ts DESC NULLS LAST, r.strategy_name, r.run_id
 """
 
-# The worst drawdown of each recent run's accounts, over each account's latest
-# ``HISTORY_ROWS`` equity points: the window the Strategy page's Max Drawdown reads, with
-# its first point as the starting peak (``with_drawdown``). The accounts are found as in
-# ACCOUNT_OVERVIEW, and each window comes from the (run_id, account_id, ts) index. A
-# window with a missing equity or a first point that is not positive has none.
+# The worst drawdown of each recent run's accounts. A backtest's is its stored summary's,
+# over every equity point. A sim or live run's covers each account's latest
+# ``HISTORY_ROWS`` equity points, with its first point as the starting peak
+# (``with_drawdown``), as its summary is written only when a trade closes. The accounts are
+# found as in ACCOUNT_OVERVIEW, and each window comes from the (run_id, account_id, ts)
+# index. A window with a missing equity or a first point that is not positive has none.
 RECENT_DRAWDOWNS = """
     WITH RECURSIVE recent_runs AS (
-      SELECT run_id
+      SELECT run_id, mode
       FROM backtest_runs
       ORDER BY run_at DESC, run_id
       LIMIT %s
@@ -472,6 +486,7 @@ RECENT_DRAWDOWNS = """
       SELECT r.run_id,
         (SELECT MIN(account_id) FROM equity_curve WHERE run_id = r.run_id) AS account_id
       FROM recent_runs r
+      WHERE r.mode <> 'backtest'
       UNION ALL
       SELECT a.run_id,
         (SELECT MIN(account_id) FROM equity_curve
@@ -499,6 +514,11 @@ RECENT_DRAWDOWNS = """
     )
     SELECT run_id, account_id, max_drawdown
     FROM drawdowns
+    UNION ALL
+    SELECT sp.run_id, sp.account_id, sp.max_drawdown
+    FROM recent_runs r
+    JOIN strategy_performance sp ON sp.run_id = r.run_id
+    WHERE r.mode = 'backtest'
 """
 
 # The newest stored bar of each symbol of the recent sim and live runs, with the calendar
@@ -595,16 +615,8 @@ PERFORMANCE = """
     WHERE run_id = %s AND account_id = %s
 """
 
-EQUITY = """
-    SELECT ts, equity, gross_exposure, net_exposure, concentration
-    FROM equity_curve
-    WHERE run_id = %s AND account_id = %s
-    ORDER BY ts DESC
-    LIMIT %s
-"""
-
 FIRST_EQUITY = """
-    SELECT equity
+    SELECT ts, equity
     FROM equity_curve
     WHERE run_id = %s AND account_id = %s
     ORDER BY ts
@@ -712,6 +724,112 @@ RUN_BARS = """
 """
 
 # The bars of one symbol between two times, newest first; see RUN_BARS.
+# The last equity point of each bucket from the second to the third parameter, a bucket
+# starting every fourth, and the first point from the first: one seek on the
+# (run_id, account_id, ts) index per bucket, however many points the run stored. A drawdown
+# drawn from these points is at bucket closes; the stored summary's covers every point.
+EQUITY_BUCKETS = """
+    SELECT ts, equity, gross_exposure, net_exposure, concentration
+    FROM (
+      SELECT ts, equity, gross_exposure, net_exposure, concentration
+      FROM equity_curve
+      WHERE run_id = %s AND account_id = %s AND ts >= %s
+      ORDER BY ts
+      LIMIT 1
+    ) first_point
+    UNION
+    SELECT b.ts, b.equity, b.gross_exposure, b.net_exposure, b.concentration
+    FROM generate_series(%s::timestamptz, %s::timestamptz, %s::interval) AS k(start_ts)
+    JOIN LATERAL (
+      SELECT ts, equity, gross_exposure, net_exposure, concentration
+      FROM equity_curve e
+      WHERE e.run_id = %s AND e.account_id = %s
+        AND e.ts >= k.start_ts AND e.ts < k.start_ts + %s::interval
+      ORDER BY e.ts DESC
+      LIMIT 1
+    ) b ON true
+    ORDER BY ts
+"""
+
+
+def equity_bucket_params(
+    run_id: str, account_id: str, first: pd.Timestamp, last: pd.Timestamp, resolution: str
+) -> tuple:
+    """``EQUITY_BUCKETS``'s parameters for the buckets holding ``first`` through ``last``."""
+    step = interval_to_timedelta(resolution).to_pytimedelta()
+    start, end = bucket_start(first, resolution), bucket_start(last, resolution)
+    return (run_id, account_id, start, start, end, step, run_id, account_id, step)
+
+
+# One symbol's bars aggregated into display buckets: the first open, highest high, lowest low
+# and last close of the bars each holds, each bar at its last stored version as in RUN_BARS.
+# The window comes from ``price_window``, which bounds the bars read.
+RUN_BARS_BUCKETS = """
+    SELECT time_bucket(%s::interval, ts, %s::timestamptz) AS ts,
+           first(open, ts) AS open, max(high) AS high, min(low) AS low, last(close, ts) AS close
+    FROM (
+      SELECT DISTINCT ON (ts) ts, open, high, low, close
+      FROM run_bars
+      WHERE run_id = %s AND symbol = %s AND ts BETWEEN %s AND %s
+      ORDER BY ts, observed_at DESC NULLS LAST, available_at DESC
+    ) bars
+    GROUP BY 1
+    ORDER BY 1
+"""
+
+
+def bucket_start(ts: object, resolution: str) -> pd.Timestamp:
+    """The start of the ``resolution`` bucket holding ``ts``, as ``time_bucket`` places it."""
+    step = interval_to_timedelta(resolution)
+    stamp = pd.Timestamp(ts)
+    stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+    return BUCKET_ORIGIN + ((stamp - BUCKET_ORIGIN) // step) * step
+
+
+def bucket_count(first: object, last: object, resolution: str) -> int:
+    """How many ``resolution`` buckets run from the one holding ``first`` to ``last``'s."""
+    step = interval_to_timedelta(resolution)
+    return int((bucket_start(last, resolution) - bucket_start(first, resolution)) // step) + 1
+
+
+def resolution_options(timeframe: str) -> list[str]:
+    """The resolutions a run's chart can show: its own timeframe, then each coarser one."""
+    step = interval_to_timedelta(timeframe)
+    return [timeframe, *(r for r in RESOLUTIONS if interval_to_timedelta(r) > step)]
+
+
+def span_resolution(timeframe: str, first: object, last: object) -> str:
+    """The finest resolution that draws ``first`` through ``last`` in ``MAX_POINTS`` buckets."""
+    options = resolution_options(timeframe)
+    return next((r for r in options if bucket_count(first, last, r) <= MAX_POINTS), options[-1])
+
+
+def trade_resolution(timeframe: str, entries: pd.Series) -> str | None:
+    """The coarsest resolution leaving ``BARS_BETWEEN_TRADES`` bars between typical entries.
+
+    Typical is the median time between consecutive entries; a strategy that trades once a day
+    on minute bars is drawn on hourly ones. None with fewer than two entries.
+    """
+    times = pd.to_datetime(entries.dropna(), utc=True).drop_duplicates().sort_values()
+    if len(times) < 2:
+        return None
+    gap = times.diff().median()
+    options = resolution_options(timeframe)
+    fitting = [r for r in options if interval_to_timedelta(r) * BARS_BETWEEN_TRADES <= gap]
+    return fitting[-1] if fitting else options[0]
+
+
+def equity_window(
+    first: pd.Timestamp, last: pd.Timestamp, resolution: str
+) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """The span an equity chart reads: all of it, or the newest ``MAX_POINTS`` buckets."""
+    if bucket_count(first, last, resolution) <= MAX_POINTS:
+        return first, last
+    return bucket_start(last, resolution) - (MAX_POINTS - 1) * interval_to_timedelta(
+        resolution
+    ), last
+
+
 RUN_BARS_BETWEEN = """
     SELECT DISTINCT ON (ts) ts, open, high, low, close
     FROM run_bars
@@ -1219,13 +1337,11 @@ def with_drawdown(equity: pd.DataFrame) -> pd.DataFrame:
 
 
 def period_risk(curve: pd.DataFrame) -> dict[str, float]:
-    """Period Sharpe and Sortino of an account's equity curve, as the stored summary computes them.
+    """Period Sharpe and Sortino of the returns between consecutive rows of an equity curve.
 
-    ``curve`` is the equity rows as loaded, in time order. The figures come from
-    ``summarize_performance``, which ``compute_all`` calls when it writes
-    ``strategy_performance``, over the same period returns, so they match it up to
-    the rows loaded: a bankrupt account's stop at its last positive point
-    (``solvent_length``). Missing equity, or fewer than two positive rows before
+    ``curve`` is in time order. The figures come from ``summarize_performance``, as the stored
+    summary's do, over whatever period the rows are apart: a bankrupt account's stop at its last
+    positive point (``solvent_length``). Missing equity, or fewer than two positive rows before
     the first that is not, leaves NaN.
     """
     nan = {"period_sharpe": float("nan"), "period_sortino": float("nan")}
@@ -1263,6 +1379,24 @@ def equity_result(curve: pd.DataFrame, first_equity: float | None) -> dict[str, 
         "net_pnl": latest - base,
         "max_drawdown": float(curve["drawdown"].min()),
     }
+
+
+def backtest_result(
+    daily: pd.DataFrame, first_equity: float | None, stored_drawdown: object
+) -> dict[str, float]:
+    """A backtest account's results row figures from the whole run, never from a chart's points.
+
+    ``daily`` is ``EQUITY_BUCKETS`` at D1 over the whole run. Return and net P&L compare its
+    last point with ``first_equity``; the worst drawdown is the stored summary's, over every
+    equity point, else that of the daily closes; Period Sharpe and Sortino come from daily
+    returns. Per-bar returns of minute bars put the mean so close to zero against their spread
+    that both ratios read 0.00 whatever the strategy earned.
+    """
+    result = equity_result(with_drawdown(daily), first_equity)
+    if stored_drawdown is not None and pd.notna(stored_drawdown):
+        result["max_drawdown"] = float(stored_drawdown)
+    result.update(period_risk(daily))
+    return result
 
 
 def position_snapshot(
@@ -1311,28 +1445,32 @@ def complete_total(values: pd.Series) -> float:
     return float("nan") if values.isna().any() else float(values.sum())
 
 
-def bar_window(
+def price_window(
     timeframe: str,
+    resolution: str,
     latest: pd.Timestamp,
     trade: tuple[pd.Timestamp, pd.Timestamp] | None = None,
     held_since: pd.Timestamp | None = None,
 ) -> tuple[pd.Timestamp, pd.Timestamp]:
     """The time range of bars to load: the newest ``DEFAULT_WINDOW_BARS``, or around a trade.
 
-    ``trade`` is its ``(entry_at, exit_at)``; the range then runs
-    ``TRADE_PAD_BARS`` bar lengths beyond each end. Otherwise ``held_since``, the
-    entry of a position still open, extends the range back to its entry when that is
-    older than the newest ``DEFAULT_WINDOW_BARS``. Bar lengths are wall-clock,
-    so a market with closures holds fewer bars than the count.
+    Counts are of ``resolution`` buckets. ``trade`` is its ``(entry_at, exit_at)``; the range
+    then runs ``TRADE_PAD_BARS`` buckets beyond each end. Otherwise ``held_since``, the entry
+    of a position still open, extends the range back to its entry. Either way the range holds
+    at most ``MAX_POINTS`` buckets and ``MAX_SOURCE_BARS`` of the run's ``timeframe`` bars,
+    keeping its end (the trade's exit, or the newest bar). Bar lengths are wall-clock, so a
+    market with closures holds fewer bars than the count.
     """
-    step = interval_to_timedelta(timeframe)
+    step = interval_to_timedelta(resolution)
+    widest = min(MAX_POINTS * step, MAX_SOURCE_BARS * interval_to_timedelta(timeframe))
     if trade is None:
-        start = latest - DEFAULT_WINDOW_BARS * step
+        start, end = latest - DEFAULT_WINDOW_BARS * step, latest
         if held_since is not None and pd.notna(held_since):
             start = min(start, held_since - TRADE_PAD_BARS * step)
-        return start, latest
-    entry_at, exit_at = trade
-    return entry_at - TRADE_PAD_BARS * step, exit_at + TRADE_PAD_BARS * step
+    else:
+        entry_at, exit_at = trade
+        start, end = entry_at - TRADE_PAD_BARS * step, exit_at + TRADE_PAD_BARS * step
+    return max(start, end - widest), end
 
 
 def fill_markers(events: pd.DataFrame) -> pd.DataFrame:

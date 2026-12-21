@@ -10,7 +10,8 @@ from librae.console import charts, common, db, queries, tz, ui
 
 _UNREALIZED = "Includes unrealized P&L of open positions"
 _AFTER_COSTS = "After commission, slippage, tax and financing"
-_WINDOW = f"Window: the latest {queries.HISTORY_ROWS:,} equity points at most"
+_WHOLE_RUN = "Over every equity point of the run"
+_DAILY_RETURNS = "Daily: each UTC day's last equity, over the whole run"
 _TOTAL_RETURN = ui.tip(
     "Return since the run started", "Latest equity ÷ initial cash − 1", _UNREALIZED, _AFTER_COSTS
 )
@@ -24,7 +25,7 @@ _MAX_DRAWDOWN = ui.tip(
     "Largest fall in equity from a previous high",
     "(Equity − highest equity so far) ÷ highest so far",
     "Equity taken once per bar, positions at the close",
-    _WINDOW,
+    _WHOLE_RUN,
 )
 _BANKRUPT = ui.tip(
     "Equity fell to zero or below",
@@ -45,14 +46,14 @@ _PROFIT_FACTOR = ui.tip(
     "Blank when no trade has lost",
 )
 _SHARPE = ui.tip(
-    "Sharpe ratio of per-bar returns, not annualized",
-    "Mean bar return ÷ its standard deviation, risk-free 0",
-    _WINDOW,
+    "Sharpe ratio of daily returns, not annualized",
+    "Mean daily return ÷ its standard deviation, risk-free 0",
+    _DAILY_RETURNS,
 )
 _SORTINO = ui.tip(
-    "Sortino ratio of per-bar returns, not annualized",
-    "Mean bar return ÷ downside deviation of losing bars",
-    _WINDOW,
+    "Sortino ratio of daily returns, not annualized",
+    "Mean daily return ÷ downside deviation of losing days",
+    _DAILY_RETURNS,
 )
 _CAPITAL = "Initial capital is the first run’s starting equity"
 _SEGMENT = "A change in starting capital begins a new deployment"
@@ -117,15 +118,18 @@ def _summary(selected: common.Selection) -> None:
             "Equity reached zero or below.",
         )
     if not deployment:
-        equity = queries.oldest_first(
-            db.query(queries.EQUITY, (run_id, account_id, queries.HISTORY_ROWS))
+        # The whole run's daily closes, whatever resolution the chart below draws.
+        span = common.run_span(run_id, account_id)
+        daily = (
+            common.equity_buckets(run_id, account_id, *span, "D1")
+            if span is not None
+            else pd.DataFrame(columns=["ts", "equity"])
         )
         kpi.update(
-            queries.equity_result(
-                queries.with_drawdown(equity), common.first_equity(run_id, account_id)
+            queries.backtest_result(
+                daily, common.first_equity(run_id, account_id), kpi.get("max_drawdown")
             )
         )
-        kpi.update(queries.period_risk(equity))
         _results(kpi, selected.currency, deployment=False)
 
 
@@ -290,24 +294,36 @@ def _deployment(selected: common.Selection) -> None:
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
 def _history(selected: common.Selection) -> None:
     run_id, account_id = selected.run["run_id"], selected.account_id
-    equity = common.history(queries.EQUITY, (run_id, account_id))
     events = common.history(queries.POSITION_EVENTS, (run_id, account_id))
     financing = common.history(queries.FINANCING_CASH_FLOWS, (run_id, account_id))
-    if equity.empty:
+    span = common.run_span(run_id, account_id)
+    if span is None:
         st.info("No equity points for this account.")
         return
+    timeframe = selected.run["timeframe"]
+    resolution = queries.span_resolution(timeframe, *span)
 
     if selected.run["mode"] == "backtest":
         gaps = queries.data_gaps(db.query(queries.RUN_DATA_GAPS, (run_id,)))
-        ui.section_header("Account Equity")
+        with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
+            ui.section_header("Account Equity", inline=True)
+            resolution = common.resolution_control(
+                f"librae_equity_bars_{run_id}_{account_id}",
+                queries.resolution_options(timeframe),
+                resolution,
+            )
+    first, last = queries.equity_window(*span, resolution)
+    equity = common.equity_buckets(run_id, account_id, first, last, resolution)
+    if selected.run["mode"] == "backtest":
         charts.show(
             charts.equity_and_drawdown(queries.with_drawdown(equity), gaps),
-            key=f"equity_{run_id}_{account_id}",
+            key=f"equity_{run_id}_{account_id}_{resolution}",
         )
-        if len(equity) == queries.HISTORY_ROWS:
-            st.caption(
-                "Drawdown, Period Sharpe and Sortino cover only the latest equity points of the selected run."
-            )
+        shown = "the whole run" if first == span[0] else f"its latest {queries.MAX_POINTS:,} bars"
+        st.caption(
+            f"Last equity of each {resolution} bar (UTC), {shown}; drag to pan, scroll to zoom. "
+            "Drawdown here is at bar closes; Max Drawdown above covers every equity point."
+        )
 
     left, right = st.columns(2)
     with left:
