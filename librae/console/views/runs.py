@@ -25,6 +25,7 @@ _COLUMNS = {
         help=ui.help_tip(
             "Return, as Total Return on the Strategy page",
             "Sim and live: since the deployment started, across its runs",
+            "Sim and live blank: run outside its deployment history, or unchainable runs",
             "Backtest: latest equity ÷ initial cash − 1",
         ),
     ),

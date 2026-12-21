@@ -157,6 +157,35 @@ def test_an_earlier_capital_is_its_own_deployment_chosen_from_the_run_list(monke
     assert spec["boundaries"] == []
 
 
+def test_a_run_outside_the_deployment_history_shows_no_deployment_figures(monkeypatch) -> None:
+    from tests.console.test_pages import _directory, _overview_app
+
+    def read(sql, params=()):
+        frame = preview_query(sql, params)
+        # The newest run has no strategy_performance row, so the history does not hold it.
+        if sql == queries.DEPLOYMENT_HISTORY:
+            return frame[frame["run_id"] != "run-trend"].reset_index(drop=True)
+        return frame
+
+    monkeypatch.setattr(db, "query", read)
+    app = _strategy_app().run()
+    assert not app.exception
+    card = next(
+        e.proto.body
+        for e in app.get("html")
+        if 'card-name">Momentum Trend<' in e.proto.body and "strategy-card" in e.proto.body
+    )
+    assert 'class="card-return none">\u2014<' in card and "runs</span>" not in card
+    hover = next(b for b in app.button if b.label == "Momentum Trend").help
+    assert f"Total Return: blank, as {queries.NOT_IN_HISTORY}" in hover
+    html = "".join(e.proto.body for e in app.get("html"))
+    assert "No deployment figures for this run" in html
+    assert any(queries.NOT_IN_HISTORY in i.value for i in app.info)
+    assert 'class="kpis"' not in html.split("Current run")[0]
+    rows = _directory(_overview_app()).set_index("run_id")
+    assert pd.isna(rows.loc["run-trend", "return_pct"])
+
+
 def _sim_results(monkeypatch, read) -> tuple[AppTest, dict[str, str]]:
     monkeypatch.setattr(db, "query", read)
     app = _strategy_app()

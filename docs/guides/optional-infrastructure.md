@@ -227,6 +227,10 @@ differs from the previous run's starts a new deployment, as a track record
 starts over after a change in capital; the values come from the configuration,
 not from equity, so they are compared exactly. The newest run shows the latest
 deployment, and choosing an earlier run under Run shows the one it belongs to.
+A run outside those runs (one without a performance row, or older than the
+latest `queries.DEPLOYMENT_RUNS`) has no deployment figures: its card, its
+Overview row and the group leave them blank and say why, rather than show
+another deployment's.
 The group is a results row and a cumulative P&L chart sampled at each UTC day's
 last point (each run's latest 365 days). Each run's
 P&L counts from its own first equity, and runs are summed, so a restart whose

@@ -1313,20 +1313,22 @@ def _capital_change_rows() -> pd.DataFrame:
 
 def test_a_change_in_starting_capital_starts_a_new_deployment() -> None:
     rows = _capital_change_rows()
-    latest = queries.deployment_segment(rows)
+    latest = queries.deployment_segment(rows, "c")
     assert latest.rows["run_id"].unique().tolist() == ["b", "c"]
     assert (latest.earlier_cash, latest.later) == (8_000_000.0, False)
     # 20,000 on 1,000,000, not on the first run's 8,000,000 nor net of its −100,000.
     result = queries.deployment_result(*queries.deployment_history(latest.rows))
     assert result["total_return"] == pytest.approx(0.02)
-    assert queries.deployment_segment(rows, "c").rows.equals(latest.rows)
-    assert queries.deployment_segment(rows, "unknown").rows.equals(latest.rows)
+    assert queries.deployment_segment(rows, "b").rows.equals(latest.rows)
+    # A run outside the history has no deployment here, never another one's.
+    missing = queries.deployment_segment(rows, "unknown")
+    assert missing.rows.empty and (missing.earlier_cash, missing.later) == (None, False)
     earlier = queries.deployment_segment(rows, "a")
     assert earlier.rows["run_id"].unique().tolist() == ["a"]
     assert (earlier.earlier_cash, earlier.later) == (None, True)
     # Capital that returns to an earlier amount is still a change.
     rows.loc[rows["run_id"] == "c", "initial_cash"] = 8_000_000.0
-    assert queries.deployment_segment(rows).rows["run_id"].unique().tolist() == ["c"]
+    assert queries.deployment_segment(rows, "c").rows["run_id"].unique().tolist() == ["c"]
 
 
 def test_deployment_returns_are_the_deployment_groups_total_return() -> None:
@@ -1344,10 +1346,19 @@ def test_deployment_returns_are_the_deployment_groups_total_return() -> None:
     assert out["deployment_runs"].tolist()[:2] == [2, 1]
     assert out["deployment_start"].tolist()[:2] == [rows["started_at"][2], rows["started_at"][0]]
     assert out[["deployment_runs", "deployment_start"]].iloc[2:].isna().all().all()
+    assert out["deployment_note"].isna().all()
     # Runs that cannot be chained leave the return blank rather than the run's own.
     overlapping = rows.assign(ended_at=pd.NaT, ts=rows["ts"] + pd.Timedelta(days=5))
     out = queries.with_deployment_returns(table, {("acct", "sim"): overlapping})
     assert np.isnan(out["return"].iloc[0]) and out["return"].iloc[2] == 0.3
+    assert out["deployment_note"].iloc[0] == queries.UNCHAINED
+    # A run the history does not hold, such as one past its latest runs, shows no figure and
+    # says why, rather than the latest deployment's return and run count.
+    outside = table.assign(run_id=["gone", "a", "x", "y"])
+    out = queries.with_deployment_returns(outside, {("acct", "sim"): rows})
+    assert np.isnan(out["return"].iloc[0]) and np.isnan(out["deployment_runs"].iloc[0])
+    assert out["deployment_note"].iloc[0] == queries.NOT_IN_HISTORY
+    assert out["return"].iloc[1] == pytest.approx(-0.0125)
 
 
 def test_deployment_trades_pool_every_run_and_stay_empty_before_the_first_exit() -> None:

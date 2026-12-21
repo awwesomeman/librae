@@ -233,7 +233,12 @@ def _deployment(selected: common.Selection) -> None:
     rows = db.query(queries.DEPLOYMENT_HISTORY, (account, mode, queries.DEPLOYMENT_RUNS))
     segment = queries.deployment_segment(rows, selected.run["run_id"])
     if segment.rows.empty:
-        st.info("No equity points for this deployment.")
+        ui.section_header("Deployment", "No deployment figures for this run")
+        st.info(
+            "No equity points for this deployment."
+            if rows.empty
+            else f"No deployment figures: {queries.NOT_IN_HISTORY}."
+        )
         return
     try:
         curve, runs = queries.deployment_history(segment.rows)

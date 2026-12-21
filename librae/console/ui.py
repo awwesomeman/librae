@@ -209,7 +209,12 @@ def list_heading(title: str, count: int) -> None:
 
 
 def _card_runs(card: pd.Series) -> int:
-    """The runs a card's figures cover: its deployment's in sim and live, else its mode's."""
+    """The runs a card's figures cover: its deployment's in sim and live, else its mode's.
+
+    Zero when the card has no deployment figures (``deployment_note``).
+    """
+    if isinstance(card.get("deployment_note"), str):
+        return 0
     deployment = card.get("deployment_runs")
     return int(card["runs"] if deployment is None or pd.isna(deployment) else deployment)
 
@@ -250,13 +255,14 @@ def card_help(card: pd.Series) -> str | None:
         start = card.get("deployment_start")
         since = f" {tz.local(start):%Y-%m-%d}" if start is not None and pd.notna(start) else ""
         runs = _card_runs(card)
-        return help_tip(
-            name,
-            f"Total Return: since the deployment started{since}, "
-            f"over {runs} run{'s' if runs != 1 else ''}",
-            "Equity: the newest run's",
-            *note,
+        blank = card.get("deployment_note")
+        covers = (
+            f"Total Return: blank, as {blank}"
+            if isinstance(blank, str)
+            else f"Total Return: since the deployment started{since}, "
+            f"over {runs} run{'s' if runs != 1 else ''}"
         )
+        return help_tip(name, covers, "Equity: the newest run's", *note)
     if not cut:
         return None
     return help_tip(name, f"Mode: {str(card['mode']).title()}", *note)

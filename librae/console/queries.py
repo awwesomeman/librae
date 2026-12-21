@@ -233,20 +233,29 @@ class DeploymentSegment:
     later: bool
 
 
-def deployment_segment(rows: pd.DataFrame, run_id: object = None) -> DeploymentSegment:
+# Why a sim or live run has no deployment figures.
+NOT_IN_HISTORY = (
+    f"the run is outside its deployment history, the account's latest {DEPLOYMENT_RUNS} "
+    "runs of the mode"
+)
+UNCHAINED = "the deployment's runs cannot be chained"
+
+
+def deployment_segment(rows: pd.DataFrame, run_id: object) -> DeploymentSegment:
     """The runs of ``rows`` that form the deployment holding ``run_id``.
 
     A run whose configured initial cash differs from the previous run's starts a new
     deployment, as a track record starts over after a change in capital. Runs are in start
-    order, as ``deployment_history`` chains them. Without ``run_id``, or when it is not among
-    the rows, the latest deployment.
+    order, as ``deployment_history`` chains them. A run not among the rows has no
+    deployment here (``NOT_IN_HISTORY``): its rows are empty rather than another
+    deployment's.
     """
-    if rows.empty:
-        return DeploymentSegment(rows, None, False)
+    if rows.empty or run_id not in set(rows["run_id"]):
+        return DeploymentSegment(rows.iloc[:0], None, False)
     runs = rows.drop_duplicates("run_id").sort_values(["started_at", "run_id"])
     cash = runs.set_index("run_id")["initial_cash"].astype(float)
     segment = cash.ne(cash.shift()).cumsum()
-    chosen = segment.get(run_id, segment.iloc[-1])
+    chosen = segment[run_id]
     first = segment.index[segment == chosen][0]
     earlier = cash.shift().get(first)
     return DeploymentSegment(
@@ -314,36 +323,40 @@ def with_deployment_returns(
 
     ``table`` has ``run_id``, ``account_id``, ``mode`` and ``return``; ``histories`` maps an
     account and mode to its ``DEPLOYMENT_HISTORY`` rows. The return is the Deployment
-    group's Total Return for that run, blank when its runs cannot be chained;
-    ``deployment_runs`` and ``deployment_start`` say how many runs it covers and when the
-    first started. Backtest rows, and rows without an account, keep their own return.
+    group's Total Return for that run; ``deployment_runs`` and ``deployment_start`` say how
+    many runs it covers and when the first started. Where there is none, the return is blank
+    and ``deployment_note`` says why (``NOT_IN_HISTORY``, ``UNCHAINED``), never another
+    deployment's figure. Backtest rows, and rows without an account, keep their own return.
     """
     out = table.copy()
-    returns, counts, starts = out["return"].astype(float), {}, {}
-    results: dict[tuple, tuple[float, int, pd.Timestamp] | None] = {}
+    returns, counts, starts, notes = out["return"].astype(float), {}, {}, {}
+    results: dict[tuple, tuple[float, int, pd.Timestamp] | str] = {}
     for index, row in out.iterrows():
         rows = histories.get((row["account_id"], row["mode"]))
         if row["mode"] not in ("sim", "live") or rows is None:
             continue
         segment = deployment_segment(rows, row["run_id"]).rows
-        key = (row["account_id"], row["mode"], *segment["run_id"].unique())
+        key = (row["account_id"], row["mode"], row["run_id"] if segment.empty else None)
+        key += tuple(segment["run_id"].unique())
         if key not in results:
-            results[key] = None
+            results[key] = NOT_IN_HISTORY
             if not segment.empty:
                 try:
                     curve, runs = deployment_history(segment)
                 except ValueError:
-                    pass
+                    results[key] = UNCHAINED
                 else:
                     total = deployment_result(curve, runs)["total_return"]
                     results[key] = (total, len(runs), pd.Timestamp(runs["started_at"].iloc[0]))
         result = results[key]
-        returns[index] = np.nan if result is None else result[0]
-        if result is not None:
-            counts[index], starts[index] = result[1], result[2]
+        if isinstance(result, str):
+            returns[index], notes[index] = np.nan, result
+        else:
+            returns[index], counts[index], starts[index] = result
     out["return"] = returns
     out["deployment_runs"] = pd.Series(counts, index=out.index, dtype=float)
     out["deployment_start"] = pd.to_datetime(pd.Series(starts, index=out.index), utc=True)
+    out["deployment_note"] = pd.Series(notes, index=out.index, dtype=object)
     return out
 
 
