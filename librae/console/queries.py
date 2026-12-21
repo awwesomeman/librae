@@ -453,12 +453,18 @@ def _with_fill_prices(trades: pd.DataFrame, events: pd.DataFrame) -> pd.DataFram
     return out
 
 
+# Van Tharp's SQN counts at most this many trades, so a long record is not rated on its length.
+SQN_MAX_TRADES = 100
+
+
 def trade_stats(trades: pd.DataFrame) -> dict[str, float]:
     """Trade figures of ``pooled_trades``: count, win rate, profit factor, Trade Sharpe and SQN.
 
     Trade Sharpe is the mean over the sample standard deviation of the trades' net returns,
-    per trade and not annualized; SQN, Van Tharp's System Quality Number, is that ratio times
-    the square root of the number of trades. Both need two trades and some spread.
+    per trade and not annualized. SQN, Van Tharp's System Quality Number, is that ratio times
+    the square root of the number of trades, at most ``SQN_MAX_TRADES`` as Tharp caps it; Tharp
+    takes R-multiples, the result over the risk taken, but no risk per trade is stored, so it
+    takes the net returns. Both need two trades and some spread.
     """
     pnl = trades["net_pnl"].astype(float).to_numpy()
     returns = trades["net_return"].astype(float).to_numpy()
@@ -470,7 +476,7 @@ def trade_stats(trades: pd.DataFrame) -> dict[str, float]:
         "win_rate": len(wins) / len(pnl) if len(pnl) else np.nan,
         "profit_factor": wins.sum() / losses.sum() if len(losses) else np.nan,
         "trade_sharpe": sharpe,
-        "sqn": np.sqrt(len(returns)) * sharpe,
+        "sqn": np.sqrt(min(len(returns), SQN_MAX_TRADES)) * sharpe,
     }
 
 
@@ -512,9 +518,8 @@ RUN_TIMEFRAMES = """
 """
 
 # Bar lengths of wall-clock time an excursion read may span, summed over its trades. A market
-# with closures stores fewer bars than that: on the production replica a minute backtest's
-# 5.3 million held bar lengths are 1.7 million stored bars, read in about nine seconds. A 24/7
-# market at the bound would take most of the statement timeout.
+# with closures stores fewer bars than that; a 24/7 market at the bound would take most of the
+# statement timeout.
 MAX_EXCURSION_BARS = 6_000_000
 
 
@@ -586,11 +591,6 @@ def excursion_stats(trades: pd.DataFrame) -> dict[str, float]:
         "edge_ratio": float(mfe.mean()) / avg_mae if avg_mae > 0 else np.nan,
         "excursion_trades": len(measured),
     }
-
-
-def deployment_trades(events: pd.DataFrame, financing: pd.DataFrame) -> dict[str, float]:
-    """``trade_stats`` of every run's closed trades in ``TRADE_EVENTS`` rows."""
-    return trade_stats(pooled_trades(events, financing))
 
 
 # The latest equity snapshot of each recent run's accounts, its first equity

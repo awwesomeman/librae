@@ -205,16 +205,6 @@ def test_description_is_kept_but_does_not_change_config_hash() -> None:
         _config(description={"summary": "nested"})
 
 
-@pytest.mark.parametrize("mode", ["sim", "live"])
-def test_sim_and_live_run_on_bars_of_a_month_or_shorter(mode) -> None:
-    live = {"broker": "binance"} if mode == "live" else {}
-    assert _config(mode=mode, timeframe="MN1", **live).timeframe == "MN1"
-    for timeframe in ("MN2", "W5", "D31"):
-        with pytest.raises(ValueError, match="longer than one month"):
-            _config(mode=mode, timeframe=timeframe, **live)
-    assert _config(timeframe="MN3").timeframe == "MN3"
-
-
 def test_execution_policy_is_validated_and_part_of_config_hash() -> None:
     unlimited = _config(execution=ExecutionPolicy(max_bar_volume_participation_rate=None))
     capped = _config(execution=ExecutionPolicy(max_bar_volume_participation_rate=0.1))

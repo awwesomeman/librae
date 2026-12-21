@@ -49,6 +49,8 @@ _PROFIT_FACTOR = ui.tip(
 _TRADE_SHARPE = "Mean ÷ standard deviation of trade returns"
 _PER_TRADE_RETURNS = "Net return per closed trade, not annualized"
 _SQN = "System Quality Number (Van Tharp)"
+_SQN_RULE = "√N × mean ÷ standard deviation, N capped at 100"
+_NOT_R = "Net trade returns, not R-multiples: no risk per trade stored"
 _MAE = "% of entry price, from stored bars' highs and lows"
 
 
@@ -109,6 +111,8 @@ def render(selected: common.Selection) -> None:
     _summary(selected)
     _account_now(run["run_id"], selected.account_id, selected.currency)
     _history(selected)
+    # Last, as reading every trade's bars can take seconds: the page above draws first.
+    _trade_excursions(selected)
 
 
 def _tone(value: float) -> str:
@@ -192,27 +196,17 @@ def _excursions(trades: pd.DataFrame) -> tuple[pd.DataFrame, str]:
 _NO_EXCURSIONS = pd.DataFrame(columns=["trade", "bars", "low", "high"])
 
 
-def _trade_figures(
-    kpi: dict, run_ids: list[str], account_id: str, scope: str
-) -> pd.DataFrame | None:
-    """Add the trade figures of ``run_ids`` to ``kpi``; their trades, with MAE and MFE.
-
-    Says why where a figure cannot be shown, and returns None without trades.
-    """
+def _trade_figures(kpi: dict, run_ids: list[str], account_id: str, scope: str) -> None:
+    """Add the trade figures of ``run_ids`` to ``kpi``, saying why where they cannot be read."""
     try:
         trades, why = _trades(run_ids, account_id, scope)
     except ValueError as exc:
         st.error(queries.trades_refused(exc))
-        return None
+        return
     if trades is None:
         st.caption(f"Trade figures are not shown: {why}.")
-        return None
+        return
     kpi.update(queries.trade_stats(trades))
-    trades, why = _excursions(trades)
-    kpi.update(queries.excursion_stats(trades))
-    if why:
-        st.caption(f"MAE and the edge ratio are not shown: {why}.")
-    return trades
 
 
 def _annualize(kpi: dict, run_id: str) -> None:
@@ -230,7 +224,6 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
 
     count = kpi.get("trades")
     counted = "N: none" if count is None or pd.isna(count) else f"N: {int(count):,} trades"
-    measured = f"N: {int(kpi.get('excursion_trades') or 0):,} trades with stored bars"
     ui.run_summary(
         [
             [
@@ -284,30 +277,7 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
                     "SQN",
                     _fmt(kpi.get("sqn"), ".2f"),
                     "",
-                    ui.tip(_SQN, f"√N × {_TRADE_SHARPE.lower()}", counted),
-                ),
-                (
-                    "Avg MAE",
-                    _fmt(kpi.get("avg_mae"), ".2%"),
-                    "",
-                    ui.tip("Average worst move against a trade while held", _MAE, measured),
-                ),
-                (
-                    "Worst MAE",
-                    _fmt(kpi.get("worst_mae"), ".2%"),
-                    "",
-                    ui.tip("Largest move against any one trade while held", _MAE, measured),
-                ),
-                (
-                    "Edge Ratio",
-                    _fmt(kpi.get("edge_ratio"), ".2f"),
-                    "",
-                    ui.tip(
-                        "Average MFE ÷ average MAE",
-                        f"Avg MFE {_fmt(kpi.get('avg_mfe'), '.2%')} ÷ avg MAE "
-                        f"{_fmt(kpi.get('avg_mae'), '.2%')}; MFE: best move for it",
-                        measured,
-                    ),
+                    ui.tip(_SQN, _SQN_RULE, _NOT_R, counted),
                 ),
             ],
         ]
@@ -396,7 +366,7 @@ def _deployment(selected: common.Selection) -> None:
             "Starting capital changed after this deployment, which began a new one. "
             "Choose a newer run under Run to see it."
         )
-    trades = _trade_figures(kpi, runs.index.tolist(), account, "deployment")
+    _trade_figures(kpi, runs.index.tolist(), account, "deployment")
     _annualize(kpi, selected.run["run_id"])
     _results(kpi, selected.currency, deployment=True)
     spec = charts.deployment_pnl(curve, runs, selected.currency, segment.earlier_cash)
@@ -405,16 +375,10 @@ def _deployment(selected: common.Selection) -> None:
         caption += " · Hover over a vertical line to see what changed"
     ui.section_header("Deployment P&L", caption)
     charts.show(spec, key=f"pnl_{mode}_{account}")
-    if trades is not None:
-        _excursion_chart(trades, f"excursions_{mode}_{account}")
 
 
 def _excursion_chart(trades: pd.DataFrame, key: str) -> None:
     """Each closed trade's worst move against it while held, against its net return."""
-    ui.section_header(
-        "Trade Excursions",
-        "Worst move against each trade while held · Hover for its MFE",
-    )
     measured = trades.dropna(subset=["mae"])
     if measured.empty:
         st.info("No closed trade with stored bars to measure.")
@@ -446,36 +410,120 @@ def _history(selected: common.Selection) -> None:
         percent=True,
     )
     exposure_note = "Notional as a share of equity; Largest is the biggest single position"
-    if selected.run["mode"] != "backtest":
-        left, right = st.columns(2)
-        with left:
-            ui.section_header("Exposure", exposure_note)
-            charts.show(exposure, key=f"exposure_{run_id}_{account_id}")
-        with right:
-            try:
-                returns = queries.trade_returns(events, financing)
-            except ValueError as exc:
-                ui.section_header("Trade Returns", _TRADE_RETURNS)
-                st.error(queries.trades_refused(exc))
-            else:
-                _trade_returns(returns, f"trade_returns_{run_id}_{account_id}")
-        return
-    # A backtest's trade charts cover the whole run, as its trade figures do.
-    ui.section_header("Exposure", exposure_note)
-    charts.show(exposure, key=f"exposure_{run_id}_{account_id}")
+    left, right = st.columns(2)
+    with left:
+        ui.section_header("Exposure", exposure_note)
+        charts.show(exposure, key=f"exposure_{run_id}_{account_id}")
+    with right:
+        _history_returns(selected, events, financing)
+
+
+def _history_returns(
+    selected: common.Selection, events: pd.DataFrame, financing: pd.DataFrame
+) -> None:
+    """Trade Returns: a backtest's over the whole run, as its trade figures are; a sim or live
+    run's over its own newest rows."""
+    run_id, account_id = selected.run["run_id"], selected.account_id
+    key = f"trade_returns_{run_id}_{account_id}"
     try:
+        if selected.run["mode"] != "backtest":
+            _trade_returns(queries.trade_returns(events, financing), key)
+            return
         trades, why = _trades([run_id], account_id, "run")
+    except ValueError as exc:
+        ui.section_header("Trade Returns", _TRADE_RETURNS)
+        st.error(queries.trades_refused(exc))
+        return
+    if trades is None:
+        ui.section_header("Trade Returns", _TRADE_RETURNS)
+        st.info(f"Not shown: {why}.")
+        return
+    _trade_returns(trades["net_return"].astype(float), key)
+
+
+def _trade_runs(selected: common.Selection) -> tuple[list[str], str] | None:
+    """The runs whose trades the excursions cover, and what they are: a backtest, or the
+    deployment holding a sim or live run; None where the deployment cannot be read."""
+    run_id = selected.run["run_id"]
+    if selected.run["mode"] not in ("sim", "live"):
+        return [run_id], "run"
+    rows = db.query(
+        queries.DEPLOYMENT_HISTORY,
+        (selected.account_id, selected.run["mode"], queries.DEPLOYMENT_RUNS),
+    )
+    segment = queries.deployment_segment(rows, run_id)
+    if segment.rows.empty:
+        return None
+    try:
+        _, runs = queries.deployment_history(segment.rows)
+    except ValueError:
+        return None
+    return runs.index.tolist(), "deployment"
+
+
+_EDGE = "Not volatility-normalized (Faith's e-ratio uses ATR); measured to exit"
+
+
+@st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
+def _trade_excursions(selected: common.Selection) -> None:
+    """MAE, MFE and the edge ratio of every closed trade, beside a chart of MAE against return.
+
+    Its own fragment, drawn last: the first read of a long backtest's bars takes seconds.
+    """
+    scope = _trade_runs(selected)
+    if scope is None:
+        return
+    run_ids, what = scope
+    account_id = selected.account_id
+    ui.section_header(
+        "Trade Excursions",
+        f"The {what}'s closed trades: worst move against each while held · "
+        "Hover over a point for its MFE",
+    )
+    try:
+        trades, why = _trades(run_ids, account_id, what)
     except ValueError as exc:
         st.error(queries.trades_refused(exc))
         return
     if trades is None:
-        st.info(f"Trade charts are not shown: {why}.")
+        st.info(f"Not shown: {why}.")
         return
-    left, right = st.columns(2)
-    with left:
-        _trade_returns(trades["net_return"].astype(float), f"trade_returns_{run_id}_{account_id}")
-    with right:
-        _excursion_chart(_excursions(trades)[0], f"excursions_{run_id}_{account_id}")
+    with st.spinner("Reading each closed trade's bars…"):
+        trades, why = _excursions(trades)
+    kpi = queries.excursion_stats(trades)
+    measured = f"N: {int(kpi['excursion_trades']):,} trades with stored bars"
+    ui.run_summary(
+        [
+            [
+                (
+                    "Avg MAE",
+                    _fmt(kpi["avg_mae"], ".2%"),
+                    "",
+                    ui.tip("Average worst move against a trade while held", _MAE, measured),
+                ),
+                (
+                    "Worst MAE",
+                    _fmt(kpi["worst_mae"], ".2%"),
+                    "",
+                    ui.tip("Largest move against any one trade while held", _MAE, measured),
+                ),
+                (
+                    "Edge Ratio",
+                    _fmt(kpi["edge_ratio"], ".2f"),
+                    "",
+                    ui.tip(
+                        "Average MFE ÷ average MAE",
+                        f"Avg MFE {_fmt(kpi['avg_mfe'], '.2%')} ÷ avg MAE "
+                        f"{_fmt(kpi['avg_mae'], '.2%')}; {measured[3:]}",
+                        _EDGE,
+                    ),
+                ),
+            ]
+        ]
+    )
+    if why:
+        st.caption(f"MAE and the edge ratio are not shown: {why}.")
+    _excursion_chart(trades, f"excursions_{'_'.join(run_ids[:1])}_{what}_{account_id}")
 
 
 def _equity_chart(

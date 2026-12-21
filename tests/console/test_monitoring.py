@@ -47,11 +47,13 @@ def test_account_snapshot_distinguishes_flat_from_incomplete(case, monkeypatch) 
 
 
 def _results(app: AppTest) -> dict[str, str]:
-    strip = next(item.proto.body for item in app.get("html") if 'class="kpis"' in item.proto.body)
+    """Every results tile's value by its label: the results strip's, then Trade Excursions'."""
+    strips = [item.proto.body for item in app.get("html") if 'class="kpis"' in item.proto.body]
     return {
         kpi.find(".//span[@class='detail-hint help-icon']/span").text: kpi.find(
             "./div[@class='kpi-value']"
         ).text
+        for strip in strips
         for kpi in fromstring(strip).iter("div")
         if (kpi.get("class") or "").split()[:1] == ["kpi"]
     }
@@ -115,11 +117,12 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
 
 def _tips(app: AppTest) -> dict[str, str]:
     """Each results tile's hover text, by its label."""
-    strip = next(item.proto.body for item in app.get("html") if 'class="kpis"' in item.proto.body)
+    strips = [item.proto.body for item in app.get("html") if 'class="kpis"' in item.proto.body]
     return {
         kpi.find(".//span[@class='detail-hint help-icon']/span").text: kpi.find(
             ".//span[@role='tooltip']"
         ).text
+        for strip in strips
         for kpi in fromstring(strip).iter("div")
         if (kpi.get("class") or "").split()[:1] == ["kpi"]
     }
@@ -332,7 +335,7 @@ def _points(values: list | dict) -> int:
     return len(np.frombuffer(base64.b64decode(values["bdata"]), dtype=values["dtype"]))
 
 
-def test_a_backtest_charts_each_trades_mae_against_its_return_beside_the_returns(
+def test_trade_excursions_chart_each_trades_mae_against_its_return_after_the_page(
     monkeypatch,
 ) -> None:
     monkeypatch.setattr(db, "query", query)
@@ -340,6 +343,10 @@ def test_a_backtest_charts_each_trades_mae_against_its_return_beside_the_returns
     app.session_state[common.MODE_KEY] = "backtest"
     app.run()
     assert not app.exception
+    # The slow read of every trade's bars comes last, so the rest of the page draws first.
+    headings = [e.proto.body for e in app.get("html") if "section-heading" in e.proto.body]
+    assert ">Trade Excursions<" in headings[-1]
+    assert any(">Trade Returns<" in h for h in headings[:-1])
     figures = [json.loads(c.proto.spec)["data"] for c in app.get("plotly_chart")]
     (scatter,) = [data for data in figures if data[0]["type"] == "scattergl"]
     assert [trace["name"] for trace in scatter] == ["Winners", "Losers"]
@@ -350,7 +357,9 @@ def test_a_backtest_charts_each_trades_mae_against_its_return_beside_the_returns
     assert "MFE %{customdata[0]:.2%}" in scatter[0]["hovertemplate"]
     rows = _results(app)
     assert rows["Avg MAE"].endswith("%") and rows["Edge Ratio"] != "–"
-    assert "N: 21 trades with stored bars" in _tips(app)["Edge Ratio"]
+    edge = _tips(app)["Edge Ratio"]
+    assert "; 21 trades with stored bars" in edge and "Faith's e-ratio uses ATR" in edge
+    assert "N capped at 100" in _tips(app)["SQN"] and "not R-multiples" in _tips(app)["SQN"]
 
     # Trades held for more bars than an excursion read may span leave MAE blank and say so.
     monkeypatch.setattr(queries, "MAX_EXCURSION_BARS", 1)

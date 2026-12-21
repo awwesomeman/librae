@@ -264,26 +264,33 @@ The trade figures sit on a row of their own below the account's. Trade Sharpe is
 the mean over the sample standard deviation of the closed trades' net returns
 (financing included, a multi-leg order's legs as one trade), per trade and not
 annualized, with the number of trades in its hover; SQN, Van Tharp's System
-Quality Number, is that ratio times the square root of the number of trades.
+Quality Number, is that ratio times the square root of the number of trades,
+counting at most `queries.SQN_MAX_TRADES` as Tharp does. Tharp takes R-multiples,
+each result over the risk taken; no risk per trade is stored, so the console's
+SQN takes net returns and its hover says so. A backtest's Trade Returns chart
+covers the same whole-run trades.
 
-Avg MAE, Worst MAE and Edge Ratio rest on each single-leg closed trade's
-maximum adverse and favourable excursion: MAE is the worst move against the
-trade while held and MFE the best move for it, as fractions of its average
-entry price, from the run's stored bars at their last version and the two
-fills (`queries.TRADE_EXCURSIONS`, one index range read per trade). Inside a
-bar the order of prices is unknown, so a bar holding the entry fill counts only
-its close, one holding the exit fill only its open, and one holding both
-nothing; a fill at a bar's open, as a market order on the next bar is, leaves
-that bar whole. A multi-leg trade, or one with no stored bars, has none. The
-edge ratio is average MFE over average MAE, and its hover gives both and the
-trades they cover. The Trade Excursions chart plots each trade's MAE against
-its net return, winners and losers apart, with MFE in the hover: beside Trade
-Returns for a backtest, where both cover the whole run's trades, below the Deployment P&L chart in sim and live, where
-it covers the deployment's runs. A closed trade's excursions do not change, so
-they are cached for an hour; trades held for more than
-`queries.MAX_EXCURSION_BARS` bar lengths in all are not measured. Max Drawdown,
-by contrast, is measured on equity marked to market at each bar's close,
-unrealized P&L included.
+The Trade Excursions section, at the end of Performance, rests on each
+single-leg closed trade's maximum adverse and favourable excursion: MAE is the
+worst move against the trade while held and MFE the best move for it, as
+fractions of its average entry price, from the run's stored bars at their last
+version and the two fills (`queries.TRADE_EXCURSIONS`, one index range read per
+trade). Inside a bar the order of prices is unknown, so a bar holding the entry
+fill counts only its close, one holding the exit fill only its open, and one
+holding both nothing; a fill at a bar's open, as a market order on the next bar
+is, leaves that bar whole. A multi-leg trade, or one with no stored bars, has
+none. Its tiles are Avg MAE, Worst MAE and Edge Ratio, average MFE over average
+MAE with both in its hover; unlike Faith's e-ratio it is not normalized by
+volatility (ATR) and runs to the exit, not over a fixed number of bars. Its
+chart plots each trade's MAE against its net return, winners and losers apart,
+with MFE in the hover. It covers a backtest's whole run, or in sim and live the
+deployment's runs, and draws in a fragment of its own after the rest of the
+page, as reading every held bar of a long backtest takes seconds. A closed
+trade's excursions do not change, so they are cached for an hour; trades held
+for more than `queries.MAX_EXCURSION_BARS` bar lengths in all are not measured.
+Max Drawdown is
+measured on equity marked to market at each bar's close, unrealized P&L
+included.
 
 Sharpe (ann.) and Sortino (ann.) are the daily ratio times the square root of
 the daily returns in a year: 252 for a run on exchange calendars (TAIFEX, US),
@@ -365,9 +372,8 @@ A chart's display resolution is apart from the resolution the run executes on.
 Each chart reads at most `queries.MAX_POINTS` UTC-aligned buckets (as
 TimescaleDB `time_bucket` places them, weeks from Monday), aggregated in the
 database, and its **Bars** control offers Auto or any resolution from the run's
-own timeframe up that holds a whole number of its bars; Auto is chosen as below.
-A resolution a strategy declares would need a stored config field, so it waits for
-the next schema change. Bucket lengths go to
+own timeframe up that holds a whole number of its bars. The console infers
+Auto, as below; a strategy does not declare a display resolution. Bucket lengths go to
 the database in seconds and the console's session runs in UTC, because a day
 or week interval is stepped in the session's time zone and would move every
 bucket by its offset. Account Equity and Exposure take each bucket's last equity

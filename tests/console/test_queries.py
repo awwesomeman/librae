@@ -382,6 +382,10 @@ def test_trade_sharpe_and_sqn_rest_on_net_trade_returns_of_every_pooled_run() ->
     assert stats["trade_sharpe"] == pytest.approx(sharpe)
     assert stats["sqn"] == pytest.approx(np.sqrt(3) * sharpe)
     assert stats["trades"] == 3 and stats["win_rate"] == pytest.approx(2 / 3)
+    # Tharp's SQN counts at most 100 trades: a long record is not rated on its length.
+    many = pd.DataFrame({"net_pnl": [1.0, -1.0] * 200, "net_return": [0.02, -0.01] * 200})
+    long_record = queries.trade_stats(many)
+    assert long_record["sqn"] == pytest.approx(10 * long_record["trade_sharpe"])
     # One trade has no spread to divide by.
     single = queries.trade_stats(trades.iloc[:1])
     assert np.isnan(single["trade_sharpe"]) and np.isnan(single["sqn"])
@@ -1508,8 +1512,8 @@ def test_deployment_returns_are_the_deployment_groups_total_return() -> None:
     assert out["return"].iloc[1] == pytest.approx(-0.0125)
 
 
-def test_deployment_trades_pool_every_run_and_stay_empty_before_the_first_exit() -> None:
-    empty = queries.deployment_trades(pd.DataFrame(), pd.DataFrame())
+def test_pooled_trades_stay_empty_before_the_first_exit() -> None:
+    empty = queries.trade_stats(queries.pooled_trades(pd.DataFrame(), pd.DataFrame()))
     assert empty["trades"] == 0
     assert np.isnan(empty["win_rate"]) and np.isnan(empty["profit_factor"])
 

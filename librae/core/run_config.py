@@ -657,15 +657,6 @@ class RunConfig:
         )
         object.__setattr__(self, "timeframe", to_canonical(self.timeframe))
         self._refuse_unsupported_rolls()
-        if self.mode != "backtest" and interval_to_timedelta(
-            self.timeframe
-        ) > interval_to_timedelta("MN1"):
-            # A sim or live run's history is read back from equity points within a year of
-            # its start, which a bar longer than a month can outrun.
-            raise ValueError(
-                f"timeframe {self.timeframe} is longer than one month; sim and live run on "
-                "bars of a month or shorter"
-            )
         if self.runtime.poll_seconds is None:
             object.__setattr__(
                 self,
