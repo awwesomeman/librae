@@ -50,6 +50,11 @@ SIFMA_US_CALENDAR = "SIFMA_US"
 # has no outside to extend into.
 _FULL_DAY_CALENDARS = _TAIFEX_CALENDARS | {ALWAYS_OPEN_CALENDAR}
 _TAIPEI = "Asia/Taipei"
+# Daily returns in a year, the factor a daily Sharpe ratio is annualized by (times its square
+# root): an exchange calendar's conventional 252 trading days, or every day of the year for a
+# market that never closes.
+EXCHANGE_TRADING_DAYS_PER_YEAR = 252
+ALWAYS_OPEN_DAYS_PER_YEAR = 365
 
 # First date a calendar is built from, or its bound_min if that is later;
 # SIFMA_US is built from its own start, _SIFMA_US_START.
@@ -749,6 +754,13 @@ def period_bars(
         pd.DatetimeIndex(bars["open"]).as_unit("ns").asi8,
         pd.DatetimeIndex(bars["close"]).as_unit("ns").asi8,
     )
+
+
+def trading_days_per_year(calendar_id: str) -> int:
+    """Daily returns a year of ``calendar_id`` holds, for annualizing a daily ratio."""
+    if calendar_id == ALWAYS_OPEN_CALENDAR:
+        return ALWAYS_OPEN_DAYS_PER_YEAR
+    return EXCHANGE_TRADING_DAYS_PER_YEAR
 
 
 def validate_calendar_id(calendar_id: str) -> None:

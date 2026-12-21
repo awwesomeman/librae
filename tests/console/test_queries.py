@@ -1514,6 +1514,28 @@ def test_backtest_ratios_come_from_daily_returns_of_the_whole_run() -> None:
     assert queries.backtest_result(daily.iloc[:-1], 1e6, 1.5e6, None)["total_return"] == 0.5
 
 
+def test_ratios_annualize_daily_figures_by_the_trading_days_of_the_runs_calendars() -> None:
+    info = pd.DataFrame(
+        {"primary_subscriptions": [[{"calendar_id": "XTAIFEX"}, {"calendar_id": "SIFMA_US"}]]}
+    )
+    assert queries.days_per_year(queries.run_calendars(info)) == 252
+    # A market open every day gives the run a daily return every day of the year.
+    assert queries.days_per_year(["XTAIFEX", "24/7"]) == 365
+    assert queries.days_per_year([]) is None
+    daily = {"period_sharpe": 0.1, "period_sortino": 0.2}
+    assert queries.annualized(daily, 252) == pytest.approx(
+        {"sharpe": 0.1 * np.sqrt(252), "sortino": 0.2 * np.sqrt(252)}
+    )
+    assert all(np.isnan(v) for v in queries.annualized(daily, None).values())
+    # The days a ratio rests on: daily returns after the first point, or daily P&L changes.
+    times = pd.date_range("2026-11-01", periods=5, freq="D", tz="UTC")
+    curve = pd.DataFrame({"ts": times, "equity": [100.0, 101, 99, 102, 103]})
+    assert queries.backtest_result(curve, 100.0, 103.0, None)["risk_days"] == 4
+    runs = curve.assign(run_id="r", started_at=times[0], ended_at=pd.NaT, initial_cash=100.0)
+    result = queries.deployment_result(*queries.deployment_history(runs))
+    assert result["risk_days"] == 4
+
+
 def test_buckets_are_fixed_lengths_in_seconds_whatever_the_session_time_zone() -> None:
     from datetime import timedelta
 

@@ -463,7 +463,13 @@ def _long_query(sql: str, params: tuple) -> pd.DataFrame | None:
         frame = frame.assign(run_id=LONG_RUN)
     if sql == queries.RUN_INFO:
         frame = frame.assign(
-            symbols=[[LONG_SYMBOL]], timeframe="M1", started_at=LONG_START, ended_at=end
+            symbols=[[LONG_SYMBOL]],
+            timeframe="M1",
+            started_at=LONG_START,
+            ended_at=end,
+            primary_subscriptions=[
+                [{"symbol": LONG_SYMBOL, "timeframe": "M1", "calendar_id": "XTAIFEX"}]
+            ],
         )
     if sql == queries.RUN_ACCOUNT_CASH:
         frame = frame.assign(account_id=LONG_ACCOUNT, currency="TWD", initial_cash=1_000_000.0)
@@ -789,7 +795,10 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
                     "session_mode": "extended",
                     "data_source": "exchange",
                     "data_source_by_symbol": {"ETHUSDT": "other"} if live else {},
-                    "primary_subscriptions": [],
+                    "primary_subscriptions": [
+                        {"symbol": symbol, "timeframe": "H1", "calendar_id": "24/7"}
+                        for symbol in ("BTCUSDT", "ETHUSDT")
+                    ],
                     "poll_seconds": 30 if live else None,
                     "started_at": current - pd.Timedelta(days=3),
                     "ended_at": pd.NaT if live else current,

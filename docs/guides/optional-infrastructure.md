@@ -240,9 +240,9 @@ that last bar. When an earlier run's recorded end, or the start of its last
 bar, comes after a later run's start, two runs shared the account and the group
 shows an error instead; a run that stopped without recording its end is judged
 by its last bar alone, which misses an overlap shorter than a bar. Total return
-and max drawdown are measured against the first run's starting equity; Period Sharpe and Sortino
-use the daily changes of that cumulative P&L (zero risk-free rate and target,
-unannualized); trades, win rate and profit factor pool every run's closed
+and max drawdown are measured against the first run's starting equity; Sharpe and Sortino
+use the daily changes of that cumulative P&L, daily P&L on a fixed capital (zero
+risk-free rate and target); trades, win rate and profit factor pool every run's closed
 trades, and are left out above `queries.DEPLOYMENT_TRADE_ROWS` event or
 financing rows, because a cut could split a trade. Dark lines on the chart mark settings changes and faint lines mark
 version updates; hover for the old and new config hashes, image revisions and
@@ -254,9 +254,20 @@ describe the selected run only. A backtest has no Deployment group: its results
 row covers the whole run whatever its chart draws. Return and net P&L compare
 the latest equity with the first equity point; max drawdown, trade count, win
 rate and profit factor come from the stored summary, which covers every equity
-point; Period Sharpe and Sortino use the daily returns of each UTC day's last
-equity (unannualized), since per-bar returns of minute bars read 0.00 whatever
-the strategy earned. The Overview's Max Drawdown of a backtest is the stored one
+point; Sharpe and Sortino use the daily returns of each UTC day's last
+equity, since per-bar returns of minute bars read 0.00 whatever the strategy
+earned.
+
+Sharpe (ann.) and Sortino (ann.) are the daily ratio times the square root of
+the daily returns in a year: 252 for a run on exchange calendars (TAIFEX, US),
+365 when any of its markets trades every day (24/7 crypto), from the trading
+calendars of the run's primary subscriptions
+(`trading_calendar.trading_days_per_year`). The square-root rule holds for
+returns independent from one period to the next (Lo, "The Statistics of Sharpe
+Ratios", *Financial Analysts Journal* 58(4), 2002); an intraday run's per-bar
+returns are not, so scaling their ratio by bars per year misstates it. Daily
+aggregation is what makes runs of any timeframe comparable. The hover gives the
+days used and calls fewer than `queries.SMALL_SAMPLE_DAYS` a small sample. The Overview's Max Drawdown of a backtest is the stored one
 too; a sim or live run's is computed in the database over every equity point of
 the run, which streams in time order from the `(run_id, account_id, ts)` index
 into a running peak.

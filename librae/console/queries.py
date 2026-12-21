@@ -31,6 +31,7 @@ from librae.core.trading_calendar import (
     decision_clock_text,
     next_segment_open_after,
     segment_closes,
+    trading_days_per_year,
 )
 from librae.core.utils import interval_to_timedelta
 
@@ -326,6 +327,46 @@ def deployment_result(curve: pd.DataFrame, runs: pd.DataFrame) -> dict[str, floa
         "max_drawdown": (pnl - pnl.cummax()).min() / capital if capital > 0 else np.nan,
         "period_sharpe": daily.mean() / volatility if volatility > 0 else np.nan,
         "period_sortino": daily.mean() / downside if downside > 0 else np.nan,
+        "risk_days": len(daily),
+    }
+
+
+# Fewer daily returns than this make an annualized ratio a small sample.
+SMALL_SAMPLE_DAYS = 60
+
+
+def run_calendars(info: pd.DataFrame) -> list[str]:
+    """The trading calendars of a run's primary subscriptions, from its ``RUN_INFO`` row."""
+    if info.empty or not isinstance(info["primary_subscriptions"].iloc[0], list):
+        return []
+    return [
+        sub["calendar_id"]
+        for sub in info["primary_subscriptions"].iloc[0]
+        if isinstance(sub, dict) and isinstance(sub.get("calendar_id"), str)
+    ]
+
+
+def days_per_year(calendars: list[str]) -> int | None:
+    """Daily returns in a year of a run on ``calendars``; None when none is recorded.
+
+    A run with a market that never closes has an equity point, and a daily return, every day
+    of the year, whatever its other markets do.
+    """
+    return max((trading_days_per_year(calendar) for calendar in calendars), default=None)
+
+
+def annualized(result: dict, per_year: int | None) -> dict[str, float]:
+    """``result``'s daily Sharpe and Sortino times the square root of ``per_year``.
+
+    The square-root rule holds for returns independent from one period to the next, so it is
+    applied to daily returns only: scaling the ratio of an intraday run's per-bar returns by
+    bars per year overstates it, and daily aggregation is what makes runs of any timeframe
+    comparable. Unknown without ``per_year``.
+    """
+    scale = np.sqrt(per_year) if per_year else np.nan
+    return {
+        "sharpe": float(result["period_sharpe"]) * scale,
+        "sortino": float(result["period_sortino"]) * scale,
     }
 
 
@@ -1429,8 +1470,9 @@ def backtest_result(
     ``daily`` is ``EQUITY_BUCKETS`` at D1 over the whole run. Return and net P&L compare
     ``latest_equity`` (``LATEST_EQUITY``) with ``first_equity``; the worst drawdown is the
     stored summary's, over every equity point, else that of the daily closes; Period Sharpe
-    and Sortino come from daily returns. Per-bar returns of minute bars put the mean so close
-    to zero against their spread that both ratios read 0.00 whatever the strategy earned.
+    and Sortino come from daily returns, ``risk_days`` of them (see ``annualized``). Per-bar
+    returns of minute bars put the mean so close to zero against their spread that both
+    ratios read 0.00 whatever the strategy earned.
     """
     nan = float("nan")
     latest = float(latest_equity) if latest_equity is not None else nan
@@ -1442,6 +1484,9 @@ def backtest_result(
     if stored_drawdown is not None and pd.notna(stored_drawdown):
         result["max_drawdown"] = float(stored_drawdown)
     result.update(period_risk(daily))
+    values = daily["equity"].astype(float).to_numpy()
+    solvent = solvent_length(values) if np.isfinite(values).all() else 0
+    result["risk_days"] = max(solvent - 1, 0)
     return result
 
 

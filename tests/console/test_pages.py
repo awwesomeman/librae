@@ -1287,8 +1287,8 @@ def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch)
         "Total Return",
         "Net P&L (USD)",
         "Max Drawdown",
-        "Period Sharpe",
-        "Period Sortino",
+        "Sharpe (ann.)",
+        "Sortino (ann.)",
         "Trades",
         "Win Rate",
         "Profit Factor",
@@ -2517,8 +2517,12 @@ def test_every_column_and_metric_hover_follows_the_hover_format() -> None:
         performance._TRADES,
         performance._WIN_RATE,
         performance._PROFIT_FACTOR,
-        performance._SHARPE,
-        performance._SORTINO,
+        *(
+            performance._ratio_tip(name, kpi, deployment=deployment)
+            for name in ("Sharpe", "Sortino")
+            for deployment in (False, True)
+            for kpi in ({"per_year": 365, "risk_days": 12}, {"per_year": None, "risk_days": 900})
+        ),
         *queries.RUN_INFO_HINTS.values(),
     ]
     assert len(helps) > 25

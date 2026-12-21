@@ -11,7 +11,7 @@ from librae.console import charts, common, db, queries, tz, ui
 _UNREALIZED = "Includes unrealized P&L of open positions"
 _AFTER_COSTS = "After commission, slippage, tax and financing"
 _WHOLE_RUN = "Over every equity point of the run"
-_DAILY_RETURNS = "Daily: each UTC day's last equity, over the whole run"
+_DAILY_RETURNS = "each UTC day's last equity, whole run"
 _TOTAL_RETURN = ui.tip(
     "Return since the run started", "Latest equity ÷ initial cash − 1", _UNREALIZED, _AFTER_COSTS
 )
@@ -45,19 +45,40 @@ _PROFIT_FACTOR = ui.tip(
     "From closed trades, net of costs and financing",
     "Blank when no trade has lost",
 )
-_SHARPE = ui.tip(
-    "Sharpe ratio of daily returns, not annualized",
-    "Mean daily return ÷ its standard deviation, risk-free 0",
-    _DAILY_RETURNS,
-)
-_SORTINO = ui.tip(
-    "Sortino ratio of daily returns, not annualized",
-    "Mean daily return ÷ downside deviation of losing days",
-    _DAILY_RETURNS,
-)
+
+
+def _ratio_tip(name: str, kpi: dict, *, deployment: bool) -> str:
+    """The hover of an annualized Sharpe or Sortino tile: its definition and its sample."""
+    per_year = kpi.get("per_year")
+    days = kpi.get("risk_days")
+    what = "daily P&L" if deployment else "daily returns"
+    spread = "its standard deviation" if name == "Sharpe" else "downside deviation"
+    if not per_year:
+        scale = "No trading calendar recorded, so not annualized"
+    else:
+        market = "a market open every day" if per_year == 365 else "exchange trading days"
+        scale = f"Times √{per_year}: {market}, risk-free 0"
+    sample = (
+        "Days used: none"
+        if days is None or pd.isna(days)
+        else f"Days used: {int(days):,}"
+        + (
+            f"; small sample, under {queries.SMALL_SAMPLE_DAYS}"
+            if days < queries.SMALL_SAMPLE_DAYS
+            else ""
+        )
+    )
+    return ui.tip(
+        f"Annualized {name} ratio of {what}",
+        f"Mean ÷ {spread}; {_DEPLOYMENT_DAYS if deployment else _DAILY_RETURNS}",
+        scale,
+        sample,
+    )
+
+
 _CAPITAL = "Initial capital is the first run’s starting equity"
 _SEGMENT = "A change in starting capital begins a new deployment"
-_DAILY = "Change in cumulative P&L through each observed UTC day, starting from zero"
+_DEPLOYMENT_DAYS = "each UTC day's P&L change on fixed capital"
 _DEPLOYMENT_RETURN = ui.tip("Deployment net P&L ÷ initial capital", _CAPITAL, _SEGMENT)
 _DEPLOYMENT_PNL = ui.tip(
     "Sum of each run’s last equity minus its first equity", _UNREALIZED, _AFTER_COSTS
@@ -66,19 +87,6 @@ _DEPLOYMENT_DRAWDOWN = ui.tip(
     "Worst drop in cumulative P&L ÷ initial capital",
     "Measured from the running peak on the deployment chart",
     _CAPITAL,
-)
-_MONEY = "In money across the deployment, not rescaled by later runs’ capital"
-_DEPLOYMENT_SHARPE = ui.tip(
-    "Mean daily P&L ÷ its sample standard deviation",
-    _DAILY,
-    "Risk-free rate zero, unannualized",
-    _MONEY,
-)
-_DEPLOYMENT_SORTINO = ui.tip(
-    "Mean daily P&L ÷ downside deviation",
-    _DAILY,
-    "Root mean square of daily P&L with gains set to zero",
-    "Target zero, unannualized, in money across the deployment",
 )
 
 
@@ -136,7 +144,15 @@ def _summary(selected: common.Selection) -> None:
                 kpi.get("max_drawdown"),
             )
         )
+        _annualize(kpi, run_id)
         _results(kpi, selected.currency, deployment=False)
+
+
+def _annualize(kpi: dict, run_id: str) -> None:
+    """Add the annualized ratios, from the trading calendars the run subscribed to."""
+    calendars = queries.run_calendars(db.query(queries.RUN_INFO, (run_id,)))
+    kpi["per_year"] = queries.days_per_year(calendars)
+    kpi.update(queries.annualized(kpi, kpi["per_year"]))
 
 
 def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
@@ -164,16 +180,16 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
                 _DEPLOYMENT_DRAWDOWN if deployment else _MAX_DRAWDOWN,
             ),
             (
-                "Period Sharpe",
-                _fmt(kpi["period_sharpe"], ".2f"),
+                "Sharpe (ann.)",
+                _fmt(kpi["sharpe"], ".2f"),
                 "",
-                _DEPLOYMENT_SHARPE if deployment else _SHARPE,
+                _ratio_tip("Sharpe", kpi, deployment=deployment),
             ),
             (
-                "Period Sortino",
-                _fmt(kpi["period_sortino"], ".2f"),
+                "Sortino (ann.)",
+                _fmt(kpi["sortino"], ".2f"),
                 "",
-                _DEPLOYMENT_SORTINO if deployment else _SORTINO,
+                _ratio_tip("Sortino", kpi, deployment=deployment),
             ),
             ("Trades", _fmt(kpi.get("trades"), "d"), "", trade_tip(_TRADES)),
             ("Win Rate", _fmt(kpi.get("win_rate"), ".1%"), "", trade_tip(_WIN_RATE)),
@@ -288,6 +304,7 @@ def _deployment(selected: common.Selection) -> None:
             "Trades, Win Rate and Profit Factor are not shown: reading the deployment's "
             "trades took too long."
         )
+    _annualize(kpi, selected.run["run_id"])
     _results(kpi, selected.currency, deployment=True)
     spec = charts.deployment_pnl(curve, runs, selected.currency, segment.earlier_cash)
     caption = "Run starts and daily closes (UTC)"

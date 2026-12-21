@@ -79,8 +79,9 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
         "Total Return": "+5.00%",
         "Net P&L (USD)": "+5,000",
         "Max Drawdown": "-3.00%",
-        "Period Sharpe": "0.32",
-        "Period Sortino": "1.18",
+        # Daily ratios of 0.32 and 1.18, times √365 for a market open every day.
+        "Sharpe (ann.)": "6.14",
+        "Sortino (ann.)": "22.52",
         "Trades": "2",
         "Win Rate": "50.0%",
         "Profit Factor": "2.67",
@@ -90,6 +91,21 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
     html = "".join(item.proto.body for item in app.get("html"))
     assert ">Deployment<" in html and ">Current run<" in html
     assert "2 runs since " in html and "starting capital 100,000 USD" in html
+    tip = _tips(app)["Sharpe (ann.)"]
+    assert "Times √365: a market open every day" in tip
+    assert "Days used: 2; small sample, under 60" in tip
+
+
+def _tips(app: AppTest) -> dict[str, str]:
+    """Each results tile's hover text, by its label."""
+    strip = next(item.proto.body for item in app.get("html") if 'class="kpis"' in item.proto.body)
+    return {
+        kpi.find(".//span[@class='detail-hint help-icon']/span").text: kpi.find(
+            ".//span[@role='tooltip']"
+        ).text
+        for kpi in fromstring(strip).iter("div")
+        if (kpi.get("class") or "").split()[:1] == ["kpi"]
+    }
 
 
 def _card_return(app: AppTest, name: str) -> str:
@@ -247,15 +263,16 @@ def test_backtest_results_cover_the_whole_run_whatever_resolution_the_chart_draw
     # Drawdown is the stored summary's, over every equity point; the ratios use daily returns.
     stored = query(queries.PERFORMANCE, ("run-trend-backtest", "USD-main"))
     assert rows["Max Drawdown"] == f"{stored['max_drawdown'].iloc[0]:.2%}"
-    risk = queries.period_risk(daily)
-    assert rows["Period Sharpe"] == f"{risk['period_sharpe']:.2f}"
-    assert rows["Period Sortino"] == f"{risk['period_sortino']:.2f}"
+    risk = queries.annualized(queries.period_risk(daily), 365)
+    assert rows["Sharpe (ann.)"] == f"{risk['sharpe']:.2f}"
+    assert rows["Sortino (ann.)"] == f"{risk['sortino']:.2f}"
+    assert f"Days used: {len(daily) - 1}; small sample" in _tips(app)["Sharpe (ann.)"]
     assert list(rows) == [
         "Total Return",
         "Net P&L (USD)",
         "Max Drawdown",
-        "Period Sharpe",
-        "Period Sortino",
+        "Sharpe (ann.)",
+        "Sortino (ann.)",
         "Trades",
         "Win Rate",
         "Profit Factor",
@@ -377,7 +394,10 @@ def test_a_long_minute_backtest_is_drawn_whole_and_its_figures_cover_every_bar(
     assert not any("latest 50,000" in c.value for c in app.caption)
     rows = _results(app)
     # Daily returns, not per-minute ones, which read 0.00; the stored drawdown covers every bar.
-    assert rows["Period Sharpe"] not in ("0.00", "–") and rows["Max Drawdown"] == "-22.61%"
+    assert rows["Sharpe (ann.)"] not in ("0.00", "–") and rows["Max Drawdown"] == "-22.61%"
+    # A TAIFEX run's ratios scale by its exchange's trading days, over years of them.
+    tip = _tips(app)["Sharpe (ann.)"]
+    assert "Times √252: exchange trading days" in tip and "small sample" not in tip
     control = next(c for c in app.segmented_control if c.key.startswith("librae_equity_bars_"))
     control.set_value("M1").run()
     assert not app.exception and _results(app) == rows
