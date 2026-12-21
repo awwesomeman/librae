@@ -154,6 +154,30 @@ def test_strategy_sections_keep_account_data_and_charts_available(section, monke
         assert app.metric[0].value == "25,000.00"
 
 
+@pytest.mark.parametrize("signal", [False, True])
+def test_strategy_cards_read_only_each_strategys_newest_run(signal, monkeypatch) -> None:
+    from tests.console.sample_data import query
+
+    calls = []
+
+    def read(sql, params=()):
+        calls.append(sql)
+        return query(sql, params)
+
+    monkeypatch.setattr(db, "query", read)
+    app = AppTest.from_string(
+        "import streamlit as st\n"
+        "from librae.console import common\n"
+        "st.session_state.setdefault(common.MODE_KEY, 'sim')\n"
+        f"common.run_selectors(signal={signal})",
+        default_timeout=30,
+    ).run()
+    assert not app.exception
+    # A card shows one run; reading every recent run's accounts and bars takes seconds.
+    assert {queries.ACCOUNT_OVERVIEW_LATEST, queries.RECENT_MARKS_LATEST} <= set(calls)
+    assert not {queries.ACCOUNT_OVERVIEW, queries.RECENT_MARKS} & set(calls)
+
+
 @pytest.mark.parametrize("mode", ["sim", "live"])
 def test_performance_opens_on_deployment_pnl_for_the_selected_account(mode, monkeypatch) -> None:
     from tests.console.sample_data import query
@@ -170,7 +194,7 @@ def test_performance_opens_on_deployment_pnl_for_the_selected_account(mode, monk
     app.session_state[common.MODE_KEY] = mode
     app.run()
     assert not app.exception
-    assert calls == [("USD-main", mode, queries.DEPLOYMENT_RUNS)]
+    assert calls == [("USD-main", mode, "USD-main", queries.DEPLOYMENT_RUNS)]
     spec = json.loads(app.get("component_instance")[0].proto.json_args)["spec"]
     assert spec["fit_all"] and spec["series"][0]["name"] == "Cumulative P&L (USD)"
     if mode == "sim":
@@ -191,7 +215,7 @@ def test_performance_opens_on_deployment_pnl_for_the_selected_account(mode, monk
         assert spec["boundaries"] == []
     app.segmented_control(key=common.ACCOUNT_KEY).set_value("USD-secondary").run()
     assert not app.exception
-    assert calls[-1] == ("USD-secondary", mode, queries.DEPLOYMENT_RUNS)
+    assert calls[-1] == ("USD-secondary", mode, "USD-secondary", queries.DEPLOYMENT_RUNS)
 
 
 def _gap_chip(app: AppTest) -> list[str]:

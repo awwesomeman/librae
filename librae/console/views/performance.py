@@ -229,7 +229,7 @@ def _account_now(run_id: str, account_id: str, currency: str | None) -> None:
 
 def _deployment(selected: common.Selection) -> None:
     account, mode = selected.account_id, selected.run["mode"]
-    rows = db.query(queries.DEPLOYMENT_HISTORY, (account, mode, queries.DEPLOYMENT_RUNS))
+    rows = db.query(queries.DEPLOYMENT_HISTORY, (account, mode, account, queries.DEPLOYMENT_RUNS))
     if rows.empty:
         st.info("No equity points for this deployment.")
         return

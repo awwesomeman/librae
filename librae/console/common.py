@@ -194,8 +194,8 @@ def run_selectors(*, signal: bool = False) -> Header | None:
             ui.list_heading("Strategies", counts[mode])
         cards = queries.strategy_cards(
             runs,
-            db.query(queries.ACCOUNT_OVERVIEW, (queries.RECENT_RUNS,)),
-            db.query(queries.RECENT_MARKS, (queries.RECENT_RUNS,)),
+            db.query(queries.ACCOUNT_OVERVIEW_LATEST, (queries.RECENT_RUNS,)),
+            db.query(queries.RECENT_MARKS_LATEST, (queries.RECENT_RUNS,)),
             now(),
             mode,
         )

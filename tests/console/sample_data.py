@@ -479,7 +479,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
             ]
         )
     if sql == queries.DEPLOYMENT_HISTORY:
-        account, mode, limit = params
+        account, mode, _, limit = params
         if account not in ("USD-main", "USD-secondary"):
             return pd.DataFrame()
         # Sample one deployment per mode, with a capital reset between the two sim runs.

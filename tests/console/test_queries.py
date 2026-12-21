@@ -1172,11 +1172,28 @@ def test_the_data_gap_statement_reads_the_runs_stored_gaps() -> None:
     assert "data_gaps" in queries.RUN_DATA_GAPS and "WHERE run_id = %s" in queries.RUN_DATA_GAPS
 
 
+def test_a_runs_accounts_step_through_the_index_instead_of_reading_its_equity() -> None:
+    # A DISTINCT reads every equity point; a long minute-bar backtest has millions.
+    sql = " ".join(queries.RUN_ACCOUNTS.split())
+    assert "DISTINCT" not in sql and sql.count("%s") == 1
+    assert (
+        "(SELECT MIN(account_id) FROM equity_curve WHERE run_id = a.run_id "
+        "AND account_id > a.account_id)"
+    ) in sql
+    assert "WHERE run_id = a.run_id AND account_id = a.account_id LIMIT 1" in sql
+
+
 def test_deployment_filters_only_account_and_mode_before_limiting_and_sampling() -> None:
     group, samples = " ".join(queries.DEPLOYMENT_HISTORY.split()).split("LIMIT %s")
-    assert "WHERE e.run_id = r.run_id AND e.account_id = %s ORDER BY ts LIMIT 1" in group
-    assert "WHERE r.mode = %s ORDER BY started_at DESC" in group
-    assert group.count("%s") == 2
+    # The account's runs come from strategy_performance before any equity seek, so a run
+    # of another account costs nothing, whatever the planner estimates for equity_curve.
+    runs, first = group.split("matching AS")
+    assert "AS MATERIALIZED" in runs and "FROM backtest_runs r" in runs
+    assert "sp.run_id = r.run_id AND sp.account_id = %s ) AND r.mode = %s" in runs
+    assert "FROM deployment_runs r" in first
+    assert "WHERE e.run_id = r.run_id AND e.account_id = %s ORDER BY ts LIMIT 1" in first
+    assert "ORDER BY started_at DESC" in first and "mode" not in first
+    assert group.count("%s") == 3
     assert "r.config_hash" in group and "m.config_hash" in samples
     assert samples.count("e.account_id = m.account_id") == 2
     assert "generate_series" in samples and "interval '24 hours'" in samples
