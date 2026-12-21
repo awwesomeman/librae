@@ -257,7 +257,9 @@ rate and profit factor come from the stored summary, which covers every equity
 point; Period Sharpe and Sortino use the daily returns of each UTC day's last
 equity (unannualized), since per-bar returns of minute bars read 0.00 whatever
 the strategy earned. The Overview's Max Drawdown of a backtest is the stored one
-too.
+too; a sim or live run's is computed in the database over every equity point of
+the run, which streams in time order from the `(run_id, account_id, ts)` index
+into a running peak.
 
 A backtest whose
 history source reported trading sessions without bars (`HistorySource`) saved
@@ -298,7 +300,9 @@ blue for a long entry, orange for a short entry and grey for an exit, each with 
 size (`Long 1`, `Short 1`, `Close 1`) where it fits; the exact price is in the tooltip. A thin
 ribbon along the bottom of the chart marks the bars a position was held in, in the same blue
 (long) and orange (short). When bars are too narrow to tell markers apart, only the ribbon
-stays; zooming in brings the markers back.
+stays; zooming in brings the markers back. Position Events reads the symbol's
+fills from the database one page at a time, newest first, with a choice of page
+size and the total count, so every fill of a run is reachable.
 Performance shows a bankrupt account, and Runtime Events spell out each margin call.
 
 Time-series charts use TradingView Lightweight Charts, bundled in the package
@@ -358,8 +362,9 @@ without a run ID are not selectable in the console.
   with the notifier and health checks, not the console.
 - The halt flag and last decided event come from the run's checkpoint in
   `execution_runtime_state`; a backtest has none.
-- Query results are bounded: recent runs and the newest history rows (a
-  caption identifies truncation), with a 30 s statement timeout. Drawdown,
+- Query results are bounded: recent runs, pages of fills, and the newest
+  history rows behind the closed-trade table and its chart (a caption
+  identifies truncation), with a 30 s statement timeout. Drawdown,
   in the chart and as Max Equity Drawdown, is computed over the equity rows
   loaded with the same definition as the stored summary
   (`drawdown_from_peak`).

@@ -34,8 +34,8 @@ _COLUMNS = {
         format="%.2f%%",
         help=ui.help_tip(
             "Largest fall in equity from a previous high",
-            "Backtest: over every equity point, as on the Strategy page",
-            f"Sim and live: this run's latest {queries.HISTORY_ROWS:,} equity points",
+            "Over every equity point of this run",
+            "Equity: cash plus open positions at each bar's close",
         ),
     ),
     "since": st.column_config.DatetimeColumn(
@@ -112,7 +112,7 @@ def _overview() -> None:
         ),
         db.query(
             queries.RECENT_DRAWDOWNS_LATEST if latest else queries.RECENT_DRAWDOWNS,
-            (queries.RECENT_RUNS, queries.HISTORY_ROWS),
+            (queries.RECENT_RUNS,),
         ),
         db.query(
             queries.RECENT_MARKS_LATEST if latest else queries.RECENT_MARKS, (queries.RECENT_RUNS,)

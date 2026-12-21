@@ -195,6 +195,15 @@ def equity_buckets(points: pd.DataFrame, params: tuple) -> pd.DataFrame:
     )
 
 
+def event_page(events: pd.DataFrame, sql: str, params: tuple) -> pd.DataFrame:
+    """``POSITION_EVENT_COUNT`` or ``POSITION_EVENT_PAGE`` over ``events`` in time order."""
+    own = events[events["symbol"] == params[2]].iloc[::-1]
+    if sql == queries.POSITION_EVENT_COUNT:
+        return pd.DataFrame({"events": [len(own)]})
+    size, offset = params[3:]
+    return own.iloc[offset : offset + size].reset_index(drop=True)
+
+
 def bar_buckets(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
     """``RUN_BARS_BUCKETS`` over ``bars``: first open, highest high, lowest low, last close."""
     seconds, _, _, _, start, end = params
@@ -444,6 +453,8 @@ def _long_query(sql: str, params: tuple) -> pd.DataFrame | None:
         return bar_buckets(long_bars(params[4], params[5]), params)
     if sql == queries.POSITION_EVENTS:
         return _long_events(end).iloc[::-1].head(params[-1]).reset_index(drop=True)
+    if sql in (queries.POSITION_EVENT_COUNT, queries.POSITION_EVENT_PAGE):
+        return event_page(_long_events(end), sql, params)
     if sql in (queries.FINANCING_CASH_FLOWS, queries.OPEN_POSITIONS, queries.RUN_DATA_GAPS):
         frame = query(sql, ("run-backtest", *params[1:]))
         return frame.iloc[:0] if sql != queries.RUN_DATA_GAPS else frame.assign(data_gaps=None)
@@ -521,8 +532,15 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
     if len(params) >= 2 and params[0] in latest and params[1] == "USD-main":
         if sql == queries.FIRST_EQUITY:
             return frame.assign(equity=FINAL_EQUITY[params[0]])
-        if sql in (queries.POSITION_EVENTS, queries.FINANCING_CASH_FLOWS, queries.OPEN_POSITIONS):
+        if sql in (
+            queries.POSITION_EVENTS,
+            queries.POSITION_EVENT_PAGE,
+            queries.FINANCING_CASH_FLOWS,
+            queries.OPEN_POSITIONS,
+        ):
             return frame.iloc[:0]
+        if sql == queries.POSITION_EVENT_COUNT:
+            return frame.assign(events=0)
         if sql == queries.EQUITY_BUCKETS:
             return frame.iloc[:1].assign(gross_exposure=0, net_exposure=0, concentration=0)
         if sql == queries.PERFORMANCE:
@@ -1001,6 +1019,8 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
         return financing.iloc[:0].assign(run_id=None)
     if sql == queries.POSITION_EVENTS:
         return events.iloc[::-1].reset_index(drop=True)
+    if sql in (queries.POSITION_EVENT_COUNT, queries.POSITION_EVENT_PAGE):
+        return event_page(events, sql, params)
     if sql == queries.FINANCING_CASH_FLOWS:
         return financing.iloc[::-1].reset_index(drop=True)
     if sql == queries.SIGNAL_SYMBOLS:

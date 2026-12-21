@@ -1407,10 +1407,21 @@ def _labels(table) -> dict[str, dict]:
     return json.loads(table.proto.columns)
 
 
-def _positions_page(monkeypatch, reshape=lambda sql, frame: frame):
-    from tests.console.sample_data import query
+def _reading(reshape):
+    """The sample's rows through ``reshape``; a page of events comes from the reshaped events."""
+    from tests.console.sample_data import event_page, query
 
-    monkeypatch.setattr(db, "query", lambda sql, params=(): reshape(sql, query(sql, params)))
+    def read(sql, params=()):
+        if sql in (queries.POSITION_EVENT_COUNT, queries.POSITION_EVENT_PAGE):
+            events = read(queries.POSITION_EVENTS, (*params[:2], queries.HISTORY_ROWS))
+            return event_page(queries.oldest_first(events), sql, params)
+        return reshape(sql, query(sql, params))
+
+    return read
+
+
+def _positions_page(monkeypatch, reshape=lambda sql, frame: frame):
+    monkeypatch.setattr(db, "query", _reading(reshape))
     app = _strategy_app("Positions").run()
     assert not app.exception
     return app
@@ -1486,6 +1497,50 @@ def test_events_closed_trades_refuse_show_the_reason_and_leave_the_page_readable
         assert app.metric
     else:
         assert "event_type" in app.dataframe[-1].value.columns
+
+
+def test_position_events_page_through_every_fill_newest_first(monkeypatch) -> None:
+    """The table pages through the database: a run's oldest fill is reachable, however many."""
+    from librae.console import common
+
+    from tests.console.sample_data import (
+        LONG_RUN,
+        LONG_SYMBOL,
+        _long_end,
+        _long_events,
+        preview_query,
+    )
+
+    reads = []
+
+    def read(sql, params=()):
+        reads.append((sql, params))
+        return preview_query(sql, params)
+
+    monkeypatch.setattr(db, "query", read)
+    app = _strategy_app("Positions")
+    app.session_state[common.STRATEGY_KEY] = "Night Long"
+    app.session_state[common.MODE_KEY] = "backtest"
+    app.run()
+    assert not app.exception
+    fills = _long_events(_long_end()).iloc[::-1].reset_index(drop=True)
+    assert len(fills) > queries.HISTORY_ROWS / 10
+    notes = " ".join(e.proto.body for e in app.get("html") if "field-note" in e.proto.body)
+    assert f"1–100 of {len(fills):,}, newest first" in notes
+    table = app.dataframe[-1].value
+    assert list(table["ts"]) == list(fills["ts"].iloc[:100])
+    pages = [(sql, p) for sql, p in reads if sql == queries.POSITION_EVENT_PAGE]
+    assert pages[-1][1] == (LONG_RUN, "TWD-night", LONG_SYMBOL, 100, 0)
+
+    key = f"librae_positions_event_page_{LONG_RUN}_TWD-night"
+    last = -(-len(fills) // 100)
+    app.number_input(key=key).set_value(last).run()
+    assert list(app.dataframe[-1].value["ts"]) == list(fills["ts"].iloc[(last - 1) * 100 :])
+    # A larger page keeps the reader on a page that exists.
+    app.segmented_control(key="librae_positions_event_rows").set_value(500).run()
+    assert not app.exception
+    assert app.number_input(key=key).value == -(-len(fills) // 500)
+    assert len(app.dataframe[-1].value) == len(fills) - (-(-len(fills) // 500) - 1) * 500
 
 
 def test_bars_held_is_blank_on_fills_that_open_or_add(monkeypatch) -> None:
@@ -1594,7 +1649,7 @@ def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> No
     assert rows.loc["run-backtest", "positions"] == "flat"
     assert pd.isna(rows.loc["run-signals", "equity_text"])
     assert labels["return_pct"]["type_config"]["format"] == "%+.2f%%"
-    assert "50,000 equity points" in labels["max_drawdown_pct"]["help"]
+    assert "every equity point" in labels["max_drawdown_pct"]["help"]
     assert "Run ID" in labels["strategy_name"]["help"]
 
 
@@ -1613,14 +1668,13 @@ def _price_chart(monkeypatch, reshape=lambda sql, frame: frame):
     """Run the Positions page; the bar ranges asked for and the chart specs drawn."""
     from librae.console import charts
 
-    from tests.console.sample_data import query
-
     ranges, specs = [], []
+    through = _reading(reshape)
 
     def read(sql, params=()):
         if sql == queries.RUN_BARS_BETWEEN:
             ranges.append(params[2:4])
-        return reshape(sql, query(sql, params))
+        return through(sql, params)
 
     monkeypatch.setattr(db, "query", read)
     monkeypatch.setattr(charts, "show", lambda spec, key: specs.append(spec))

@@ -140,6 +140,9 @@ _EVENT_COLUMNS = {
     ),
 }
 
+# One page size for every run's event table, as a reader's preference.
+_EVENT_ROWS_KEY = "librae_positions_event_rows"
+
 # Only these fills realize a result; open and add rows carry no holding time.
 _EXIT_EVENTS = ("reduce", "close")
 
@@ -351,12 +354,50 @@ def _fills(selected: common.Selection) -> None:
         )
 
     ui.section_header("Position Events", symbol or "")
-    shown = _fills_of(events, symbol)
-    if shown.empty:
-        st.info(f"No fills recorded for {symbol or 'this account'}.")
+    if symbol is None:
+        st.info("No fills recorded for this account.")
         return
-    st.dataframe(
-        _events_table(shown),
-        column_config=_EVENT_COLUMNS,
-        hide_index=True,
-    )
+    _event_page(run_id, account_id, symbol)
+
+
+def _event_page(run_id: str, account_id: str, symbol: str) -> None:
+    """One page of the symbol's fills, newest first, read from the database page by page."""
+    params = (run_id, account_id, symbol)
+    total = int(db.query(queries.POSITION_EVENT_COUNT, params)["events"].iloc[0])
+    if not total:
+        st.info(f"No fills recorded for {symbol}.")
+        return
+    page_key = f"librae_positions_event_page_{run_id}_{account_id}"
+    # Another symbol's table starts on its first page.
+    if st.session_state.get(f"{page_key}_symbol") != symbol:
+        st.session_state[f"{page_key}_symbol"] = symbol
+        st.session_state[page_key] = 1
+    with st.container(
+        horizontal=True, vertical_alignment="center", gap="medium", key="librae_event_pages"
+    ):
+        ui.control_label("Rows")
+        st.session_state.setdefault(_EVENT_ROWS_KEY, queries.EVENT_PAGE_SIZES[1])
+        size = st.segmented_control(
+            "Rows per page",
+            queries.EVENT_PAGE_SIZES,
+            key=_EVENT_ROWS_KEY,
+            required=True,
+            label_visibility="collapsed",
+        )
+        pages = -(-total // size)
+        # A page past the end, after a larger page size, falls back to the last one.
+        st.session_state[page_key] = min(st.session_state.get(page_key, 1), pages)
+        ui.control_label("Page")
+        page = st.number_input(
+            "Page",
+            min_value=1,
+            max_value=pages,
+            step=1,
+            key=page_key,
+            label_visibility="collapsed",
+            width=120,
+        )
+        first = (page - 1) * size
+        ui.control_note(f"{first + 1:,}–{min(first + size, total):,} of {total:,}, newest first")
+    rows = db.query(queries.POSITION_EVENT_PAGE, (*params, size, first))
+    st.dataframe(_events_table(rows), column_config=_EVENT_COLUMNS, hide_index=True)

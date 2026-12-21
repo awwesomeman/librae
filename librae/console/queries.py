@@ -469,12 +469,13 @@ ACCOUNT_OVERVIEW = """
     ORDER BY le.ts DESC NULLS LAST, r.strategy_name, r.run_id
 """
 
-# The worst drawdown of each recent run's accounts. A backtest's is its stored summary's,
-# over every equity point. A sim or live run's covers each account's latest
-# ``HISTORY_ROWS`` equity points, with its first point as the starting peak
-# (``with_drawdown``), as its summary is written only when a trade closes. The accounts are
-# found as in ACCOUNT_OVERVIEW, and each window comes from the (run_id, account_id, ts)
-# index. A window with a missing equity or a first point that is not positive has none.
+# The worst drawdown of each recent run's accounts, over every equity point. A backtest's is
+# its stored summary's. A sim or live run's is computed here, with its first point as the
+# starting peak (``with_drawdown``), as its summary is written only when a trade closes. The
+# accounts are found as in ACCOUNT_OVERVIEW; each account's points stream in time order from
+# the (run_id, account_id, ts) index into a running peak, so the read holds one row at a time
+# and needs no sort. An account with a missing equity or a first point that is not positive
+# has none.
 RECENT_DRAWDOWNS = """
     WITH RECURSIVE recent_runs AS (
       SELECT run_id, mode
@@ -500,14 +501,9 @@ RECENT_DRAWDOWNS = """
           THEN MIN((w.equity - w.peak) / w.peak) END AS max_drawdown
       FROM run_accounts a
       JOIN LATERAL (
-        SELECT latest.equity,
-          MAX(latest.equity) OVER (ORDER BY latest.ts ROWS UNBOUNDED PRECEDING) AS peak
-        FROM (
-          SELECT ts, equity FROM equity_curve
-          WHERE run_id = a.run_id AND account_id = a.account_id
-          ORDER BY ts DESC
-          LIMIT %s
-        ) latest
+        SELECT equity, MAX(equity) OVER (ORDER BY ts ROWS UNBOUNDED PRECEDING) AS peak
+        FROM equity_curve
+        WHERE run_id = a.run_id AND account_id = a.account_id
       ) w ON true
       WHERE a.account_id IS NOT NULL
       GROUP BY a.run_id, a.account_id
@@ -662,6 +658,25 @@ POSITION_EVENTS = f"""
     ORDER BY ts DESC, length(event_id) DESC, event_id DESC
     LIMIT %s
 """
+
+# One page of an account's fills in one symbol, newest first, as the Position Events table
+# reads them; POSITION_EVENT_COUNT counts them all. The page offset grows with the page
+# number, so a deep page reads the rows before it on the (run_id, ts) index.
+POSITION_EVENT_PAGE = f"""
+    SELECT {_EVENT_FIELDS}
+    FROM position_events
+    WHERE run_id = %s AND account_id = %s AND symbol = %s
+    ORDER BY ts DESC, length(event_id) DESC, event_id DESC
+    LIMIT %s OFFSET %s
+"""
+
+POSITION_EVENT_COUNT = """
+    SELECT count(*) AS events
+    FROM position_events
+    WHERE run_id = %s AND account_id = %s AND symbol = %s
+"""
+
+EVENT_PAGE_SIZES = (50, 100, 500)
 
 FINANCING_CASH_FLOWS = f"""
     SELECT {_FINANCING_FIELDS}

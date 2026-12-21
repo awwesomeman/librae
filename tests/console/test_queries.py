@@ -1471,6 +1471,17 @@ def test_bucket_queries_aggregate_in_the_database_and_seek_one_point_per_bucket(
         assert "WHERE r.mode = 'backtest'" in flat and "WHERE r.mode <> 'backtest'" in flat
 
 
+def test_a_sim_or_live_runs_overview_drawdown_reads_every_equity_point() -> None:
+    for sql in (queries.RECENT_DRAWDOWNS, queries.RECENT_DRAWDOWNS_LATEST):
+        flat = " ".join(sql.split())
+        peak = flat[flat.index("drawdowns AS") : flat.index("SELECT run_id, account_id")]
+        # The running peak streams over the account's points in index order, none cut.
+        assert "LIMIT" not in peak and "ORDER BY ts DESC" not in peak
+        assert "MAX(equity) OVER (ORDER BY ts ROWS UNBOUNDED PRECEDING)" in peak
+        assert "WHERE run_id = a.run_id AND account_id = a.account_id" in peak
+        assert sql.count("%s") == 1
+
+
 def test_backtest_ratios_come_from_daily_returns_of_the_whole_run() -> None:
     from tests.console.sample_data import equity_buckets
 
