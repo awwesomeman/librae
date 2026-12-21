@@ -1294,9 +1294,12 @@ def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch)
         "Profit Factor",
         "Trade Sharpe",
         "SQN",
+        "Avg MAE",
+        "Worst MAE",
+        "Edge Ratio",
     ]
     # The account's figures and its trades' each fill a row of their own.
-    assert [len(row) for row in fromstring(strip).findall("./div[@class='kpi-row']")] == [5, 5]
+    assert [len(row) for row in fromstring(strip).findall("./div[@class='kpi-row']")] == [5, 8]
     icons = fromstring(strip).findall(".//button[@class='hint-icon']")
     assert len(icons) == len(labels)
     for icon, label in zip(icons, labels, strict=True):
@@ -2185,7 +2188,13 @@ def test_the_stylesheet_surfaces_match_the_theme_the_app_sets() -> None:
     assert "var(--tag-bg)" in tag and "var(--tag-border)" in tag and "var(--tag-text)" in tag
     phone = css.split("@media (max-width: 640px)", 1)[1]
     assert "var(--tile-pad)" in phone and "padding: 14px" not in phone
-    assert "repeat(2, minmax(0, 1fr))" in phone
+    # A phone's strip is two tiles a line; the strip's own width decides, as the sidebar
+    # takes its share of a wider window.
+    narrow = css.split("@container (width < 560px)", 1)[1].split("}\n}", 1)[0]
+    assert (
+        ".kpi-row { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }"
+        in narrow
+    )
     assert "var(--surface-page)" in css and "color: var(--text-on-accent)" in css
     assert re.search(r"(?m)^\.kpi \{[^}]*var\(--tile-pad\)", css)
     assert re.search(

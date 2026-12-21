@@ -1,5 +1,6 @@
 """Monitoring totals, refresh behaviour and account boundaries without a database."""
 
+import json
 from xml.etree.ElementTree import fromstring
 
 import pandas as pd
@@ -85,9 +86,12 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
         "Trades": "2",
         "Win Rate": "50.0%",
         "Profit Factor": "2.67",
-        # Net returns of -30.2% and +77.6% on entry notional: mean 0.237, spread 0.763.
-        "Trade Sharpe": "0.31",
-        "SQN": "0.44",
+        "Trade Sharpe": "0.32",
+        "SQN": "0.45",
+        # Both trades span a day of hourly bars; their worst moves against them are their MAE.
+        "Avg MAE": "0.51%",
+        "Worst MAE": "0.89%",
+        "Edge Ratio": "1.92",
     }
     assert app.metric[0].value == ("113,200.00" if mode == "sim" else "105,400.00")
     assert app.metric[1].value == "0"
@@ -281,6 +285,9 @@ def test_backtest_results_cover_the_whole_run_whatever_resolution_the_chart_draw
         "Profit Factor",
         "Trade Sharpe",
         "SQN",
+        "Avg MAE",
+        "Worst MAE",
+        "Edge Ratio",
     ]
     # Trade Sharpe and SQN need each trade: every event of the run, never the newest rows.
     events = query(queries.TRADE_EVENTS, (["run-trend-backtest"], "USD-main", 0))
@@ -302,6 +309,45 @@ def test_backtest_results_cover_the_whole_run_whatever_resolution_the_chart_draw
     assert rows["Profit Factor"] == f"{stats['profit_factor']:.2f}"
     app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
     assert calls[-1][:2] == ("run-trend-backtest", "USD-secondary")
+
+
+def _points(values: list | dict) -> int:
+    """How many values a Plotly array holds, as a list or as Plotly's typed-array encoding."""
+    if isinstance(values, list):
+        return len(values)
+    import base64
+
+    import numpy as np
+
+    return len(np.frombuffer(base64.b64decode(values["bdata"]), dtype=values["dtype"]))
+
+
+def test_a_backtest_charts_each_trades_mae_against_its_return_beside_the_returns(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app()
+    app.session_state[common.MODE_KEY] = "backtest"
+    app.run()
+    assert not app.exception
+    figures = [json.loads(c.proto.spec)["data"] for c in app.get("plotly_chart")]
+    (scatter,) = [data for data in figures if data[0]["type"] == "scattergl"]
+    assert [trace["name"] for trace in scatter] == ["Winners", "Losers"]
+    assert [trace["marker"]["symbol"] for trace in scatter] == ["circle", "x"]
+    events = query(queries.TRADE_EVENTS, (["run-trend-backtest"], "USD-main", 0))
+    trades = queries.pooled_trades(events, events.iloc[:0])
+    assert sum(_points(trace["x"]) for trace in scatter) == len(trades)
+    assert "MFE %{customdata[0]:.2%}" in scatter[0]["hovertemplate"]
+    rows = _results(app)
+    assert rows["Avg MAE"].endswith("%") and rows["Edge Ratio"] != "–"
+    assert "N: 21 trades with stored bars" in _tips(app)["Edge Ratio"]
+
+    # Trades held for more bars than an excursion read may span leave MAE blank and say so.
+    monkeypatch.setattr(queries, "MAX_EXCURSION_BARS", 1)
+    app.run()
+    rows = _results(app)
+    assert rows["Avg MAE"] == rows["Edge Ratio"] == "–" and rows["Trade Sharpe"] != "–"
+    assert any("MAE and the edge ratio are not shown" in c.value for c in app.caption)
 
 
 def test_signal_snapshot_reads_new_prices_without_loading_history(monkeypatch) -> None:

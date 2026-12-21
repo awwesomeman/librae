@@ -424,13 +424,34 @@ def pooled_trades(events: pd.DataFrame, financing: pd.DataFrame) -> pd.DataFrame
     """
     flows = {key: rows for key, rows in financing.groupby("run_id")} if not financing.empty else {}
     parts = [
-        closed_trades(rows, flows.get(run_id, pd.DataFrame())).assign(run_id=run_id)
+        _with_fill_prices(closed_trades(rows, flows.get(run_id, pd.DataFrame())), rows).assign(
+            run_id=run_id
+        )
         for run_id, rows in (events.groupby("run_id", sort=False) if not events.empty else [])
     ]
     parts = [part for part in parts if not part.empty]
     if not parts:
-        return closed_trades(events.iloc[:0], financing.iloc[:0]).assign(run_id=None)
+        empty = closed_trades(events.iloc[:0], financing.iloc[:0])
+        return empty.assign(entry_price=np.nan, exit_price=np.nan, run_id=None)
     return pd.concat(parts, ignore_index=True)
+
+
+def _with_fill_prices(trades: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
+    """``trades`` with each single-leg trade's average entry and exit fill price.
+
+    ``closed_trades`` keeps exits in event order, so a run's single-leg trades are its exits
+    without a group, one for one. A multi-leg trade has no one price and keeps NaN.
+    """
+    out = trades.assign(entry_price=np.nan, exit_price=np.nan)
+    if out.empty:
+        return out
+    exits = events[events["event_type"].isin(("reduce", "close")) & events["group_id"].isna()]
+    single = out["group_id"].isna().to_numpy()
+    if single.sum() != len(exits):
+        raise ValueError("closed trades do not match the run's exit events")
+    out.loc[single, "entry_price"] = exits["entry_price"].astype(float).to_numpy()
+    out.loc[single, "exit_price"] = exits["price"].astype(float).to_numpy()
+    return out
 
 
 def trade_stats(trades: pd.DataFrame) -> dict[str, float]:
@@ -451,6 +472,120 @@ def trade_stats(trades: pd.DataFrame) -> dict[str, float]:
         "profit_factor": wins.sum() / losses.sum() if len(losses) else np.nan,
         "trade_sharpe": sharpe,
         "sqn": np.sqrt(len(returns)) * sharpe,
+    }
+
+
+# Each closed trade's lowest and highest price while held, from its run's stored bars at their
+# last version, as RUN_BARS reads them. A bar wholly between the entry and the exit fill counts
+# its low and high. Inside a bar the order of prices is unknown, so a bar holding the entry fill
+# counts only its close, the one price known to follow the fill, and a bar holding the exit fill
+# only its open; one holding both counts nothing. A fill at a bar's open, as a market order on
+# the next bar is, leaves that bar whole. ``bars`` counts the stored bars the trade's span
+# touched: none means the run stored no bars there, not a quiet market. The parameters are
+# parallel arrays, one entry per trade: its index, run, symbol, entry and exit time and the
+# run's bar length in seconds. Each trade is one range seek on the (run_id, symbol, ts) index.
+TRADE_EXCURSIONS = """
+    SELECT t.trade, count(b.ts) AS bars,
+      min(CASE WHEN b.ts >= t.entry_at AND b.ts + make_interval(secs => t.step) <= t.exit_at
+                 THEN b.low
+               WHEN b.ts + make_interval(secs => t.step) <= t.exit_at THEN b.close
+               WHEN b.ts >= t.entry_at THEN b.open END) AS low,
+      max(CASE WHEN b.ts >= t.entry_at AND b.ts + make_interval(secs => t.step) <= t.exit_at
+                 THEN b.high
+               WHEN b.ts + make_interval(secs => t.step) <= t.exit_at THEN b.close
+               WHEN b.ts >= t.entry_at THEN b.open END) AS high
+    FROM unnest(%s::int[], %s::text[], %s::text[], %s::timestamptz[], %s::timestamptz[],
+                %s::int[]) AS t(trade, run_id, symbol, entry_at, exit_at, step)
+    LEFT JOIN LATERAL (
+      SELECT DISTINCT ON (ts) ts, open, high, low, close
+      FROM run_bars
+      WHERE run_id = t.run_id AND symbol = t.symbol
+        AND ts > t.entry_at - make_interval(secs => t.step) AND ts < t.exit_at
+      ORDER BY ts, observed_at DESC NULLS LAST, available_at DESC
+    ) b ON true
+    GROUP BY t.trade
+"""
+
+RUN_TIMEFRAMES = """
+    SELECT run_id, timeframe
+    FROM backtest_runs
+    WHERE run_id = ANY(%s)
+"""
+
+# Bar lengths of wall-clock time an excursion read may span, summed over its trades. A market
+# with closures stores fewer bars than that: on the production replica a minute backtest's
+# 5.3 million held bar lengths are 1.7 million stored bars, read in about nine seconds. A 24/7
+# market at the bound would take most of the statement timeout.
+MAX_EXCURSION_BARS = 6_000_000
+
+
+def excursion_params(trades: pd.DataFrame, timeframes: pd.DataFrame) -> tuple[tuple | None, int]:
+    """``TRADE_EXCURSIONS``'s parameters for ``pooled_trades`` rows with a single symbol.
+
+    ``timeframes`` is ``RUN_TIMEFRAMES``. Also returns how many bar lengths the trades are held
+    for, to hold against ``MAX_EXCURSION_BARS``; the parameters are None with no trade to read.
+    """
+    steps = {
+        row.run_id: bucket_seconds(row.timeframe) for row in timeframes.itertuples(index=False)
+    }
+    single = trades[trades["entry_price"].notna() & trades["run_id"].isin(steps)]
+    if single.empty:
+        return None, 0
+    step = single["run_id"].map(steps).astype(int)
+    entry_at = pd.to_datetime(single["entry_at"], utc=True)
+    exit_at = pd.to_datetime(single["exit_at"], utc=True)
+    bars = int(((exit_at - entry_at).dt.total_seconds() / step + 2).sum())
+    return (
+        [int(i) for i in single.index],
+        single["run_id"].astype(str).tolist(),
+        single["symbol"].astype(str).tolist(),
+        entry_at.tolist(),
+        exit_at.tolist(),
+        step.tolist(),
+    ), bars
+
+
+def with_excursions(trades: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
+    """``trades`` with ``mae`` and ``mfe``: the worst move against and best move for each, held.
+
+    Both are fractions of the entry price, from the lowest and highest price of
+    ``TRADE_EXCURSIONS`` ``rows`` and the two fills; a long's adverse move is down and a
+    short's up. A trade without stored bars, or not in ``rows``, has neither.
+    """
+    out = trades.assign(mae=np.nan, mfe=np.nan)
+    seen = rows[rows["bars"] > 0].set_index("trade")
+    if seen.empty:
+        return out
+    at = out.index.intersection(seen.index)
+    entry = out.loc[at, "entry_price"].astype(float)
+    fills = out.loc[at, ["entry_price", "exit_price"]].astype(float)
+    low = pd.concat([seen.loc[at, "low"].astype(float), fills], axis=1).min(axis=1)
+    high = pd.concat([seen.loc[at, "high"].astype(float), fills], axis=1).max(axis=1)
+    long = out.loc[at, "side"] != "short"
+    base = entry.where(entry > 0)
+    out.loc[at, "mae"] = (entry - low).where(long, high - entry) / base
+    out.loc[at, "mfe"] = (high - entry).where(long, entry - low) / base
+    return out
+
+
+def excursion_stats(trades: pd.DataFrame) -> dict[str, float]:
+    """Average and worst MAE, average MFE and the edge ratio of ``with_excursions`` rows.
+
+    The edge ratio is average MFE over average MAE; ``excursion_trades`` counts the trades
+    they rest on, those with both.
+    """
+    measured = trades.dropna(subset=["mae", "mfe"]) if "mae" in trades else trades.iloc[:0]
+    mae, mfe = (
+        measured.get("mae", pd.Series(dtype=float)),
+        measured.get("mfe", pd.Series(dtype=float)),
+    )
+    avg_mae = float(mae.mean()) if len(mae) else np.nan
+    return {
+        "avg_mae": avg_mae,
+        "worst_mae": float(mae.max()) if len(mae) else np.nan,
+        "avg_mfe": float(mfe.mean()) if len(mfe) else np.nan,
+        "edge_ratio": float(mfe.mean()) / avg_mae if avg_mae > 0 else np.nan,
+        "excursion_trades": len(measured),
     }
 
 

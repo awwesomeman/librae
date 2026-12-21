@@ -266,6 +266,25 @@ the mean over the sample standard deviation of the closed trades' net returns
 annualized, with the number of trades in its hover; SQN, Van Tharp's System
 Quality Number, is that ratio times the square root of the number of trades.
 
+Avg MAE, Worst MAE and Edge Ratio rest on each single-leg closed trade's
+maximum adverse and favourable excursion: MAE is the worst move against the
+trade while held and MFE the best move for it, as fractions of its average
+entry price, from the run's stored bars at their last version and the two
+fills (`queries.TRADE_EXCURSIONS`, one index range read per trade). Inside a
+bar the order of prices is unknown, so a bar holding the entry fill counts only
+its close, one holding the exit fill only its open, and one holding both
+nothing; a fill at a bar's open, as a market order on the next bar is, leaves
+that bar whole. A multi-leg trade, or one with no stored bars, has none. The
+edge ratio is average MFE over average MAE, and its hover gives both and the
+trades they cover. The Trade Excursions chart plots each trade's MAE against
+its net return, winners and losers apart, with MFE in the hover: beside Trade
+Returns for a backtest, where both cover the whole run's trades, below the Deployment P&L chart in sim and live, where
+it covers the deployment's runs. A closed trade's excursions do not change, so
+they are cached for an hour; trades held for more than
+`queries.MAX_EXCURSION_BARS` bar lengths in all are not measured. Max Drawdown,
+by contrast, is measured on equity marked to market at each bar's close,
+unrealized P&L included.
+
 Sharpe (ann.) and Sortino (ann.) are the daily ratio times the square root of
 the daily returns in a year: 252 for a run on exchange calendars (TAIFEX, US),
 365 when any of its markets trades every day (24/7 crypto), from the trading

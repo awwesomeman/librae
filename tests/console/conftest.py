@@ -18,3 +18,11 @@ def _app_test_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
         init(self, script_path, default_timeout=max(default_timeout, APP_TEST_TIMEOUT), **kwargs)
 
     monkeypatch.setattr(AppTest, "__init__", patient)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_settled_cache() -> None:
+    """Tests swap ``db.query`` for their own rows; a settled read must not outlive one."""
+    from librae.console import db
+
+    db.settled_query.clear()

@@ -467,18 +467,61 @@ def _entry_bar(times: pd.Series, position: dict | None) -> int | None:
     return int(held.iloc[-1] if len(held) else times.iloc[0])
 
 
-def histogram(values: pd.Series, label: str) -> go.Figure:
-    fig = go.Figure(go.Histogram(x=values, name=label, nbinsx=40, marker_color=_EQUITY_COLOR))
+def excursions(trades: pd.DataFrame) -> go.Figure:
+    """Each trade's MAE (x) against its net return (y), winners and losers apart.
+
+    ``trades`` are ``queries.with_excursions`` rows with an MAE. Winners take the rising colour
+    and a circle, losers the falling colour and a cross, so the two differ without colour too.
+    """
+    fig = go.Figure()
+    for name, rows, color, symbol in (
+        ("Winners", trades[trades["net_pnl"] > 0], _UP_COLOR, "circle"),
+        ("Losers", trades[trades["net_pnl"] <= 0], _DOWN_COLOR, "x"),
+    ):
+        exits = pd.to_datetime(rows["exit_at"], utc=True).dt.tz_convert(tz.NAME)
+        fig.add_trace(
+            go.Scattergl(
+                x=rows["mae"],
+                y=rows["net_return"].astype(float),
+                mode="markers",
+                name=name,
+                marker={"color": color, "symbol": symbol, "size": 6, "opacity": 0.7},
+                customdata=np.column_stack(
+                    [rows["mfe"], rows["symbol"].astype(str), exits.dt.strftime("%Y-%m-%d %H:%M")]
+                ),
+                hovertemplate=(
+                    "MAE %{x:.2%}<br>MFE %{customdata[0]:.2%}<br>Return %{y:.2%}"
+                    "<br>%{customdata[1]} · exit %{customdata[2]}<extra></extra>"
+                ),
+            )
+        )
+    _plain(fig, height=300)
+    fig.update_layout(legend={"orientation": "h", "y": 1.02, "yanchor": "bottom", "x": 0})
+    fig.update_xaxes(
+        title_text="MAE: worst move against the entry", tickformat="~%", rangemode="tozero"
+    )
+    fig.update_yaxes(title_text="Net return per trade", tickformat="~%", zerolinecolor="#c2ccd2")
+    return fig
+
+
+def _plain(fig: go.Figure, *, height: int) -> None:
+    """The console's Plotly look: white plot, light grid, Inter text."""
     fig.update_layout(
-        height=260,
+        height=height,
         margin={"l": 48, "r": 24, "t": 24, "b": 40},
-        bargap=0.05,
         template="plotly_white",
         paper_bgcolor="#ffffff",
         plot_bgcolor="#ffffff",
         font={"family": "Inter, system-ui, sans-serif", "size": 12, "color": "#47606d"},
         hoverlabel={"bgcolor": "#ffffff", "font_color": "#172b35", "bordercolor": "#dbe4e9"},
     )
-    fig.update_xaxes(title_text=label, tickformat="~%", gridcolor="#edf1f4", automargin=True)
+    fig.update_xaxes(gridcolor="#edf1f4", automargin=True)
     fig.update_yaxes(gridcolor="#edf1f4", automargin=True)
+
+
+def histogram(values: pd.Series, label: str) -> go.Figure:
+    fig = go.Figure(go.Histogram(x=values, name=label, nbinsx=40, marker_color=_EQUITY_COLOR))
+    _plain(fig, height=300)
+    fig.update_layout(bargap=0.05)
+    fig.update_xaxes(title_text=label, tickformat="~%")
     return fig

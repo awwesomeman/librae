@@ -386,6 +386,108 @@ def test_trade_sharpe_and_sqn_rest_on_net_trade_returns_of_every_pooled_run() ->
     assert np.isnan(single["trade_sharpe"]) and np.isnan(single["sqn"])
 
 
+def _bars(start: str, opens: list[float], highs: list[float], lows: list[float]) -> pd.DataFrame:
+    """Hourly bars from ``start``, each closing at the next one's open."""
+    closes = [*opens[1:], opens[-1]]
+    return pd.DataFrame(
+        {
+            "ts": pd.date_range(start, periods=len(opens), freq="h", tz="UTC"),
+            "open": opens,
+            "high": highs,
+            "low": lows,
+            "close": closes,
+        }
+    )
+
+
+def test_excursions_count_whole_bars_and_only_what_follows_a_fill_inside_a_bar() -> None:
+    from tests.console.sample_data import trade_excursions
+
+    bars = _bars("2026-03-01 00:00", [100, 101, 99, 102], [110, 104, 103, 130], [90, 95, 80, 60])
+    at = pd.Timestamp("2026-03-01", tz="UTC")
+    params = (
+        [0, 1, 2],
+        ["r"] * 3,
+        ["A"] * 3,
+        # At a bar's open, as a next-bar market order fills: bars 0 to 2 are whole.
+        # Inside bar 0 and inside bar 3: bar 0 counts its close, bars 1-2 whole, bar 3 its open.
+        # Inside one bar from entry to exit: nothing is known.
+        [at, at + pd.Timedelta(minutes=30), at + pd.Timedelta(minutes=10)],
+        [
+            at + pd.Timedelta(hours=3),
+            at + pd.Timedelta(hours=3, minutes=30),
+            at + pd.Timedelta(minutes=50),
+        ],
+        [3600] * 3,
+    )
+    rows = trade_excursions(params, lambda *_: bars).set_index("trade")
+    assert rows.loc[0, ["low", "high"]].tolist() == [80, 110]
+    assert rows.loc[1, ["low", "high"]].tolist() == [80, 104]
+    assert rows.loc[1, "bars"] == 4
+    assert rows.loc[2, "bars"] == 1 and rows.loc[2, ["low", "high"]].isna().all()
+    sql = " ".join(queries.TRADE_EXCURSIONS.split())
+    assert "DISTINCT ON (ts)" in sql and "ORDER BY ts, observed_at DESC NULLS LAST" in sql
+    assert "ts > t.entry_at - make_interval(secs => t.step) AND ts < t.exit_at" in sql
+    for branch in ("THEN b.low", "THEN b.high", "THEN b.close", "THEN b.open"):
+        assert branch in sql
+
+
+def test_mae_and_mfe_are_moves_against_and_for_the_side_in_entry_price_terms() -> None:
+    trades = pd.DataFrame(
+        {
+            "side": ["long", "short", "long", "long"],
+            "entry_price": [100.0, 100.0, 100.0, np.nan],
+            "exit_price": [104.0, 103.0, 70.0, np.nan],
+            "net_pnl": [4.0, -3.0, -30.0, 1.0],
+        }
+    )
+    rows = pd.DataFrame(
+        {
+            "trade": [0, 1, 2],
+            "bars": [5, 5, 0],
+            "low": [95.0, 95.0, np.nan],
+            "high": [108.0, 108.0, np.nan],
+        }
+    )
+    out = queries.with_excursions(trades, rows)
+    # A long's adverse move is down and a short's up; MFE is the other way.
+    assert out.loc[0, ["mae", "mfe"]].tolist() == pytest.approx([0.05, 0.08])
+    assert out.loc[1, ["mae", "mfe"]].tolist() == pytest.approx([0.08, 0.05])
+    # No stored bars, or no single entry price (a multi-leg trade): no excursion.
+    assert out.loc[2:, ["mae", "mfe"]].isna().all().all()
+    # The exit fill is a price the trade reached, whatever the bars say.
+    deeper = queries.with_excursions(trades.assign(exit_price=[90.0, 103.0, 70.0, np.nan]), rows)
+    assert deeper.loc[0, "mae"] == pytest.approx(0.10)
+    stats = queries.excursion_stats(out)
+    assert stats["avg_mae"] == pytest.approx(0.065) and stats["worst_mae"] == pytest.approx(0.08)
+    assert stats["edge_ratio"] == pytest.approx(0.065 / 0.065)
+    assert stats["excursion_trades"] == 2
+
+
+def test_excursions_read_single_leg_trades_and_stop_at_the_bar_bound(monkeypatch) -> None:
+    hedge = [
+        _exit_event(NOW, "B", 10.0, group_id="hedge"),
+        _exit_event(NOW, "C", -6.0, group_id="hedge"),
+    ]
+    events = pd.DataFrame([{**e, "run_id": "r"} for e in (_exit_event(NOW, "A", 5.0), *hedge)])
+    trades = queries.pooled_trades(events, pd.DataFrame())
+    exit_row = events.iloc[0]
+    assert trades.loc[0, ["entry_price", "exit_price"]].tolist() == [
+        exit_row["entry_price"],
+        exit_row["price"],
+    ]
+    assert trades.loc[1, ["entry_price", "exit_price"]].isna().all()
+    params, bars = queries.excursion_params(
+        trades, pd.DataFrame({"run_id": ["r"], "timeframe": ["M5"]})
+    )
+    held = (NOW - pd.Timestamp(exit_row["entry_at"])) / pd.Timedelta(minutes=5)
+    assert params[0] == [0] and params[1:3] == (["r"], ["A"]) and params[5] == [300]
+    assert bars == int(held + 2)
+    assert (
+        queries.excursion_params(trades, pd.DataFrame(columns=["run_id", "timeframe"]))[0] is None
+    )
+
+
 def test_trade_returns_drop_financing_older_than_cut_events(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

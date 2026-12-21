@@ -208,6 +208,29 @@ def event_page(events: pd.DataFrame, sql: str, params: tuple) -> pd.DataFrame:
     return own.iloc[offset : offset + size].reset_index(drop=True)
 
 
+def trade_excursions(params: tuple, bars_of) -> pd.DataFrame:
+    """``TRADE_EXCURSIONS`` over the bars ``bars_of(run_id, symbol, start, end)`` returns.
+
+    A bar wholly inside the trade counts its low and high, one holding the entry its close, one
+    holding the exit its open, one holding both nothing, as the SQL's CASE does.
+    """
+    rows = []
+    for trade, run_id, symbol, entry_at, exit_at, step in zip(*params, strict=True):
+        step = pd.Timedelta(seconds=step)
+        bars = bars_of(run_id, symbol, entry_at - step, exit_at)
+        bars = bars[(bars["ts"] > entry_at - step) & (bars["ts"] < exit_at)]
+        ends = bars["ts"] + step
+        whole, first, last = (
+            (bars["ts"] >= entry_at) & (ends <= exit_at),
+            (bars["ts"] < entry_at) & (ends <= exit_at),
+            (bars["ts"] >= entry_at) & (ends > exit_at),
+        )
+        lows = pd.concat([bars["low"][whole], bars["close"][first], bars["open"][last]])
+        highs = pd.concat([bars["high"][whole], bars["close"][first], bars["open"][last]])
+        rows.append((trade, len(bars), lows.min(), highs.max()))
+    return pd.DataFrame(rows, columns=["trade", "bars", "low", "high"])
+
+
 def bar_buckets(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
     """``RUN_BARS_BUCKETS`` over ``bars``: first open, highest high, lowest low, last close."""
     seconds, _, _, _, start, end = params
@@ -350,6 +373,12 @@ def _long_events(end: pd.Timestamp) -> pd.DataFrame:
     return pd.concat([opened, closed]).sort_values("ts", ignore_index=True)
 
 
+@functools.cache
+def _long_excursions(params: tuple) -> pd.DataFrame:
+    """The long run's trade excursions; a page reads them more than once."""
+    return trade_excursions(params, lambda run_id, symbol, start, end: long_bars(start, end))
+
+
 def _long_query(sql: str, params: tuple) -> pd.DataFrame | None:
     """The long run's rows for ``sql``, or None when the run is not what ``sql`` asks about."""
     end = _long_end()
@@ -397,7 +426,11 @@ def _long_query(sql: str, params: tuple) -> pd.DataFrame | None:
         return pd.DataFrame(
             [{"run_id": LONG_RUN, "account_id": LONG_ACCOUNT, "max_drawdown": -0.2261}]
         )
+    if sql == queries.TRADE_EXCURSIONS and LONG_RUN in params[1]:
+        return _long_excursions(tuple(tuple(column) for column in params))
     run_id = params[2] if sql == queries.RUN_BARS_BUCKETS else (params[0] if params else None)
+    if isinstance(run_id, list):
+        run_id = run_id[0] if run_id else None
     if run_id != LONG_RUN:
         return None
     if sql == queries.RUN_ACCOUNTS:
@@ -459,6 +492,10 @@ def _long_query(sql: str, params: tuple) -> pd.DataFrame | None:
         return _long_events(end).iloc[::-1].head(params[-1]).reset_index(drop=True)
     if sql in (queries.POSITION_EVENT_COUNT, queries.POSITION_EVENT_PAGE):
         return event_page(_long_events(end), sql, params)
+    if sql == queries.TRADE_EVENTS:
+        return _long_events(end).assign(run_id=LONG_RUN)
+    if sql == queries.RUN_TIMEFRAMES:
+        return pd.DataFrame({"run_id": [LONG_RUN], "timeframe": ["M1"]})
     if sql in (queries.FINANCING_CASH_FLOWS, queries.OPEN_POSITIONS, queries.RUN_DATA_GAPS):
         frame = query(sql, ("run-backtest", *params[1:]))
         return frame.iloc[:0] if sql != queries.RUN_DATA_GAPS else frame.assign(data_gaps=None)
@@ -518,6 +555,9 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
     frame = query(sql, params)
     if sql == queries.TRADE_EVENTS and params[1] == "USD-main":
         earlier = "run-trend-2" if "run-trend-2" in params[0] else "first"
+        # Each trade fills at the open of the bars it spans, so its excursions are the bars'.
+        opens = query(queries.RUN_BARS_BETWEEN, ("run-trend", "BTCUSDT", days[0], end))
+        opens = opens.set_index("ts")["open"]
         closes = (
             frame[frame.event_type == "close"]
             .iloc[:3]
@@ -526,8 +566,11 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
                 realized_pnl=[100000, -3000, 8000],
                 ts=days[1:],
                 entry_at=days[:-1],
+                entry_price=opens.reindex(days[:-1]).to_numpy(),
+                price=opens.reindex(days[1:]).to_numpy(),
             )
         )
+        closes["notional"] = closes["price"] * closes["fill_quantity"]
         return closes[closes["run_id"].isin(params[0])]
     if long is not None:
         frame = pd.concat([frame, long], ignore_index=True)
@@ -1029,6 +1072,13 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
         )[["run_id", "symbol", "ts", "calendar_id", "session_mode"]]
     if sql == queries.TRADE_EVENTS:
         return events.assign(run_id=params[0][0])
+    if sql == queries.RUN_TIMEFRAMES:
+        return pd.DataFrame({"run_id": params[0], "timeframe": "H1"})
+    if sql == queries.TRADE_EXCURSIONS:
+        return trade_excursions(
+            params,
+            lambda run_id, symbol, start, end: eth_bars if symbol == "ETHUSDT" else long_bars,
+        )
     if sql == queries.TRADE_FINANCING:
         return financing.iloc[:0].assign(run_id=None)
     if sql == queries.POSITION_EVENTS:
