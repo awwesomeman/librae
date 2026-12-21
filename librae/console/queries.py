@@ -215,13 +215,18 @@ def deployment_history(rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
 
     A restarted run can record its first points on bars older than the last bar its
     predecessor recorded. Those points move to the predecessor's last time and keep their
-    P&L. Runs overlap only when a run recorded a bar after a later run had started.
+    P&L. Runs overlap when an earlier run's recorded end, or the start of its last bar,
+    comes after a later run's start. A run without a recorded end is judged by its last bar
+    alone, which misses an overlap shorter than a bar plus the bar's delay.
     """
     ordered = rows.sort_values(["started_at", "run_id", "ts"])
     if not np.isfinite(ordered["equity"].astype(float)).all():
         raise ValueError("Missing equity prevents chaining these runs.")
     by_run = ordered.groupby("run_id", sort=False)
-    if (by_run["ts"].last().cummax().shift() > by_run["started_at"].first()).any():
+    last_bar = by_run["ts"].last()
+    ended = pd.to_datetime(by_run["ended_at"].first(), utc=True).fillna(last_bar)
+    reached = last_bar.where(last_bar > ended, ended)
+    if (reached.cummax().shift() > by_run["started_at"].first()).any():
         raise ValueError("Run periods overlap. Their P&L cannot be chained.")
     ordered = ordered.assign(ts=ordered["ts"].cummax())
     by_run = ordered.groupby("run_id", sort=False)
