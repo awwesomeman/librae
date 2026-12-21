@@ -507,7 +507,6 @@ def build_run(strategy_name: str, run_file: str) -> tuple[RunConfig, RunOptions]
         symbol_cost_overrides=symbol_cost_overrides,
         instrument_overrides=instrument_overrides,
         description=scfg.get("description"),
-        display_timeframe=scfg.get("display_timeframe"),
         runtime=RuntimePolicy(
             poll_seconds=args.poll_seconds,
             reconciliation_interval_seconds=reconciliation_interval_seconds,

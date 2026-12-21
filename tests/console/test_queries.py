@@ -675,14 +675,6 @@ def test_run_info_rows_show_a_live_run_and_dash_what_is_missing() -> None:
     assert "Data Source By Symbol" not in rows
     assert rows["Check Interval"] == queries.EMPTY
     assert rows["Ended"] == "2026-03-01 12:00:00 UTC"
-    # A display timeframe shows after the timeframe only where the run set one.
-    assert "Display Timeframe" not in rows
-    backtest["display_timeframe"] = "H4"
-    shown = queries.run_info_rows(backtest)
-    labels = [label for label, _ in shown]
-    assert labels[labels.index("Timeframe") + 1] == "Display Timeframe"
-    assert dict(shown)["Display Timeframe"] == "H4"
-    assert "Display Timeframe" in queries.RUN_INFO_HINTS
 
 
 def test_run_info_rows_show_decide_at_as_clock_times_of_the_calendar() -> None:

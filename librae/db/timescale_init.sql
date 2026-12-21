@@ -31,12 +31,12 @@ CREATE TABLE IF NOT EXISTS librae_schema_revision (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 INSERT INTO librae_schema_revision (singleton, revision)
-VALUES (TRUE, 17)
+VALUES (TRUE, 16)
 ON CONFLICT (singleton) DO NOTHING;
 DO $$
 BEGIN
-    IF (SELECT revision FROM librae_schema_revision WHERE singleton = TRUE) <> 17 THEN
-        RAISE EXCEPTION 'database schema revision does not match bootstrap revision 17';
+    IF (SELECT revision FROM librae_schema_revision WHERE singleton = TRUE) <> 16 THEN
+        RAISE EXCEPTION 'database schema revision does not match bootstrap revision 16';
     END IF;
 END
 $$;
@@ -153,8 +153,6 @@ CREATE TABLE IF NOT EXISTS backtest_runs (
     -- as [{"symbol": ..., "date": "YYYY-MM-DD"}]: a position held across one has its
     -- P&L land on the next bar. NULL where the run did not record them.
     data_gaps       JSONB,
-    -- The bar length the console draws the run at by default; not part of config_hash.
-    display_timeframe TEXT,
     CONSTRAINT chk_mode CHECK (mode IN ('backtest', 'sim', 'live')),
     CONSTRAINT chk_run_data_sources_object
         CHECK (jsonb_typeof(data_source_by_symbol) = 'object'),
@@ -547,13 +545,6 @@ BEGIN
              AND table_name = 'backtest_runs'
              AND column_name = 'data_gaps'
        )
-       OR NOT EXISTS (
-           SELECT 1
-           FROM information_schema.columns
-           WHERE table_schema = current_schema()
-             AND table_name = 'backtest_runs'
-             AND column_name = 'display_timeframe'
-       )
        OR (
            SELECT count(*)
            FROM pg_constraint
@@ -614,7 +605,7 @@ BEGIN
            WHERE indexrelid = to_regclass(target || '.idx_run_bars_unique')
              AND indnullsnotdistinct
        ) THEN
-        RAISE EXCEPTION 'bootstrap did not produce the complete Librae schema revision 17';
+        RAISE EXCEPTION 'bootstrap did not produce the complete Librae schema revision 16';
     END IF;
 END
 $$;

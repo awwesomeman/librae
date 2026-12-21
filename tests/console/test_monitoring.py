@@ -76,6 +76,17 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
     assert not app.exception
     # The runs since the capital change chain: UTC daily changes in thousands are −3 and +8;
     # the first day holds only the starting point, so it is no observation.
+    # The trades' prices come from the sample's bars, which move with the clock, so their
+    # quality and excursion figures are worked out here from the same rows.
+    current = "run-trend" if mode == "sim" else "run-carry"
+    events = preview_query(queries.TRADE_EVENTS, (["second", current], "USD-main", 0))
+    trades = queries.pooled_trades(events, events.iloc[:0])
+    params, _ = queries.excursion_params(
+        trades, preview_query(queries.RUN_TIMEFRAMES, (["second", current],))
+    )
+    trades = queries.with_excursions(trades, preview_query(queries.TRADE_EXCURSIONS, params))
+    stats = queries.trade_stats(trades) | queries.excursion_stats(trades)
+    assert stats["excursion_trades"] == 2 and stats["avg_mae"] > 0
     assert _results(app) == {
         "Total Return": "+5.00%",
         "Net P&L (USD)": "+5,000",
@@ -86,12 +97,11 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
         "Trades": "2",
         "Win Rate": "50.0%",
         "Profit Factor": "2.67",
-        "Trade Sharpe": "0.32",
-        "SQN": "0.45",
-        # Both trades span a day of hourly bars; their worst moves against them are their MAE.
-        "Avg MAE": "0.51%",
-        "Worst MAE": "0.89%",
-        "Edge Ratio": "1.92",
+        "Trade Sharpe": f"{stats['trade_sharpe']:.2f}",
+        "SQN": f"{stats['sqn']:.2f}",
+        "Avg MAE": f"{stats['avg_mae']:.2%}",
+        "Worst MAE": f"{stats['worst_mae']:.2%}",
+        "Edge Ratio": f"{stats['edge_ratio']:.2f}",
     }
     assert app.metric[0].value == ("113,200.00" if mode == "sim" else "105,400.00")
     assert app.metric[1].value == "0"
@@ -461,32 +471,6 @@ def test_a_long_minute_backtest_is_drawn_whole_and_its_figures_cover_every_bar(
     minutes = _specs(app)[0]["series"][0]["data"]
     assert len(minutes) <= queries.MAX_POINTS + 1 and minutes[-1][0] == equity[-1][0]
     assert any(f"its latest {queries.MAX_POINTS:,} bars" in c.value for c in app.caption)
-
-
-@pytest.mark.parametrize("section", ["Performance", "Positions"])
-def test_a_runs_display_timeframe_is_the_charts_default_and_bars_still_override(
-    section, monkeypatch
-) -> None:
-    def read(sql, params=()):
-        frame = preview_query(sql, params)
-        return frame.assign(display_timeframe="H4") if sql == queries.RUN_INFO else frame
-
-    monkeypatch.setattr(db, "query", read)
-    app = _long_app(section).run()
-    assert not app.exception
-    assert _bar_step(app) == 4 * 3600
-    control = next(c for c in app.segmented_control if "_bars_" in c.key)
-    assert control.value == "Auto"
-    html = " ".join(e.proto.body for e in app.get("html"))
-    assert "Auto: H4, the run&#x27;s display timeframe" in html
-    control.set_value("D1").run()
-    assert _bar_step(app) == 86400
-
-
-def _bar_step(app: AppTest) -> int:
-    """The usual time between consecutive points of the page's first chart, in seconds."""
-    times = pd.Series([row[0] for row in _specs(app)[0]["series"][0]["data"]])
-    return int(times.diff().median())
 
 
 @pytest.mark.parametrize("section", ["Performance", "Positions"])

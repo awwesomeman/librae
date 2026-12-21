@@ -434,7 +434,7 @@ def _history(selected: common.Selection) -> None:
         st.info("No equity points for this account.")
         return
     timeframe = selected.run["timeframe"]
-    resolution = common.display_timeframe(run_id) or queries.span_resolution(timeframe, *span)
+    resolution = queries.span_resolution(timeframe, *span)
 
     if selected.run["mode"] == "backtest":
         resolution = _equity_chart(run_id, account_id, timeframe, span, resolution)

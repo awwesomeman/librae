@@ -261,10 +261,8 @@ def _fills(selected: common.Selection) -> None:
         entries = _fills_of(events, symbol)
         entries = entries.loc[entries["event_type"] == "open", "ts"] if not entries.empty else None
         auto = (
-            common.display_timeframe(run_id)
-            or (queries.trade_resolution(timeframe, entries) if entries is not None else None)
-            or timeframe
-        )
+            queries.trade_resolution(timeframe, entries) if entries is not None else None
+        ) or timeframe
         resolution = common.resolution_control(
             f"librae_positions_bars_{run_id}",
             queries.resolution_options(timeframe),

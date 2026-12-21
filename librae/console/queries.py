@@ -110,8 +110,7 @@ RUN_STATE = """
 RUN_INFO = """
     SELECT run_id, mode, symbols, timeframe, session_mode, data_source,
            data_source_by_symbol, primary_subscriptions, poll_seconds,
-           started_at, ended_at, params, execution_policy, risk_policy, description,
-           display_timeframe
+           started_at, ended_at, params, execution_policy, risk_policy, description
     FROM backtest_runs
     WHERE run_id = %s
 """
@@ -1250,8 +1249,6 @@ RUN_INFO_HINTS = {
     f"\u2022 Stalled: no report for {HEARTBEAT_STALE_AFTER_POLLS} intervals\n"
     "\u2022 Set by: runtime.poll_seconds (--poll-seconds), else a tenth of the "
     "timeframe, 5 to 300 seconds",
-    "Display Timeframe": "Bars the charts draw by default\n"
-    "\u2022 Set by: strategy.display_timeframe; the Bars control overrides it",
     "Decides": "When the strategy is called\n"
     "\u2022 Set by: execution.decide_at; bars are still read at the timeframe",
 }
@@ -1277,11 +1274,6 @@ def run_info_rows(row: pd.Series) -> list[tuple[str, str]]:
         ("Mode", _text(row["mode"])),
         ("Symbols", _text(row["symbols"])),
         ("Timeframe", _text(row["timeframe"])),
-        *(
-            [("Display Timeframe", _text(row["display_timeframe"]))]
-            if isinstance(row.get("display_timeframe"), str)
-            else []
-        ),
         ("Decides", _decides(row)),
         ("Bar Sessions", _BAR_SESSIONS.get(row["session_mode"], _text(row["session_mode"]))),
         ("Data Source", _text(row["data_source"])),

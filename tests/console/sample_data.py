@@ -96,10 +96,6 @@ Size: equal notional legs, 40% of equity.""",
 }
 
 
-# The one run that sets the bars its charts open on (strategy.display_timeframe).
-DISPLAY_TIMEFRAMES = {"run-trend-backtest": "H4"}
-
-
 # A sim run whose market is closed (a weekend, a holiday or between sessions), and one
 # whose account went bankrupt; the other sim and live runs have their own states.
 CLOSED_RUN = "run-opening-range"
@@ -857,7 +853,6 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
                     if live
                     else {},
                     "description": DESCRIPTIONS.get(params[0]),
-                    "display_timeframe": DISPLAY_TIMEFRAMES.get(params[0]),
                 }
             ]
         )

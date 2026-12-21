@@ -537,7 +537,7 @@
   }
 
   // Only the reader's own pan or zoom asks: the view a chart opens on keeps the bars it opened
-  // with, which follow the run's display timeframe or the spacing of its trades.
+  // with, which follow the span shown or the spacing of its trades.
   function scheduleAsk() {
     if (!current || !current.lazy || moving || !touched) return;
     clearTimeout(askTimer);
