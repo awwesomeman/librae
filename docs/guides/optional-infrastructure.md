@@ -349,6 +349,18 @@ network. A candle chart opens on its newest bars and a performance chart on the
 whole curve. Dragging pans, scrolling zooms, the price axis fits the visible
 range, and **Latest** returns to the newest bars.
 
+Account Equity and Price And Fills load their bars as the reader moves, as a
+TradingView chart's datafeed does (`getBars` for the visible range): when the
+view runs past the bars loaded, or is short enough to draw at finer bars, the
+chart sends the span in view back as the component's value, and the page reads
+it with `queries.view_window`, the view and as much again either side, at the
+finest resolution whose buckets fit `queries.MAX_POINTS`. The new bars replace
+the old with the view kept on the same times, and **Latest** and **All** read
+the newest bars or the whole series where they are not loaded. A view in
+Account Equity measures its drawdown from the highest daily close before it.
+Choosing bars under **Bars** fixes the resolution and opens the chart afresh;
+zooming then reads that resolution for the span in view.
+
 A chart's display resolution is apart from the resolution the run executes on.
 Each chart reads at most `queries.MAX_POINTS` UTC-aligned buckets (as
 TimescaleDB `time_bucket` places them, weeks from Monday), aggregated in the

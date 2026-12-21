@@ -284,13 +284,33 @@ def _fills(selected: common.Selection) -> None:
     else:
         # A chosen trade is the subject, so the open position matters only on the latest view.
         held = None if trade is not None else _held(run_id, account_id, symbol, marks)
-        start, end = queries.price_window(
-            timeframe,
-            resolution,
-            marks.loc[marks["symbol"] == symbol, "ts"].max(),
-            None if trade is None else (trade["entry_at"], trade["exit_at"]),
-            None if held is None else held["entry_at"],
+        newest = marks.loc[marks["symbol"] == symbol, "ts"].max()
+        chosen = st.session_state.get(f"librae_positions_bars_{run_id}")
+        override = None if chosen in (None, common.AUTO) else chosen
+        # Reduces and the final close of one position share an entry time, so the exit is part
+        # of the key: each trade gets its own chart and is fitted to the view. One chart per
+        # Bars choice too; zooming keeps it and reads the span in view.
+        subject = "latest" if trade is None else f"{trade['entry_at']}_{trade['exit_at']}"
+        key = f"fills_{run_id}_{account_id}_{symbol}_{subject}_{chosen or common.AUTO}"
+        request = st.session_state.get(key)
+        view = charts.requested_view(request)
+        oldest = db.query(queries.FIRST_BAR, (run_id, symbol))
+        bounds = (
+            None if oldest.empty else pd.Timestamp(oldest["ts"].iloc[0]),
+            newest + interval_to_timedelta(timeframe),
         )
+        if view is None:
+            start, end = queries.price_window(
+                timeframe,
+                resolution,
+                newest,
+                None if trade is None else (trade["entry_at"], trade["exit_at"]),
+                None if held is None else held["entry_at"],
+            )
+        else:
+            resolution, start, end = queries.view_window(
+                timeframe, view, override, bounds, source_bars=True
+            )
         if resolution == timeframe:
             bars = common.history(queries.RUN_BARS_BETWEEN, (run_id, symbol, start, end))
         else:
@@ -313,9 +333,6 @@ def _fills(selected: common.Selection) -> None:
             # Fills before the first bar stay: the chart drops their markers but needs them
             # to know what was held when the window opens.
             markers = markers[markers["ts"] < bars["ts"].max() + step]
-            # Reduces and the final close of one position share an entry time, so the exit
-            # is part of the key: each trade gets its own chart and is fitted to the view.
-            span = "latest" if trade is None else f"{trade['entry_at']}_{trade['exit_at']}"
             line = None
             if held is not None:
                 line = charts.open_position(
@@ -325,17 +342,23 @@ def _fills(selected: common.Selection) -> None:
                     held["mtm_pnl"],
                     held["entry_at"],
                 )
-            charts.show(
-                charts.candles_with_markers(
-                    bars, markers, fit_all=trade is not None, position=line
-                ),
-                key=f"fills_{run_id}_{account_id}_{symbol}_{span}_{resolution}",
+            spec = charts.candles_with_markers(
+                bars, markers, fit_all=trade is not None, position=line
             )
-            if resolution != timeframe:
-                st.caption(
-                    f"{resolution} bars built from the run's {timeframe} bars, in UTC-aligned "
-                    "buckets; each fill sits on the bar that holds it."
-                )
+            finer = (
+                None if override else queries.finer_below(timeframe, resolution, source_bars=True)
+            )
+            charts.show(
+                charts.zoomable(spec, resolution, bounds, finer_below=finer, request=request),
+                key=key,
+            )
+            built = (
+                f"{resolution} bars built from the run's {timeframe} bars, in UTC-aligned "
+                "buckets; each fill sits on the bar that holds it. "
+                if resolution != timeframe
+                else ""
+            )
+            st.caption(f"{built}Drag to pan, scroll to zoom: a closer view loads finer bars.")
 
     ui.section_header(
         "Closed Trades",

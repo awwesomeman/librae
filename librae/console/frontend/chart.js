@@ -4,6 +4,12 @@
 // "streamlit:render" message on every rerun, report the frame height back.
 // A rerun with the same series layout updates the data in place, so a reader
 // who panned or zoomed keeps the view through an automatic refresh.
+//
+// A zoomable chart (spec.lazy) works as a TradingView datafeed does: when the
+// reader's view runs past the bars loaded, or is too narrow for their
+// resolution, it sends the span in view as its component value; Python reads
+// that span at a resolution that fits and sends new bars, which replace the old
+// ones with the view kept on the same times.
 (() => {
   "use strict";
 
@@ -34,6 +40,18 @@
   let gapBands = null;
   let fillsHidden = false;
   let markersByTime = new Map();
+  // The last span asked for, so one is never asked twice in a row; a view to show once the
+  // answer to a button's request arrives; set while the chart moves its own view.
+  let lastSent = null;
+  let pendingView = null;
+  let moving = false;
+  let askTimer = null;
+  // Whether the reader has panned or zoomed since the chart opened; until then a chart that
+  // opens on all its data fits it again whenever the plot is resized, as it is when the frame
+  // first gets its width.
+  let touched = false;
+  // A view's ask waits this long after the last pan or zoom step.
+  const ASK_DELAY_MS = 400;
 
   function post(type, fields) {
     window.parent.postMessage({ isStreamlitMessage: true, type, ...fields }, "*");
@@ -451,6 +469,81 @@
     };
   }
 
+  // A view as times, in the chart's seconds. A logical index past either end of the data is
+  // whitespace, which counts in whole bars of the data's step from the nearest point.
+  function timeAt(logical) {
+    const data = handles[0].data;
+    const step = current.lazy.step;
+    const last = data.length - 1;
+    if (logical <= 0) return data[0].time + logical * step;
+    if (logical >= last) return data[last].time + (logical - last) * step;
+    const index = Math.floor(logical);
+    return data[index].time + (logical - index) * (data[index + 1].time - data[index].time);
+  }
+
+  function logicalAt(time) {
+    const data = handles[0].data;
+    const step = current.lazy.step;
+    const last = data.length - 1;
+    if (time <= data[0].time) return (time - data[0].time) / step;
+    if (time >= data[last].time) return last + (time - data[last].time) / step;
+    let low = 0;
+    let high = last;
+    while (high - low > 1) {
+      const middle = (low + high) >> 1;
+      if (data[middle].time <= time) low = middle;
+      else high = middle;
+    }
+    return low + (time - data[low].time) / (data[high].time - data[low].time);
+  }
+
+  function viewTimes() {
+    const range = chart.timeScale().getVisibleLogicalRange();
+    if (!range || !handles[0].data.length) return null;
+    return [timeAt(range.from), timeAt(range.to)];
+  }
+
+  function showTimes([from, to]) {
+    moving = true;
+    chart.timeScale().setVisibleLogicalRange({ from: logicalAt(from), to: logicalAt(to) });
+    requestAnimationFrame(() => requestAnimationFrame(() => { moving = false; }));
+  }
+
+  function ask(range, view) {
+    const span = [Math.floor(range[0]), Math.ceil(range[1])];
+    const key = JSON.stringify(span);
+    if (key === lastSent) return;
+    lastSent = key;
+    pendingView = view ? { key, view } : null;
+    post("streamlit:setComponentValue", { value: { from: span[0], to: span[1] }, dataType: "json" });
+  }
+
+  // Ask for the span in view when the bars loaded no longer serve it: it runs past their ends
+  // (where the series goes on), or it is short enough that Python would read it at a finer
+  // resolution (lazy.finer_below seconds, which Python sets from the same rule it reads by).
+  function askIfNeeded() {
+    if (!current.lazy || moving || !handles[0].data.length) return;
+    const view = viewTimes();
+    if (!view) return;
+    const data = handles[0].data;
+    const [first, last] = [data[0].time, data[data.length - 1].time];
+    const [start, end] = current.lazy.bounds;
+    const margin = (view[1] - view[0]) * 0.02;
+    const before = view[0] < first - margin && (start === null || first > start);
+    const after = view[1] > last + margin && (end === null || last < end);
+    const finer = current.lazy.finer_below;
+    const coarse = finer !== null && view[1] - view[0] < finer;
+    if (before || after || coarse) ask(view);
+  }
+
+  // Only the reader's own pan or zoom asks: the view a chart opens on keeps the bars it opened
+  // with, which follow the run's display timeframe or the spacing of its trades.
+  function scheduleAsk() {
+    if (!current || !current.lazy || moving || !touched) return;
+    clearTimeout(askTimer);
+    askTimer = setTimeout(askIfNeeded, ASK_DELAY_MS);
+  }
+
   function build(spec) {
     hideTip();
     if (chart) chart.remove();
@@ -496,7 +589,10 @@
     handles[0].api.attachPrimitive(ribbon);
     gapBands = gapPrimitive();
     handles[0].api.attachPrimitive(gapBands);
-    chart.timeScale().subscribeVisibleLogicalRangeChange(placeMarkers);
+    chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
+      placeMarkers();
+      scheduleAsk();
+    });
     chart.subscribeCrosshairMove((param) => {
       showTip(param);
       if (param.time === undefined) {
@@ -510,7 +606,17 @@
     });
   }
 
-  function fill(spec) {
+  function fill(spec, fresh) {
+    // New bars for a zoomable chart can start elsewhere or have another step, so the view is
+    // kept by its times: the reader's own, or the one a button asked for.
+    const lazy = !fresh && spec.lazy && current.lazy;
+    const answered = spec.lazy && spec.lazy.request && JSON.stringify([spec.lazy.request.from, spec.lazy.request.to]);
+    let view = lazy ? viewTimes() : null;
+    if (pendingView && pendingView.key === answered) {
+      view = pendingView.view;
+      pendingView = null;
+    }
+    current = spec;
     spec.series.forEach((series, index) => {
       const data = rows(series);
       handles[index].api.applyOptions(options(series));
@@ -525,21 +631,28 @@
     spec.pane_heights.forEach((height, index) => {
       if (height && panes[index]) panes[index].setHeight(height);
     });
+    if (view && handles[0].data.length) showTimes(view);
   }
 
   function render(spec) {
+    // Where the view opens (focus_from) is not part of the layout: new bars for a zoomed view
+    // can move the entry's bar, and the view stays wherever the reader put it.
     const nextLayout = JSON.stringify([
       spec.height,
       spec.recent,
       spec.fit_all,
-      spec.focus_from,
       spec.series.map(({ type, name, pane, color }) => [type, name, pane, color]),
     ]);
-    current = spec;
     const fresh = nextLayout !== layout;
-    if (fresh) build(spec);
+    if (fresh) {
+      current = spec;
+      build(spec);
+      lastSent = null;
+      pendingView = null;
+      touched = false;
+    }
     layout = nextLayout;
-    fill(spec);
+    fill(spec, fresh);
     if (fresh && spec.fit_all) chart.timeScale().fitContent();
     else if (fresh) showRecent();
     placeMarkers();
@@ -547,12 +660,31 @@
     post("streamlit:setFrameHeight", { height: frame.getBoundingClientRect().height });
   }
 
-  new ResizeObserver(() => placeMarkers()).observe(plot);
+  new ResizeObserver(() => {
+    if (chart && !touched && current && current.fit_all) chart.timeScale().fitContent();
+    placeMarkers();
+  }).observe(plot);
+  for (const kind of ["wheel", "mousedown", "touchstart", "keydown"]) {
+    plot.addEventListener(kind, () => { touched = true; }, { passive: true, capture: true });
+  }
+  // A zoomable chart's buttons ask for bars it has not loaded: the series' end, or all of it.
   document.getElementById("latest").addEventListener("click", () => {
-    if (chart) showRecent();
+    if (!chart) return;
+    const data = handles[0].data;
+    const end = current.lazy && current.lazy.bounds[1];
+    const view = current.lazy && viewTimes();
+    if (view && end !== null && data.length && data[data.length - 1].time < end) {
+      const length = view[1] - view[0];
+      ask([end - length, end], [end - length, end + 2 * current.lazy.step]);
+    } else showRecent();
   });
   document.getElementById("all").addEventListener("click", () => {
-    if (chart) chart.timeScale().fitContent();
+    if (!chart) return;
+    const data = handles[0].data;
+    const [start, end] = current.lazy ? current.lazy.bounds : [null, null];
+    if (start !== null && end !== null && data.length && (data[0].time > start || data[data.length - 1].time < end)) {
+      ask([start, end], [start, end]);
+    } else chart.timeScale().fitContent();
   });
   window.addEventListener("message", (event) => {
     if (event.source !== window.parent || !event.data) return;

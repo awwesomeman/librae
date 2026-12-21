@@ -489,6 +489,43 @@ def _bar_step(app: AppTest) -> int:
     return int(times.diff().median())
 
 
+@pytest.mark.parametrize("section", ["Performance", "Positions"])
+def test_a_zoomed_chart_reads_finer_bars_for_its_view_and_the_bars_control_still_rules(
+    section, monkeypatch
+) -> None:
+    from librae.console import charts
+
+    from tests.console.sample_data import LONG_ACCOUNT, LONG_RUN, LONG_SYMBOL
+
+    monkeypatch.setattr(db, "query", preview_query)
+    app = _long_app(section).run()
+    assert not app.exception
+    opened = _specs(app)[0]
+    assert opened["lazy"]["request"] is None and opened["lazy"]["finer_below"]
+    # The chart sends the span in view, as a datafeed's chart asks for its visible range.
+    start = pd.Timestamp("2020-06-01 00:00", tz="UTC")
+    sent = charts._seconds(pd.Series([start, start + pd.Timedelta(days=2)]))
+    view = {"from": int(sent.iloc[0]), "to": int(sent.iloc[1])}
+    if section == "Performance":
+        key = f"equity_{LONG_RUN}_{LONG_ACCOUNT}_Auto"
+    else:
+        key = f"fills_{LONG_RUN}_{LONG_ACCOUNT}_{LONG_SYMBOL}_latest_Auto"
+    app.session_state[key] = view
+    app.run()
+    assert not app.exception
+    zoomed = _specs(app)[0]
+    times = [row[0] for row in zoomed["series"][0]["data"]]
+    assert zoomed["lazy"]["request"] == view and zoomed["lazy"]["step"] == 300
+    assert times[0] <= view["from"] and times[-1] >= view["to"] and len(times) <= queries.MAX_POINTS
+    assert any("a closer view loads finer bars" in c.value for c in app.caption)
+    # Choosing bars opens another chart, on its own default view.
+    control = next(c for c in app.segmented_control if "_bars_" in c.key)
+    control.set_value("H1").run()
+    chosen = _specs(app)[0]
+    assert chosen["lazy"]["request"] is None and chosen["lazy"]["finer_below"] is None
+    assert chosen["lazy"]["step"] == 3600
+
+
 def test_a_strategy_trading_once_a_day_on_minute_bars_charts_hourly_bars(monkeypatch) -> None:
     from librae.console import charts
 

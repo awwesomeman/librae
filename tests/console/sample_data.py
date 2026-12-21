@@ -484,6 +484,8 @@ def _long_query(sql: str, params: tuple) -> pd.DataFrame | None:
                 "session_mode": ["extended"],
             }
         )
+    if sql == queries.FIRST_BAR:
+        return pd.DataFrame({"ts": [LONG_START]})
     if sql == queries.RUN_BARS_BETWEEN:
         return long_bars(params[2], params[3]).iloc[::-1].reset_index(drop=True)
     if sql == queries.RUN_BARS_BUCKETS:
@@ -1092,6 +1094,9 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
     if sql == queries.RUN_BARS_BUCKETS:
         series = eth_bars if params[3] == "ETHUSDT" else long_bars
         return bar_buckets(series, params)
+    if sql == queries.FIRST_BAR:
+        series = eth_bars if params[1] == "ETHUSDT" else long_bars
+        return series[["ts"]].head(1)
     if sql == queries.RUN_BARS_BETWEEN:
         start, end = pd.Timestamp(params[2]), pd.Timestamp(params[3])
         series = eth_bars if params[1] == "ETHUSDT" else long_bars

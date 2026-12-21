@@ -1070,7 +1070,85 @@ def equity_window(
     ), last
 
 
-# The bars of one symbol between two times, newest first; see RUN_BARS.
+# A zoomed chart reads the span in view and as much again either side, so a reader can pan
+# before the next read: VIEW_SHARE times the view, at a resolution that fits MAX_POINTS.
+VIEW_SHARE = 3
+
+
+def _bucket_limit(timeframe: str, resolution: str, source_bars: bool) -> int:
+    """The most ``resolution`` buckets a chart reads; see ``view_window``."""
+    if not source_bars:
+        return MAX_POINTS
+    bars = MAX_SOURCE_BARS * interval_to_timedelta(timeframe) // interval_to_timedelta(resolution)
+    return min(MAX_POINTS, max(1, bars))
+
+
+def finer_below(timeframe: str, resolution: str, *, source_bars: bool = False) -> int | None:
+    """The view length, in seconds, under which ``view_window`` reads finer bars than
+    ``resolution``: its padded span then fits the next finer resolution. None at the finest."""
+    options = resolution_options(timeframe)
+    at = options.index(resolution) if resolution in options else 0
+    if at == 0:
+        return None
+    finer = options[at - 1]
+    buckets = _bucket_limit(timeframe, finer, source_bars) // VIEW_SHARE - 1
+    return bucket_seconds(finer) * max(buckets, 1)
+
+
+def view_window(
+    timeframe: str,
+    view: tuple[pd.Timestamp, pd.Timestamp],
+    resolution: str | None = None,
+    bounds: tuple[pd.Timestamp | None, pd.Timestamp | None] = (None, None),
+    *,
+    source_bars: bool = False,
+) -> tuple[str, pd.Timestamp, pd.Timestamp]:
+    """The resolution and the span a chart reads for the span ``view`` in it, as a datafeed would.
+
+    The span is ``view`` with its length added either side, within ``bounds`` (the series'
+    first and last time, where known). ``resolution`` is the reader's choice of bars, else the
+    finest of ``resolution_options`` that draws the span in ``MAX_POINTS`` buckets, and with
+    ``source_bars`` from at most ``MAX_SOURCE_BARS`` of the run's own bars, which a price bucket
+    aggregates. A span with more keeps that many buckets around the view's middle. It runs from
+    the start of one bucket to the last instant of another, as ``price_window``'s does.
+    """
+    start, end = sorted(pd.Timestamp(t) for t in view)
+    options = resolution_options(timeframe)
+
+    def limit(option: str) -> int:
+        return _bucket_limit(timeframe, option, source_bars)
+
+    def padded(option: str) -> tuple[pd.Timestamp, pd.Timestamp]:
+        length = max(end - start, interval_to_timedelta(option))
+        first, last = start - length, end + length
+        if bounds[0] is not None:
+            first = max(first, pd.Timestamp(bounds[0]))
+        if bounds[1] is not None:
+            last = min(last, pd.Timestamp(bounds[1]))
+        return first, max(first, last)
+
+    if resolution is None:
+        resolution = next(
+            (r for r in options if bucket_count(*padded(r), r) <= limit(r)), options[-1]
+        )
+    step = interval_to_timedelta(resolution)
+    first, last = (bucket_start(t, resolution) for t in padded(resolution))
+    most = limit(resolution)
+    if (last - first) // step + 1 > most:
+        first = bucket_start(start + (end - start) / 2, resolution) - (most // 2) * step
+        last = first + (most - 1) * step
+    return resolution, first, last + step - pd.Timedelta(microseconds=1)
+
+
+# The time of a symbol's first stored bar, where a zoomed price chart stops reading back.
+FIRST_BAR = """
+    SELECT ts
+    FROM run_bars
+    WHERE run_id = %s AND symbol = %s
+    ORDER BY ts
+    LIMIT 1
+"""
+
 RUN_BARS_BETWEEN = """
     SELECT DISTINCT ON (ts) ts, open, high, low, close
     FROM run_bars
@@ -1562,21 +1640,27 @@ def directory_order(table: pd.DataFrame) -> pd.DataFrame:
     return table.loc[order].reset_index(drop=True)
 
 
-def with_drawdown(equity: pd.DataFrame) -> pd.DataFrame:
+def with_drawdown(equity: pd.DataFrame, prior_peak: float | None = None) -> pd.DataFrame:
     """Add ``drawdown`` (a fraction) and ``drawdown_amount`` (in the account's currency).
 
     Both come from equity against its running peak, the first row counting
     as the starting peak (``drawdown_from_peak``, the definition the stored
     performance summary uses), so a bankrupt account's drawdown passes -1.
-    ``equity`` is in time order; the result covers only the rows given.
-    Missing equity, or a first row that is not positive, leaves both columns
-    empty rather than guessing.
+    ``equity`` is in time order. ``prior_peak`` is the highest equity before the
+    first row, for rows that start inside a run; without it the result covers
+    only the rows given. Missing equity, or a first row that is not positive,
+    leaves both columns empty rather than guessing.
     """
     out = equity.copy()
     out["drawdown"] = np.nan
     out["drawdown_amount"] = np.nan
     values = out["equity"].astype(float).to_numpy()
     if len(values) == 0 or not np.isfinite(values).all() or values[0] <= 0:
+        return out
+    if prior_peak is not None and np.isfinite(prior_peak) and prior_peak > values[0]:
+        peaks = np.maximum.accumulate(np.r_[prior_peak, values])
+        out["drawdown"] = drawdown_from_peak(np.r_[prior_peak, values])[1:]
+        out["drawdown_amount"] = values - peaks[1:]
         return out
     peaks = np.maximum.accumulate(values)
     out["drawdown"] = drawdown_from_peak(values)

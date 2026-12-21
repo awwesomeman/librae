@@ -437,27 +437,9 @@ def _history(selected: common.Selection) -> None:
     resolution = common.display_timeframe(run_id) or queries.span_resolution(timeframe, *span)
 
     if selected.run["mode"] == "backtest":
-        gaps = queries.data_gaps(db.query(queries.RUN_DATA_GAPS, (run_id,)))
-        with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
-            ui.section_header("Account Equity", inline=True)
-            resolution = common.resolution_control(
-                f"librae_equity_bars_{run_id}_{account_id}",
-                queries.resolution_options(timeframe),
-                resolution,
-            )
+        resolution = _equity_chart(run_id, account_id, timeframe, span, resolution)
     first, last = queries.equity_window(*span, resolution)
     equity = common.equity_buckets(run_id, account_id, first, last, resolution)
-    if selected.run["mode"] == "backtest":
-        charts.show(
-            charts.equity_and_drawdown(queries.with_drawdown(equity), gaps),
-            key=f"equity_{run_id}_{account_id}_{resolution}",
-        )
-        shown = "the whole run" if first == span[0] else f"its latest {queries.MAX_POINTS:,} bars"
-        st.caption(
-            f"Last equity of each {resolution} bar (UTC), {shown}; drag to pan, scroll to zoom. "
-            "Drawdown here is at bar closes; Max Drawdown above covers every equity point."
-        )
-
     exposure = charts.lines(
         equity,
         {"gross_exposure": "Gross", "net_exposure": "Net", "concentration": "Largest"},
@@ -494,6 +476,58 @@ def _history(selected: common.Selection) -> None:
         _trade_returns(trades["net_return"].astype(float), f"trade_returns_{run_id}_{account_id}")
     with right:
         _excursion_chart(_excursions(trades)[0], f"excursions_{run_id}_{account_id}")
+
+
+def _equity_chart(
+    run_id: str,
+    account_id: str,
+    timeframe: str,
+    span: tuple[pd.Timestamp, pd.Timestamp],
+    auto: str,
+) -> str:
+    """Account Equity with its Bars control, reading the span in view as the reader zooms.
+
+    Returns the resolution the Bars control sets for the charts below, which do not zoom.
+    """
+    gaps = queries.data_gaps(db.query(queries.RUN_DATA_GAPS, (run_id,)))
+    bars_key = f"librae_equity_bars_{run_id}_{account_id}"
+    with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
+        ui.section_header("Account Equity", inline=True)
+        resolution = common.resolution_control(
+            bars_key, queries.resolution_options(timeframe), auto
+        )
+    chosen = st.session_state.get(bars_key)
+    override = None if chosen in (None, common.AUTO) else chosen
+    # One chart per Bars choice: choosing bars opens it afresh, zooming keeps it.
+    key = f"equity_{run_id}_{account_id}_{chosen or common.AUTO}"
+    request = st.session_state.get(key)
+    view = charts.requested_view(request)
+    if view is None:
+        shown, first, last = resolution, *queries.equity_window(*span, resolution)
+    else:
+        shown, first, last = queries.view_window(timeframe, view, override, span)
+        first, last = max(first, span[0]), min(last, span[1])
+    equity = common.equity_buckets(run_id, account_id, first, last, shown)
+    prior = None
+    if first > span[0]:
+        # The drawdown in view runs from the highest daily close before it, not its first point.
+        daily = common.equity_buckets(run_id, account_id, *span, "D1")
+        before = daily.loc[pd.to_datetime(daily["ts"], utc=True) < first, "equity"].astype(float)
+        prior = float(before.max()) if len(before) else None
+    spec = charts.equity_and_drawdown(queries.with_drawdown(equity, prior), gaps)
+    finer = None if override else queries.finer_below(timeframe, shown)
+    spec = charts.zoomable(spec, shown, span, finer_below=finer, request=request)
+    charts.show(spec, key=key)
+    if first <= span[0] and last >= span[1]:
+        extent = "the whole run"
+    else:
+        extent = f"its latest {queries.MAX_POINTS:,} bars" if view is None else "around the view"
+    st.caption(
+        f"Last equity of each {shown} bar (UTC), {extent}"
+        + "; drag to pan, scroll to zoom: a closer view loads finer bars. Drawdown here is at "
+        "bar closes; Max Drawdown above covers every equity point."
+    )
+    return resolution
 
 
 _TRADE_RETURNS = "Per exit, financing included; a multi-leg order counts once"

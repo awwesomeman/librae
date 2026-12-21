@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from librae.console import queries
+from librae.core.utils import interval_to_timedelta
 
 from tests.signal_outcome_contract import (
     SIGNAL_OUTCOME_LONG_FRACTIONS,
@@ -1581,6 +1582,57 @@ def test_a_chart_reads_a_bounded_number_of_buckets_however_long_the_run() -> Non
         last + queries.TRADE_PAD_BARS * pd.Timedelta(minutes=5), "M5"
     ) + pd.Timedelta(minutes=5)
     assert (end + instant - start) / pd.Timedelta(minutes=5) == queries.MAX_POINTS
+
+
+def test_a_zoomed_view_reads_its_span_and_as_much_either_side_at_the_finest_fitting_bars() -> None:
+    first = pd.Timestamp("2014-03-21 00:45", tz="UTC")
+    last = pd.Timestamp("2026-12-18 10:39", tz="UTC")
+    # The whole run in view reads the whole run, at the resolution the chart opens on.
+    whole = queries.view_window("M1", (first, last), bounds=(first, last))
+    assert whole[0] == queries.span_resolution("M1", first, last) == "D1"
+    assert whole[1] == queries.bucket_start(first, "D1") and whole[2] > last
+    # Two weeks in the middle read six weeks of finer bars.
+    start = pd.Timestamp("2020-06-01", tz="UTC")
+    end = start + pd.Timedelta(days=14)
+    resolution, lo, hi = queries.view_window("M1", (start, end), bounds=(first, last))
+    assert resolution == "M15"
+    assert lo == start - pd.Timedelta(days=14) and hi < end + pd.Timedelta(days=14, minutes=15)
+    assert queries.bucket_count(lo, hi, resolution) <= queries.MAX_POINTS
+    assert queries.bucket_count(lo, hi, "M5") > queries.MAX_POINTS
+    # The reader's bars hold: a span too long for them keeps MAX_POINTS around the middle.
+    resolution, lo, hi = queries.view_window("M1", (start, end), "M1", (first, last))
+    middle = start + (end - start) / 2
+    assert resolution == "M1" and lo < middle < hi
+    assert queries.bucket_count(lo, hi, "M1") == queries.MAX_POINTS
+    # A price window also holds at most MAX_SOURCE_BARS of the run's own bars.
+    resolution, lo, hi = queries.view_window(
+        "M1", (first, last), bounds=(first, last), source_bars=True
+    )
+    assert hi - lo <= queries.MAX_SOURCE_BARS * pd.Timedelta(minutes=1)
+
+
+def test_the_chart_asks_for_finer_bars_exactly_where_the_view_window_reads_them() -> None:
+    start = pd.Timestamp("2020-06-01", tz="UTC")
+    for source_bars in (False, True):
+        for resolution in ("M5", "H1", "D1"):
+            below = queries.finer_below("M1", resolution, source_bars=source_bars)
+            for length, finer in ((below - 3600, True), (below + 86400, False)):
+                view = (start, start + pd.Timedelta(seconds=length))
+                read, *_ = queries.view_window("M1", view, source_bars=source_bars)
+                shorter = interval_to_timedelta(read) < interval_to_timedelta(resolution)
+                assert shorter is finer, (source_bars, resolution, length, read)
+    assert queries.finer_below("M1", "M1") is None
+
+
+def test_a_drawdown_inside_a_run_runs_from_the_peak_before_it() -> None:
+    equity = pd.DataFrame(
+        {"ts": pd.date_range("2026-01-01", periods=3, freq="D"), "equity": [90.0, 95.0, 85.0]}
+    )
+    assert queries.with_drawdown(equity)["drawdown"].tolist() == pytest.approx([0, 0, -10 / 95])
+    after = queries.with_drawdown(equity, prior_peak=100.0)
+    assert after["drawdown"].tolist() == pytest.approx([-0.1, -0.05, -0.15])
+    assert after["drawdown_amount"].tolist() == pytest.approx([-10, -5, -15])
+    assert queries.with_drawdown(equity, prior_peak=80.0)["drawdown"].iloc[0] == 0
 
 
 def test_a_strategy_that_trades_once_a_day_on_minute_bars_is_drawn_on_hourly_ones() -> None:

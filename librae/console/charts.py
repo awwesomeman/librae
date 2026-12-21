@@ -117,6 +117,56 @@ def show(spec: dict, *, key: str) -> None:
     _component(spec=spec, key=key, default=None)
 
 
+def requested_view(value: object) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    """The span a zoomable chart last asked for, in UTC; its value under its key, if any.
+
+    The chart sends what is in view, as the datafeed of a TradingView chart asks for the bars of
+    its visible range: ``{"from": ..., "to": ...}`` in the chart's own seconds (wall-clock in
+    the display zone, see ``_seconds``).
+    """
+    if not isinstance(value, dict):
+        return None
+    try:
+        first, last = (_utc(float(value[end])) for end in ("from", "to"))
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (first, last) if first < last else None
+
+
+def _utc(seconds: float) -> pd.Timestamp:
+    """A chart time back in UTC; a wall-clock time a zone skips or repeats takes its later one."""
+    wall = pd.Timestamp(seconds, unit="s").floor("s")
+    return wall.tz_localize(tz.NAME, ambiguous=False, nonexistent="shift_forward").tz_convert("UTC")
+
+
+def zoomable(
+    spec: dict,
+    resolution: str,
+    bounds: tuple[object, object],
+    *,
+    finer_below: int | None,
+    request: object,
+) -> dict:
+    """``spec`` drawn as a zoomable chart: it asks for the span in view when the bars it has
+    no longer serve it, past their ends or shorter than ``finer_below`` seconds, where
+    ``queries.view_window`` would read finer bars (``queries.finer_below``; None where the
+    reader chose the bars or they are the finest).
+
+    ``bounds`` is the series' first and last time (either None where unknown), past which
+    there is nothing to ask for; ``request`` is the value this spec answers.
+    """
+    ends = [
+        None if b is None or pd.isna(b) else int(_seconds(pd.Series([b])).iloc[0]) for b in bounds
+    ]
+    spec["lazy"] = {
+        "step": queries.bucket_seconds(resolution),
+        "bounds": ends,
+        "finer_below": finer_below,
+        "request": request if isinstance(request, dict) else None,
+    }
+    return spec
+
+
 def _gap_bands(times: pd.Series, gaps: list[tuple[str, str]]) -> list[list]:
     """``[from, to, lines]`` for each stretch of equity points a data gap falls in.
 
