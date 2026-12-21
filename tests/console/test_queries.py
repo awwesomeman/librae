@@ -1208,6 +1208,7 @@ def test_deployment_chains_cash_changes_across_resets_and_shared_timestamps() ->
         {
             "run_id": ["b", "b", "a", "a", "a"],
             "started_at": [times[2]] * 2 + [times[0]] * 3,
+            "ended_at": pd.NaT,
             "ts": [times[3], times[2], *times[:3]],
             "equity": [450, 500, 100, 90, 130],
         }
@@ -1219,7 +1220,31 @@ def test_deployment_chains_cash_changes_across_resets_and_shared_timestamps() ->
     assert runs["total_return"].tolist() == pytest.approx([0.3, -0.1])
     with pytest.raises(ValueError, match="Missing equity"):
         queries.deployment_history(rows.assign(equity=np.nan))
-    rows.loc[1, "ts"] = times[1]
+    # Run a's last bar starts after run b started: two runs traded the account at once.
+    rows.loc[rows["run_id"] == "b", "started_at"] = times[1]
+    with pytest.raises(ValueError, match="overlap"):
+        queries.deployment_history(rows)
+
+
+def test_a_restart_that_starts_from_an_older_bar_chains_at_its_predecessors_last_time() -> None:
+    # Run a records the 14:36 bar and stops; run b starts at 14:37:42 and records 14:35 first.
+    bar = pd.Timestamp("2026-12-16 14:30", tz="UTC") + pd.to_timedelta([0, 6, 5, 7, 8], "min")
+    rows = pd.DataFrame(
+        {
+            "run_id": ["a", "a", "b", "b", "b"],
+            "started_at": [bar[0]] * 2 + [pd.Timestamp("2026-12-16 14:37:42", tz="UTC")] * 3,
+            "ended_at": [pd.Timestamp("2026-12-16 14:37:34", tz="UTC")] * 2 + [pd.NaT] * 3,
+            "ts": bar,
+            "equity": [100, 120, 500, 510, 490],
+        }
+    )
+    curve, runs = queries.deployment_history(rows)
+    assert curve["ts"].tolist() == [bar[0], bar[1], bar[3], bar[4]]
+    assert curve["pnl"].tolist() == [0, 20, 30, 10]
+    assert runs.loc["b", "ts"] == bar[1]
+    assert runs["total_return"].tolist() == pytest.approx([0.2, -0.02])
+    # Run a stopped after run b started, within one bar: its bars alone cannot show it.
+    rows.loc[rows["run_id"] == "a", "ended_at"] = pd.Timestamp("2026-12-16 14:37:50", tz="UTC")
     with pytest.raises(ValueError, match="overlap"):
         queries.deployment_history(rows)
 
@@ -1229,6 +1254,7 @@ def test_single_run_preserves_its_own_pnl_and_return() -> None:
         {
             "run_id": "a",
             "started_at": NOW,
+            "ended_at": pd.NaT,
             "ts": pd.date_range(NOW, periods=3),
             "equity": [200, 230, 190],
         }
@@ -1246,6 +1272,7 @@ def test_deployment_result_measures_every_run_against_the_first_runs_capital() -
             "started_at": [day] * 2
             + [day + pd.Timedelta(days=1)] * 2
             + [day + pd.Timedelta(days=2)],
+            "ended_at": pd.NaT,
             "ts": [
                 day,
                 day + pd.Timedelta(hours=12),
@@ -1279,6 +1306,7 @@ def test_deployment_daily_changes_skip_a_first_day_with_only_the_starting_point(
         {
             "run_id": "a",
             "started_at": day,
+            "ended_at": pd.NaT,
             "ts": [day, day + pd.Timedelta(days=1), day + pd.Timedelta(days=2)],
             "equity": [1000, 1100, 1050],
         }
