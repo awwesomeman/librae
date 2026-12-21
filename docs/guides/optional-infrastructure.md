@@ -334,7 +334,10 @@ A chart's display resolution is apart from the resolution the run executes on.
 Each chart reads at most `queries.MAX_POINTS` UTC-aligned buckets (as
 TimescaleDB `time_bucket` places them, weeks from Monday), aggregated in the
 database, and its **Bars** control offers Auto or any resolution from the run's
-own timeframe up that holds a whole number of its bars. Bucket lengths go to
+own timeframe up that holds a whole number of its bars. Auto is the run's
+`display_timeframe` when it set one (see
+[run configuration](../architecture/run-configuration.md#engine-configuration-and-repository-options)),
+otherwise chosen as below. Bucket lengths go to
 the database in seconds and the console's session runs in UTC, because a day
 or week interval is stepped in the session's time zone and would move every
 bucket by its offset. Account Equity and Exposure take each bucket's last equity

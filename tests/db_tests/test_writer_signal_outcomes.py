@@ -109,7 +109,12 @@ def test_run_metadata_persists_execution_policy_separately_from_params(_mock_sch
         "max_bar_volume_participation_rate": 0.1,
     }
     assert json.loads(values[15]) == {"max_drawdown_rate": 0.2}
-    assert values[16:] == ("config-a", "revision-a", "cache-a", None, None, None, None, None, None)
+    assert values[16:] == (
+        "config-a",
+        "revision-a",
+        "cache-a",
+        *(None,) * 7,
+    )
     assert "backtest_runs.primary_subscriptions = EXCLUDED.primary_subscriptions" in sql
 
 
@@ -134,6 +139,29 @@ def test_run_metadata_stores_the_description_and_a_rewrite_replaces_it(_mock_sch
     stored = dict(zip((column.strip() for column in columns), values, strict=True))
     assert stored["description"] == "Fades the open.\nFlat by the close."
     assert "description=EXCLUDED.description" in sql
+
+
+@patch("librae.db.timescale_writer.require_current_schema")
+def test_run_metadata_stores_the_display_timeframe_and_a_rewrite_replaces_it(_mock_schema) -> None:
+    cursor = MagicMock()
+
+    write_run_metadata(
+        "run-1",
+        "strategy",
+        ["BTCUSDT"],
+        "M1",
+        "sim",
+        data_source="test",
+        primary_subscriptions=(_subscription(timeframe="M1"),),
+        display_timeframe="1h",
+        cur=cursor,
+    )
+
+    sql, values = cursor.execute.call_args.args
+    columns = sql.split("(", 1)[1].split(")", 1)[0].split(",")
+    stored = dict(zip((column.strip() for column in columns), values, strict=True))
+    assert stored["display_timeframe"] == "H1"
+    assert "display_timeframe=EXCLUDED.display_timeframe" in sql
 
 
 @patch("librae.db.timescale_writer.require_current_schema")
@@ -835,6 +863,11 @@ def test_a_backtest_stores_the_configs_description(
     save_strategy_results(backtest.build_output(), frame, config)
 
     assert write_run.call_args.kwargs["description"] == "Holds nothing."
+    assert write_run.call_args.kwargs["display_timeframe"] is None
+    save_strategy_results(
+        backtest.build_output(), frame, _test_cfg(description="x", display_timeframe="4h")
+    )
+    assert write_run.call_args.kwargs["display_timeframe"] == "H4"
 
 
 @pytest.mark.parametrize("backtest_revision", ["image-a", None])

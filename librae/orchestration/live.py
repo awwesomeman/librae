@@ -430,6 +430,7 @@ class _TimescaleCallbacks:
             poll_seconds=self._config.runtime.poll_seconds,
             params=self._config.params,
             description=self._config.description,
+            display_timeframe=self._config.display_timeframe,
             execution_policy=execution_settings(self._config.execution),
             risk_policy=asdict(self._config.risk),
             config_hash=self._config.config_hash,

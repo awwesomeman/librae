@@ -20,7 +20,11 @@ Part of the [architecture](../../architecture.md).
 runtime policy, plus an optional free-text `description` of the strategy
 (`strategy.description` in `config.yaml`) for people reading the run. The
 description is stored with the run and left out of `config_hash`, so editing it
-neither reruns a cached backtest nor changes a live checkpoint's key.
+neither reruns a cached backtest nor changes a live checkpoint's key. An optional
+`display_timeframe` (`strategy.display_timeframe`) is stored and hashed the same
+way: the bar length the console draws the run at by default, the timeframe or a
+whole multiple of it in minutes, hours, days or weeks. A sim or live run's own
+timeframe is at most one month (`MN1`).
 `librae.orchestration.cli.build_run()` returns it together with a
 `RunOptions` value for repository-owned behavior such as TimescaleDB wiring,
 dry-run notification suppression, caller-owned backtest revision, and

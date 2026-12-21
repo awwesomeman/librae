@@ -417,6 +417,32 @@ def test_a_long_minute_backtest_is_drawn_whole_and_its_figures_cover_every_bar(
     assert any(f"its latest {queries.MAX_POINTS:,} bars" in c.value for c in app.caption)
 
 
+@pytest.mark.parametrize("section", ["Performance", "Positions"])
+def test_a_runs_display_timeframe_is_the_charts_default_and_bars_still_override(
+    section, monkeypatch
+) -> None:
+    def read(sql, params=()):
+        frame = preview_query(sql, params)
+        return frame.assign(display_timeframe="H4") if sql == queries.RUN_INFO else frame
+
+    monkeypatch.setattr(db, "query", read)
+    app = _long_app(section).run()
+    assert not app.exception
+    assert _bar_step(app) == 4 * 3600
+    control = next(c for c in app.segmented_control if "_bars_" in c.key)
+    assert control.value == "Auto"
+    html = " ".join(e.proto.body for e in app.get("html"))
+    assert "Auto: H4, the run&#x27;s display timeframe" in html
+    control.set_value("D1").run()
+    assert _bar_step(app) == 86400
+
+
+def _bar_step(app: AppTest) -> int:
+    """The usual time between consecutive points of the page's first chart, in seconds."""
+    times = pd.Series([row[0] for row in _specs(app)[0]["series"][0]["data"]])
+    return int(times.diff().median())
+
+
 def test_a_strategy_trading_once_a_day_on_minute_bars_charts_hourly_bars(monkeypatch) -> None:
     from librae.console import charts
 

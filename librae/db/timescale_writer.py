@@ -235,6 +235,7 @@ def write_run_metadata(
     version_settings: Mapping[str, object] | None = None,
     code_revision: str | None = None,
     data_gaps: Sequence[Mapping[str, str]] | None = None,
+    display_timeframe: str | None = None,
     cur: PgCursor | None = None,
     dsn: str | None = None,
 ) -> None:
@@ -290,9 +291,10 @@ def write_run_metadata(
                 started_at, ended_at, run_at, mode, poll_seconds,
                 params, execution_policy, risk_policy, config_hash,
                 backtest_revision, backtest_cache_key, execution_identity, description,
-                strategy_version, version_settings, code_revision, data_gaps)
+                strategy_version, version_settings, code_revision, data_gaps,
+                display_timeframe)
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                       %s,%s,%s,%s)
+                       %s,%s,%s,%s,%s)
                ON CONFLICT (run_id) DO UPDATE SET
                  strategy_name=EXCLUDED.strategy_name,
                  run_at=EXCLUDED.run_at,
@@ -306,7 +308,8 @@ def write_run_metadata(
                  backtest_cache_key=EXCLUDED.backtest_cache_key,
                  execution_identity=EXCLUDED.execution_identity,
                  version_settings=EXCLUDED.version_settings,
-                 data_gaps=EXCLUDED.data_gaps
+                 data_gaps=EXCLUDED.data_gaps,
+                 display_timeframe=EXCLUDED.display_timeframe
                WHERE backtest_runs.mode IS NOT DISTINCT FROM EXCLUDED.mode
                  AND backtest_runs.symbols = EXCLUDED.symbols
                  AND backtest_runs.timeframe = EXCLUDED.timeframe
@@ -350,6 +353,7 @@ def write_run_metadata(
         ),
         code_revision,
         json.dumps(list(data_gaps)) if data_gaps is not None else None,
+        to_canonical(display_timeframe) if display_timeframe is not None else None,
     )
     if cur is not None:
         require_current_schema(cur)
@@ -462,6 +466,7 @@ def save_backtest_output(
     bars_by_symbol: Mapping[str, pd.DataFrame] | None = None,
     version_settings: Mapping[str, object] | None = None,
     data_gaps: Sequence[Mapping[str, str]] | None = None,
+    display_timeframe: str | None = None,
     dsn: str | None = None,
 ) -> dict:
     """Write a complete BacktestOutput to TimescaleDB.
@@ -475,6 +480,7 @@ def save_backtest_output(
             inputs of its bar.
         params: Optional strategy_name parameters dict to store as JSONB.
         description: Optional free text describing the strategy, stored as is.
+        display_timeframe: Optional bar length the console draws the run at by default.
         execution_policy: Resolved fill and liquidity assumptions to store.
         risk_policy: Resolved engine-level portfolio limits to store.
         config_hash: Deterministic engine-configuration hash.
@@ -578,6 +584,7 @@ def save_backtest_output(
             version_settings=version_settings,
             code_revision=revision if version_settings is not None else None,
             data_gaps=data_gaps,
+            display_timeframe=display_timeframe,
             cur=cur,
         )
         counts["backtest_runs"] = 1
@@ -1521,6 +1528,7 @@ def save_signal_results(
                     backtest_cache_key=backtest_cache_key,
                     params=config.params if config else None,
                     description=config.description if config else None,
+                    display_timeframe=config.display_timeframe if config else None,
                     execution_policy=execution_settings(config.execution) if config else None,
                     risk_policy=asdict(config.risk) if config else None,
                     version_settings=run_config.version_settings(config) if config else None,
@@ -1654,6 +1662,7 @@ def save_strategy_results(
         signal_inputs_by_symbol=signal_inputs_by_symbol,
         params=config.params,
         description=config.description,
+        display_timeframe=config.display_timeframe,
         execution_policy=execution_settings(config.execution),
         risk_policy=asdict(config.risk),
         config_hash=config.config_hash,

@@ -531,6 +531,9 @@ class RunConfig:
     # Free text for people reading the run, stored with it. Editing it must not
     # change a run's identity, its backtest cache key or its live checkpoint.
     description: str | None = None
+    # The bar length the console draws the run's charts at by default, stored with it for
+    # the same readers: a whole multiple of the timeframe, never finer than it.
+    display_timeframe: str | None = None
 
     def __post_init__(self) -> None:
         """Validate invariants and detach mutable caller-owned values."""
@@ -657,6 +660,16 @@ class RunConfig:
         )
         object.__setattr__(self, "timeframe", to_canonical(self.timeframe))
         self._refuse_unsupported_rolls()
+        if self.mode != "backtest" and interval_to_timedelta(
+            self.timeframe
+        ) > interval_to_timedelta("MN1"):
+            # A sim or live run's history is read back from equity points within a year of
+            # its start, which a bar longer than a month can outrun.
+            raise ValueError(
+                f"timeframe {self.timeframe} is longer than one month; sim and live run on "
+                "bars of a month or shorter"
+            )
+        self._validate_display_timeframe()
         if self.runtime.poll_seconds is None:
             object.__setattr__(
                 self,
@@ -697,6 +710,26 @@ class RunConfig:
             raise ValueError(
                 f"params {misplaced} name run settings; set them in their RunConfig section"
             )
+
+    def _validate_display_timeframe(self) -> None:
+        """A display bar holds a whole number of the run's bars, so none is split."""
+        if self.display_timeframe is None:
+            return
+        if not isinstance(self.display_timeframe, str) or not self.display_timeframe:
+            raise ValueError("display_timeframe must be a non-empty string or None")
+        display = to_canonical(self.display_timeframe)
+        if display.startswith("MN"):
+            # A month is no fixed length, and display bars are fixed lengths of time.
+            raise ValueError(
+                f"display_timeframe {display} must be in minutes, hours, days or weeks"
+            )
+        shown, step = interval_to_timedelta(display), interval_to_timedelta(self.timeframe)
+        if shown < step or shown % step:
+            raise ValueError(
+                f"display_timeframe {display} must be the timeframe {self.timeframe} or a whole "
+                "multiple of it"
+            )
+        object.__setattr__(self, "display_timeframe", display)
 
     def _refuse_unsupported_rolls(self) -> None:
         """A rolled series runs on bars of a session or shorter."""

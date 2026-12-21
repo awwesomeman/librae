@@ -1059,7 +1059,9 @@ def test_register_run_persists_poll_seconds_for_runtime_health() -> None:
 
 
 def test_register_run_persists_the_description() -> None:
-    config = make_test_cfg(mode="sim", description="Sells strength.\nCovers at the mean.")
+    config = make_test_cfg(
+        mode="sim", description="Sells strength.\nCovers at the mean.", display_timeframe="H4"
+    )
     callbacks = _TimescaleCallbacks(
         config,
         {"BTCUSDT": resolve_symbol(config, "BTCUSDT")},
@@ -1073,6 +1075,7 @@ def test_register_run_persists_the_description() -> None:
         callbacks.register_run("run-1")
 
     assert write_run.call_args.kwargs["description"] == "Sells strength.\nCovers at the mean."
+    assert write_run.call_args.kwargs["display_timeframe"] == "H4"
 
 
 @pytest.mark.parametrize("runtime_revision", ["image-a", None])

@@ -367,6 +367,22 @@ class TestBuildRun:
 
         assert config.description == "Buys the open after a gap down.\nExits at the close.\n"
 
+    def test_strategy_display_timeframe_reaches_the_run_config(self, tmp_path):
+        (tmp_path / "config.yaml").write_text(
+            textwrap.dedent(
+                """\
+                strategy:
+                  symbol: MU
+                  timeframe: 1h
+                  display_timeframe: 1d
+                """
+            )
+        )
+
+        config, _ = build_run("test_strat", str(tmp_path / "run.py"))
+
+        assert config.display_timeframe == "D1"
+
     def test_execution_policy_defaults_and_explicit_unlimited(self, tmp_path):
         config_path = tmp_path / "config.yaml"
         config_path.write_text(

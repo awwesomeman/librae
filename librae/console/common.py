@@ -704,13 +704,20 @@ def equity_buckets(
 AUTO = "Auto"
 
 
+def display_timeframe(run_id: str) -> str | None:
+    """The bar length the run asked its charts to be drawn at, if it set one."""
+    info = db.query(queries.RUN_INFO, (run_id,))
+    chosen = None if info.empty else info["display_timeframe"].iloc[0]
+    return chosen if isinstance(chosen, str) and chosen else None
+
+
 def resolution_control(key: str, options: list[str], auto: str) -> str:
     """A chart's resolution: Auto, which is ``auto``, or one of ``options`` the reader picks."""
     ui.control_label(
         "Bars",
         ui.tip(
             "Resolution the chart draws; the run's own bars are the finest",
-            f"{AUTO}: {auto}, chosen for what the chart shows",
+            f"{AUTO}: {auto}, the run's display timeframe or chosen for the view",
             "Each bar spans a UTC-aligned bucket",
         ),
     )

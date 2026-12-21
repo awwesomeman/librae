@@ -205,6 +205,35 @@ def test_description_is_kept_but_does_not_change_config_hash() -> None:
         _config(description={"summary": "nested"})
 
 
+def test_display_timeframe_is_a_whole_multiple_of_the_timeframe_left_out_of_config_hash() -> None:
+    shown = _config(timeframe="M5", display_timeframe="1h")
+
+    assert shown.display_timeframe == "H1"
+    assert _config().display_timeframe is None
+    assert shown.config_hash == _config(timeframe="M5").config_hash
+    assert _config(timeframe="M5", display_timeframe="M5").display_timeframe == "M5"
+    for display, reason in (
+        ("M1", "whole multiple"),
+        ("M7", "whole multiple"),
+        ("MN1", "minutes, hours, days or weeks"),
+        ("", "non-empty"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            _config(timeframe="M5", display_timeframe=display)
+    with pytest.raises(ValueError):
+        _config(display_timeframe="sometimes")
+
+
+@pytest.mark.parametrize("mode", ["sim", "live"])
+def test_sim_and_live_run_on_bars_of_a_month_or_shorter(mode) -> None:
+    live = {"broker": "binance"} if mode == "live" else {}
+    assert _config(mode=mode, timeframe="MN1", **live).timeframe == "MN1"
+    for timeframe in ("MN2", "W5", "D31"):
+        with pytest.raises(ValueError, match="longer than one month"):
+            _config(mode=mode, timeframe=timeframe, **live)
+    assert _config(timeframe="MN3").timeframe == "MN3"
+
+
 def test_execution_policy_is_validated_and_part_of_config_hash() -> None:
     unlimited = _config(execution=ExecutionPolicy(max_bar_volume_participation_rate=None))
     capped = _config(execution=ExecutionPolicy(max_bar_volume_participation_rate=0.1))
