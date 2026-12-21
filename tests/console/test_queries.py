@@ -1188,12 +1188,13 @@ def test_deployment_filters_only_account_and_mode_before_limiting_and_sampling()
     # The account's runs come from strategy_performance before any equity seek, so a run
     # of another account costs nothing, whatever the planner estimates for equity_curve.
     runs, first = group.split("matching AS")
-    assert "AS MATERIALIZED" in runs and "FROM backtest_runs r" in runs
-    assert "sp.run_id = r.run_id AND sp.account_id = %s ) AND r.mode = %s" in runs
-    assert "FROM deployment_runs r" in first
-    assert "WHERE e.run_id = r.run_id AND e.account_id = %s ORDER BY ts LIMIT 1" in first
-    assert "ORDER BY started_at DESC" in first and "mode" not in first
-    assert group.count("%s") == 3
+    assert "AS MATERIALIZED" in runs and "r.*" not in runs
+    assert "FROM strategy_performance sp JOIN backtest_runs r ON r.run_id = sp.run_id" in runs
+    assert "WHERE sp.account_id = %s AND r.mode = %s" in runs
+    assert "WHERE e.run_id = d.run_id AND e.account_id = d.account_id" in first
+    # The first point's seek starts before the run's start, off older chunks.
+    assert "AND e.ts >= d.started_at - interval '366 days' ORDER BY ts LIMIT 1" in first
+    assert "%s" not in first
     assert "r.config_hash" in group and "m.config_hash" in samples
     assert samples.count("e.account_id = m.account_id") == 2
     assert "generate_series" in samples and "interval '24 hours'" in samples

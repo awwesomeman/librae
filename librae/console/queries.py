@@ -168,32 +168,31 @@ RUN_ACCOUNT_CASH = """
 # Seek on (run_id, account_id, ts) for each UTC day's last equity, over each run's latest
 # 365 days; a longer run keeps its first point and the P&L between stays chained.
 # UNION keeps the first point and collapses repeated samples over market closures.
-# The account's runs come first from strategy_performance, which a sim or live run seeds when
-# it starts: a seek for another run's first point can read whole chunks, as the planner
-# takes the ts index where one long backtest of the same account fills the chunk.
-# Parameters: account, mode, account again, run limit.
+# The account's runs come from strategy_performance, which a sim or live run seeds when it
+# starts, so no other run's equity is read. A run's first point is no older than the newest
+# bar when it started, so its seek starts a year before the start, which covers bars up to a
+# month long and a market closure: in chunks that one long backtest of the account fills,
+# the planner takes the ts index and would otherwise scan each of them for every run.
 DEPLOYMENT_HISTORY = """
     WITH deployment_runs AS MATERIALIZED (
-      SELECT r.*
-      FROM backtest_runs r
-      WHERE EXISTS (
-        SELECT 1 FROM strategy_performance sp
-        WHERE sp.run_id = r.run_id AND sp.account_id = %s
-      ) AND r.mode = %s
-    ),
-    matching AS (
-      SELECT r.run_id, r.config_hash, r.strategy_version, r.code_revision, first_point.account_id,
+      SELECT r.run_id, r.config_hash, r.strategy_version, r.code_revision, sp.account_id,
              COALESCE(r.started_at, r.run_at) AS started_at,
              COALESCE(r.ended_at, CASE WHEN r.last_heartbeat_at IS NULL
-                       OR r.stopped_at >= r.last_heartbeat_at THEN r.stopped_at END) AS ended_at,
-             first_point.ts AS first_ts, first_point.equity AS first_equity
-      FROM deployment_runs r
+                       OR r.stopped_at >= r.last_heartbeat_at THEN r.stopped_at END) AS ended_at
+      FROM strategy_performance sp
+      JOIN backtest_runs r ON r.run_id = sp.run_id
+      WHERE sp.account_id = %s AND r.mode = %s
+    ),
+    matching AS (
+      SELECT d.*, first_point.ts AS first_ts, first_point.equity AS first_equity
+      FROM deployment_runs d
       JOIN LATERAL (
-        SELECT account_id, ts, equity FROM equity_curve e
-        WHERE e.run_id = r.run_id AND e.account_id = %s
+        SELECT ts, equity FROM equity_curve e
+        WHERE e.run_id = d.run_id AND e.account_id = d.account_id
+          AND e.ts >= d.started_at - interval '366 days'
         ORDER BY ts LIMIT 1
       ) first_point ON true
-      ORDER BY started_at DESC, r.run_id LIMIT %s
+      ORDER BY d.started_at DESC, d.run_id LIMIT %s
     )
     SELECT m.run_id, m.config_hash, m.strategy_version, m.code_revision, m.started_at, m.ended_at,
            points.ts, points.equity

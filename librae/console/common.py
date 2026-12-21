@@ -192,10 +192,17 @@ def run_selectors(*, signal: bool = False) -> Header | None:
                 )
         with heading:
             ui.list_heading("Strategies", counts[mode])
+        # A strategy card shows the strategy's newest run of the mode, which the _LATEST reads
+        # cover. A signal card shows its newest run with signals, which can be older.
+        overview, marks = (
+            (queries.ACCOUNT_OVERVIEW, queries.RECENT_MARKS)
+            if signal
+            else (queries.ACCOUNT_OVERVIEW_LATEST, queries.RECENT_MARKS_LATEST)
+        )
         cards = queries.strategy_cards(
             runs,
-            db.query(queries.ACCOUNT_OVERVIEW_LATEST, (queries.RECENT_RUNS,)),
-            db.query(queries.RECENT_MARKS_LATEST, (queries.RECENT_RUNS,)),
+            db.query(overview, (queries.RECENT_RUNS,)),
+            db.query(marks, (queries.RECENT_RUNS,)),
             now(),
             mode,
         )
