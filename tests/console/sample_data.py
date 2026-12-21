@@ -512,7 +512,7 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
             }
         )
     frame = query(sql, params)
-    if sql == queries.DEPLOYMENT_EVENTS and params[1] == "USD-main":
+    if sql == queries.TRADE_EVENTS and params[1] == "USD-main":
         earlier = "run-trend-2" if "run-trend-2" in params[0] else "first"
         closes = (
             frame[frame.event_type == "close"]
@@ -1022,9 +1022,9 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
         return pd.concat(
             [marks_of(run_id).assign(run_id=run_id) for run_id in polling], ignore_index=True
         )[["run_id", "symbol", "ts", "calendar_id", "session_mode"]]
-    if sql == queries.DEPLOYMENT_EVENTS:
+    if sql == queries.TRADE_EVENTS:
         return events.assign(run_id=params[0][0])
-    if sql == queries.DEPLOYMENT_FINANCING:
+    if sql == queries.TRADE_FINANCING:
         return financing.iloc[:0].assign(run_id=None)
     if sql == queries.POSITION_EVENTS:
         return events.iloc[::-1].reset_index(drop=True)

@@ -45,9 +45,10 @@ RECENT_EVENTS = 1_000
 # among the RECENT_RUNS of every strategy.
 COMPARE_RUNS = 100
 DEPLOYMENT_RUNS = 100
-# Rows of position events, and again of financing, the deployment's trade figures read. A
-# deployment with more shows no trade figures: cutting rows could split a trade.
-DEPLOYMENT_TRADE_ROWS = 50_000
+# Rows of position events, and again of financing, the trade figures read over every run they
+# pool: a deployment's runs, or a backtest. More shows no trade figures: cutting rows could
+# split a trade.
+TRADE_ROWS = 50_000
 # Charts draw a series at a display resolution chosen from the span shown, apart from the
 # resolution a run executes on. Buckets start at BUCKET_ORIGIN, a Monday at UTC midnight and
 # TimescaleDB time_bucket's default origin, so a week starts on Monday and every shorter bucket
@@ -414,21 +415,47 @@ def with_deployment_returns(
     return out
 
 
-def deployment_trades(events: pd.DataFrame, financing: pd.DataFrame) -> dict[str, float]:
-    """Attribute financing and group legs within each run before pooling net outcomes."""
+def pooled_trades(events: pd.DataFrame, financing: pd.DataFrame) -> pd.DataFrame:
+    """The closed trades of every run in ``TRADE_EVENTS`` rows, with their ``run_id``.
+
+    Financing is attributed and legs grouped within each run, as ``closed_trades`` does for
+    one, before the runs are pooled.
+    """
     flows = {key: rows for key, rows in financing.groupby("run_id")} if not financing.empty else {}
-    outcomes = []
-    if not events.empty:
-        for run_id, rows in events.groupby("run_id"):
-            trades = closed_trades(rows, flows.get(run_id, pd.DataFrame()))
-            outcomes.extend(trades["net_pnl"])
-    pnl = np.asarray(outcomes, dtype=float)
+    parts = [
+        closed_trades(rows, flows.get(run_id, pd.DataFrame())).assign(run_id=run_id)
+        for run_id, rows in (events.groupby("run_id", sort=False) if not events.empty else [])
+    ]
+    parts = [part for part in parts if not part.empty]
+    if not parts:
+        return closed_trades(events.iloc[:0], financing.iloc[:0]).assign(run_id=None)
+    return pd.concat(parts, ignore_index=True)
+
+
+def trade_stats(trades: pd.DataFrame) -> dict[str, float]:
+    """Trade figures of ``pooled_trades``: count, win rate, profit factor, Trade Sharpe and SQN.
+
+    Trade Sharpe is the mean over the sample standard deviation of the trades' net returns,
+    per trade and not annualized; SQN, Van Tharp's System Quality Number, is that ratio times
+    the square root of the number of trades. Both need two trades and some spread.
+    """
+    pnl = trades["net_pnl"].astype(float).to_numpy()
+    returns = trades["net_return"].astype(float).to_numpy()
     wins, losses = pnl[pnl > 0], -pnl[pnl < 0]
+    spread = returns.std(ddof=1) if len(returns) > 1 else np.nan
+    sharpe = returns.mean() / spread if spread > 0 else np.nan
     return {
         "trades": len(pnl),
         "win_rate": len(wins) / len(pnl) if len(pnl) else np.nan,
         "profit_factor": wins.sum() / losses.sum() if len(losses) else np.nan,
+        "trade_sharpe": sharpe,
+        "sqn": np.sqrt(len(returns)) * sharpe,
     }
+
+
+def deployment_trades(events: pd.DataFrame, financing: pd.DataFrame) -> dict[str, float]:
+    """``trade_stats`` of every run's closed trades in ``TRADE_EVENTS`` rows."""
+    return trade_stats(pooled_trades(events, financing))
 
 
 # The latest equity snapshot of each recent run's accounts, its first equity
@@ -727,9 +754,9 @@ FINANCING_CASH_FLOWS = f"""
     LIMIT %s
 """
 
-# Limit by the chart's run IDs, plus one row past DEPLOYMENT_TRADE_ROWS to tell a cut from a
+# Limit by the runs pooled, plus one row past TRADE_ROWS to tell a cut from a
 # fit. Never use a cut result: it can split a trade or its financing.
-DEPLOYMENT_EVENTS = f"""
+TRADE_EVENTS = f"""
     SELECT run_id, {_EVENT_FIELDS}
     FROM position_events
     WHERE run_id = ANY(%s) AND account_id = %s
@@ -737,7 +764,7 @@ DEPLOYMENT_EVENTS = f"""
     LIMIT %s
 """
 
-DEPLOYMENT_FINANCING = f"""
+TRADE_FINANCING = f"""
     SELECT run_id, {_FINANCING_FIELDS}
     FROM financing_cash_flows
     WHERE run_id = ANY(%s) AND account_id = %s

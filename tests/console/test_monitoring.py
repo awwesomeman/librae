@@ -59,12 +59,12 @@ def _results(app: AppTest) -> dict[str, str]:
 @pytest.mark.parametrize("mode", ["sim", "live"])
 def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
     def read(sql, params=()):
-        if sql in (queries.DEPLOYMENT_EVENTS, queries.DEPLOYMENT_FINANCING):
+        if sql in (queries.TRADE_EVENTS, queries.TRADE_FINANCING):
             current = "run-trend" if mode == "sim" else "run-carry"
             assert params == (
                 ["second", current],
                 "USD-main",
-                queries.DEPLOYMENT_TRADE_ROWS + 1,
+                queries.TRADE_ROWS + 1,
             )
         return preview_query(sql, params)
 
@@ -85,6 +85,9 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
         "Trades": "2",
         "Win Rate": "50.0%",
         "Profit Factor": "2.67",
+        # Net returns of -30.2% and +77.6% on entry notional: mean 0.237, spread 0.763.
+        "Trade Sharpe": "0.31",
+        "SQN": "0.44",
     }
     assert app.metric[0].value == ("113,200.00" if mode == "sim" else "105,400.00")
     assert app.metric[1].value == "0"
@@ -213,10 +216,10 @@ def _sim_results(monkeypatch, read) -> tuple[AppTest, dict[str, str]]:
 def test_deployment_trade_figures_are_left_out_rather_than_cut(monkeypatch) -> None:
     # The preview deployment has two closing events; with room for one, one row past the cap
     # shows the deployment does not fit.
-    monkeypatch.setattr(queries, "DEPLOYMENT_TRADE_ROWS", 1)
+    monkeypatch.setattr(queries, "TRADE_ROWS", 1)
 
     def read(sql, params=()):
-        if sql in (queries.DEPLOYMENT_EVENTS, queries.DEPLOYMENT_FINANCING):
+        if sql in (queries.TRADE_EVENTS, queries.TRADE_FINANCING):
             assert params[-1] == 2
         return preview_query(sql, params)
 
@@ -230,7 +233,7 @@ def test_a_timed_out_deployment_trade_query_leaves_the_rest_of_the_page(monkeypa
     from psycopg2.errors import QueryCanceled
 
     def read(sql, params=()):
-        if sql == queries.DEPLOYMENT_EVENTS:
+        if sql == queries.TRADE_EVENTS:
             raise QueryCanceled("canceling statement due to statement timeout")
         return preview_query(sql, params)
 
@@ -276,7 +279,15 @@ def test_backtest_results_cover_the_whole_run_whatever_resolution_the_chart_draw
         "Trades",
         "Win Rate",
         "Profit Factor",
+        "Trade Sharpe",
+        "SQN",
     ]
+    # Trade Sharpe and SQN need each trade: every event of the run, never the newest rows.
+    events = query(queries.TRADE_EVENTS, (["run-trend-backtest"], "USD-main", 0))
+    stats = queries.trade_stats(queries.pooled_trades(events, events.iloc[:0]))
+    assert rows["Trade Sharpe"] == f"{stats['trade_sharpe']:.2f}" != "–"
+    assert rows["SQN"] == f"{stats['sqn']:.2f}"
+    assert f"N: {stats['trades']} trades" in _tips(app)["SQN"]
     first = common.first_equity("run-trend-backtest", "USD-main")
     latest = daily["equity"].iloc[-1]
     assert rows["Total Return"] == f"{latest / first - 1:+.2%}"
@@ -286,9 +297,9 @@ def test_backtest_results_cover_the_whole_run_whatever_resolution_the_chart_draw
     for resolution in ("H1", "D1"):
         control.set_value(resolution).run()
         assert not app.exception and _results(app) == rows
-    assert rows["Trades"] == "128"
-    assert rows["Win Rate"] == "58.6%"
-    assert rows["Profit Factor"] == "1.72"
+    assert rows["Trades"] == str(stats["trades"])
+    assert rows["Win Rate"] == f"{stats['win_rate']:.1%}"
+    assert rows["Profit Factor"] == f"{stats['profit_factor']:.2f}"
     app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
     assert calls[-1][:2] == ("run-trend-backtest", "USD-secondary")
 

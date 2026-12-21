@@ -243,7 +243,7 @@ by its last bar alone, which misses an overlap shorter than a bar. Total return
 and max drawdown are measured against the first run's starting equity; Sharpe and Sortino
 use the daily changes of that cumulative P&L, daily P&L on a fixed capital (zero
 risk-free rate and target); trades, win rate and profit factor pool every run's closed
-trades, and are left out above `queries.DEPLOYMENT_TRADE_ROWS` event or
+trades, and are left out above `queries.TRADE_ROWS` event or
 financing rows, because a cut could split a trade. Dark lines on the chart mark settings changes and faint lines mark
 version updates; hover for the old and new config hashes, image revisions and
 versions, plus the new run's period and return. A deployment that follows a
@@ -252,11 +252,19 @@ starting capital. **Current run** holds the
 account's equity, open positions, unrealized P&L and initial margin, which
 describe the selected run only. A backtest has no Deployment group: its results
 row covers the whole run whatever its chart draws. Return and net P&L compare
-the latest equity with the first equity point; max drawdown, trade count, win
-rate and profit factor come from the stored summary, which covers every equity
-point; Sharpe and Sortino use the daily returns of each UTC day's last
+the latest equity with the first equity point; max drawdown comes from the
+stored summary, which covers every equity point; the trade figures come from
+every closed trade of the run, read whole as for a deployment (above
+`queries.TRADE_ROWS` rows the count, win rate and profit factor fall back to
+the stored summary's); Sharpe and Sortino use the daily returns of each UTC day's last
 equity, since per-bar returns of minute bars read 0.00 whatever the strategy
 earned.
+
+The trade figures sit on a row of their own below the account's. Trade Sharpe is
+the mean over the sample standard deviation of the closed trades' net returns
+(financing included, a multi-leg order's legs as one trade), per trade and not
+annualized, with the number of trades in its hover; SQN, Van Tharp's System
+Quality Number, is that ratio times the square root of the number of trades.
 
 Sharpe (ann.) and Sortino (ann.) are the daily ratio times the square root of
 the daily returns in a year: 252 for a run on exchange calendars (TAIFEX, US),

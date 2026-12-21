@@ -355,6 +355,37 @@ def test_trade_returns_count_hedge_legs_as_one_trade_and_include_financing() -> 
     assert queries.trade_returns(events, financing).tolist() == pytest.approx([0.03, 0.02])
 
 
+def test_trade_sharpe_and_sqn_rest_on_net_trade_returns_of_every_pooled_run() -> None:
+    hedge = [
+        _exit_event(NOW, "B", 10.0, group_id="hedge"),
+        _exit_event(NOW, "C", -6.0, group_id="hedge"),
+    ]
+    events = pd.DataFrame(
+        [
+            {**_exit_event(NOW, "A", 5.0), "run_id": "first"},
+            *({**event, "run_id": "first"} for event in hedge),
+            {**_exit_event(NOW, "A", -1.0), "run_id": "second"},
+        ]
+    )
+    financing = pd.DataFrame(
+        [{**_funding(NOW - pd.Timedelta(minutes=30), "A", -2.0), "run_id": "first"}]
+    )
+    trades = queries.pooled_trades(events, financing)
+
+    # Funding stays with the first run's trade, and the hedge's legs are one trade.
+    returns = np.array([0.03, 0.02, -0.01])
+    assert trades["net_return"].tolist() == pytest.approx(returns)
+    assert trades["run_id"].tolist() == ["first", "first", "second"]
+    stats = queries.trade_stats(trades)
+    sharpe = returns.mean() / returns.std(ddof=1)
+    assert stats["trade_sharpe"] == pytest.approx(sharpe)
+    assert stats["sqn"] == pytest.approx(np.sqrt(3) * sharpe)
+    assert stats["trades"] == 3 and stats["win_rate"] == pytest.approx(2 / 3)
+    # One trade has no spread to divide by.
+    single = queries.trade_stats(trades.iloc[:1])
+    assert np.isnan(single["trade_sharpe"]) and np.isnan(single["sqn"])
+
+
 def test_trade_returns_drop_financing_older_than_cut_events(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -46,6 +46,10 @@ _PROFIT_FACTOR = ui.tip(
     "Blank when no trade has lost",
 )
 
+_TRADE_SHARPE = "Mean ÷ standard deviation of trade returns"
+_PER_TRADE_RETURNS = "Net return per closed trade, not annualized"
+_SQN = "System Quality Number (Van Tharp)"
+
 
 def _ratio_tip(name: str, kpi: dict, *, deployment: bool) -> str:
     """The hover of an annualized Sharpe or Sortino tile: its definition and its sample."""
@@ -145,7 +149,35 @@ def _summary(selected: common.Selection) -> None:
             )
         )
         _annualize(kpi, run_id)
+        # Every trade figure from one list of the run's trades, which the stored summary's
+        # count, win rate and profit factor come from too; they stay where it cannot be read.
+        trades = _trades([run_id], account_id, "run")
+        if trades is not None:
+            kpi.update(queries.trade_stats(trades))
         _results(kpi, selected.currency, deployment=False)
+
+
+def _trades(run_ids: list[str], account_id: str, scope: str) -> pd.DataFrame | None:
+    """Every closed trade of ``run_ids``; None, saying why, when they cannot all be read.
+
+    ``scope`` names what the runs are, the deployment or the run, in that message.
+    """
+    cap = queries.TRADE_ROWS
+    try:
+        events = db.query(queries.TRADE_EVENTS, (run_ids, account_id, cap + 1))
+        financing = db.query(queries.TRADE_FINANCING, (run_ids, account_id, cap + 1))
+        if max(len(events), len(financing)) > cap:
+            st.caption(
+                f"Trade figures are not shown: the {scope} has more than {cap:,} event or "
+                "financing rows."
+            )
+            return None
+        return queries.pooled_trades(events, financing)
+    except ValueError as exc:
+        st.error(queries.trades_refused(exc))
+    except QueryCanceled:
+        st.caption(f"Trade figures are not shown: reading the {scope}'s trades took too long.")
+    return None
 
 
 def _annualize(kpi: dict, run_id: str) -> None:
@@ -156,49 +188,69 @@ def _annualize(kpi: dict, run_id: str) -> None:
 
 
 def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
+    """The results strip: the account's figures, then its closed trades' on a row of their own."""
+
     def trade_tip(text: str) -> str:
         return text + "\n• Across all runs in the deployment, in money" if deployment else text
 
+    count = kpi.get("trades")
+    counted = "N: none" if count is None or pd.isna(count) else f"N: {int(count):,} trades"
     ui.run_summary(
         [
-            (
-                "Total Return",
-                _fmt(kpi["total_return"], "+.2%"),
-                _tone(kpi["total_return"]),
-                _DEPLOYMENT_RETURN if deployment else _TOTAL_RETURN,
-            ),
-            (
-                f"Net P&L ({currency})" if currency else "Net P&L",
-                _fmt(kpi["net_pnl"], "+,.0f"),
-                _tone(kpi["net_pnl"]),
-                _DEPLOYMENT_PNL if deployment else _NET_PNL,
-            ),
-            (
-                "Max Drawdown",
-                _fmt(kpi["max_drawdown"], ".2%"),
-                "",
-                _DEPLOYMENT_DRAWDOWN if deployment else _MAX_DRAWDOWN,
-            ),
-            (
-                "Sharpe (ann.)",
-                _fmt(kpi["sharpe"], ".2f"),
-                "",
-                _ratio_tip("Sharpe", kpi, deployment=deployment),
-            ),
-            (
-                "Sortino (ann.)",
-                _fmt(kpi["sortino"], ".2f"),
-                "",
-                _ratio_tip("Sortino", kpi, deployment=deployment),
-            ),
-            ("Trades", _fmt(kpi.get("trades"), "d"), "", trade_tip(_TRADES)),
-            ("Win Rate", _fmt(kpi.get("win_rate"), ".1%"), "", trade_tip(_WIN_RATE)),
-            (
-                "Profit Factor",
-                _fmt(kpi.get("profit_factor"), ".2f"),
-                "",
-                trade_tip(_PROFIT_FACTOR),
-            ),
+            [
+                (
+                    "Total Return",
+                    _fmt(kpi["total_return"], "+.2%"),
+                    _tone(kpi["total_return"]),
+                    _DEPLOYMENT_RETURN if deployment else _TOTAL_RETURN,
+                ),
+                (
+                    f"Net P&L ({currency})" if currency else "Net P&L",
+                    _fmt(kpi["net_pnl"], "+,.0f"),
+                    _tone(kpi["net_pnl"]),
+                    _DEPLOYMENT_PNL if deployment else _NET_PNL,
+                ),
+                (
+                    "Max Drawdown",
+                    _fmt(kpi["max_drawdown"], ".2%"),
+                    "",
+                    _DEPLOYMENT_DRAWDOWN if deployment else _MAX_DRAWDOWN,
+                ),
+                (
+                    "Sharpe (ann.)",
+                    _fmt(kpi["sharpe"], ".2f"),
+                    "",
+                    _ratio_tip("Sharpe", kpi, deployment=deployment),
+                ),
+                (
+                    "Sortino (ann.)",
+                    _fmt(kpi["sortino"], ".2f"),
+                    "",
+                    _ratio_tip("Sortino", kpi, deployment=deployment),
+                ),
+            ],
+            [
+                ("Trades", _fmt(count, "d"), "", trade_tip(_TRADES)),
+                ("Win Rate", _fmt(kpi.get("win_rate"), ".1%"), "", trade_tip(_WIN_RATE)),
+                (
+                    "Profit Factor",
+                    _fmt(kpi.get("profit_factor"), ".2f"),
+                    "",
+                    trade_tip(_PROFIT_FACTOR),
+                ),
+                (
+                    "Trade Sharpe",
+                    _fmt(kpi.get("trade_sharpe"), ".2f"),
+                    "",
+                    ui.tip(_TRADE_SHARPE, _PER_TRADE_RETURNS, counted),
+                ),
+                (
+                    "SQN",
+                    _fmt(kpi.get("sqn"), ".2f"),
+                    "",
+                    ui.tip(_SQN, f"√N × {_TRADE_SHARPE.lower()}", counted),
+                ),
+            ],
         ]
     )
 
@@ -271,7 +323,6 @@ def _deployment(selected: common.Selection) -> None:
     except ValueError as exc:
         st.error(str(exc))
         return
-    params = (runs.index.tolist(), account)
     kpi = queries.deployment_result(curve, runs)
     count = len(runs)
     ui.section_header(
@@ -286,24 +337,9 @@ def _deployment(selected: common.Selection) -> None:
             "Starting capital changed after this deployment, which began a new one. "
             "Choose a newer run under Run to see it."
         )
-    try:
-        cap = queries.DEPLOYMENT_TRADE_ROWS
-        events = db.query(queries.DEPLOYMENT_EVENTS, (*params, cap + 1))
-        financing = db.query(queries.DEPLOYMENT_FINANCING, (*params, cap + 1))
-        if max(len(events), len(financing)) > cap:
-            st.caption(
-                f"Trades, Win Rate and Profit Factor are not shown: the deployment has more "
-                f"than {cap:,} event or financing rows."
-            )
-        else:
-            kpi.update(queries.deployment_trades(events, financing))
-    except ValueError as exc:
-        st.error(queries.trades_refused(exc))
-    except QueryCanceled:
-        st.caption(
-            "Trades, Win Rate and Profit Factor are not shown: reading the deployment's "
-            "trades took too long."
-        )
+    trades = _trades(runs.index.tolist(), account, "deployment")
+    if trades is not None:
+        kpi.update(queries.trade_stats(trades))
     _annualize(kpi, selected.run["run_id"])
     _results(kpi, selected.currency, deployment=True)
     spec = charts.deployment_pnl(curve, runs, selected.currency, segment.earlier_cash)
