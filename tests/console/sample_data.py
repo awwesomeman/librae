@@ -206,7 +206,7 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
         )
     if sql in (queries.RUNS, queries.RUN_INFO, queries.STRATEGY_RUNS):
         frame.loc[frame.run_id.isin(latest), "started_at"] = end
-    if sql == queries.ACCOUNT_OVERVIEW:
+    if sql in (queries.ACCOUNT_OVERVIEW, queries.ACCOUNT_OVERVIEW_LATEST):
         fresh = frame.run_id.isin(latest)
         frame.loc[fresh, "first_equity"] = frame.loc[fresh, "equity"]
         frame.loc[fresh, "open_positions"] = 0

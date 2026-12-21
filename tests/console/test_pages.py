@@ -154,6 +154,45 @@ def test_strategy_sections_keep_account_data_and_charts_available(section, monke
         assert app.metric[0].value == "25,000.00"
 
 
+@pytest.mark.parametrize("signal", [False, True])
+def test_each_card_describes_the_run_it_opens_on_both_pages(signal, monkeypatch) -> None:
+    from tests.console.sample_data import query
+
+    calls, shown = [], []
+
+    def read(sql, params=()):
+        calls.append(sql)
+        frame = query(sql, params)
+        # A restarted run that has not saved a signal yet: the signal page's card opens the
+        # strategy's older run, which has.
+        if sql == queries.SIGNAL_RUNS:
+            frame = frame[frame["run_id"] != "run-trend"].reset_index(drop=True)
+        return frame
+
+    cards = queries.strategy_cards
+    monkeypatch.setattr(
+        queries, "strategy_cards", lambda *args: shown.append(cards(*args)) or shown[-1]
+    )
+    monkeypatch.setattr(db, "query", read)
+    app = AppTest.from_string(
+        "import streamlit as st\n"
+        "from librae.console import common\n"
+        "st.session_state.setdefault(common.MODE_KEY, 'sim')\n"
+        f"common.run_selectors(signal={signal})",
+        default_timeout=30,
+    ).run()
+    assert not app.exception
+    (frame,) = shown
+    trend = frame.set_index("strategy_name").loc["Momentum Trend"]
+    assert trend["run_id"] == ("run-trend-2" if signal else "run-trend")
+    assert frame["status"].notna().all() and frame["equity"].notna().all()
+    assert (frame["accounts"] == 1).all()
+    if not signal:
+        # Each strategy's newest run is all these cards show; every recent run takes seconds.
+        assert {queries.ACCOUNT_OVERVIEW_LATEST, queries.RECENT_MARKS_LATEST} <= set(calls)
+        assert not {queries.ACCOUNT_OVERVIEW, queries.RECENT_MARKS} & set(calls)
+
+
 @pytest.mark.parametrize("mode", ["sim", "live"])
 def test_performance_opens_on_deployment_pnl_for_the_selected_account(mode, monkeypatch) -> None:
     from tests.console.sample_data import query

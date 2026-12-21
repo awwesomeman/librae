@@ -168,21 +168,31 @@ RUN_ACCOUNT_CASH = """
 # Seek on (run_id, account_id, ts) for each UTC day's last equity, over each run's latest
 # 365 days; a longer run keeps its first point and the P&L between stays chained.
 # UNION keeps the first point and collapses repeated samples over market closures.
+# The account's runs come from strategy_performance, which a sim or live run seeds when it
+# starts, so no other run's equity is read. A run's first point is no older than the newest
+# bar when it started, so its seek starts a year before the start, which covers bars up to a
+# month long and a market closure: in chunks that one long backtest of the account fills,
+# the planner takes the ts index and would otherwise scan each of them for every run.
 DEPLOYMENT_HISTORY = """
-    WITH matching AS (
-      SELECT r.run_id, r.config_hash, r.strategy_version, r.code_revision, first_point.account_id,
+    WITH deployment_runs AS MATERIALIZED (
+      SELECT r.run_id, r.config_hash, r.strategy_version, r.code_revision, sp.account_id,
              COALESCE(r.started_at, r.run_at) AS started_at,
              COALESCE(r.ended_at, CASE WHEN r.last_heartbeat_at IS NULL
-                       OR r.stopped_at >= r.last_heartbeat_at THEN r.stopped_at END) AS ended_at,
-             first_point.ts AS first_ts, first_point.equity AS first_equity
-      FROM backtest_runs r
+                       OR r.stopped_at >= r.last_heartbeat_at THEN r.stopped_at END) AS ended_at
+      FROM strategy_performance sp
+      JOIN backtest_runs r ON r.run_id = sp.run_id
+      WHERE sp.account_id = %s AND r.mode = %s
+    ),
+    matching AS (
+      SELECT d.*, first_point.ts AS first_ts, first_point.equity AS first_equity
+      FROM deployment_runs d
       JOIN LATERAL (
-        SELECT account_id, ts, equity FROM equity_curve e
-        WHERE e.run_id = r.run_id AND e.account_id = %s
+        SELECT ts, equity FROM equity_curve e
+        WHERE e.run_id = d.run_id AND e.account_id = d.account_id
+          AND e.ts >= d.started_at - interval '366 days'
         ORDER BY ts LIMIT 1
       ) first_point ON true
-      WHERE r.mode = %s
-      ORDER BY started_at DESC, r.run_id LIMIT %s
+      ORDER BY d.started_at DESC, d.run_id LIMIT %s
     )
     SELECT m.run_id, m.config_hash, m.strategy_version, m.code_revision, m.started_at, m.ended_at,
            points.ts, points.equity
@@ -464,11 +474,29 @@ RECENT_DRAWDOWNS_LATEST = _latest_per_strategy(RECENT_DRAWDOWNS)
 RECENT_MARKS_LATEST = _latest_per_strategy(RECENT_MARKS)
 
 
+# The accounts a run wrote equity for, with their currency. As in ACCOUNT_OVERVIEW, the
+# accounts are found by stepping through the (run_id, account_id, ts) index one account at
+# a time, so the read does not grow with the run's equity points.
 RUN_ACCOUNTS = """
-    SELECT DISTINCT account_id, currency
-    FROM equity_curve
-    WHERE run_id = %s
-    ORDER BY account_id
+    WITH RECURSIVE run_accounts AS (
+      SELECT r.run_id,
+        (SELECT MIN(account_id) FROM equity_curve WHERE run_id = r.run_id) AS account_id
+      FROM (SELECT %s::text AS run_id) r
+      UNION ALL
+      SELECT a.run_id,
+        (SELECT MIN(account_id) FROM equity_curve
+         WHERE run_id = a.run_id AND account_id > a.account_id)
+      FROM run_accounts a
+      WHERE a.account_id IS NOT NULL
+    )
+    SELECT a.account_id, c.currency
+    FROM run_accounts a
+    JOIN LATERAL (
+      SELECT currency FROM equity_curve
+      WHERE run_id = a.run_id AND account_id = a.account_id
+      LIMIT 1
+    ) c ON true
+    ORDER BY a.account_id
 """
 
 PERFORMANCE = """
@@ -1335,8 +1363,9 @@ def strategy_cards(
     The card stands for that run, which is also the run list's default, so a strategy
     with live and sim runs has a card under each mode; ``runs`` counts the strategy's
     runs of that mode among ``runs``. Cards run newest start first.
-    ``runs`` is ``RUNS`` (newest first), ``overview`` is ``ACCOUNT_OVERVIEW`` and ``marks`` is
-    ``RECENT_MARKS``; the card's state is the run's ``run_health``. The
+    ``runs`` is ``RUNS`` (newest first); ``overview`` and ``marks`` are ``ACCOUNT_OVERVIEW``
+    and ``RECENT_MARKS`` over at least those newest runs, such as their ``_LATEST``
+    forms, which read nothing else. The card's state is the run's ``run_health``. The
     figures are the run's most recently updated account's, and ``return`` is its
     latest equity over its first equity point; ``accounts`` counts the accounts,
     as balances in different accounts are never added up.
