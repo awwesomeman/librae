@@ -55,6 +55,34 @@ def test_deployment_marks_changes_only_and_emphasizes_settings() -> None:
     assert settings["lines"][-1] == "Return +5.00%"
 
 
+def test_a_deployment_after_a_capital_change_marks_its_start() -> None:
+    times = pd.date_range(NOW, periods=2, freq="D")
+    runs = pd.DataFrame(
+        {
+            "ts": times,
+            "started_at": times,
+            "ended_at": [times[1], pd.NaT],
+            "last_ts": times,
+            "total_return": [0.01, 0.0],
+            "initial_cash": [1_000_000.0] * 2,
+            "config_hash": ["a" * 32] * 2,
+            "code_revision": ["sha256:" + "1" * 64] * 2,
+            "strategy_version": ["v1"] * 2,
+        }
+    )
+    curve = pd.DataFrame({"ts": times, "pnl": [0, 10_000]})
+    assert charts.deployment_pnl(curve, runs, "TWD")["boundaries"] == []
+    (start,) = charts.deployment_pnl(curve, runs, "TWD", 8_000_000.0)["boundaries"]
+    assert start["time"] == spec_time(curve, 0)
+    assert start["kind"] == "New deployment (capital changed)"
+    assert start["lines"][0] == "Starting capital 8,000,000 → 1,000,000 TWD"
+    assert start["lines"][-1] == "Earlier runs: choose one under Run"
+
+
+def spec_time(curve: pd.DataFrame, index: int) -> int:
+    return charts.lines(curve, {"pnl": "P&L"})["series"][0]["data"][index][0]
+
+
 def test_fill_markers_stand_apart_from_the_candles() -> None:
     events = pd.DataFrame(
         {

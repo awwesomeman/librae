@@ -6,7 +6,7 @@ import pandas as pd
 import streamlit as st
 from psycopg2.errors import QueryCanceled
 
-from librae.console import charts, common, db, queries, ui
+from librae.console import charts, common, db, queries, tz, ui
 
 _UNREALIZED = "Includes unrealized P&L of open positions"
 _AFTER_COSTS = "After commission, slippage, tax and financing"
@@ -55,8 +55,9 @@ _SORTINO = ui.tip(
     _WINDOW,
 )
 _CAPITAL = "Initial capital is the first run’s starting equity"
+_SEGMENT = "A change in starting capital begins a new deployment"
 _DAILY = "Change in cumulative P&L through each observed UTC day, starting from zero"
-_DEPLOYMENT_RETURN = ui.tip("Deployment net P&L ÷ initial capital", _CAPITAL)
+_DEPLOYMENT_RETURN = ui.tip("Deployment net P&L ÷ initial capital", _CAPITAL, _SEGMENT)
 _DEPLOYMENT_PNL = ui.tip(
     "Sum of each run’s last equity minus its first equity", _UNREALIZED, _AFTER_COSTS
 )
@@ -230,17 +231,30 @@ def _account_now(run_id: str, account_id: str, currency: str | None) -> None:
 def _deployment(selected: common.Selection) -> None:
     account, mode = selected.account_id, selected.run["mode"]
     rows = db.query(queries.DEPLOYMENT_HISTORY, (account, mode, queries.DEPLOYMENT_RUNS))
-    if rows.empty:
+    segment = queries.deployment_segment(rows, selected.run["run_id"])
+    if segment.rows.empty:
         st.info("No equity points for this deployment.")
         return
     try:
-        curve, runs = queries.deployment_history(rows)
+        curve, runs = queries.deployment_history(segment.rows)
     except ValueError as exc:
         st.error(str(exc))
         return
     params = (runs.index.tolist(), account)
     kpi = queries.deployment_result(curve, runs)
-    ui.section_header("Deployment", f"Up to {queries.DEPLOYMENT_RUNS} most recent runs")
+    count = len(runs)
+    ui.section_header(
+        "Deployment",
+        f"{count} run{'s' if count != 1 else ''} since "
+        f"{tz.local(runs['started_at'].iloc[0]):%Y-%m-%d} · starting capital "
+        f"{runs['initial_cash'].iloc[0]:,.0f}"
+        + (f" {selected.currency}" if selected.currency else ""),
+    )
+    if segment.later:
+        st.caption(
+            "Starting capital changed after this deployment, which began a new one. "
+            "Choose a newer run under Run to see it."
+        )
     try:
         cap = queries.DEPLOYMENT_TRADE_ROWS
         events = db.query(queries.DEPLOYMENT_EVENTS, (*params, cap + 1))
@@ -260,7 +274,7 @@ def _deployment(selected: common.Selection) -> None:
             "trades took too long."
         )
     _results(kpi, selected.currency, deployment=True)
-    spec = charts.deployment_pnl(curve, runs, selected.currency)
+    spec = charts.deployment_pnl(curve, runs, selected.currency, segment.earlier_cash)
     caption = "Run starts and daily closes (UTC)"
     if spec["boundaries"]:
         caption += " · Hover over a vertical line to see what changed"

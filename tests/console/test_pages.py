@@ -209,7 +209,9 @@ def test_performance_opens_on_deployment_pnl_for_the_selected_account(mode, monk
     app.session_state[common.MODE_KEY] = mode
     app.run()
     assert not app.exception
-    assert calls == [("USD-main", mode, queries.DEPLOYMENT_RUNS)]
+    # The cards read their own deployments; the Deployment group reads the selected account's.
+    assert calls[-1] == ("USD-main", mode, queries.DEPLOYMENT_RUNS)
+    assert {params[1:] for params in calls} == {(mode, queries.DEPLOYMENT_RUNS)}
     spec = json.loads(app.get("component_instance")[0].proto.json_args)["spec"]
     assert spec["fit_all"] and spec["series"][0]["name"] == "Cumulative P&L (USD)"
     if mode == "sim":
@@ -1209,7 +1211,11 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     # The button over the card owns the hover, so a name that may be cut is its help, not a title.
     assert 'card-name">Funding Carry</div>' in halted
     assert "title=" not in halted
-    assert not next(b for b in app.button if b.label == "Funding Carry").help
+    # A polling card's hover says what its return covers.
+    assert (
+        "since the deployment started"
+        in next(b for b in app.button if b.label == "Funding Carry").help
+    )
     # Two labelled rows, only the return coloured; the footer holds the state and mode tags.
     figures = halted.split('<div class="card-figures">')[1].split('<div class="card-foot">')[0]
     assert figures.index("Total Return") < figures.index('class="card-return up">+')
@@ -1232,21 +1238,26 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
 
     app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("sim").run()
     sim = cards()
-    first = query(queries.ACCOUNT_OVERVIEW).set_index("run_id").loc["run-trend", "first_equity"]
     assert "Running" in sim["Momentum Trend"]
-    assert f"{113200.0 / first - 1.0:+.2%}" in sim["Momentum Trend"]
+    # The deployment's return: run-trend-2 made 2,600 and run-trend 13,200 on 100,000.
+    assert "+15.80%" in sim["Momentum Trend"]
     # A recorded shutdown is Stopped, not Stalled; a name that may be cut is the button's help.
     assert '"run-state state-stopped">Stopped<' in sim["btc_atr_breakout"]
     assert "Stalled" not in sim["btc_atr_breakout"]
     long_name = "funding_rate_arb_binance_btcusdt_perp"
     assert long_name in sim and f'card-name">{long_name}</div>' in sim[long_name]
     assert next(b for b in app.button if b.label == long_name).help.startswith(long_name)
-    # Footer notes that may be cut are the hover text too; a footer that fits adds none.
-    assert (
-        next(b for b in app.button if b.label == "Momentum Trend").help
-        == "Momentum Trend  \n\u2022 Mode: Sim  \n\u2022 Notes: 2 open positions \u00b7 2 runs"
-    )
-    assert not next(b for b in app.button if b.label == "Opening Range").help
+    # A polling card's hover says what its return covers, and carries footer notes that may
+    # be cut; a footer that fits adds none.
+    trend = next(b for b in app.button if b.label == "Momentum Trend").help.split("  \n")
+    assert trend[0] == "Momentum Trend" and trend[1].endswith("over 2 runs")
+    assert trend[1].startswith("\u2022 Total Return: since the deployment started ")
+    assert trend[2:] == [
+        "\u2022 Equity: the newest run's",
+        "\u2022 Notes: 2 open positions \u00b7 2 runs",
+    ]
+    opening = next(b for b in app.button if b.label == "Opening Range").help
+    assert opening.endswith("over 1 run  \n\u2022 Equity: the newest run's")
 
     app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("backtest").run()
     backtest = cards()
@@ -1575,12 +1586,14 @@ def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> No
         "Version",
     ]
     rows = table.set_index("run_id")
-    # Return and drawdown read as the Strategy page's KPIs do, from the account's curve.
+    # Return reads as the Strategy page's Total Return: a backtest's from its curve, a sim
+    # run's over its deployment, where run-trend-2 made 2,600 and run-trend 13,200 on 100,000.
     overview = query(queries.ACCOUNT_OVERVIEW).set_index("run_id")
-    trend = overview.loc["run-trend"]
-    assert rows.loc["run-trend", "return_pct"] == pytest.approx(
-        (trend["equity"] / trend["first_equity"] - 1) * 100
+    backtest = overview.loc["run-backtest"]
+    assert rows.loc["run-backtest", "return_pct"] == pytest.approx(
+        (backtest["equity"] / backtest["first_equity"] - 1) * 100
     )
+    assert rows.loc["run-trend", "return_pct"] == pytest.approx(15.8)
     drawdown = query(queries.RECENT_DRAWDOWNS).set_index("run_id").loc["run-trend", "max_drawdown"]
     assert rows.loc["run-trend", "max_drawdown_pct"] == pytest.approx(drawdown * 100)
     assert rows.loc["run-trend", "equity_text"] == f"{FINAL_EQUITY['run-trend']:,.0f} USD"

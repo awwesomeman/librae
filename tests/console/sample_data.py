@@ -102,6 +102,18 @@ CLOSED_RUN = "run-opening-range"
 BANKRUPT_RUN = "run-basis-spread"
 FINAL_EQUITY[BANKRUPT_RUN] = -500.0
 
+# The Momentum Trend and Funding Carry deployments, and every backtest, use USD-main; each
+# other sim or live strategy has an account of its own, as a deployment does.
+_OWN_ACCOUNT = [key for key, _, mode, *_ in [*EXTRA_RUNS, *LONG_RUNS] if mode != "backtest"] + [
+    "run-breakout"
+]
+
+
+def account_of(run_id: str) -> str:
+    """The main account of a sample run."""
+    return f"USD-{run_id.removeprefix('run-')}" if run_id in _OWN_ACCOUNT else "USD-main"
+
+
 _CALENDARS = (
     ("XTAIFEX", "extended"),
     ("SIFMA_US", "regular"),
@@ -173,20 +185,27 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
 
 
 def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
-    """A fresh sim or live run after two runs with different starting capital."""
+    """A fresh sim or live run, after a run with ten times its starting capital and one with
+    the same capital.
+
+    The capital change makes the earlier run a deployment of its own; in sim it is
+    run-trend-2, which the run list offers.
+    """
     latest = ("run-trend", "run-carry")
     end = pd.Timestamp.now(tz="UTC").floor("h") - pd.Timedelta(hours=1)
     days = pd.date_range(end=end.normalize(), periods=4)
     if sql == queries.DEPLOYMENT_HISTORY and params[0] == "USD-main":
+        earlier = "run-trend-2" if params[1] == "sim" else "first"
         current = "run-trend" if params[1] == "sim" else "run-carry"
         return pd.DataFrame(
             {
-                "run_id": ["first", "first", "second", "second", "second", current],
+                "run_id": [earlier] * 2 + ["second"] * 3 + [current],
                 "ts": [days[0], days[1], days[1], days[2], days[3], end],
-                "equity": [100000, 110000, 200000, 170000, 175000, FINAL_EQUITY[current]],
+                "equity": [1_000_000, 1_100_000, 100000, 97000, 105000, FINAL_EQUITY[current]],
+                "initial_cash": [1_000_000.0] * 2 + [100000.0] * 4,
                 "started_at": [days[0]] * 2 + [days[1]] * 3 + [end],
                 "ended_at": [days[1]] * 2 + [days[3]] * 3 + [pd.NaT],
-                "config_hash": ["b" * 32] * 2 + ["a" * 32] * 4,
+                "config_hash": ["c" * 32] * 2 + ["b" * 32] * 3 + ["a" * 32],
                 "strategy_version": VERSIONS["run-trend"],
                 "code_revision": [CODE_REVISIONS["run-trend-2"]] * 5
                 + [CODE_REVISIONS["run-trend"]],
@@ -194,16 +213,18 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
         )
     frame = query(sql, params)
     if sql == queries.DEPLOYMENT_EVENTS and params[1] == "USD-main":
-        return (
+        earlier = "run-trend-2" if "run-trend-2" in params[0] else "first"
+        closes = (
             frame[frame.event_type == "close"]
             .iloc[:3]
             .assign(
-                run_id=["first", "second", "second"],
-                realized_pnl=[10000, -30000, 5000],
+                run_id=[earlier, "second", "second"],
+                realized_pnl=[100000, -3000, 8000],
                 ts=days[1:],
                 entry_at=days[:-1],
             )
         )
+        return closes[closes["run_id"].isin(params[0])]
     if sql in (queries.RUNS, queries.RUN_INFO, queries.STRATEGY_RUNS):
         frame.loc[frame.run_id.isin(latest), "started_at"] = end
     if sql in (queries.ACCOUNT_OVERVIEW, queries.ACCOUNT_OVERVIEW_LATEST):
@@ -276,7 +297,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
 
     def curve(run_id: str, account_id: str) -> pd.DataFrame:
         """One account's equity, scaled so its last point is the run's latest equity."""
-        final = FINAL_EQUITY[run_id] if account_id == "USD-main" else 25000.0
+        final = FINAL_EQUITY[run_id] if account_id != "USD-secondary" else 25000.0
         equity = base * final / base[-1]
         if run_id == BANKRUPT_RUN:
             # Margin calls eat the account: equity falls through zero at the end.
@@ -480,6 +501,25 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
         )
     if sql == queries.DEPLOYMENT_HISTORY:
         account, mode, limit = params
+        own = [key for key in _OWN_ACCOUNT if account_of(key) == account]
+        if own:
+            # A strategy with an account of its own is one run so far, sampled daily.
+            run = runs.set_index("run_id").loc[own[0]]
+            equity = curve(own[0], account).set_index("ts")["equity"]
+            daily = equity.groupby(equity.index.normalize()).tail(1)
+            return pd.DataFrame(
+                {
+                    "run_id": own[0],
+                    "config_hash": None,
+                    "strategy_version": run["strategy_version"],
+                    "code_revision": run["code_revision"],
+                    "initial_cash": 100000.0,
+                    "started_at": run["started_at"],
+                    "ended_at": run["stopped_at"],
+                    "ts": [equity.index[0], *daily.index],
+                    "equity": [equity.iloc[0], *daily],
+                }
+            ).drop_duplicates("ts")
         if account not in ("USD-main", "USD-secondary"):
             return pd.DataFrame()
         # Sample one deployment per mode, with a capital reset between the two sim runs.
@@ -498,6 +538,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
                         "started_at": start,
                         "ended_at": end if history else pd.NaT,
                         "config_hash": CONFIG_HASHES[run.run_id],
+                        "initial_cash": 100000.0,
                         "strategy_version": run.strategy_version,
                         "code_revision": run.code_revision,
                         "ts": samples,
@@ -542,17 +583,17 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
         if params[0] == "run-signals":
             return pd.DataFrame(columns=["account_id", "currency"])
         return pd.DataFrame(
-            {"account_id": ["USD-main", "USD-secondary"], "currency": ["USD", "USD"]}
+            {"account_id": [account_of(params[0]), "USD-secondary"], "currency": ["USD", "USD"]}
         )
     if sql == queries.ACCOUNT_OVERVIEW:
         overview = runs.assign(
-            account_id="USD-main",
+            account_id=runs["run_id"].map(account_of),
             currency="USD",
             last_equity_at=times[-1],
             equity=runs["run_id"].map(FINAL_EQUITY),
             first_equity=runs["run_id"].map(
                 lambda run_id: (
-                    curve(run_id, "USD-main")["equity"].iloc[0]
+                    curve(run_id, account_of(run_id))["equity"].iloc[0]
                     if run_id in FINAL_EQUITY
                     else np.nan
                 )
@@ -592,7 +633,11 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
         return overview
     if sql == queries.RECENT_DRAWDOWNS:
         rows = [
-            (run_id, "USD-main", queries.with_drawdown(curve(run_id, "USD-main"))["drawdown"].min())
+            (
+                run_id,
+                account_of(run_id),
+                queries.with_drawdown(curve(run_id, account_of(run_id)))["drawdown"].min(),
+            )
             for run_id in runs["run_id"]
             if run_id in FINAL_EQUITY
         ]

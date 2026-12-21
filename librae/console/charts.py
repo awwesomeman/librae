@@ -191,14 +191,36 @@ def lines(frame: pd.DataFrame, columns: dict[str, str], *, percent: bool = False
     )
 
 
-def deployment_pnl(curve: pd.DataFrame, runs: pd.DataFrame, currency: str | None) -> dict:
-    """Mark changes at the new run's first equity point without breaking the curve."""
+def deployment_pnl(
+    curve: pd.DataFrame, runs: pd.DataFrame, currency: str | None, earlier_cash: float | None = None
+) -> dict:
+    """Mark changes at the new run's first equity point without breaking the curve.
+
+    ``earlier_cash`` is the starting capital of the deployment before this one; the chart
+    then marks its own start as a new deployment.
+    """
     unit = f" ({currency})" if currency else ""
     spec = lines(curve, {"pnl": f"Cumulative P&L{unit}"})
     boundaries = []
     runs = runs.assign(time=_seconds(runs["ts"])).fillna(
         {"config_hash": "", "strategy_version": "", "code_revision": ""}
     )
+    if earlier_cash is not None:
+        first = runs.iloc[0]
+        money = f" {currency}" if currency else ""
+        boundaries.append(
+            {
+                "time": int(first.time),
+                "kind": "New deployment (capital changed)",
+                "color": "#33454f",
+                "width": 2,
+                "lines": [
+                    f"Starting capital {earlier_cash:,.0f} → {first.initial_cash:,.0f}{money}",
+                    f"Start {tz.label(first.started_at)}",
+                    "Earlier runs: choose one under Run",
+                ],
+            }
+        )
     for previous, run in pairwise(runs.itertuples()):
         settings = previous.config_hash != run.config_hash
         if (

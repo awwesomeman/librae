@@ -23,9 +23,9 @@ _COLUMNS = {
         "Return",
         format="%+.2f%%",
         help=ui.help_tip(
-            "Return since the run started",
-            "Latest equity ÷ initial cash − 1",
-            "Backtest: as on the Strategy page; sim and live: this run only",
+            "Return, as Total Return on the Strategy page",
+            "Sim and live: since the deployment started, across its runs",
+            "Backtest: latest equity ÷ initial cash − 1",
         ),
     ),
     "max_drawdown_pct": st.column_config.NumberColumn(
@@ -181,7 +181,9 @@ def _overview() -> None:
             required=True,
             label_visibility="collapsed",
         )
-    table = directory_rows(queries.directory_order(table), drawdowns)
+    table = directory_rows(
+        queries.directory_order(table), drawdowns, common.deployment_histories(table)
+    )
     st.session_state[_SHOWN_KEY] = table["run_id"].tolist()
     st.session_state[_ACCOUNTS_KEY] = (
         table["account_id"].where(table["account_id"].notna(), None).tolist()
@@ -213,12 +215,17 @@ def _overview() -> None:
     common.as_of(overview["last_equity_at"].max())
 
 
-def directory_rows(table: pd.DataFrame, drawdowns: pd.DataFrame) -> pd.DataFrame:
+def directory_rows(
+    table: pd.DataFrame,
+    drawdowns: pd.DataFrame,
+    histories: dict[tuple[str, str], pd.DataFrame],
+) -> pd.DataFrame:
     """The run directory's cells, from ``with_health`` rows in directory order.
 
-    Return is the latest equity over the account's first equity point, as the Strategy
-    page's Total Return reads it; Max Drawdown is ``RECENT_DRAWDOWNS``. A run with several
-    accounts has one row each, the account after its name.
+    Return is the Strategy page's Total Return: a backtest's latest equity over its first
+    equity point, and in sim and live the return of the deployment holding the run, from
+    ``histories`` (``common.deployment_histories``). Max Drawdown is ``RECENT_DRAWDOWNS``.
+    A run with several accounts has one row each, the account after its name.
     """
     out = table.merge(
         drawdowns[["run_id", "account_id", "max_drawdown"]],
@@ -231,7 +238,9 @@ def directory_rows(table: pd.DataFrame, drawdowns: pd.DataFrame) -> pd.DataFrame
         accounts <= 1, named + " \u00b7 " + out["account_id"].astype(str)
     )
     first = out["first_equity"].astype(float)
-    out["return_pct"] = (out["equity"].astype(float) / first.where(first > 0) - 1.0) * 100
+    out["return"] = out["equity"].astype(float) / first.where(first > 0) - 1.0
+    out = queries.with_deployment_returns(out, histories)
+    out["return_pct"] = out["return"] * 100
     out["max_drawdown_pct"] = out["max_drawdown"].astype(float) * 100
     out["since"] = queries.started(out)
     out["equity_text"] = [

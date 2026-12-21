@@ -176,7 +176,7 @@ RUN_ACCOUNT_CASH = """
 DEPLOYMENT_HISTORY = """
     WITH deployment_runs AS MATERIALIZED (
       SELECT r.run_id, r.config_hash, r.strategy_version, r.code_revision, sp.account_id,
-             COALESCE(r.started_at, r.run_at) AS started_at,
+             sp.initial_cash, COALESCE(r.started_at, r.run_at) AS started_at,
              COALESCE(r.ended_at, CASE WHEN r.last_heartbeat_at IS NULL
                        OR r.stopped_at >= r.last_heartbeat_at THEN r.stopped_at END) AS ended_at
       FROM strategy_performance sp
@@ -194,8 +194,8 @@ DEPLOYMENT_HISTORY = """
       ) first_point ON true
       ORDER BY d.started_at DESC, d.run_id LIMIT %s
     )
-    SELECT m.run_id, m.config_hash, m.strategy_version, m.code_revision, m.started_at, m.ended_at,
-           points.ts, points.equity
+    SELECT m.run_id, m.config_hash, m.strategy_version, m.code_revision, m.initial_cash,
+           m.started_at, m.ended_at, points.ts, points.equity
     FROM matching m
     JOIN LATERAL (
       SELECT ts FROM equity_curve e
@@ -218,6 +218,42 @@ DEPLOYMENT_HISTORY = """
       ) sample ON true
     ) points ON true
 """
+
+
+@dataclass(frozen=True)
+class DeploymentSegment:
+    """One deployment's ``DEPLOYMENT_HISTORY`` rows and how it borders the account's others.
+
+    ``earlier_cash`` is the starting capital of the deployment before this one, if any;
+    ``later`` says a newer deployment of the account and mode follows.
+    """
+
+    rows: pd.DataFrame
+    earlier_cash: float | None
+    later: bool
+
+
+def deployment_segment(rows: pd.DataFrame, run_id: object = None) -> DeploymentSegment:
+    """The runs of ``rows`` that form the deployment holding ``run_id``.
+
+    A run whose configured initial cash differs from the previous run's starts a new
+    deployment, as a track record starts over after a change in capital. Runs are in start
+    order, as ``deployment_history`` chains them. Without ``run_id``, or when it is not among
+    the rows, the latest deployment.
+    """
+    if rows.empty:
+        return DeploymentSegment(rows, None, False)
+    runs = rows.drop_duplicates("run_id").sort_values(["started_at", "run_id"])
+    cash = runs.set_index("run_id")["initial_cash"].astype(float)
+    segment = cash.ne(cash.shift()).cumsum()
+    chosen = segment.get(run_id, segment.iloc[-1])
+    first = segment.index[segment == chosen][0]
+    earlier = cash.shift().get(first)
+    return DeploymentSegment(
+        rows[rows["run_id"].map(segment) == chosen],
+        None if pd.isna(earlier) else float(earlier),
+        bool(chosen < segment.iloc[-1]),
+    )
 
 
 def deployment_history(rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -269,6 +305,46 @@ def deployment_result(curve: pd.DataFrame, runs: pd.DataFrame) -> dict[str, floa
         "period_sharpe": daily.mean() / volatility if volatility > 0 else np.nan,
         "period_sortino": daily.mean() / downside if downside > 0 else np.nan,
     }
+
+
+def with_deployment_returns(
+    table: pd.DataFrame, histories: dict[tuple[str, str], pd.DataFrame]
+) -> pd.DataFrame:
+    """``table`` with each sim and live row's ``return`` over the deployment holding its run.
+
+    ``table`` has ``run_id``, ``account_id``, ``mode`` and ``return``; ``histories`` maps an
+    account and mode to its ``DEPLOYMENT_HISTORY`` rows. The return is the Deployment
+    group's Total Return for that run, blank when its runs cannot be chained;
+    ``deployment_runs`` and ``deployment_start`` say how many runs it covers and when the
+    first started. Backtest rows, and rows without an account, keep their own return.
+    """
+    out = table.copy()
+    returns, counts, starts = out["return"].astype(float), {}, {}
+    results: dict[tuple, tuple[float, int, pd.Timestamp] | None] = {}
+    for index, row in out.iterrows():
+        rows = histories.get((row["account_id"], row["mode"]))
+        if row["mode"] not in ("sim", "live") or rows is None:
+            continue
+        segment = deployment_segment(rows, row["run_id"]).rows
+        key = (row["account_id"], row["mode"], *segment["run_id"].unique())
+        if key not in results:
+            results[key] = None
+            if not segment.empty:
+                try:
+                    curve, runs = deployment_history(segment)
+                except ValueError:
+                    pass
+                else:
+                    total = deployment_result(curve, runs)["total_return"]
+                    results[key] = (total, len(runs), pd.Timestamp(runs["started_at"].iloc[0]))
+        result = results[key]
+        returns[index] = np.nan if result is None else result[0]
+        if result is not None:
+            counts[index], starts[index] = result[1], result[2]
+    out["return"] = returns
+    out["deployment_runs"] = pd.Series(counts, index=out.index, dtype=float)
+    out["deployment_start"] = pd.to_datetime(pd.Series(starts, index=out.index), utc=True)
+    return out
 
 
 def deployment_trades(events: pd.DataFrame, financing: pd.DataFrame) -> dict[str, float]:
@@ -1366,15 +1442,17 @@ def strategy_cards(
     ``runs`` is ``RUNS`` (newest first); ``overview`` and ``marks`` are ``ACCOUNT_OVERVIEW``
     and ``RECENT_MARKS`` over at least those newest runs, such as their ``_LATEST``
     forms, which read nothing else. The card's state is the run's ``run_health``. The
-    figures are the run's most recently updated account's, and ``return`` is its
-    latest equity over its first equity point; ``accounts`` counts the accounts,
-    as balances in different accounts are never added up.
+    figures are the run's most recently updated account's, ``account_id``, and ``return``
+    is its latest equity over its first equity point, which ``with_deployment_returns``
+    replaces for a sim or live card; ``accounts`` counts the accounts, as balances in
+    different accounts are never added up.
     """
     columns = [
         "strategy_name",
         "run_id",
         "mode",
         "status",
+        "account_id",
         "equity",
         "currency",
         "return",
@@ -1392,6 +1470,7 @@ def strategy_cards(
     per_run = pd.DataFrame(
         {
             "status": by_run["status"].first(),
+            "account_id": by_run["account_id"].first(),
             "equity": by_run["equity"].first(),
             "first_equity": by_run["first_equity"].first(),
             "currency": by_run["currency"].first(),

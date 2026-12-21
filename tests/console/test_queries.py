@@ -1196,6 +1196,7 @@ def test_deployment_filters_only_account_and_mode_before_limiting_and_sampling()
     assert "AND e.ts >= d.started_at - interval '366 days' ORDER BY ts LIMIT 1" in first
     assert "%s" not in first
     assert "r.config_hash" in group and "m.config_hash" in samples
+    assert "sp.initial_cash" in runs and "m.initial_cash" in samples
     assert samples.count("e.account_id = m.account_id") == 2
     assert "generate_series" in samples and "interval '24 hours'" in samples
     assert "UTC" in samples and "/ 365" not in samples and "8760 hours" in samples
@@ -1292,6 +1293,61 @@ def test_deployment_result_measures_every_run_against_the_first_runs_capital() -
     # Each UTC day's last cumulative P&L gives daily changes of +100, −300 and 0.
     assert result["period_sharpe"] == pytest.approx(-200 / 3 / np.std([100, -300, 0], ddof=1))
     assert result["period_sortino"] == pytest.approx(-200 / 3 / np.sqrt(30000))
+
+
+def _capital_change_rows() -> pd.DataFrame:
+    """Run a started with 8,000,000; runs b and c with 1,000,000, each up 10,000."""
+    day = pd.Timestamp("2026-12-09", tz="UTC")
+    starts = [day, day + pd.Timedelta(days=1), day + pd.Timedelta(days=2)]
+    return pd.DataFrame(
+        {
+            "run_id": ["a", "a", "b", "b", "c", "c"],
+            "initial_cash": [8_000_000.0] * 2 + [1_000_000.0] * 4,
+            "started_at": [starts[0]] * 2 + [starts[1]] * 2 + [starts[2]] * 2,
+            "ended_at": [starts[1]] * 2 + [starts[2]] * 2 + [pd.NaT] * 2,
+            "ts": [s + pd.Timedelta(hours=h) for s in starts for h in (0, 12)],
+            "equity": [8_000_000, 7_900_000, 1_000_000, 1_010_000, 1_000_000, 1_010_000],
+        }
+    )
+
+
+def test_a_change_in_starting_capital_starts_a_new_deployment() -> None:
+    rows = _capital_change_rows()
+    latest = queries.deployment_segment(rows)
+    assert latest.rows["run_id"].unique().tolist() == ["b", "c"]
+    assert (latest.earlier_cash, latest.later) == (8_000_000.0, False)
+    # 20,000 on 1,000,000, not on the first run's 8,000,000 nor net of its −100,000.
+    result = queries.deployment_result(*queries.deployment_history(latest.rows))
+    assert result["total_return"] == pytest.approx(0.02)
+    assert queries.deployment_segment(rows, "c").rows.equals(latest.rows)
+    assert queries.deployment_segment(rows, "unknown").rows.equals(latest.rows)
+    earlier = queries.deployment_segment(rows, "a")
+    assert earlier.rows["run_id"].unique().tolist() == ["a"]
+    assert (earlier.earlier_cash, earlier.later) == (None, True)
+    # Capital that returns to an earlier amount is still a change.
+    rows.loc[rows["run_id"] == "c", "initial_cash"] = 8_000_000.0
+    assert queries.deployment_segment(rows).rows["run_id"].unique().tolist() == ["c"]
+
+
+def test_deployment_returns_are_the_deployment_groups_total_return() -> None:
+    rows = _capital_change_rows()
+    table = pd.DataFrame(
+        {
+            "run_id": ["c", "a", "x", "y"],
+            "account_id": ["acct", "acct", "acct", None],
+            "mode": ["sim", "sim", "backtest", "live"],
+            "return": [0.01, -0.0125, 0.3, 0.4],
+        }
+    )
+    out = queries.with_deployment_returns(table, {("acct", "sim"): rows})
+    assert out["return"].tolist() == pytest.approx([0.02, -0.0125, 0.3, 0.4])
+    assert out["deployment_runs"].tolist()[:2] == [2, 1]
+    assert out["deployment_start"].tolist()[:2] == [rows["started_at"][2], rows["started_at"][0]]
+    assert out[["deployment_runs", "deployment_start"]].iloc[2:].isna().all().all()
+    # Runs that cannot be chained leave the return blank rather than the run's own.
+    overlapping = rows.assign(ended_at=pd.NaT, ts=rows["ts"] + pd.Timedelta(days=5))
+    out = queries.with_deployment_returns(table, {("acct", "sim"): overlapping})
+    assert np.isnan(out["return"].iloc[0]) and out["return"].iloc[2] == 0.3
 
 
 def test_deployment_trades_pool_every_run_and_stay_empty_before_the_first_exit() -> None:

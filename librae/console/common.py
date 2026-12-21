@@ -206,6 +206,7 @@ def run_selectors(*, signal: bool = False) -> Header | None:
             now(),
             mode,
         )
+        cards = queries.with_deployment_returns(cards, deployment_histories(cards))
         keep_valid(name_key, cards["strategy_name"].tolist())
         strategy = st.session_state[name_key]
         _strategy_cards(cards, strategy, run_key)
@@ -274,6 +275,21 @@ def run_selectors(*, signal: bool = False) -> Header | None:
                     )
                     ui.control_note(f"{len(run_ids)} runs")
     return Header(panel, title, controls, facts)
+
+
+def deployment_histories(table: pd.DataFrame) -> dict[tuple[str, str], pd.DataFrame]:
+    """``DEPLOYMENT_HISTORY`` of each account and mode of the sim and live rows of ``table``.
+
+    The Deployment group of the strategy page runs the same query, so the two share cached rows.
+    """
+    polling = table[table["mode"].isin(["sim", "live"]) & table["account_id"].notna()]
+    keys = polling[["account_id", "mode"]].drop_duplicates().itertuples(index=False)
+    return {
+        (account, mode): db.query(
+            queries.DEPLOYMENT_HISTORY, (account, mode, queries.DEPLOYMENT_RUNS)
+        )
+        for account, mode in keys
+    }
 
 
 def _version_text(version: object) -> str:

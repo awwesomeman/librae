@@ -209,7 +209,8 @@ Times display in `LIBRAE_CONSOLE_TIMEZONE` (an IANA name such as
 UTC.
 
 Use **Overview** for the recent run directory; clicking a strategy name opens
-**Strategy** with that run and account. **Strategy** has two surfaces: the list
+**Strategy** with that run and account. Its Return is the Strategy page's Total
+Return: over the run's deployment in sim and live. **Strategy** has two surfaces: the list
 of strategies, then the chosen strategy's own panel. The panel's header holds
 everything that belongs to the whole run, once: the name, timeframe and one
 status chip; the Mode, Run and Account controls; when the run last updated, its
@@ -218,12 +219,18 @@ and the whole-page Refresh. A run's description, when it stores one, follows as
 written. The selected account applies to Performance and Positions.
 Runtime Events and Settings cover the whole run.
 
-In sim and live, Performance has two groups. **Deployment** covers the latest
-runs of the same account and mode (up to `queries.DEPLOYMENT_RUNS`): a results
-row and a cumulative P&L chart sampled at each UTC day's last point (each
-run's latest 365 days). Each run's
-P&L counts from its own first equity, and runs are summed, so a restart with
-new capital does not move earlier results. A restarted run can record its first
+In sim and live, Performance has two groups. **Deployment** covers the
+deployment the selected run belongs to: the runs of the same account and mode,
+among the latest `queries.DEPLOYMENT_RUNS`, since the starting capital last
+changed. A run whose configured initial cash (`strategy_performance.initial_cash`)
+differs from the previous run's starts a new deployment, as a track record
+starts over after a change in capital; the values come from the configuration,
+not from equity, so they are compared exactly. The newest run shows the latest
+deployment, and choosing an earlier run under Run shows the one it belongs to.
+The group is a results row and a cumulative P&L chart sampled at each UTC day's
+last point (each run's latest 365 days). Each run's
+P&L counts from its own first equity, and runs are summed, so a restart whose
+equity starts over does not move earlier results. A restarted run can record its first
 points on bars older than its predecessor's last bar; those points are drawn at
 that last bar. When an earlier run's recorded end, or the start of its last
 bar, comes after a later run's start, two runs shared the account and the group
@@ -235,7 +242,9 @@ unannualized); trades, win rate and profit factor pool every run's closed
 trades, and are left out above `queries.DEPLOYMENT_TRADE_ROWS` event or
 financing rows, because a cut could split a trade. Dark lines on the chart mark settings changes and faint lines mark
 version updates; hover for the old and new config hashes, image revisions and
-versions, plus the new run's period and return. **Current run** holds the
+versions, plus the new run's period and return. A deployment that follows a
+capital change marks its start with a dark line that gives the old and new
+starting capital. **Current run** holds the
 account's equity, open positions, unrealized P&L and initial margin, which
 describe the selected run only. A backtest has no Deployment group: its results
 row covers the selected run's return, net P&L, drawdown, Period Sharpe and
@@ -257,6 +266,9 @@ first, and the heading counts the cards. A card shows the strategy's name in
 full (it wraps to a second line; a name or footer that still does not fit is the
 card's hover text), the run
 state of a polling run, its equity and return, and the mode and open positions;
+in sim and live the return is the Deployment group's Total Return for the card's
+run, and the hover says when that deployment started and how many runs it
+covers, which the footer also counts, while equity stays the newest run's;
 it stands for the strategy's newest run of the chosen mode, so a strategy with
 live and sim runs has a card under each, and choosing it opens that run. The
 chosen card is marked with the accent and its panel's top edge shares it. The
