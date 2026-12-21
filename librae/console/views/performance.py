@@ -118,16 +118,22 @@ def _summary(selected: common.Selection) -> None:
             "Equity reached zero or below.",
         )
     if not deployment:
-        # The whole run's daily closes, whatever resolution the chart below draws.
+        # The whole run's daily closes, whatever resolution the chart below draws. This read
+        # is not cut at MAX_POINTS: a cut would leave the ratios over part of the run. It is
+        # one index seek per day of the run, about 280 ms for twelve years.
         span = common.run_span(run_id, account_id)
         daily = (
             common.equity_buckets(run_id, account_id, *span, "D1")
             if span is not None
             else pd.DataFrame(columns=["ts", "equity"])
         )
+        latest = db.query(queries.LATEST_EQUITY, (run_id, account_id))
         kpi.update(
             queries.backtest_result(
-                daily, common.first_equity(run_id, account_id), kpi.get("max_drawdown")
+                daily,
+                common.first_equity(run_id, account_id),
+                None if latest.empty else float(latest["equity"].iloc[0]),
+                kpi.get("max_drawdown"),
             )
         )
         _results(kpi, selected.currency, deployment=False)

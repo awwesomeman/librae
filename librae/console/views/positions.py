@@ -289,10 +289,16 @@ def _fills(selected: common.Selection) -> None:
         if resolution == timeframe:
             bars = common.history(queries.RUN_BARS_BETWEEN, (run_id, symbol, start, end))
         else:
-            step = interval_to_timedelta(resolution).to_pytimedelta()
             bars = db.query(
                 queries.RUN_BARS_BUCKETS,
-                (step, queries.BUCKET_ORIGIN, run_id, symbol, start, end),
+                (
+                    queries.bucket_seconds(resolution),
+                    queries.BUCKET_ORIGIN,
+                    run_id,
+                    symbol,
+                    start,
+                    end,
+                ),
             )
         if bars.empty:
             st.info(f"No stored bars for {symbol} in this window.")

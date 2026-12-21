@@ -25,6 +25,10 @@ def _marks() -> pd.DataFrame:
     return query(queries.RECENT_MARKS, (queries.RECENT_RUNS,))
 
 
+# A price window ends this long before the next bucket starts.
+_INSTANT = pd.Timedelta(microseconds=1)
+
+
 def _strategy_app(section: str = "Performance") -> AppTest:
     return AppTest.from_string(
         "import streamlit as st\n"
@@ -1641,7 +1645,8 @@ def test_the_price_chart_opens_on_the_latest_window_and_loads_only_that_range(mo
 
     assert not app.exception
     (start, end) = ranges[-1]
-    assert end - start == pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS)
+    # The range runs to the end of the newest bar's hour, the last instant BETWEEN includes.
+    assert end - start == pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS + 1) - _INSTANT
     spec = specs[-1]
     assert not spec["fit_all"]
     bar_times = {row[0] for row in spec["series"][0]["data"]}
@@ -1681,7 +1686,7 @@ def test_selecting_a_closed_trade_shows_the_bars_around_it(monkeypatch) -> None:
         for m in spec["markers"]
     )
     pad = pd.Timedelta(hours=queries.TRADE_PAD_BARS)
-    assert (start, end) == (entry - pad, exit_ + pad)
+    assert (start, end) == (entry - pad, exit_ + pad + pd.Timedelta(hours=1) - _INSTANT)
     assert len(spec["series"][0]["data"]) == (end - start) // pd.Timedelta(hours=1) + 1
 
     _select_trade(app, None)
@@ -1732,7 +1737,8 @@ def test_a_new_closed_trade_clears_the_selection_instead_of_moving_it(monkeypatc
     assert len(app.dataframe[1].value) == shown + 1
     assert not specs[-1]["fit_all"]
     (start, end) = ranges[-1]
-    assert end - start == pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS)
+    # The range runs to the end of the newest bar's hour, the last instant BETWEEN includes.
+    assert end - start == pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS + 1) - _INSTANT
 
 
 def _two_symbols(monkeypatch):
@@ -1912,7 +1918,10 @@ def test_a_hedge_trade_is_listed_and_charted_under_each_of_its_symbols(monkeypat
     start, end = ranges[-1]
     pad = pd.Timedelta(hours=queries.TRADE_PAD_BARS)
     assert specs[-1]["fit_all"]
-    assert (start, end) == (trades["entry_at"].iloc[0] - pad, trades["exit_at"].iloc[0] + pad)
+    assert (start, end) == (
+        trades["entry_at"].iloc[0] - pad,
+        trades["exit_at"].iloc[0] + pad + pd.Timedelta(hours=1) - _INSTANT,
+    )
 
     (symbol,) = [s for s in app.selectbox if s.label == "Symbol"]
     symbol.set_value("ETHUSDT").run()

@@ -420,15 +420,27 @@ def test_the_default_bar_window_ends_at_the_latest_bar_and_a_trade_gets_padding(
     latest = pd.Timestamp("2026-03-10 12:00", tz="UTC")
     entry, exit_ = latest - pd.Timedelta(days=3), latest - pd.Timedelta(days=2)
 
+    # The range runs to the last instant of the newest bar's bucket, which BETWEEN includes.
+    hour = pd.Timedelta(hours=1) - pd.Timedelta(microseconds=1)
     start, end = queries.price_window("H1", "H1", latest)
-    assert end == latest
+    assert end == latest + hour
     assert start == latest - pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS)
 
     pad = pd.Timedelta(hours=queries.TRADE_PAD_BARS)
-    assert queries.price_window("H1", "H1", latest, (entry, exit_)) == (entry - pad, exit_ + pad)
-    assert queries.price_window("D1", "D1", latest, (entry, exit_))[
-        0
-    ] == entry - queries.TRADE_PAD_BARS * (pd.Timedelta(days=1))
+    assert queries.price_window("H1", "H1", latest, (entry, exit_)) == (
+        entry - pad,
+        exit_ + pad + hour,
+    )
+    assert (
+        queries.price_window("D1", "D1", latest, (entry, exit_))[0]
+        == (entry - queries.TRADE_PAD_BARS * pd.Timedelta(days=1)).normalize()
+    )
+    # Both ends fall on bucket edges, so no edge bucket is built from part of its bars.
+    start, end = queries.price_window("M1", "H4", latest + pd.Timedelta(minutes=97))
+    assert start == queries.bucket_start(start, "H4")
+    assert end + pd.Timedelta(microseconds=1) == queries.bucket_start(latest, "H4") + pd.Timedelta(
+        hours=4
+    )
 
 
 def test_bars_are_read_by_time_range_not_sliced_from_a_full_load() -> None:
@@ -663,14 +675,15 @@ def test_equity_result_measures_return_against_the_accounts_first_equity() -> No
 
 def test_the_bar_window_reaches_back_to_a_position_still_open() -> None:
     latest = pd.Timestamp("2026-12-05 12:00", tz="UTC")
+    hour = pd.Timedelta(hours=1) - pd.Timedelta(microseconds=1)
     default = queries.price_window("H1", "H1", latest)
-    assert default == (latest - pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS), latest)
+    assert default == (latest - pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS), latest + hour)
 
     recent = latest - pd.Timedelta(hours=30)
     assert queries.price_window("H1", "H1", latest, held_since=recent) == default
     old = latest - pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS + 400)
     start, end = queries.price_window("H1", "H1", latest, held_since=old)
-    assert (start, end) == (old - pd.Timedelta(hours=queries.TRADE_PAD_BARS), latest)
+    assert (start, end) == (old - pd.Timedelta(hours=queries.TRADE_PAD_BARS), latest + hour)
     # A chosen trade is the subject: the open position does not widen its window.
     trade = (latest - pd.Timedelta(hours=60), latest - pd.Timedelta(hours=50))
     assert queries.price_window("H1", "H1", latest, trade, held_since=old) == queries.price_window(
@@ -1397,7 +1410,9 @@ def test_buckets_start_where_time_bucket_puts_them() -> None:
     assert queries.bucket_count(ts, ts + pd.Timedelta(hours=2), "H1") == 3
     assert queries.resolution_options("M1") == list(queries.RESOLUTIONS)
     assert queries.resolution_options("H1") == ["H1", "H4", "D1", "W1"]
-    assert queries.resolution_options("M3")[:2] == ["M3", "M5"]
+    # A coarser resolution holds a whole number of the run's bars.
+    assert queries.resolution_options("M3") == ["M3", "M15", "M30", "H1", "H4", "D1", "W1"]
+    assert queries.resolution_options("M45") == ["M45", "D1", "W1"]
 
 
 def test_a_chart_reads_a_bounded_number_of_buckets_however_long_the_run() -> None:
@@ -1414,14 +1429,17 @@ def test_a_chart_reads_a_bounded_number_of_buckets_however_long_the_run() -> Non
     assert end == last and queries.bucket_count(start, end, "M1") == queries.MAX_POINTS
     params = queries.equity_bucket_params("r", "a", start, end, "M1")
     assert len(params) == queries.EQUITY_BUCKETS.count("%s")
-    assert (params[4] - params[3]) / params[5] + 1 == queries.MAX_POINTS
+    assert (params[4] - params[3]) / pd.Timedelta(seconds=params[5]) + 1 == queries.MAX_POINTS
     # A price window holds at most MAX_POINTS buckets and MAX_SOURCE_BARS of the run's bars.
     start, end = queries.price_window("M1", "D1", last)
-    assert end == last
-    assert end - start == queries.MAX_SOURCE_BARS * pd.Timedelta(minutes=1)
+    instant = pd.Timedelta(microseconds=1)
+    assert end + instant == queries.bucket_start(last, "D1") + pd.Timedelta(days=1)
+    assert end + instant - start <= queries.MAX_SOURCE_BARS * pd.Timedelta(minutes=1)
     start, end = queries.price_window("M1", "M5", last, (first, last))
-    assert end == last + queries.TRADE_PAD_BARS * pd.Timedelta(minutes=5)
-    assert (end - start) / pd.Timedelta(minutes=5) == queries.MAX_POINTS
+    assert end + instant == queries.bucket_start(
+        last + queries.TRADE_PAD_BARS * pd.Timedelta(minutes=5), "M5"
+    ) + pd.Timedelta(minutes=5)
+    assert (end + instant - start) / pd.Timedelta(minutes=5) == queries.MAX_POINTS
 
 
 def test_a_strategy_that_trades_once_a_day_on_minute_bars_is_drawn_on_hourly_ones() -> None:
@@ -1437,17 +1455,15 @@ def test_a_strategy_that_trades_once_a_day_on_minute_bars_is_drawn_on_hourly_one
 
 def test_bucket_queries_aggregate_in_the_database_and_seek_one_point_per_bucket() -> None:
     bars = " ".join(queries.RUN_BARS_BUCKETS.split())
-    assert "time_bucket(%s::interval, ts, %s::timestamptz)" in bars
+    assert "time_bucket(make_interval(secs => %s), ts, %s::timestamptz)" in bars
     for aggregate in ("first(open, ts)", "max(high)", "min(low)", "last(close, ts)"):
         assert aggregate in bars
     # Each bar counts once, at its last stored version.
     assert "DISTINCT ON (ts)" in bars
     assert "ORDER BY ts, observed_at DESC NULLS LAST, available_at DESC" in bars
     equity = " ".join(queries.EQUITY_BUCKETS.split())
-    assert "generate_series(%s::timestamptz, %s::timestamptz, %s::interval)" in equity
-    assert "e.ts >= k.start_ts AND e.ts < k.start_ts + %s::interval ORDER BY e.ts DESC LIMIT 1" in (
-        equity
-    )
+    assert "generate_series(%s::timestamptz, %s::timestamptz, make_interval(secs => %s))" in equity
+    assert "e.ts < k.start_ts + make_interval(secs => %s) ORDER BY e.ts DESC LIMIT 1" in equity
     # A backtest's drawdown on the Overview is its stored one, over every equity point.
     for sql in (queries.RECENT_DRAWDOWNS, queries.RECENT_DRAWDOWNS_LATEST):
         flat = " ".join(sql.split())
@@ -1476,9 +1492,61 @@ def test_backtest_ratios_come_from_daily_returns_of_the_whole_run() -> None:
     params = queries.equity_bucket_params("r", "a", times[0], times[-1], "D1")
     daily = equity_buckets(minutes, params)
     assert len(daily) == 31  # the first point, then each day's last
-    result = queries.backtest_result(daily, 1_000_000.0, -0.05)
+    result = queries.backtest_result(daily, 1_000_000.0, minutes["equity"].iloc[-1], -0.05)
     assert result["period_sharpe"] > 0.3 and result["period_sortino"] > 0.3
     assert result["max_drawdown"] == -0.05
     assert result["total_return"] == pytest.approx(minutes["equity"].iloc[-1] / 1e6 - 1)
     # Without a stored drawdown, the daily closes give one.
-    assert result["max_drawdown"] != queries.backtest_result(daily, 1e6, None)["max_drawdown"]
+    unstored = queries.backtest_result(daily, 1e6, minutes["equity"].iloc[-1], None)
+    assert result["max_drawdown"] != unstored["max_drawdown"]
+    # Return is the latest equity point's, not the last daily sample's.
+    assert queries.backtest_result(daily.iloc[:-1], 1e6, 1.5e6, None)["total_return"] == 0.5
+
+
+def test_buckets_are_fixed_lengths_in_seconds_whatever_the_session_time_zone() -> None:
+    from datetime import timedelta
+
+    # A day or week sent as an interval is a calendar unit, which PostgreSQL steps in the
+    # session's time zone: under New York time, daily buckets would start at 05:00 UTC.
+    for resolution in queries.RESOLUTIONS:
+        params = queries.equity_bucket_params("r", "a", NOW, NOW, resolution)
+        steps = [p for p in params if isinstance(p, (int, float, timedelta, pd.Timedelta))]
+        assert steps == [queries.bucket_seconds(resolution)] * 2
+        assert all(type(step) is int for step in steps)
+    assert queries.bucket_seconds("D1") == 86_400 and queries.bucket_seconds("W1") == 604_800
+    for sql, steps in ((queries.EQUITY_BUCKETS, 2), (queries.RUN_BARS_BUCKETS, 1)):
+        assert "::interval" not in sql and sql.count("make_interval(secs => %s)") == steps
+
+
+def test_the_console_session_reads_in_utc(monkeypatch) -> None:
+    import psycopg2
+    from librae.console import db
+
+    executed = []
+
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            executed.append(sql)
+
+    class Connection:
+        closed = False
+
+        def set_session(self, **kwargs):
+            pass
+
+        def cursor(self):
+            return Cursor()
+
+    monkeypatch.setattr(psycopg2, "connect", lambda dsn: Connection())
+    db._connection.clear()
+    try:
+        db._connection("dbname=fake")
+    finally:
+        db._connection.clear()
+    assert "SET TIME ZONE 'UTC'" in executed

@@ -173,9 +173,8 @@ _LATEST_QUERIES = {
 }
 
 
-def _buckets(ts: pd.Series, step: object) -> pd.Series:
+def _buckets(ts: pd.Series, step: pd.Timedelta) -> pd.Series:
     """Each time's bucket start, as time_bucket places it from ``queries.BUCKET_ORIGIN``."""
-    step = pd.Timedelta(step)
     origin = queries.BUCKET_ORIGIN
     return origin + ((pd.to_datetime(ts, utc=True) - origin) // step) * step
 
@@ -183,7 +182,7 @@ def _buckets(ts: pd.Series, step: object) -> pd.Series:
 def equity_buckets(points: pd.DataFrame, params: tuple) -> pd.DataFrame:
     """``EQUITY_BUCKETS`` over ``points``: the first from its start, then each bucket's last."""
     _, _, start, first_bucket, last_bucket, step, *_ = params
-    step = pd.Timedelta(step)
+    step = pd.Timedelta(seconds=step)
     later = points[points["ts"] >= pd.Timestamp(start)].head(1)
     inside = points[
         (points["ts"] >= pd.Timestamp(first_bucket))
@@ -198,7 +197,8 @@ def equity_buckets(points: pd.DataFrame, params: tuple) -> pd.DataFrame:
 
 def bar_buckets(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
     """``RUN_BARS_BUCKETS`` over ``bars``: first open, highest high, lowest low, last close."""
-    step, _, _, _, start, end = params
+    seconds, _, _, _, start, end = params
+    step = pd.Timedelta(seconds=seconds)
     inside = bars[(bars["ts"] >= pd.Timestamp(start)) & (bars["ts"] <= pd.Timestamp(end))]
     inside = inside.sort_values("ts")
     grouped = inside.groupby(_buckets(inside["ts"], step))
@@ -394,7 +394,7 @@ def _long_query(sql: str, params: tuple) -> pd.DataFrame | None:
         return pd.DataFrame({"ts": [ts], "equity": long_equity(pd.DatetimeIndex([ts]))})
     if sql == queries.EQUITY_BUCKETS:
         _, _, start, first_bucket, last_bucket, step, *_ = params
-        step = pd.Timedelta(step)
+        step = pd.Timedelta(seconds=step)
         starts = pd.date_range(pd.Timestamp(first_bucket), pd.Timestamp(last_bucket), freq=step)
         last = _weekday_minute(starts + step - pd.Timedelta(minutes=1))
         last = pd.DatetimeIndex(np.minimum(last, end)).tz_convert("UTC")

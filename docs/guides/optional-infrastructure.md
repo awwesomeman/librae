@@ -311,13 +311,16 @@ A chart's display resolution is apart from the resolution the run executes on.
 Each chart reads at most `queries.MAX_POINTS` UTC-aligned buckets (as
 TimescaleDB `time_bucket` places them, weeks from Monday), aggregated in the
 database, and its **Bars** control offers Auto or any resolution from the run's
-own timeframe up. Account Equity and Exposure take each bucket's last equity
+own timeframe up that holds a whole number of its bars. Bucket lengths go to
+the database in seconds and the console's session runs in UTC, because a day
+or week interval is stepped in the session's time zone and would move every
+bucket by its offset. Account Equity and Exposure take each bucket's last equity
 point, one index seek per bucket, so a backtest of years of minute bars is drawn
 whole on daily bars; the drawdown pane is then at bucket closes, while the Max
 Drawdown figure covers every point. A resolution finer than the span allows
 shows its latest `queries.MAX_POINTS` buckets. Price And Fills builds each bar
 from the run's bars in it (first open, highest high, lowest low, last close),
-in a window of at most `queries.MAX_POINTS` buckets and
+in a window of whole buckets, at most `queries.MAX_POINTS` of them and
 `queries.MAX_SOURCE_BARS` stored bars, ending at the newest bar or around the
 chosen trade. Auto there leaves about `queries.BARS_BETWEEN_TRADES` bars between
 the typical consecutive entries, so a strategy that trades once a day on minute

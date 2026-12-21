@@ -404,7 +404,7 @@ def test_a_strategy_trading_once_a_day_on_minute_bars_charts_hourly_bars(monkeyp
     app = _long_app("Positions").run()
     assert not app.exception
     ((_, params),) = [c for c in calls if c[0] == queries.RUN_BARS_BUCKETS]
-    assert pd.Timedelta(params[0]) == pd.Timedelta(hours=1)
+    assert params[0] == 3600
     assert not [c for c in calls if c[0] == queries.RUN_BARS_BETWEEN]
     (spec,) = _specs(app)
     candles = spec["series"][0]["data"]

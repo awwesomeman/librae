@@ -27,6 +27,9 @@ def _connection(dsn: str) -> psycopg2.extensions.connection:
     conn.set_session(readonly=True, autocommit=True)
     with conn.cursor() as cur:
         cur.execute("SET statement_timeout = %s", (STATEMENT_TIMEOUT,))
+        # Stored times are UTC, and so are the console's buckets and days; a session zone
+        # would move any calendar step or date the server computes.
+        cur.execute("SET TIME ZONE 'UTC'")
     return conn
 
 

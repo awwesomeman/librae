@@ -723,9 +723,8 @@ RUN_BARS = """
     LIMIT %s
 """
 
-# The bars of one symbol between two times, newest first; see RUN_BARS.
 # The last equity point of each bucket from the second to the third parameter, a bucket
-# starting every fourth, and the first point from the first: one seek on the
+# starting every fourth (in seconds), and the first point from the first: one seek on the
 # (run_id, account_id, ts) index per bucket, however many points the run stored. A drawdown
 # drawn from these points is at bucket closes; the stored summary's covers every point.
 EQUITY_BUCKETS = """
@@ -739,12 +738,13 @@ EQUITY_BUCKETS = """
     ) first_point
     UNION
     SELECT b.ts, b.equity, b.gross_exposure, b.net_exposure, b.concentration
-    FROM generate_series(%s::timestamptz, %s::timestamptz, %s::interval) AS k(start_ts)
+    FROM generate_series(%s::timestamptz, %s::timestamptz, make_interval(secs => %s))
+      AS k(start_ts)
     JOIN LATERAL (
       SELECT ts, equity, gross_exposure, net_exposure, concentration
       FROM equity_curve e
       WHERE e.run_id = %s AND e.account_id = %s
-        AND e.ts >= k.start_ts AND e.ts < k.start_ts + %s::interval
+        AND e.ts >= k.start_ts AND e.ts < k.start_ts + make_interval(secs => %s)
       ORDER BY e.ts DESC
       LIMIT 1
     ) b ON true
@@ -756,16 +756,26 @@ def equity_bucket_params(
     run_id: str, account_id: str, first: pd.Timestamp, last: pd.Timestamp, resolution: str
 ) -> tuple:
     """``EQUITY_BUCKETS``'s parameters for the buckets holding ``first`` through ``last``."""
-    step = interval_to_timedelta(resolution).to_pytimedelta()
+    step = bucket_seconds(resolution)
     start, end = bucket_start(first, resolution), bucket_start(last, resolution)
     return (run_id, account_id, start, start, end, step, run_id, account_id, step)
+
+
+def bucket_seconds(resolution: str) -> int:
+    """A bucket's length in seconds, as the bucket queries take it.
+
+    A day or a week passed as an interval would be a calendar unit, which PostgreSQL steps
+    in the session's time zone, so a bucket would move by the zone's offset and a daylight
+    saving change; seconds keep every bucket a fixed length from ``BUCKET_ORIGIN``.
+    """
+    return int(interval_to_timedelta(resolution).total_seconds())
 
 
 # One symbol's bars aggregated into display buckets: the first open, highest high, lowest low
 # and last close of the bars each holds, each bar at its last stored version as in RUN_BARS.
 # The window comes from ``price_window``, which bounds the bars read.
 RUN_BARS_BUCKETS = """
-    SELECT time_bucket(%s::interval, ts, %s::timestamptz) AS ts,
+    SELECT time_bucket(make_interval(secs => %s), ts, %s::timestamptz) AS ts,
            first(open, ts) AS open, max(high) AS high, min(low) AS low, last(close, ts) AS close
     FROM (
       SELECT DISTINCT ON (ts) ts, open, high, low, close
@@ -793,9 +803,20 @@ def bucket_count(first: object, last: object, resolution: str) -> int:
 
 
 def resolution_options(timeframe: str) -> list[str]:
-    """The resolutions a run's chart can show: its own timeframe, then each coarser one."""
+    """The resolutions a run's chart can show: its own timeframe, then each coarser one.
+
+    A coarser one must hold a whole number of the run's bars, so no bar is split.
+    """
     step = interval_to_timedelta(timeframe)
-    return [timeframe, *(r for r in RESOLUTIONS if interval_to_timedelta(r) > step)]
+    coarser = [interval_to_timedelta(r) for r in RESOLUTIONS]
+    return [
+        timeframe,
+        *(
+            r
+            for r, size in zip(RESOLUTIONS, coarser, strict=True)
+            if size > step and size % step == pd.Timedelta(0)
+        ),
+    ]
 
 
 def span_resolution(timeframe: str, first: object, last: object) -> str:
@@ -830,6 +851,7 @@ def equity_window(
     ), last
 
 
+# The bars of one symbol between two times, newest first; see RUN_BARS.
 RUN_BARS_BETWEEN = """
     SELECT DISTINCT ON (ts) ts, open, high, low, close
     FROM run_bars
@@ -1382,17 +1404,26 @@ def equity_result(curve: pd.DataFrame, first_equity: float | None) -> dict[str, 
 
 
 def backtest_result(
-    daily: pd.DataFrame, first_equity: float | None, stored_drawdown: object
+    daily: pd.DataFrame,
+    first_equity: float | None,
+    latest_equity: float | None,
+    stored_drawdown: object,
 ) -> dict[str, float]:
     """A backtest account's results row figures from the whole run, never from a chart's points.
 
-    ``daily`` is ``EQUITY_BUCKETS`` at D1 over the whole run. Return and net P&L compare its
-    last point with ``first_equity``; the worst drawdown is the stored summary's, over every
-    equity point, else that of the daily closes; Period Sharpe and Sortino come from daily
-    returns. Per-bar returns of minute bars put the mean so close to zero against their spread
-    that both ratios read 0.00 whatever the strategy earned.
+    ``daily`` is ``EQUITY_BUCKETS`` at D1 over the whole run. Return and net P&L compare
+    ``latest_equity`` (``LATEST_EQUITY``) with ``first_equity``; the worst drawdown is the
+    stored summary's, over every equity point, else that of the daily closes; Period Sharpe
+    and Sortino come from daily returns. Per-bar returns of minute bars put the mean so close
+    to zero against their spread that both ratios read 0.00 whatever the strategy earned.
     """
+    nan = float("nan")
+    latest = float(latest_equity) if latest_equity is not None else nan
     result = equity_result(with_drawdown(daily), first_equity)
+    result["total_return"] = (
+        latest / first_equity - 1.0 if first_equity and first_equity > 0 else nan
+    )
+    result["net_pnl"] = latest - first_equity if first_equity is not None else nan
     if stored_drawdown is not None and pd.notna(stored_drawdown):
         result["max_drawdown"] = float(stored_drawdown)
     result.update(period_risk(daily))
@@ -1454,15 +1485,16 @@ def price_window(
 ) -> tuple[pd.Timestamp, pd.Timestamp]:
     """The time range of bars to load: the newest ``DEFAULT_WINDOW_BARS``, or around a trade.
 
-    Counts are of ``resolution`` buckets. ``trade`` is its ``(entry_at, exit_at)``; the range
-    then runs ``TRADE_PAD_BARS`` buckets beyond each end. Otherwise ``held_since``, the entry
-    of a position still open, extends the range back to its entry. Either way the range holds
-    at most ``MAX_POINTS`` buckets and ``MAX_SOURCE_BARS`` of the run's ``timeframe`` bars,
-    keeping its end (the trade's exit, or the newest bar). Bar lengths are wall-clock, so a
-    market with closures holds fewer bars than the count.
+    Counts are of ``resolution`` buckets, and the range runs from the start of one bucket to
+    the end of another, so no bucket at either edge is drawn from part of its bars. ``trade``
+    is its ``(entry_at, exit_at)``; the range then runs ``TRADE_PAD_BARS`` buckets beyond each
+    end. Otherwise ``held_since``, the entry of a position still open, extends the range back
+    to its entry. Either way the range holds at most ``MAX_POINTS`` buckets and
+    ``MAX_SOURCE_BARS`` of the run's ``timeframe`` bars, keeping its end (the trade's exit, or
+    the newest bar). Bar lengths are wall-clock, so a market with closures holds fewer bars
+    than the count.
     """
     step = interval_to_timedelta(resolution)
-    widest = min(MAX_POINTS * step, MAX_SOURCE_BARS * interval_to_timedelta(timeframe))
     if trade is None:
         start, end = latest - DEFAULT_WINDOW_BARS * step, latest
         if held_since is not None and pd.notna(held_since):
@@ -1470,7 +1502,11 @@ def price_window(
     else:
         entry_at, exit_at = trade
         start, end = entry_at - TRADE_PAD_BARS * step, exit_at + TRADE_PAD_BARS * step
-    return max(start, end - widest), end
+    sources = max(1, MAX_SOURCE_BARS * interval_to_timedelta(timeframe) // step)
+    last = bucket_start(end, resolution)
+    first = max(bucket_start(start, resolution), last - (min(MAX_POINTS, sources) - 1) * step)
+    # BETWEEN is inclusive: the range stops just before the next bucket.
+    return first, last + step - pd.Timedelta(microseconds=1)
 
 
 def fill_markers(events: pd.DataFrame) -> pd.DataFrame:
