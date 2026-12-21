@@ -39,7 +39,6 @@ def _strategy_app(section: str = "Performance") -> AppTest:
         "st.session_state.setdefault(common.STRATEGY_KEY, 'Momentum Trend')\n"
         "st.session_state.setdefault(common.MODE_KEY, 'sim')\n"
         "common.sidebar()\nstrategy.render()",
-        default_timeout=30,
     )
 
 
@@ -183,7 +182,6 @@ def test_each_card_describes_the_run_it_opens_on_both_pages(signal, monkeypatch)
         "from librae.console import common\n"
         "st.session_state.setdefault(common.MODE_KEY, 'sim')\n"
         f"common.run_selectors(signal={signal})",
-        default_timeout=30,
     ).run()
     assert not app.exception
     (frame,) = shown
@@ -402,9 +400,7 @@ def test_the_default_mode_is_live_when_there_is_any(monkeypatch) -> None:
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
-    app = AppTest.from_string(
-        "from librae.console.views import strategy\nstrategy.render()", default_timeout=30
-    ).run()
+    app = AppTest.from_string("from librae.console.views import strategy\nstrategy.render()").run()
     assert app.segmented_control(key=common.STRATEGY_FILTER_KEY).value == "live"
     assert _title(app) == "Funding Carry"
 
@@ -415,9 +411,7 @@ def test_the_default_mode_is_live_when_there_is_any(monkeypatch) -> None:
         return frame
 
     monkeypatch.setattr(db, "query", sim_only)
-    app = AppTest.from_string(
-        "from librae.console.views import strategy\nstrategy.render()", default_timeout=30
-    ).run()
+    app = AppTest.from_string("from librae.console.views import strategy\nstrategy.render()").run()
     assert app.segmented_control(key=common.STRATEGY_FILTER_KEY).value == "sim"
 
 
@@ -488,7 +482,6 @@ def test_signal_only_run_opens_analysis_without_an_account(monkeypatch) -> None:
         "from librae.console import common\n"
         "from librae.console.views import signal\n"
         "common.sidebar()\nsignal.render()",
-        default_timeout=30,
     ).run()
     app.segmented_control(key=common.SIGNAL_FILTER_KEY).set_value("backtest").run()
     next(b for b in app.button if b.label == "Signal Lab").click().run()
@@ -522,7 +515,6 @@ def test_signal_analysis_keeps_its_own_selection_and_never_reads_accounts(monkey
         "page = st.radio('Page', ['strategy', 'signal', 'overview'], key='test_page')\n"
         "common.sidebar()\n"
         "{'strategy': strategy, 'signal': signal, 'overview': runs}[page].render()",
-        default_timeout=30,
     ).run()
     app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY).set_value("backtest").run()
     app.segmented_control(key=common.ACCOUNT_KEY).set_value("USD-secondary").run()
@@ -562,7 +554,6 @@ def test_a_deep_link_to_a_run_selects_its_mode_on_both_pages(monkeypatch) -> Non
     )
     app = AppTest.from_string(
         script.format(page="strategy", request="request_run", run="run-breakout"),
-        default_timeout=30,
     ).run()
     assert app.segmented_control(key=common.STRATEGY_FILTER_KEY).value == "live"
     assert (
@@ -571,7 +562,7 @@ def test_a_deep_link_to_a_run_selects_its_mode_on_both_pages(monkeypatch) -> Non
     assert "Stalled" in _html(app, 'class="strategy-head"')
 
     app = AppTest.from_string(
-        script.format(page="signal", request="request_signal", run="run-carry"), default_timeout=30
+        script.format(page="signal", request="request_signal", run="run-carry")
     ).run()
     assert not app.exception
     assert app.segmented_control(key=common.SIGNAL_FILTER_KEY).value == "live"
@@ -795,7 +786,6 @@ def test_requesting_signal_analysis_sets_its_run_without_an_account(monkeypatch)
         "from librae.console.views import signal\n"
         "common.request_signal('run-signals')\n"
         "common.sidebar()\nsignal.render()",
-        default_timeout=30,
     ).run()
     app.run()
     assert not app.exception
@@ -992,7 +982,6 @@ def test_a_deep_link_to_a_run_outside_the_recent_list_warns_and_shows_a_valid_ru
         "st.session_state.setdefault(common.MODE_KEY, 'sim')\n"
         "common.request_run('run-gone')\n"
         "common.sidebar()\nstrategy.render()",
-        default_timeout=30,
     ).run()
     assert not app.exception
     assert "no longer in the recent run list" in app.info[0].value
@@ -1199,7 +1188,6 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
         "from librae.console import common\n"
         "from librae.console.views import strategy\n"
         "common.sidebar()\nstrategy.render()",
-        default_timeout=30,
     ).run()
     assert not app.exception
     assert _title(app) == "Funding Carry"
@@ -2069,7 +2057,6 @@ def test_a_bankrupt_account_says_so_on_the_performance_page(monkeypatch) -> None
         "import pandas as pd\n"
         f"run = pd.Series({{'run_id': {BANKRUPT_RUN!r}, 'mode': 'sim', 'timeframe': 'H1'}})\n"
         "performance.render(common.Selection(run, 'USD-main', 'USD'))",
-        default_timeout=30,
     ).run()
     assert not app.exception
     note = _html(app, 'class="state-note"')
@@ -2212,7 +2199,6 @@ def test_the_signal_page_shares_the_header_without_an_account_and_marks_one_card
         "from librae.console import common\n"
         "from librae.console.views import signal\n"
         "common.sidebar()\nsignal.render()",
-        default_timeout=30,
     ).run()
     assert not app.exception
     refresh = [b for b in app.button if b.key == "librae_signal_refresh"]
@@ -2234,7 +2220,6 @@ def test_a_stopped_strategy_shows_stopped_in_its_chip_card_and_overview(monkeypa
         "st.session_state.setdefault(common.MODE_KEY, 'sim')\n"
         "st.session_state.setdefault(common.STRATEGY_KEY, 'btc_atr_breakout')\n"
         "common.sidebar()\nstrategy.render()",
-        default_timeout=30,
     ).run()
     assert not app.exception and app.session_state["librae_run_id"] == STOPPED_RUN
     head = _html(app, 'class="strategy-head"')
@@ -2367,7 +2352,6 @@ def test_a_strategy_with_one_run_has_nothing_to_compare_in_settings(monkeypatch)
         "st.session_state.setdefault(common.STRATEGY_KEY, 'Funding Carry')\n"
         "st.session_state.setdefault(common.MODE_KEY, 'live')\n"
         "common.sidebar()\nstrategy.render()",
-        default_timeout=30,
     ).run()
     assert not app.exception
     assert any("no other run to compare" in info.value for info in app.info)
@@ -2515,14 +2499,13 @@ def test_every_hover_the_pages_draw_follows_the_hover_format(monkeypatch) -> Non
     apps += [_strategy_app(section) for section in (*SECTIONS, "Settings")]
     shown: list[str] = []
     for app in apps:
-        app.run(timeout=30)
+        app.run()
         assert not app.exception
         shown += _drawn_hovers(app)
     signal = AppTest.from_string(
         "from librae.console import common\n"
         "from librae.console.views import signal\n"
         "common.sidebar()\nsignal.render()",
-        default_timeout=30,
     ).run()
     signal.segmented_control(key=common.SIGNAL_FILTER_KEY).set_value("backtest").run()
     next(b for b in signal.button if b.label == "Signal Lab").click().run()

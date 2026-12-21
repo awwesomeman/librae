@@ -28,7 +28,6 @@ def test_account_snapshot_distinguishes_flat_from_incomplete(case, monkeypatch) 
     app = AppTest.from_string(
         "from librae.console.views.performance import _account_now\n"
         "_account_now('run-trend', 'USD-main', 'USD')",
-        default_timeout=30,
     ).run()
     assert not app.exception
     metrics = {m.label: m for m in app.metric}
@@ -302,7 +301,6 @@ def test_signal_snapshot_reads_new_prices_without_loading_history(monkeypatch) -
     app = AppTest.from_string(
         "from librae.console.views.signals import _snapshot\n"
         "_snapshot('run-signals', 'entry', 'BTCUSDT', 'long', 'close')",
-        default_timeout=30,
     ).run()
     assert not app.exception
     assert app.metric[-1].value == "0.00%"
@@ -346,7 +344,6 @@ def _long_app(section: str) -> AppTest:
         "st.session_state.setdefault(common.STRATEGY_KEY, 'Night Long')\n"
         "st.session_state.setdefault(common.MODE_KEY, 'backtest')\n"
         "common.sidebar()\nstrategy.render()",
-        default_timeout=60,
     )
 
 
