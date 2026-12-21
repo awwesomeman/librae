@@ -235,8 +235,8 @@ class DeploymentSegment:
 
 # Why a sim or live run has no deployment figures.
 NOT_IN_HISTORY = (
-    f"the run is outside its deployment history, the account's latest {DEPLOYMENT_RUNS} "
-    "runs of the mode"
+    "the run is outside its deployment history: it has no performance row, or is older "
+    f"than the account's latest {DEPLOYMENT_RUNS} runs of the mode"
 )
 UNCHAINED = "the deployment's runs cannot be chained"
 
