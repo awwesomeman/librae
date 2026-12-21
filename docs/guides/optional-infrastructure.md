@@ -223,8 +223,13 @@ runs of the same account and mode (up to `queries.DEPLOYMENT_RUNS`): a results
 row and a cumulative P&L chart sampled at each UTC day's last point (each
 run's latest 365 days). Each run's
 P&L counts from its own first equity, and runs are summed, so a restart with
-new capital does not move earlier results. Total return and max drawdown are
-measured against the first run's starting equity; Period Sharpe and Sortino
+new capital does not move earlier results. A restarted run can record its first
+points on bars older than its predecessor's last bar; those points are drawn at
+that last bar. When an earlier run's recorded end, or the start of its last
+bar, comes after a later run's start, two runs shared the account and the group
+shows an error instead; a run that stopped without recording its end is judged
+by its last bar alone, which misses an overlap shorter than a bar. Total return
+and max drawdown are measured against the first run's starting equity; Period Sharpe and Sortino
 use the daily changes of that cumulative P&L (zero risk-free rate and target,
 unannualized); trades, win rate and profit factor pool every run's closed
 trades, and are left out above `queries.DEPLOYMENT_TRADE_ROWS` event or
