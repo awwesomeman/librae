@@ -1507,7 +1507,8 @@ def test_buckets_are_fixed_lengths_in_seconds_whatever_the_session_time_zone() -
     from datetime import timedelta
 
     # A day or week sent as an interval is a calendar unit, which PostgreSQL steps in the
-    # session's time zone: under New York time, daily buckets would start at 05:00 UTC.
+    # session's time zone: across a daylight saving change in New York time, daily buckets
+    # shift by an hour, to 01:00 or 23:00 UTC.
     for resolution in queries.RESOLUTIONS:
         params = queries.equity_bucket_params("r", "a", NOW, NOW, resolution)
         steps = [p for p in params if isinstance(p, (int, float, timedelta, pd.Timedelta))]

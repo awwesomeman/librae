@@ -120,7 +120,7 @@ def _summary(selected: common.Selection) -> None:
     if not deployment:
         # The whole run's daily closes, whatever resolution the chart below draws. This read
         # is not cut at MAX_POINTS: a cut would leave the ratios over part of the run. It is
-        # one index seek per day of the run, about 280 ms for twelve years.
+        # one index seek per day of the run.
         span = common.run_span(run_id, account_id)
         daily = (
             common.equity_buckets(run_id, account_id, *span, "D1")
