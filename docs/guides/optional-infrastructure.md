@@ -263,14 +263,12 @@ earned.
 The trade figures sit on a row of their own below the account's. Trade Sharpe is
 the mean over the sample standard deviation of the closed trades' net returns
 (financing included, a multi-leg order's legs as one trade), per trade and not
-annualized, with the number of trades in its hover; SQN, Van Tharp's System
-Quality Number, is that ratio times the square root of the number of trades,
-counting at most `queries.SQN_MAX_TRADES` as Tharp does. Tharp takes R-multiples,
-each result over the risk taken; no risk per trade is stored, so the console's
-SQN takes net returns and its hover says so. A backtest's Trade Returns chart
+annualized. Its hover gives the t-statistic, Trade Sharpe times the square root
+of the number of trades, and that number, to say whether the mean trade is
+reliably above zero (t of 2 or more). A backtest's Trade Returns chart
 covers the same whole-run trades.
 
-The Trade Excursions section, at the end of Performance, rests on each
+The MAE / MFE section, at the end of Performance, rests on each
 single-leg closed trade's maximum adverse and favourable excursion: MAE is the
 worst move against the trade while held and MFE the best move for it, as
 fractions of its average entry price, from the run's stored bars at their last

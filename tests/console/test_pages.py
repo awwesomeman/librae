@@ -1293,10 +1293,9 @@ def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch)
         "Win Rate",
         "Profit Factor",
         "Trade Sharpe",
-        "SQN",
     ]
     # The account's figures and its trades' each fill a row of their own.
-    assert [len(row) for row in fromstring(strip).findall("./div[@class='kpi-row']")] == [5, 5]
+    assert [len(row) for row in fromstring(strip).findall("./div[@class='kpi-row']")] == [5, 4]
     icons = fromstring(strip).findall(".//button[@class='hint-icon']")
     assert len(icons) == len(labels)
     for icon, label in zip(icons, labels, strict=True):

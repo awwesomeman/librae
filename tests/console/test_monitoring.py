@@ -47,7 +47,7 @@ def test_account_snapshot_distinguishes_flat_from_incomplete(case, monkeypatch) 
 
 
 def _results(app: AppTest) -> dict[str, str]:
-    """Every results tile's value by its label: the results strip's, then Trade Excursions'."""
+    """Every results tile's value by its label: the results strip's, then MAE / MFE's."""
     strips = [item.proto.body for item in app.get("html") if 'class="kpis"' in item.proto.body]
     return {
         kpi.find(".//span[@class='detail-hint help-icon']/span").text: kpi.find(
@@ -100,7 +100,6 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
         "Win Rate": "50.0%",
         "Profit Factor": "2.67",
         "Trade Sharpe": f"{stats['trade_sharpe']:.2f}",
-        "SQN": f"{stats['sqn']:.2f}",
         "Avg MAE": f"{stats['avg_mae']:.2%}",
         "Worst MAE": f"{stats['worst_mae']:.2%}",
         "Edge Ratio": f"{stats['edge_ratio']:.2f}",
@@ -297,17 +296,16 @@ def test_backtest_results_cover_the_whole_run_whatever_resolution_the_chart_draw
         "Win Rate",
         "Profit Factor",
         "Trade Sharpe",
-        "SQN",
         "Avg MAE",
         "Worst MAE",
         "Edge Ratio",
     ]
-    # Trade Sharpe and SQN need each trade: every event of the run, never the newest rows.
+    # Trade Sharpe needs each trade: every event of the run, never the newest rows.
     events = query(queries.TRADE_EVENTS, (["run-trend-backtest"], "USD-main", 0))
     stats = queries.trade_stats(queries.pooled_trades(events, events.iloc[:0]))
     assert rows["Trade Sharpe"] == f"{stats['trade_sharpe']:.2f}" != "–"
-    assert rows["SQN"] == f"{stats['sqn']:.2f}"
-    assert f"N: {stats['trades']} trades" in _tips(app)["SQN"]
+    tip = _tips(app)["Trade Sharpe"]
+    assert f"√N = {stats['trade_t']:.2f}, N = {stats['trades']}: mean " in tip
     first = common.first_equity("run-trend-backtest", "USD-main")
     latest = daily["equity"].iloc[-1]
     assert rows["Total Return"] == f"{latest / first - 1:+.2%}"
@@ -345,7 +343,7 @@ def test_trade_excursions_chart_each_trades_mae_against_its_return_after_the_pag
     assert not app.exception
     # The slow read of every trade's bars comes last, so the rest of the page draws first.
     headings = [e.proto.body for e in app.get("html") if "section-heading" in e.proto.body]
-    assert ">Trade Excursions<" in headings[-1]
+    assert ">MAE / MFE<" in headings[-1] and "worst and best price move" in headings[-1]
     assert any(">Trade Returns<" in h for h in headings[:-1])
     figures = [json.loads(c.proto.spec)["data"] for c in app.get("plotly_chart")]
     (scatter,) = [data for data in figures if data[0]["type"] == "scattergl"]
@@ -359,7 +357,7 @@ def test_trade_excursions_chart_each_trades_mae_against_its_return_after_the_pag
     assert rows["Avg MAE"].endswith("%") and rows["Edge Ratio"] != "–"
     edge = _tips(app)["Edge Ratio"]
     assert "; 21 trades with stored bars" in edge and "Faith's e-ratio uses ATR" in edge
-    assert "N capped at 100" in _tips(app)["SQN"] and "not R-multiples" in _tips(app)["SQN"]
+    assert "reliably above zero (t ≥ 2)" in _tips(app)["Trade Sharpe"]
 
     # Trades held for more bars than an excursion read may span leave MAE blank and say so.
     monkeypatch.setattr(queries, "MAX_EXCURSION_BARS", 1)
@@ -539,10 +537,11 @@ def test_a_strategy_trading_once_a_day_on_minute_bars_charts_hourly_bars(monkeyp
     (spec,) = _specs(app)
     candles = spec["series"][0]["data"]
     assert len(candles) <= queries.MAX_POINTS
-    # The last hourly bar closes on the run's last minute bar.
+    # The last hourly bar closes on the run's last minute bar, a weekday's, as the sample's
+    # end can fall on a weekend.
     end = _long_end()
     assert candles[-1][4] == pytest.approx(
-        long_bars(end - pd.Timedelta(hours=2), end)["close"].iloc[-1]
+        long_bars(end - pd.Timedelta(days=4), end)["close"].iloc[-1]
     )
     times = {row[0] for row in candles}
     # Each fill sits on the hourly bar that holds it.

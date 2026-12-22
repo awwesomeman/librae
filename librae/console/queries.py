@@ -453,18 +453,13 @@ def _with_fill_prices(trades: pd.DataFrame, events: pd.DataFrame) -> pd.DataFram
     return out
 
 
-# Van Tharp's SQN counts at most this many trades, so a long record is not rated on its length.
-SQN_MAX_TRADES = 100
-
-
 def trade_stats(trades: pd.DataFrame) -> dict[str, float]:
-    """Trade figures of ``pooled_trades``: count, win rate, profit factor, Trade Sharpe and SQN.
+    """Trade figures of ``pooled_trades``: count, win rate, profit factor and Trade Sharpe.
 
     Trade Sharpe is the mean over the sample standard deviation of the trades' net returns,
-    per trade and not annualized. SQN, Van Tharp's System Quality Number, is that ratio times
-    the square root of the number of trades, at most ``SQN_MAX_TRADES`` as Tharp caps it; Tharp
-    takes R-multiples, the result over the risk taken, but no risk per trade is stored, so it
-    takes the net returns. Both need two trades and some spread.
+    per trade and not annualized. ``trade_t`` is its t-statistic, Trade Sharpe times the
+    square root of the number of trades: how many standard errors the mean trade lies above
+    zero. Both need two trades and some spread.
     """
     pnl = trades["net_pnl"].astype(float).to_numpy()
     returns = trades["net_return"].astype(float).to_numpy()
@@ -476,7 +471,7 @@ def trade_stats(trades: pd.DataFrame) -> dict[str, float]:
         "win_rate": len(wins) / len(pnl) if len(pnl) else np.nan,
         "profit_factor": wins.sum() / losses.sum() if len(losses) else np.nan,
         "trade_sharpe": sharpe,
-        "sqn": np.sqrt(min(len(returns), SQN_MAX_TRADES)) * sharpe,
+        "trade_t": np.sqrt(len(returns)) * sharpe,
     }
 
 

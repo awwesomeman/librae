@@ -48,10 +48,16 @@ _PROFIT_FACTOR = ui.tip(
 
 _TRADE_SHARPE = "Mean ÷ standard deviation of trade returns"
 _PER_TRADE_RETURNS = "Net return per closed trade, not annualized"
-_SQN = "System Quality Number (Van Tharp)"
-_SQN_RULE = "√N × mean ÷ standard deviation, N capped at 100"
-_NOT_R = "Net trade returns, not R-multiples: no risk per trade stored"
 _MAE = "% of entry price, from stored bars' highs and lows"
+
+
+def _trade_t(kpi: dict) -> str:
+    """Whether the mean trade is reliably above zero: its t-statistic and the trades behind it."""
+    count, t = kpi.get("trades"), kpi.get("trade_t")
+    if count is None or pd.isna(count) or t is None or pd.isna(t):
+        return "t-statistic: needs two trades with some spread"
+    verdict = "reliably above zero" if t >= 2 else "not reliably above zero"
+    return f"t = Trade Sharpe × √N = {t:.2f}, N = {int(count):,}: mean {verdict} (t ≥ 2)"
 
 
 def _ratio_tip(name: str, kpi: dict, *, deployment: bool) -> str:
@@ -223,7 +229,6 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
         return text + "\n• Across all runs in the deployment, in money" if deployment else text
 
     count = kpi.get("trades")
-    counted = "N: none" if count is None or pd.isna(count) else f"N: {int(count):,} trades"
     ui.run_summary(
         [
             [
@@ -271,13 +276,7 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
                     "Trade Sharpe",
                     _fmt(kpi.get("trade_sharpe"), ".2f"),
                     "",
-                    ui.tip(_TRADE_SHARPE, _PER_TRADE_RETURNS, counted),
-                ),
-                (
-                    "SQN",
-                    _fmt(kpi.get("sqn"), ".2f"),
-                    "",
-                    ui.tip(_SQN, _SQN_RULE, _NOT_R, counted),
+                    ui.tip(_TRADE_SHARPE, _PER_TRADE_RETURNS, _trade_t(kpi)),
                 ),
             ],
         ]
@@ -476,9 +475,9 @@ def _trade_excursions(selected: common.Selection) -> None:
     run_ids, what = scope
     account_id = selected.account_id
     ui.section_header(
-        "Trade Excursions",
-        f"The {what}'s closed trades: worst move against each while held · "
-        "Hover over a point for its MFE",
+        "MAE / MFE",
+        f"The worst and best price move against or for each of the {what}'s closed trades "
+        "while held",
     )
     try:
         trades, why = _trades(run_ids, account_id, what)

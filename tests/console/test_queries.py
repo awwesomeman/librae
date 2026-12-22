@@ -356,7 +356,7 @@ def test_trade_returns_count_hedge_legs_as_one_trade_and_include_financing() -> 
     assert queries.trade_returns(events, financing).tolist() == pytest.approx([0.03, 0.02])
 
 
-def test_trade_sharpe_and_sqn_rest_on_net_trade_returns_of_every_pooled_run() -> None:
+def test_trade_sharpe_and_its_t_statistic_rest_on_net_trade_returns_of_every_pooled_run() -> None:
     hedge = [
         _exit_event(NOW, "B", 10.0, group_id="hedge"),
         _exit_event(NOW, "C", -6.0, group_id="hedge"),
@@ -380,15 +380,15 @@ def test_trade_sharpe_and_sqn_rest_on_net_trade_returns_of_every_pooled_run() ->
     stats = queries.trade_stats(trades)
     sharpe = returns.mean() / returns.std(ddof=1)
     assert stats["trade_sharpe"] == pytest.approx(sharpe)
-    assert stats["sqn"] == pytest.approx(np.sqrt(3) * sharpe)
+    assert stats["trade_t"] == pytest.approx(np.sqrt(3) * sharpe)
     assert stats["trades"] == 3 and stats["win_rate"] == pytest.approx(2 / 3)
-    # Tharp's SQN counts at most 100 trades: a long record is not rated on its length.
+    # The t-statistic grows with the number of trades: no cap, unlike a rating scale.
     many = pd.DataFrame({"net_pnl": [1.0, -1.0] * 200, "net_return": [0.02, -0.01] * 200})
     long_record = queries.trade_stats(many)
-    assert long_record["sqn"] == pytest.approx(10 * long_record["trade_sharpe"])
+    assert long_record["trade_t"] == pytest.approx(20 * long_record["trade_sharpe"])
     # One trade has no spread to divide by.
     single = queries.trade_stats(trades.iloc[:1])
-    assert np.isnan(single["trade_sharpe"]) and np.isnan(single["sqn"])
+    assert np.isnan(single["trade_sharpe"]) and np.isnan(single["trade_t"])
 
 
 def _bars(start: str, opens: list[float], highs: list[float], lows: list[float]) -> pd.DataFrame:
