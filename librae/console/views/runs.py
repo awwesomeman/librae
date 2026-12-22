@@ -43,10 +43,11 @@ _COLUMNS = {
         "Since", format="YYYY-MM-DD", timezone=tz.NAME, help=ui.help_tip("When the run started")
     ),
     "equity_text": st.column_config.TextColumn(
-        "Equity",
+        "Run Equity",
         help=ui.help_tip(
-            "Latest equity, in the account's currency",
+            "This run's own latest equity, in the account's currency",
             "Cash plus open positions at the latest close",
+            "Sim and live: starts over at each redeployment, unlike the Strategy page's Equity",
         ),
     ),
     "positions": st.column_config.TextColumn(

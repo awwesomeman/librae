@@ -521,7 +521,8 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
     The long run is a twelve-year minute-bar backtest that trades once each weekday. The
     deployment is a fresh sim or live run, after a run with ten times its starting capital
     and one with the same capital: the capital change makes the earlier run a deployment of
-    its own, in sim run-trend-2, which the run list offers.
+    its own, in sim run-trend-2, which the run list offers. The run before the fresh one
+    stopped holding a position worth 2,000.
     """
     long = _long_query(sql, params)
     if long is not None and not (
@@ -544,6 +545,7 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
                 "initial_cash": [1_000_000.0] * 2 + [100000.0] * 4,
                 "started_at": [days[0]] * 2 + [days[1]] * 3 + [end],
                 "ended_at": [days[1]] * 2 + [days[3]] * 3 + [pd.NaT],
+                "timeframe": "H1",
                 "config_hash": ["c" * 32] * 2 + ["b" * 32] * 3 + ["a" * 32],
                 "strategy_version": VERSIONS["run-trend"],
                 "code_revision": [CODE_REVISIONS["run-trend-2"]] * 5
@@ -561,7 +563,7 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
             .iloc[:3]
             .assign(
                 run_id=[earlier, "second", "second"],
-                realized_pnl=[100000, -3000, 8000],
+                realized_pnl=[100000, -3000, 6000],
                 ts=days[1:],
                 entry_at=days[:-1],
                 entry_price=opens.reindex(days[:-1]).to_numpy(),
@@ -569,7 +571,11 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
             )
         )
         closes["notional"] = closes["price"] * closes["fill_quantity"]
-        return closes[closes["run_id"].isin(params[0])]
+        held = closes.iloc[[2]].assign(
+            event_type="open", entry_at=days[3], realized_pnl=0.0, remaining_quantity=0.2
+        )
+        rows = pd.concat([closes, held], ignore_index=True)
+        return rows[rows["run_id"].isin(params[0])]
     if long is not None:
         frame = pd.concat([frame, long], ignore_index=True)
     if sql in (queries.RUNS, queries.RUN_INFO, queries.STRATEGY_RUNS):
@@ -588,6 +594,7 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
             queries.POSITION_EVENT_PAGE,
             queries.FINANCING_CASH_FLOWS,
             queries.OPEN_POSITIONS,
+            queries.OPEN_POSITIONS_BEFORE,
         ):
             return frame.iloc[:0]
         if sql == queries.POSITION_EVENT_COUNT:
@@ -867,6 +874,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
             return pd.DataFrame(
                 {
                     "run_id": own[0],
+                    "timeframe": "H1",
                     "config_hash": None,
                     "strategy_version": run["strategy_version"],
                     "code_revision": run["code_revision"],
@@ -894,6 +902,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
                         "run_id": run.run_id,
                         "started_at": start,
                         "ended_at": end if history else pd.NaT,
+                        "timeframe": run.timeframe,
                         "config_hash": CONFIG_HASHES[run.run_id],
                         "initial_cash": 100000.0,
                         "strategy_version": run.strategy_version,
@@ -1023,7 +1032,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
                 }
             ]
         )
-    if sql == queries.OPEN_POSITIONS:
+    if sql in (queries.OPEN_POSITIONS, queries.OPEN_POSITIONS_BEFORE):
         return pd.DataFrame(
             [
                 {
@@ -1061,7 +1070,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
             marks = marks.assign(ts=newest, calendar_id=calendar_id, session_mode=session_mode)
         return marks
 
-    if sql == queries.LATEST_MARKS:
+    if sql in (queries.LATEST_MARKS, queries.LATEST_MARKS_BEFORE):
         return marks_of(params[0])
     if sql == queries.RECENT_MARKS:
         polling = runs.loc[runs["mode"] != "backtest", "run_id"]

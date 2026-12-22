@@ -76,6 +76,7 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
     app.session_state[common.MODE_KEY] = mode
     app.run()
     assert not app.exception
+    # The earlier run closed −3,000 and 6,000 and stopped holding a position worth 2,000.
     # The runs since the capital change chain: UTC daily changes in thousands are −3 and +8;
     # the first day holds only the starting point, so it is no observation.
     # The trades' prices come from the sample's bars, which move with the clock, so their
@@ -96,18 +97,25 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
         # Daily ratios of 0.32 and 1.18, times √365 for a market open every day.
         "Sharpe (ann.)": "6.14",
         "Sortino (ann.)": "22.52",
+        "Equity (USD)": "105,000",
+        "Closed P&L": "+3,000",
+        "Open P&L": "+0",
+        "Left Open P&L": "+2,000",
         "Trades": "2",
         "Win Rate": "50.0%",
-        "Profit Factor": "2.67",
+        "Profit Factor": "2.00",
         "Trade Sharpe": f"{stats['trade_sharpe']:.2f}",
         "Avg MAE": f"{stats['avg_mae']:.2%}",
         "Worst MAE": f"{stats['worst_mae']:.2%}",
         "Edge Ratio": f"{stats['edge_ratio']:.2f}",
     }
-    assert app.metric[0].value == ("113,200.00" if mode == "sim" else "105,400.00")
-    assert app.metric[1].value == "0"
+    # The fresh run starts over at its own capital, which is not the deployment's equity.
+    assert [m.label for m in app.metric] == ["Open Positions", "Unrealized P&L", "Initial Margin"]
+    assert app.metric[0].value == "0"
     html = "".join(item.proto.body for item in app.get("html"))
     assert ">Deployment<" in html and ">Current run<" in html
+    own = "113,200 USD" if mode == "sim" else "105,400 USD"
+    assert f"Share: of run equity, {own}" in app.metric[1].help and own not in html
     assert "2 runs since " in html and "starting capital 100,000 USD" in html
     tip = _tips(app)["Sharpe (ann.)"]
     assert "Times √365: a market open every day" in tip
@@ -127,13 +135,13 @@ def _tips(app: AppTest) -> dict[str, str]:
     }
 
 
-def _card_return(app: AppTest, name: str) -> str:
+def _card_figure(app: AppTest, name: str, css: str) -> str:
     body = next(
         e.proto.body
         for e in app.get("html")
         if 'class="strategy-card' in e.proto.body and f'card-name">{name}<' in e.proto.body
     )
-    return fromstring(body).find(".//span[@class='card-return up']").text
+    return fromstring(body).find(f".//span[@class='{css}']").text
 
 
 @pytest.mark.parametrize("mode", ["sim", "live"])
@@ -150,11 +158,14 @@ def test_cards_and_the_overview_show_the_deployment_total_return(mode, monkeypat
     tile = results["Total Return"]
     drawdown = results["Max Drawdown"]
     # The newest run is fresh; its own return would read +0.00%.
-    assert tile == "+5.00%" and _card_return(app, name) == tile
+    assert tile == "+5.00%" and _card_figure(app, name, "card-return up") == tile
+    # So would its own equity: the card and the page show the capital plus the net P&L.
+    assert results["Equity (USD)"] == "105,000"
+    assert _card_figure(app, name, "card-equity") == "105,000 USD"
     assert drawdown == "-3.00%"
     hover = next(b for b in app.button if b.label == name).help
     assert "since the deployment started" in hover and "over 2 runs" in hover
-    assert "Equity: the newest run's" in hover
+    assert "Equity: starting capital + net P&L" in hover
 
     overview = _overview_app()
     assert not overview.exception
@@ -219,7 +230,8 @@ def test_a_run_outside_the_deployment_history_shows_no_deployment_figures(monkey
     )
     assert 'class="card-return none">\u2014<' in card and "runs</span>" not in card
     hover = next(b for b in app.button if b.label == "Momentum Trend").help
-    assert f"Total Return: blank, as {queries.NOT_IN_HISTORY}" in hover
+    assert 'class="card-equity none">\u2014<' in card
+    assert f"Total Return and Equity: blank, as {queries.NOT_IN_HISTORY}" in hover
     html = "".join(e.proto.body for e in app.get("html"))
     assert "No deployment figures for this run" in html
     assert any(queries.NOT_IN_HISTORY in i.value for i in app.info)
@@ -250,11 +262,13 @@ def test_deployment_trade_figures_are_left_out_rather_than_cut(monkeypatch) -> N
 
     app, rows = _sim_results(monkeypatch, read)
     assert rows["Trades"] == rows["Win Rate"] == rows["Profit Factor"] == "–"
-    assert rows["Net P&L (USD)"] == "+5,000"
-    assert any("not shown" in caption.value for caption in app.caption)
+    assert rows["Net P&L (USD)"] == "+5,000" and rows["Equity (USD)"] == "105,000"
+    assert rows["Closed P&L"] == rows["Open P&L"] == rows["Left Open P&L"] == "–"
+    assert any("P&L parts are not shown" in caption.value for caption in app.caption)
     # The hover names the row cap, not a lack of trades.
-    assert _tips(app)["Trade Sharpe"].endswith(
+    assert (
         "Not shown: the deployment has more than 1 event or financing rows"
+        in _tips(app)["Trade Sharpe"]
     )
 
 
@@ -436,7 +450,7 @@ def test_manual_history_refresh_keeps_selection_and_clears_query_cache(monkeypat
     assert queries.DEPLOYMENT_HISTORY in calls
     assert queries.EQUITY_BUCKETS in calls
     assert app.segmented_control(key="librae_account_id").value == "USD-secondary"
-    assert app.metric[0].value == "25,000.00"
+    assert "of run equity, 25,000 USD" in app.metric[1].help
 
 
 def _long_app(section: str) -> AppTest:

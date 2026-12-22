@@ -91,15 +91,38 @@ def _ratio_tip(name: str, kpi: dict, *, deployment: bool) -> str:
     )
 
 
-_CAPITAL = "Initial capital is the first run’s starting equity"
+_CAPITAL = "Starting capital is the first run’s starting equity"
 _SEGMENT = "A change in starting capital begins a new deployment"
 _DEPLOYMENT_DAYS = "each UTC day's P&L change on fixed capital"
-_DEPLOYMENT_RETURN = ui.tip("Deployment net P&L ÷ initial capital", _CAPITAL, _SEGMENT)
+_DEPLOYMENT_RETURN = ui.tip("Deployment net P&L ÷ starting capital", _CAPITAL, _SEGMENT)
 _DEPLOYMENT_PNL = ui.tip(
-    "Sum of each run’s last equity minus its first equity", _UNREALIZED, _AFTER_COSTS
+    "Sum of each run’s last equity minus its first equity",
+    "= Closed P&L + Open P&L + Left Open P&L",
+    _UNREALIZED,
+    _AFTER_COSTS,
+)
+_DEPLOYMENT_EQUITY = ui.tip(
+    "Starting capital + deployment net P&L",
+    "Unrealized P&L included; ÷ starting capital − 1 = Total Return",
+    "A run's own equity starts over at each redeployment: see Overview",
+)
+_CLOSED_PNL = ui.tip(
+    "Net P&L of closed trades, over all runs",
+    "After entry and exit costs and financing of the quantity closed",
+    "A partial exit counts its share; a multi-leg order's legs as each closes",
+)
+_OPEN_PNL = ui.tip(
+    "Net P&L of the positions the newest run holds",
+    "Price P&L − their entry costs + financing so far",
+    "The part of the run's equity change its closed trades do not explain",
+)
+_LEFT_OPEN_PNL = ui.tip(
+    "Net P&L of positions open when a run was replaced",
+    "Valued at that run's last price and never closed; no run holds them now",
+    "After their entry costs, financing included",
 )
 _DEPLOYMENT_DRAWDOWN = ui.tip(
-    "Worst drop in cumulative P&L ÷ initial capital",
+    "Worst drop in cumulative P&L ÷ starting capital",
     "From the running peak of daily marked-to-market P&L, unrealized included",
     _CAPITAL,
 )
@@ -116,8 +139,11 @@ def render(selected: common.Selection) -> None:
     if selected.account_id is None:
         st.info("This run has not written an equity curve yet.")
         return
-    _summary(selected)
-    _account_now(run["run_id"], selected.account_id, selected.currency)
+    if run["mode"] in ("sim", "live"):
+        _deployment(selected)
+    else:
+        _summary(selected)
+        _account_now(run["run_id"], selected.account_id, selected.currency)
     _history(selected)
     # Last, as reading every trade's bars can take seconds: the page above draws first.
     _trade_excursions(selected)
@@ -127,13 +153,8 @@ def _tone(value: float) -> str:
     return "" if pd.isna(value) else ("up" if value >= 0 else "down")
 
 
-@st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
-def _summary(selected: common.Selection) -> None:
-    run_id, account_id = selected.run["run_id"], selected.account_id
-    deployment = selected.run["mode"] in ("sim", "live")
-    if deployment:
-        _deployment(selected)
-        ui.section_header("Current run")
+def _stored_summary(run_id: str, account_id: str) -> dict:
+    """The run's stored performance summary, after a note where its account is bankrupt."""
     stored = db.query(queries.PERFORMANCE, (run_id, account_id))
     kpi = stored.iloc[0].to_dict() if not stored.empty else {}
     bankrupt = kpi.get("bankrupt")
@@ -142,34 +163,43 @@ def _summary(selected: common.Selection) -> None:
             ui.status_chip("bankrupt", ui.STATE_LABELS["bankrupt"], _BANKRUPT),
             "Equity reached zero or below.",
         )
-    if not deployment:
-        # The whole run's daily closes, whatever resolution the chart below draws. This read
-        # is not cut at MAX_POINTS: a cut would leave the ratios over part of the run. It is
-        # one index seek per day of the run.
-        span = common.run_span(run_id, account_id)
-        daily = (
-            common.equity_buckets(run_id, account_id, *span, "D1")
-            if span is not None
-            else pd.DataFrame(columns=["ts", "equity"])
-        )
-        latest = db.query(queries.LATEST_EQUITY, (run_id, account_id))
-        kpi.update(
-            queries.backtest_result(
-                daily,
-                common.first_equity(run_id, account_id),
-                None if latest.empty else float(latest["equity"].iloc[0]),
-                kpi.get("max_drawdown"),
-            )
-        )
-        _annualize(kpi, run_id)
-        # Every trade figure from one list of the run's trades, which the stored summary's
-        # count, win rate and profit factor come from too; they stay where it cannot be read.
-        _trade_figures(kpi, [run_id], account_id, "run")
-        _results(kpi, selected.currency, deployment=False)
+    return kpi
 
 
-def _trades(run_ids: list[str], account_id: str, scope: str) -> tuple[pd.DataFrame | None, str]:
-    """Every closed trade of ``run_ids``, or None and why they cannot all be read.
+@st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
+def _summary(selected: common.Selection) -> None:
+    """A backtest's results over the whole run."""
+    run_id, account_id = selected.run["run_id"], selected.account_id
+    kpi = _stored_summary(run_id, account_id)
+    # The whole run's daily closes, whatever resolution the chart below draws. This read
+    # is not cut at MAX_POINTS: a cut would leave the ratios over part of the run. It is
+    # one index seek per day of the run.
+    span = common.run_span(run_id, account_id)
+    daily = (
+        common.equity_buckets(run_id, account_id, *span, "D1")
+        if span is not None
+        else pd.DataFrame(columns=["ts", "equity"])
+    )
+    latest = db.query(queries.LATEST_EQUITY, (run_id, account_id))
+    kpi.update(
+        queries.backtest_result(
+            daily,
+            common.first_equity(run_id, account_id),
+            None if latest.empty else float(latest["equity"].iloc[0]),
+            kpi.get("max_drawdown"),
+        )
+    )
+    _annualize(kpi, run_id)
+    # Every trade figure from one list of the run's trades, which the stored summary's
+    # count, win rate and profit factor come from too; they stay where it cannot be read.
+    _trade_figures(kpi, [run_id], account_id, "run")
+    _results(kpi, selected.currency, deployment=False)
+
+
+def _trade_rows(
+    run_ids: list[str], account_id: str, scope: str
+) -> tuple[tuple[pd.DataFrame, pd.DataFrame] | None, str]:
+    """Every fill and financing row of ``run_ids``, or None and why they cannot all be read.
 
     ``scope`` names what the runs are, the deployment or the run, in the reason.
     """
@@ -181,7 +211,13 @@ def _trades(run_ids: list[str], account_id: str, scope: str) -> tuple[pd.DataFra
         return None, f"reading the {scope}'s trades took too long"
     if max(len(events), len(financing)) > cap:
         return None, f"the {scope} has more than {cap:,} event or financing rows"
-    return queries.pooled_trades(events, financing), ""
+    return (events, financing), ""
+
+
+def _trades(run_ids: list[str], account_id: str, scope: str) -> tuple[pd.DataFrame | None, str]:
+    """Every closed trade of ``run_ids``, or None and why; see ``_trade_rows``."""
+    rows, why = _trade_rows(run_ids, account_id, scope)
+    return (None if rows is None else queries.pooled_trades(*rows)), why
 
 
 def _excursions(trades: pd.DataFrame) -> tuple[pd.DataFrame, str]:
@@ -204,19 +240,41 @@ def _excursions(trades: pd.DataFrame) -> tuple[pd.DataFrame, str]:
 _NO_EXCURSIONS = pd.DataFrame(columns=["trade", "bars", "low", "high"])
 
 
-def _trade_figures(kpi: dict, run_ids: list[str], account_id: str, scope: str) -> None:
-    """Add the trade figures of ``run_ids`` to ``kpi``, saying why where they cannot be read."""
+def _trade_figures(
+    kpi: dict,
+    run_ids: list[str],
+    account_id: str,
+    scope: str,
+    deployment: tuple[pd.DataFrame, bool] | None = None,
+) -> None:
+    """Add the trade figures of ``run_ids`` to ``kpi``, saying why where they cannot be read.
+
+    ``deployment`` is the runs of ``queries.deployment_history`` and whether a newer
+    deployment follows. The trades are then those in the runs' last equity, and the parts of
+    the net P&L (``queries.split_net_pnl``) come from the same rows.
+    """
     try:
-        trades, why = _trades(run_ids, account_id, scope)
+        rows, why = _trade_rows(run_ids, account_id, scope)
+        if rows is not None and deployment is not None:
+            events, financing = (queries.recorded_rows(frame, deployment[0]) for frame in rows)
+            rows = events, financing
+        trades = None if rows is None else queries.pooled_trades(*rows)
     except ValueError as exc:
         st.error(queries.trades_refused(exc))
         kpi["trades_unread"] = "its closed trades cannot be built from the stored events"
         return
     if trades is None:
-        st.caption(f"Trade figures are not shown: {why}.")
+        what = "Trade figures are" if deployment is None else "Trade figures and P&L parts are"
+        st.caption(f"{what} not shown: {why}.")
         kpi["trades_unread"] = why
         return
     kpi.update(queries.trade_stats(trades))
+    if deployment is not None:
+        runs, replaced = deployment
+        try:
+            kpi.update(queries.split_net_pnl(runs, rows[0], trades, replaced=replaced))
+        except ValueError as exc:
+            st.caption(f"Closed, open and left-open P&L are not shown: {exc}.")
 
 
 def _annualize(kpi: dict, run_id: str) -> None:
@@ -227,12 +285,24 @@ def _annualize(kpi: dict, run_id: str) -> None:
 
 
 def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
-    """The results strip: the account's figures, then its closed trades' on a row of their own."""
+    """The results strip: the account's figures, then its closed trades' on a row of their own.
+
+    A deployment has a row between them: its equity and the parts of its net P&L.
+    """
 
     def trade_tip(text: str) -> str:
-        return text + "\n• Across all runs in the deployment, in money" if deployment else text
+        return (
+            text + "\n• All runs' closed trades; open positions not counted" if deployment else text
+        )
 
     count = kpi.get("trades")
+    unit = f" ({currency})" if currency else ""
+    parts = [
+        ("Equity" + unit, _fmt(kpi.get("equity"), ",.0f"), "", _DEPLOYMENT_EQUITY),
+        ("Closed P&L", _fmt(kpi.get("closed_pnl"), "+,.0f"), "", _CLOSED_PNL),
+        ("Open P&L", _fmt(kpi.get("open_pnl"), "+,.0f"), "", _OPEN_PNL),
+        ("Left Open P&L", _fmt(kpi.get("left_open_pnl"), "+,.0f"), "", _LEFT_OPEN_PNL),
+    ]
     ui.run_summary(
         [
             [
@@ -243,7 +313,7 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
                     _DEPLOYMENT_RETURN if deployment else _TOTAL_RETURN,
                 ),
                 (
-                    f"Net P&L ({currency})" if currency else "Net P&L",
+                    "Net P&L" + unit,
                     _fmt(kpi["net_pnl"], "+,.0f"),
                     _tone(kpi["net_pnl"]),
                     _DEPLOYMENT_PNL if deployment else _NET_PNL,
@@ -267,6 +337,7 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
                     _ratio_tip("Sortino", kpi, deployment=deployment),
                 ),
             ],
+            *([parts] if deployment else []),
             [
                 ("Trades", _fmt(count, "d"), "", trade_tip(_TRADES)),
                 ("Win Rate", _fmt(kpi.get("win_rate"), ".1%"), "", trade_tip(_WIN_RATE)),
@@ -280,7 +351,7 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
                     "Trade Sharpe",
                     _fmt(kpi.get("trade_sharpe"), ".2f"),
                     "",
-                    ui.tip(_TRADE_SHARPE, _PER_TRADE_RETURNS, _trade_t(kpi)),
+                    trade_tip(ui.tip(_TRADE_SHARPE, _PER_TRADE_RETURNS, _trade_t(kpi))),
                 ),
             ],
         ]
@@ -289,48 +360,73 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
 def _account_now(run_id: str, account_id: str, currency: str | None) -> None:
-    """Equity and open positions now."""
+    """A backtest's last equity and the positions it still held."""
     latest = db.query(queries.LATEST_EQUITY, (run_id, account_id))
-    positions = db.query(queries.OPEN_POSITIONS, (run_id, account_id))
-    marks = db.query(queries.LATEST_MARKS, (run_id,))
-    latest_equity = float(latest["equity"].iloc[0]) if not latest.empty else None
-    snapshot = queries.position_snapshot(positions, marks, latest_equity)
-    unrealized = queries.complete_total(snapshot["mtm_pnl"])
-    margin = queries.complete_total(snapshot["initial_margin"])
-    denominator = latest_equity if latest_equity and latest_equity > 0 else float("nan")
-    unit = f" {currency}" if currency else ""
+    equity = float(latest["equity"].iloc[0]) if not latest.empty else None
     cols = st.columns(4)
     cols[0].metric(
         f"Equity ({currency})" if currency else "Equity",
-        _fmt(latest_equity, ",.2f"),
+        _fmt(equity, ",.2f"),
         help=ui.help_tip("Latest account equity recorded by this run", _UNREALIZED, _AFTER_COSTS),
     )
-    cols[1].metric(
+    _position_tiles(
+        cols[1:],
+        db.query(queries.OPEN_POSITIONS, (run_id, account_id)),
+        db.query(queries.LATEST_MARKS, (run_id,)),
+        equity,
+        currency,
+        run_equity=False,
+    )
+
+
+def _position_tiles(
+    cols: list,
+    positions: pd.DataFrame,
+    marks: pd.DataFrame,
+    equity: float | None,
+    currency: str | None,
+    *,
+    run_equity: bool,
+) -> None:
+    """Open positions, their unrealized P&L and initial margin, both also as shares of ``equity``.
+
+    ``run_equity`` names that equity as the run's own, beside a deployment's.
+    """
+    base = "run equity" if run_equity else "equity"
+    snapshot = queries.position_snapshot(positions, marks, equity)
+    unrealized = queries.complete_total(snapshot["mtm_pnl"])
+    margin = queries.complete_total(snapshot["initial_margin"])
+    denominator = equity if equity and equity > 0 else float("nan")
+    unit = f" {currency}" if currency else ""
+    share = [f"Share: of {base}, {_fmt(equity, ',.0f')}{unit}"] if run_equity else []
+    cols[0].metric(
         "Open Positions",
         len(positions),
         help=ui.help_tip("Symbols whose latest fill leaves a positive quantity in this run"),
     )
-    cols[2].metric(
+    cols[1].metric(
         "Unrealized P&L",
         _fmt(unrealized, ",.2f"),
-        delta=f"{_fmt(unrealized / denominator, '.1%')} of equity",
+        delta=f"{_fmt(unrealized / denominator, '.1%')} of {base}",
         delta_color="off",
         delta_arrow="off",
         help=ui.help_tip(
             "Profit or loss on open positions" + (f", in {currency}" if currency else ""),
             "Latest close vs. average entry price, before costs",
+            *share,
             "Blank if any position has no price",
         ),
     )
-    cols[3].metric(
+    cols[2].metric(
         "Initial Margin",
         _fmt(margin / denominator, ".1%"),
         delta=f"{_fmt(margin, ',.2f')}{unit}",
         delta_color="off",
         delta_arrow="off",
         help=ui.help_tip(
-            "Initial margin of open positions ÷ equity",
+            f"Initial margin of open positions ÷ {base}",
             "Each valued at its last fill price",
+            *share,
             "Margin call: equity below maintenance margin",
         ),
     )
@@ -338,9 +434,51 @@ def _account_now(run_id: str, account_id: str, currency: str | None) -> None:
         st.caption("Some positions lack a price or margin value; incomplete totals show —.")
 
 
+@st.fragment(run_every=common.REFRESH_SECONDS)
 def _deployment(selected: common.Selection) -> None:
+    """The deployment's results, then the selected run's positions.
+
+    One fragment, and every figure at the runs' last equity points in one read of
+    ``DEPLOYMENT_HISTORY``, so the numbers can be held against each other.
+    """
     account, mode = selected.account_id, selected.run["mode"]
     rows = db.query(queries.DEPLOYMENT_HISTORY, (account, mode, queries.DEPLOYMENT_RUNS))
+    _deployment_results(selected, rows)
+    _current_run(selected, rows)
+
+
+def _current_run(selected: common.Selection, rows: pd.DataFrame) -> None:
+    """The selected run's open positions at its last equity point in ``rows``.
+
+    Shares are of the run's own equity, not the deployment's: the engine sizes positions and
+    checks margin on it, and the Positions section's weights use it too.
+    """
+    run_id, account_id = selected.run["run_id"], selected.account_id
+    own = rows[rows["run_id"] == run_id] if not rows.empty else rows
+    if own.empty:
+        own = db.query(queries.LATEST_EQUITY, (run_id, account_id))
+    if own.empty:
+        return
+    point = own.sort_values("ts").iloc[-1]
+    equity = float(point["equity"])
+    ui.section_header(
+        "Current run",
+        f"At its {tz.label(point['ts'], '%Y-%m-%d %H:%M')} bar · shares are of this run’s own equity",
+    )
+    _stored_summary(run_id, account_id)
+    before = queries.recorded_before(point["ts"], selected.run["timeframe"])
+    _position_tiles(
+        st.columns(3),
+        db.query(queries.OPEN_POSITIONS_BEFORE, (run_id, account_id, before)),
+        db.query(queries.LATEST_MARKS_BEFORE, (run_id, before)),
+        equity,
+        selected.currency,
+        run_equity=True,
+    )
+
+
+def _deployment_results(selected: common.Selection, rows: pd.DataFrame) -> None:
+    account, mode = selected.account_id, selected.run["mode"]
     segment = queries.deployment_segment(rows, selected.run["run_id"])
     if segment.rows.empty:
         ui.section_header("Deployment", "No deployment figures for this run")
@@ -361,15 +499,16 @@ def _deployment(selected: common.Selection) -> None:
         "Deployment",
         f"{count} run{'s' if count != 1 else ''} since "
         f"{tz.local(runs['started_at'].iloc[0]):%Y-%m-%d} · starting capital "
-        f"{runs['initial_cash'].iloc[0]:,.0f}"
-        + (f" {selected.currency}" if selected.currency else ""),
+        f"{kpi['capital']:,.0f}" + (f" {selected.currency}" if selected.currency else ""),
     )
     if segment.later:
         st.caption(
             "Starting capital changed after this deployment, which began a new one. "
             "Choose a newer run under Run to see it."
         )
-    _trade_figures(kpi, runs.index.tolist(), account, "deployment")
+    _trade_figures(
+        kpi, runs.index.tolist(), account, "deployment", deployment=(runs, segment.later)
+    )
     _annualize(kpi, selected.run["run_id"])
     _results(kpi, selected.currency, deployment=True)
     spec = charts.deployment_pnl(curve, runs, selected.currency, segment.earlier_cash)

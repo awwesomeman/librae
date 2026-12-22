@@ -151,10 +151,10 @@ def test_strategy_sections_keep_account_data_and_charts_available(section, monke
     assert _title(app)
     assert app.dataframe or app.get("component_instance")
     if section == "Performance":
-        assert app.metric[0].value == "113,200.00"
+        assert "of run equity, 113,200 USD" in app.metric[1].help
         app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
         assert not app.exception
-        assert app.metric[0].value == "25,000.00"
+        assert "of run equity, 25,000 USD" in app.metric[1].help
 
 
 @pytest.mark.parametrize("signal", [False, True])
@@ -1246,11 +1246,14 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     assert trend[0] == "Momentum Trend" and trend[1].endswith("over 2 runs")
     assert trend[1].startswith("\u2022 Total Return: since the deployment started ")
     assert trend[2:] == [
-        "\u2022 Equity: the newest run's",
+        "\u2022 Equity: starting capital + net P&L over the same runs, unrealized included",
         "\u2022 Notes: 2 open positions \u00b7 2 runs",
     ]
     opening = next(b for b in app.button if b.label == "Opening Range").help
-    assert opening.endswith("over 1 run  \n\u2022 Equity: the newest run's")
+    assert opening.endswith(
+        "over 1 run  \n"
+        "\u2022 Equity: starting capital + net P&L over the same runs, unrealized included"
+    )
 
     app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("backtest").run()
     backtest = cards()
@@ -1283,26 +1286,33 @@ def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch)
         for kpi in fromstring(strip).iter("div")
         if (kpi.get("class") or "").split()[:1] == ["kpi"]
     ]
+    # A backtest is one run: its equity never starts over, so it has no parts to show.
+    parts = ["Equity (USD)", "Closed P&L", "Open P&L", "Left Open P&L"] * (mode != "backtest")
     assert labels == [
         "Total Return",
         "Net P&L (USD)",
         "Max Drawdown",
         "Sharpe (ann.)",
         "Sortino (ann.)",
+        *parts,
         "Trades",
         "Win Rate",
         "Profit Factor",
         "Trade Sharpe",
     ]
-    # The account's figures and its trades' each fill a row of their own.
-    assert [len(row) for row in fromstring(strip).findall("./div[@class='kpi-row']")] == [5, 4]
+    # The account's figures, its equity and the parts of its P&L, and its trades' each fill a
+    # row of their own.
+    sizes = [len(row) for row in fromstring(strip).findall("./div[@class='kpi-row']")]
+    assert sizes == ([5, 4, 4] if parts else [5, 4])
     icons = fromstring(strip).findall(".//button[@class='hint-icon']")
     assert len(icons) == len(labels)
     for icon, label in zip(icons, labels, strict=True):
         assert icon.text == "ⓘ" and icon.get("aria-label").startswith(f"Help for {label}. ")
     tips = fromstring(strip).findall(".//span[@role='tooltip']")
     assert len(tips) == len(labels) and all(tip.text for tip in tips)
-    assert len(app.metric) == 4 and all(metric.help for metric in app.metric)
+    run_tiles = ["Open Positions", "Unrealized P&L", "Initial Margin"]
+    assert [m.label for m in app.metric] == [*([] if parts else ["Equity (USD)"]), *run_tiles]
+    assert all(metric.help for metric in app.metric)
     assert len(labels) == len(set(labels))
     assert not [m for m in app.metric if m.label in labels]
 
@@ -1629,7 +1639,7 @@ def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> No
         "Return",
         "Max Drawdown",
         "Since",
-        "Equity",
+        "Run Equity",
         "Positions",
         "Status",
         "Data",
@@ -2057,7 +2067,7 @@ def test_a_single_account_is_plain_text_and_several_keep_their_selector(monkeypa
         '<span class="field-label">Account</span><span class="field-value">USD-main · USD</span>'
         in "".join(e.proto.body for e in app.get("html"))
     )
-    assert app.metric[0].value == "113,200.00"
+    assert "of run equity, 113,200 USD" in app.metric[1].help
 
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app().run()
