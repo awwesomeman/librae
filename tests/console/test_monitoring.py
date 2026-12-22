@@ -146,9 +146,12 @@ def test_cards_and_the_overview_show_the_deployment_total_return(mode, monkeypat
     app.session_state[common.MODE_KEY] = mode
     app.run()
     assert not app.exception
-    tile = _results(app)["Total Return"]
+    results = _results(app)
+    tile = results["Total Return"]
+    drawdown = results["Max Drawdown"]
     # The newest run is fresh; its own return would read +0.00%.
     assert tile == "+5.00%" and _card_return(app, name) == tile
+    assert drawdown == "-3.00%"
     hover = next(b for b in app.button if b.label == name).help
     assert "since the deployment started" in hover and "over 2 runs" in hover
     assert "Equity: the newest run's" in hover
@@ -158,10 +161,15 @@ def test_cards_and_the_overview_show_the_deployment_total_return(mode, monkeypat
     rows = _directory(overview).set_index("run_id")
     run_id = "run-trend" if mode == "sim" else "run-carry"
     assert f"{rows.loc[run_id, 'return_pct']:+.2f}%" == tile
-    # A backtest keeps its own return.
+    assert f"{rows.loc[run_id, 'max_drawdown_pct']:.2f}%" == drawdown
+    # A backtest keeps its own return and drawdown.
     backtest = query(queries.ACCOUNT_OVERVIEW).set_index("run_id").loc["run-backtest"]
     expected = (backtest["equity"] / backtest["first_equity"] - 1) * 100
     assert rows.loc["run-backtest", "return_pct"] == pytest.approx(expected)
+    backtest_dd = (
+        query(queries.RECENT_DRAWDOWNS).set_index("run_id").loc["run-backtest", "max_drawdown"]
+    )
+    assert rows.loc["run-backtest", "max_drawdown_pct"] == pytest.approx(backtest_dd * 100)
 
 
 def test_an_earlier_capital_is_its_own_deployment_chosen_from_the_run_list(monkeypatch) -> None:
@@ -218,6 +226,7 @@ def test_a_run_outside_the_deployment_history_shows_no_deployment_figures(monkey
     assert 'class="kpis"' not in html.split("Current run")[0]
     rows = _directory(_overview_app()).set_index("run_id")
     assert pd.isna(rows.loc["run-trend", "return_pct"])
+    assert pd.isna(rows.loc["run-trend", "max_drawdown_pct"])
 
 
 def _sim_results(monkeypatch, read) -> tuple[AppTest, dict[str, str]]:

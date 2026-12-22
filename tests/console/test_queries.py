@@ -1490,26 +1490,38 @@ def test_deployment_returns_are_the_deployment_groups_total_return() -> None:
             "account_id": ["acct", "acct", "acct", None],
             "mode": ["sim", "sim", "backtest", "live"],
             "return": [0.01, -0.0125, 0.3, 0.4],
+            "max_drawdown": [-0.05, -0.02, -0.15, -0.25],
         }
     )
     out = queries.with_deployment_returns(table, {("acct", "sim"): rows})
     assert out["return"].tolist() == pytest.approx([0.02, -0.0125, 0.3, 0.4])
+    assert out["max_drawdown"].tolist() == pytest.approx([0.0, -0.0125, -0.15, -0.25])
     assert out["deployment_runs"].tolist()[:2] == [2, 1]
     assert out["deployment_start"].tolist()[:2] == [rows["started_at"][2], rows["started_at"][0]]
     assert out[["deployment_runs", "deployment_start"]].iloc[2:].isna().all().all()
     assert out["deployment_note"].isna().all()
-    # Runs that cannot be chained leave the return blank rather than the run's own.
+    # Callers without a max_drawdown column (such as strategy cards) still get deployment figures.
+    cards = queries.with_deployment_returns(
+        table.drop(columns="max_drawdown"), {("acct", "sim"): rows}
+    )
+    assert cards["return"].tolist() == pytest.approx([0.02, -0.0125, 0.3, 0.4])
+    assert cards["max_drawdown"].iloc[:2].tolist() == pytest.approx([0.0, -0.0125])
+    assert cards["max_drawdown"].iloc[2:].isna().all()
+    # Runs that cannot be chained leave both return and drawdown blank rather than the run's own.
     overlapping = rows.assign(ended_at=pd.NaT, ts=rows["ts"] + pd.Timedelta(days=5))
     out = queries.with_deployment_returns(table, {("acct", "sim"): overlapping})
-    assert np.isnan(out["return"].iloc[0]) and out["return"].iloc[2] == 0.3
+    assert np.isnan(out["return"].iloc[0]) and np.isnan(out["max_drawdown"].iloc[0])
+    assert out["return"].iloc[2] == 0.3 and out["max_drawdown"].iloc[2] == -0.15
     assert out["deployment_note"].iloc[0] == queries.UNCHAINED
-    # A run the history does not hold, such as one past its latest runs, shows no figure and
-    # says why, rather than the latest deployment's return and run count.
+    # A run the history does not hold, such as one past its latest runs, shows no figures and
+    # says why, rather than the latest deployment's return, drawdown and run count.
     outside = table.assign(run_id=["gone", "a", "x", "y"])
     out = queries.with_deployment_returns(outside, {("acct", "sim"): rows})
-    assert np.isnan(out["return"].iloc[0]) and np.isnan(out["deployment_runs"].iloc[0])
+    assert np.isnan(out["return"].iloc[0]) and np.isnan(out["max_drawdown"].iloc[0])
+    assert np.isnan(out["deployment_runs"].iloc[0])
     assert out["deployment_note"].iloc[0] == queries.NOT_IN_HISTORY
     assert out["return"].iloc[1] == pytest.approx(-0.0125)
+    assert out["max_drawdown"].iloc[1] == pytest.approx(-0.0125)
 
 
 def test_pooled_trades_stay_empty_before_the_first_exit() -> None:
@@ -1653,22 +1665,13 @@ def test_bucket_queries_aggregate_in_the_database_and_seek_one_point_per_bucket(
     equity = " ".join(queries.EQUITY_BUCKETS.split())
     assert "generate_series(%s::timestamptz, %s::timestamptz, make_interval(secs => %s))" in equity
     assert "e.ts < k.start_ts + make_interval(secs => %s) ORDER BY e.ts DESC LIMIT 1" in equity
-    # A backtest's drawdown on the Overview is its stored one, over every equity point.
+    # A backtest's drawdown on the Overview is its stored one, over every equity point;
+    # sim and live drawdowns come from DEPLOYMENT_HISTORY, so RECENT_DRAWDOWNS skips them.
     for sql in (queries.RECENT_DRAWDOWNS, queries.RECENT_DRAWDOWNS_LATEST):
         flat = " ".join(sql.split())
         assert "JOIN strategy_performance sp ON sp.run_id = r.run_id" in flat
-        assert "WHERE r.mode = 'backtest'" in flat and "WHERE r.mode <> 'backtest'" in flat
-
-
-def test_a_sim_or_live_runs_overview_drawdown_reads_every_equity_point() -> None:
-    for sql in (queries.RECENT_DRAWDOWNS, queries.RECENT_DRAWDOWNS_LATEST):
-        flat = " ".join(sql.split())
-        peak = flat[flat.index("drawdowns AS") : flat.index("SELECT run_id, account_id")]
-        # The running peak streams over the account's points in index order, none cut.
-        assert "LIMIT" not in peak and "ORDER BY ts DESC" not in peak
-        assert "MAX(equity) OVER (ORDER BY ts ROWS UNBOUNDED PRECEDING)" in peak
-        assert "WHERE run_id = a.run_id AND account_id = a.account_id" in peak
-        assert sql.count("%s") == 1
+        assert "WHERE r.mode = 'backtest'" in flat
+        assert "equity_curve" not in flat and sql.count("%s") == 1
 
 
 def test_backtest_ratios_come_from_daily_returns_of_the_whole_run() -> None:

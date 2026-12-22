@@ -989,13 +989,14 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
         ] = np.nan
         return overview
     if sql == queries.RECENT_DRAWDOWNS:
+        backtests = runs.loc[runs["mode"] == "backtest", "run_id"]
         rows = [
             (
                 run_id,
                 account_of(run_id),
                 queries.with_drawdown(curve(run_id, account_of(run_id)))["drawdown"].min(),
             )
-            for run_id in runs["run_id"]
+            for run_id in backtests
             if run_id in FINAL_EQUITY
         ]
         return pd.DataFrame(rows, columns=["run_id", "account_id", "max_drawdown"])

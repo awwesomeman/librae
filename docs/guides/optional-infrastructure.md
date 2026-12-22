@@ -209,8 +209,9 @@ Times display in `LIBRAE_CONSOLE_TIMEZONE` (an IANA name such as
 UTC.
 
 Use **Overview** for the recent run directory; clicking a strategy name opens
-**Strategy** with that run and account. Its Return is the Strategy page's Total
-Return: over the run's deployment in sim and live. **Strategy** has two surfaces: the list
+**Strategy** with that run and account. Its Return and Max Drawdown match the
+Strategy page: over the run's deployment in sim and live, and blank where the
+run has no deployment figures. **Strategy** has two surfaces: the list
 of strategies, then the chosen strategy's own panel. The panel's header holds
 everything that belongs to the whole run, once: the name, timeframe and one
 status chip; the Mode, Run and Account controls; when the run last updated, its
@@ -300,9 +301,9 @@ Ratios", *Financial Analysts Journal* 58(4), 2002); an intraday run's per-bar
 returns are not, so scaling their ratio by bars per year misstates it. Daily
 aggregation is what makes runs of any timeframe comparable. The hover gives the
 days used and calls fewer than `queries.SMALL_SAMPLE_DAYS` a small sample. The Overview's Max Drawdown of a backtest is the stored one
-too; a sim or live run's is computed in the database over every equity point of
-the run, which streams in time order from the `(run_id, account_id, ts)` index
-into a running peak.
+too; a sim or live run's is its deployment's Max Drawdown, the worst drop in
+cumulative P&L over initial capital, sampled at each UTC day's close, so a
+drop recovered within the day does not show.
 
 A backtest whose
 history source reported trading sessions without bars (`HistorySource`) saved

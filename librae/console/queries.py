@@ -374,18 +374,25 @@ def annualized(result: dict, per_year: int | None) -> dict[str, float]:
 def with_deployment_returns(
     table: pd.DataFrame, histories: dict[tuple[str, str], pd.DataFrame]
 ) -> pd.DataFrame:
-    """``table`` with each sim and live row's ``return`` over the deployment holding its run.
+    """``table`` with each sim and live row's ``return`` and ``max_drawdown`` over its deployment.
 
-    ``table`` has ``run_id``, ``account_id``, ``mode`` and ``return``; ``histories`` maps an
-    account and mode to its ``DEPLOYMENT_HISTORY`` rows. The return is the Deployment
-    group's Total Return for that run; ``deployment_runs`` and ``deployment_start`` say how
-    many runs it covers and when the first started. Where there is none, the return is blank
-    and ``deployment_note`` says why (``NOT_IN_HISTORY``, ``UNCHAINED``), never another
-    deployment's figure. Backtest rows, and rows without an account, keep their own return.
+    ``table`` has ``run_id``, ``account_id``, ``mode`` and ``return`` (and optional
+    ``max_drawdown``); ``histories`` maps an account and mode to its ``DEPLOYMENT_HISTORY``
+    rows. Both figures are the Deployment group's for that run; ``deployment_runs`` and
+    ``deployment_start`` say how many runs it covers and when the first started. Where there
+    is none, both are blank and ``deployment_note`` says why (``NOT_IN_HISTORY``,
+    ``UNCHAINED``), never another deployment's figures. Backtest rows, and rows without an
+    account, keep their own figures.
     """
     out = table.copy()
-    returns, counts, starts, notes = out["return"].astype(float), {}, {}, {}
-    results: dict[tuple, tuple[float, int, pd.Timestamp] | str] = {}
+    returns = out["return"].astype(float)
+    drawdowns = (
+        out["max_drawdown"].astype(float)
+        if "max_drawdown" in out
+        else pd.Series(np.nan, index=out.index, dtype=float)
+    )
+    counts, starts, notes = {}, {}, {}
+    results: dict[tuple, tuple[float, float, int, pd.Timestamp] | str] = {}
     for index, row in out.iterrows():
         rows = histories.get((row["account_id"], row["mode"]))
         if row["mode"] not in ("sim", "live") or rows is None:
@@ -401,14 +408,20 @@ def with_deployment_returns(
                 except ValueError:
                     results[key] = UNCHAINED
                 else:
-                    total = deployment_result(curve, runs)["total_return"]
-                    results[key] = (total, len(runs), pd.Timestamp(runs["started_at"].iloc[0]))
+                    summary = deployment_result(curve, runs)
+                    results[key] = (
+                        summary["total_return"],
+                        summary["max_drawdown"],
+                        len(runs),
+                        pd.Timestamp(runs["started_at"].iloc[0]),
+                    )
         result = results[key]
         if isinstance(result, str):
-            returns[index], notes[index] = np.nan, result
+            returns[index], drawdowns[index], notes[index] = np.nan, np.nan, result
         else:
-            returns[index], counts[index], starts[index] = result
+            returns[index], drawdowns[index], counts[index], starts[index] = result
     out["return"] = returns
+    out["max_drawdown"] = drawdowns
     out["deployment_runs"] = pd.Series(counts, index=out.index, dtype=float)
     out["deployment_start"] = pd.to_datetime(pd.Series(starts, index=out.index), utc=True)
     out["deployment_note"] = pd.Series(notes, index=out.index, dtype=object)
@@ -667,48 +680,16 @@ ACCOUNT_OVERVIEW = """
     ORDER BY le.ts DESC NULLS LAST, r.strategy_name, r.run_id
 """
 
-# The worst drawdown of each recent run's accounts, over every equity point. A backtest's is
-# its stored summary's. A sim or live run's is computed here, with its first point as the
-# starting peak (``with_drawdown``), as its summary is written only when a trade closes. The
-# accounts are found as in ACCOUNT_OVERVIEW; each account's points stream in time order from
-# the (run_id, account_id, ts) index into a running peak, so the read holds one row at a time
-# and needs no sort. An account with a missing equity or a first point that is not positive
-# has none.
+# The worst drawdown of each recent backtest's accounts, from its stored summary (over every
+# equity point). Sim and live overview drawdowns come from ``DEPLOYMENT_HISTORY`` via
+# ``with_deployment_returns``.
 RECENT_DRAWDOWNS = """
-    WITH RECURSIVE recent_runs AS (
+    WITH recent_runs AS (
       SELECT run_id, mode
       FROM backtest_runs
       ORDER BY run_at DESC, run_id
       LIMIT %s
-    ),
-    run_accounts AS (
-      SELECT r.run_id,
-        (SELECT MIN(account_id) FROM equity_curve WHERE run_id = r.run_id) AS account_id
-      FROM recent_runs r
-      WHERE r.mode <> 'backtest'
-      UNION ALL
-      SELECT a.run_id,
-        (SELECT MIN(account_id) FROM equity_curve
-         WHERE run_id = a.run_id AND account_id > a.account_id)
-      FROM run_accounts a
-      WHERE a.account_id IS NOT NULL
-    ),
-    drawdowns AS (
-      SELECT a.run_id, a.account_id,
-        CASE WHEN bool_and(w.equity IS NOT NULL AND w.peak > 0)
-          THEN MIN((w.equity - w.peak) / w.peak) END AS max_drawdown
-      FROM run_accounts a
-      JOIN LATERAL (
-        SELECT equity, MAX(equity) OVER (ORDER BY ts ROWS UNBOUNDED PRECEDING) AS peak
-        FROM equity_curve
-        WHERE run_id = a.run_id AND account_id = a.account_id
-      ) w ON true
-      WHERE a.account_id IS NOT NULL
-      GROUP BY a.run_id, a.account_id
     )
-    SELECT run_id, account_id, max_drawdown
-    FROM drawdowns
-    UNION ALL
     SELECT sp.run_id, sp.account_id, sp.max_drawdown
     FROM recent_runs r
     JOIN strategy_performance sp ON sp.run_id = r.run_id

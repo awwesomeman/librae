@@ -1637,21 +1637,26 @@ def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> No
         "Version",
     ]
     rows = table.set_index("run_id")
-    # Return reads as the Strategy page's Total Return: a backtest's from its curve, a sim
-    # run's over its deployment, where run-trend-2 made 2,600 and run-trend 13,200 on 100,000.
+    # Return and Max Drawdown read as on the Strategy page: a backtest's from its curve and
+    # stored summary, a sim run's over its deployment, where run-trend-2 made 2,600 and
+    # run-trend 13,200 on 100,000.
     overview = query(queries.ACCOUNT_OVERVIEW).set_index("run_id")
     backtest = overview.loc["run-backtest"]
     assert rows.loc["run-backtest", "return_pct"] == pytest.approx(
         (backtest["equity"] / backtest["first_equity"] - 1) * 100
     )
+    drawdown = (
+        query(queries.RECENT_DRAWDOWNS).set_index("run_id").loc["run-backtest", "max_drawdown"]
+    )
+    assert rows.loc["run-backtest", "max_drawdown_pct"] == pytest.approx(drawdown * 100)
     assert rows.loc["run-trend", "return_pct"] == pytest.approx(15.8)
-    drawdown = query(queries.RECENT_DRAWDOWNS).set_index("run_id").loc["run-trend", "max_drawdown"]
-    assert rows.loc["run-trend", "max_drawdown_pct"] == pytest.approx(drawdown * 100)
+    assert rows.loc["run-trend", "max_drawdown_pct"] == pytest.approx(0.0)
     assert rows.loc["run-trend", "equity_text"] == f"{FINAL_EQUITY['run-trend']:,.0f} USD"
     assert rows.loc["run-trend", "positions"] == "2"
     assert rows.loc["run-backtest", "positions"] == "flat"
     assert pd.isna(rows.loc["run-signals", "equity_text"])
     assert labels["return_pct"]["type_config"]["format"] == "%+.2f%%"
+    assert "cumulative P&L" in labels["max_drawdown_pct"]["help"]
     assert "every equity point" in labels["max_drawdown_pct"]["help"]
     assert "Run ID" in labels["strategy_name"]["help"]
 

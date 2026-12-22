@@ -33,9 +33,10 @@ _COLUMNS = {
         "Max Drawdown",
         format="%.2f%%",
         help=ui.help_tip(
-            "Largest fall in equity from a previous high",
-            "Over every equity point of this run",
-            "Equity: cash plus open positions at each bar's close",
+            "Max Drawdown, as on the Strategy page",
+            "Sim and live: worst drop in cumulative P&L at daily closes (UTC) ÷ initial capital",
+            "Sim and live blank: run outside its deployment history, or unchainable runs",
+            "Backtest: largest fall from a previous peak, over every equity point",
         ),
     ),
     "since": st.column_config.DatetimeColumn(
@@ -223,10 +224,11 @@ def directory_rows(
 ) -> pd.DataFrame:
     """The run directory's cells, from ``with_health`` rows in directory order.
 
-    Return is the Strategy page's Total Return: a backtest's latest equity over its first
-    equity point, and in sim and live the return of the deployment holding the run, from
-    ``histories`` (``common.deployment_histories``). Max Drawdown is ``RECENT_DRAWDOWNS``.
-    A run with several accounts has one row each, the account after its name.
+    Return and Max Drawdown match the Strategy page: a backtest's latest equity over its
+    first equity point and stored drawdown (``RECENT_DRAWDOWNS``), and in sim and live the
+    figures of the deployment holding the run, from ``histories``
+    (``common.deployment_histories``). A run with several accounts has one row each, the
+    account after its name.
     """
     out = table.merge(
         drawdowns[["run_id", "account_id", "max_drawdown"]],
