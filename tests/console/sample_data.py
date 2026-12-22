@@ -214,7 +214,7 @@ def trade_excursions(params: tuple, bars_of) -> pd.DataFrame:
     for trade, run_id, symbol, entry_at, exit_at, price, step in zip(*params, strict=True):
         step = pd.Timedelta(seconds=step)
         bars = bars_of(run_id, symbol, entry_at - step, exit_at)
-        bars = bars[(bars["ts"] > entry_at - step) & (bars["ts"] < exit_at)]
+        bars = bars[(bars["ts"] > entry_at - step) & (bars["ts"] <= exit_at)]
         ends = bars["ts"] + step
         from_open = (bars["ts"] > entry_at) | ((bars["ts"] == entry_at) & (bars["open"] == price))
         to_close = ends <= exit_at

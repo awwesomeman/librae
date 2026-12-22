@@ -17,6 +17,8 @@ from librae.core.metrics import (
     summarize_trade_lifecycle_outcomes,
 )
 
+from tests.trade_excursion_contract import TRADE_EXCURSION_CASES, trade_excursion_bars
+
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 
 
@@ -243,6 +245,90 @@ def test_an_entry_bars_range_counts_only_from_a_fill_at_its_open(
     # The horizon still counts the bars after the entry bar.
     closes = frame["close"].iloc[1:3].to_numpy()
     assert np.allclose(after_entry["forward_return"], (price - closes) / price * 100)
+
+
+def _trade(entry: tuple[int, float], exit_: tuple[int, float]) -> list[PositionEventRecord]:
+    """A long opened and closed at (minutes after T0, price)."""
+    opened = _event("open", 0, "open", price=entry[1], entry_price=entry[1])
+    closed = _event(
+        "close",
+        0,
+        "close",
+        price=exit_[1],
+        entry_price=entry[1],
+        remaining_quantity=0.0,
+        realized_pnl=0.0,
+        periods_held=0,
+    )
+    return [
+        replace(opened, ts=T0 + timedelta(minutes=entry[0])),
+        replace(closed, ts=T0 + timedelta(minutes=exit_[0])),
+    ]
+
+
+@pytest.mark.parametrize(("entry", "exit_", "rows", "mfe", "mae"), TRADE_EXCURSION_CASES)
+def test_excursions_count_every_price_known_to_fall_while_held(
+    entry: tuple[int, float],
+    exit_: tuple[int, float],
+    rows: list[tuple[float, float, float, float]],
+    mfe: float,
+    mae: float,
+) -> None:
+    outcome = compute_trade_lifecycle_outcomes(
+        _trade(entry, exit_), {"X": trade_excursion_bars(rows)}
+    ).iloc[0]
+
+    assert outcome[["mfe", "mae"]].tolist() == pytest.approx([mfe, mae])
+
+
+def test_entry_outcomes_count_the_close_of_a_bar_filled_inside() -> None:
+    # A limit at 95 in a bar that closes at 92; the next bar stays at 95 to 96.
+    bars = trade_excursion_bars([(100, 101, 90, 92), (95, 96, 95, 96)])
+    outcome = compute_trade_entry_outcomes(
+        _trade((0, 95.0), (60, 96.0)), {"X": bars}, max_periods=1
+    ).iloc[0]
+
+    assert outcome["forward_return"] == pytest.approx(100 / 95)
+    assert outcome[["mfe", "mae"]].tolist() == pytest.approx([100 / 95, 300 / 95])
+
+
+def test_an_add_inside_a_bar_splits_it_between_the_two_bases() -> None:
+    events = [
+        _event("open", 0, "open"),
+        _event("add", 1, "add", price=90.0, entry_price=95.0, remaining_quantity=2.0),
+    ]
+    events[1] = replace(events[1], ts=events[1].ts + timedelta(minutes=20))
+    # The add's bar opens at 112, 12% over the first basis, and closes at 76, 20% under the
+    # second. When it reached 150 and 60 is unknown.
+    frame = trade_excursion_bars([(100, 101, 99, 100), (112, 150, 60, 76), (76, 80, 76, 80)])
+
+    outcome = compute_trade_lifecycle_outcomes(events, {"X": frame}).iloc[0]
+
+    assert outcome["status"] == "incomplete"
+    assert outcome[["mfe", "mae"]].tolist() == pytest.approx([12.0, 20.0])
+
+
+def test_bars_the_run_did_not_trade_on_are_reported(caplog: pytest.LogCaptureFixture) -> None:
+    rows = [(100, 101, 99, 100), (100, 103, 97, 100), (100, 102, 98, 100)]
+    events, bars = _trade((0, 100.0), (120, 100.0)), trade_excursion_bars(rows)
+    compute_trade_lifecycle_outcomes(events, {"X": bars})
+    assert not caplog.records
+
+    compute_trade_lifecycle_outcomes(events, {"X": bars - 10})
+    assert "2 of 2 fills lie outside the range of the bar" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "analyse",
+    [
+        compute_trade_lifecycle_outcomes,
+        lambda events, bars: compute_trade_entry_outcomes(events, bars, max_periods=1),
+    ],
+)
+def test_trade_outcomes_need_an_open(analyse: Any) -> None:
+    bars = {"X": _ohlcv().drop(columns="open")}
+    with pytest.raises(ValueError, match=r"missing required columns: \['open'\]"):
+        analyse(_trade((0, 100.0), (120, 100.0)), bars)
 
 
 def test_an_add_or_reduction_at_the_open_counts_the_rest_of_its_bar() -> None:
