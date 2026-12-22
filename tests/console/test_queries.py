@@ -1189,6 +1189,32 @@ def test_the_header_and_the_run_directory_read_marks_for_the_same_symbols() -> N
         )
 
 
+def test_marks_find_the_newest_bar_on_the_index_before_choosing_its_version() -> None:
+    # The (run_id, symbol, ts) index does not order versions as a run used them, so one ORDER BY
+    # over both would sort every bar of the run.
+    for sql in (
+        queries.LATEST_MARKS,
+        queries.LATEST_MARKS_BEFORE,
+        queries.RECENT_MARKS,
+        queries.RECENT_MARKS_LATEST,
+        queries.RECENT_MARKS_SIGNALS,
+    ):
+        flat = " ".join(sql.split())
+        newest = "AND ts = ( SELECT ts FROM run_bars WHERE run_id = s.run_id AND symbol = s.symbol"
+        assert newest in flat and "ORDER BY ts DESC LIMIT 1 ) ORDER BY observed_at" in flat
+        assert "ts DESC, observed_at" not in flat
+
+
+def test_the_signal_reads_cover_the_newest_run_with_signals_of_each_strategy() -> None:
+    for sql in (queries.ACCOUNT_OVERVIEW_SIGNALS, queries.RECENT_MARKS_SIGNALS):
+        flat = " ".join(sql.split())
+        assert (
+            "SELECT DISTINCT ON (strategy_name, mode) * FROM backtest_runs br WHERE EXISTS "
+            "(SELECT 1 FROM signal_events s WHERE s.run_id = br.run_id) "
+            "ORDER BY strategy_name, mode, run_at DESC, run_id" in flat
+        )
+
+
 def _health_of(marks, now, *, timeframe="D1", heartbeat_age=10):
     now = pd.Timestamp(now, tz="UTC")
     row = pd.Series(

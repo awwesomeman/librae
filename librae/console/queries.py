@@ -729,8 +729,10 @@ def excursion_stats(trades: pd.DataFrame) -> dict[str, float]:
 # point, and the positions open at that snapshot. Every account takes its own latest row, so one that
 # stopped writing still shows, with its older timestamp. The accounts of a run
 # are found by stepping through the (run_id, account_id, ts) index one account
-# at a time, and each latest row comes from the same index, so nothing scans
-# equity_curve. Here and in OPEN_POSITIONS, event order on one timestamp is
+# at a time, and each first and latest row comes from the same index, so nothing scans
+# equity_curve. The first is asked for as the first of this account and those after it: with
+# the account fixed, the planner may walk the time index over every other run's older points
+# instead. Here and in OPEN_POSITIONS, event order on one timestamp is
 # (length, text) of event_id, whose numeric suffix makes "-10" follow "-9".
 ACCOUNT_OVERVIEW = """
     WITH RECURSIVE recent_runs AS (
@@ -763,8 +765,8 @@ ACCOUNT_OVERVIEW = """
       ) ec ON true
       JOIN LATERAL (
         SELECT equity FROM equity_curve
-        WHERE run_id = a.run_id AND account_id = a.account_id
-        ORDER BY ts
+        WHERE run_id = a.run_id AND account_id >= a.account_id
+        ORDER BY account_id, ts
         LIMIT 1
       ) fe ON true
     ),
@@ -822,8 +824,9 @@ RECENT_DRAWDOWNS = """
 
 # The newest stored bar of each symbol of the recent sim and live runs, with the calendar
 # that says when the next one is due. Like LATEST_MARKS, whose symbols they share, it
-# steps through each run's symbols on the (run_id, symbol, ts) index and takes the newest
-# version of the newest bar, so nothing scans the bars of a run.
+# steps through each run's symbols on the (run_id, symbol, ts) index, finds the newest bar's
+# time there, and only then picks its newest version: that order is not the index's, so
+# sorting by both at once would sort every bar of the run.
 RECENT_MARKS = """
     WITH RECURSIVE recent AS (
       SELECT run_id, mode
@@ -847,8 +850,13 @@ RECENT_MARKS = """
     JOIN LATERAL (
       SELECT ts, calendar_id, session_mode
       FROM run_bars
-      WHERE run_id = s.run_id AND symbol = s.symbol
-      ORDER BY ts DESC, observed_at DESC NULLS LAST, available_at DESC
+      WHERE run_id = s.run_id AND symbol = s.symbol AND ts = (
+        SELECT ts FROM run_bars
+        WHERE run_id = s.run_id AND symbol = s.symbol
+        ORDER BY ts DESC
+        LIMIT 1
+      )
+      ORDER BY observed_at DESC NULLS LAST, available_at DESC
       LIMIT 1
     ) b ON true
     WHERE s.symbol IS NOT NULL
@@ -870,16 +878,27 @@ _LATEST_WINDOW = """
       LIMIT %s"""
 
 
-def _latest_per_strategy(sql: str) -> str:
-    """``sql`` over the newest run of each strategy and mode instead of the recent runs."""
+# The same among the runs with signals, as a signal card shows: ``newest_runs`` of SIGNAL_RUNS.
+_SIGNAL_WINDOW = _LATEST_WINDOW.replace(
+    "FROM backtest_runs\n",
+    """FROM backtest_runs br
+        WHERE EXISTS (SELECT 1 FROM signal_events s WHERE s.run_id = br.run_id)
+""",
+)
+
+
+def _over(window: str, sql: str) -> str:
+    """``sql`` over the runs of ``window`` instead of the recent runs."""
     if sql.count(_RECENT_WINDOW) != 1:
         raise ValueError("query has no single recent-run window to replace")
-    return sql.replace(_RECENT_WINDOW, _LATEST_WINDOW)
+    return sql.replace(_RECENT_WINDOW, window)
 
 
-ACCOUNT_OVERVIEW_LATEST = _latest_per_strategy(ACCOUNT_OVERVIEW)
-RECENT_DRAWDOWNS_LATEST = _latest_per_strategy(RECENT_DRAWDOWNS)
-RECENT_MARKS_LATEST = _latest_per_strategy(RECENT_MARKS)
+ACCOUNT_OVERVIEW_LATEST = _over(_LATEST_WINDOW, ACCOUNT_OVERVIEW)
+RECENT_DRAWDOWNS_LATEST = _over(_LATEST_WINDOW, RECENT_DRAWDOWNS)
+RECENT_MARKS_LATEST = _over(_LATEST_WINDOW, RECENT_MARKS)
+ACCOUNT_OVERVIEW_SIGNALS = _over(_SIGNAL_WINDOW, ACCOUNT_OVERVIEW)
+RECENT_MARKS_SIGNALS = _over(_SIGNAL_WINDOW, RECENT_MARKS)
 
 
 # The accounts a run wrote equity for, with their currency. As in ACCOUNT_OVERVIEW, the
@@ -1028,8 +1047,13 @@ _LATEST_MARKS = """
     JOIN LATERAL (
       SELECT ts, close, calendar_id, session_mode
       FROM run_bars
-      WHERE run_id = s.run_id AND symbol = s.symbol{before}
-      ORDER BY ts DESC, observed_at DESC NULLS LAST, available_at DESC
+      WHERE run_id = s.run_id AND symbol = s.symbol AND ts = (
+        SELECT ts FROM run_bars
+        WHERE run_id = s.run_id AND symbol = s.symbol{before}
+        ORDER BY ts DESC
+        LIMIT 1
+      )
+      ORDER BY observed_at DESC NULLS LAST, available_at DESC
       LIMIT 1
     ) b ON true
     WHERE s.symbol IS NOT NULL

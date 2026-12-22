@@ -164,15 +164,24 @@ def test_each_card_describes_the_run_it_opens_on_both_pages(signal, monkeypatch)
     from tests.console.sample_data import query
 
     calls, shown = [], []
+    # A restarted run that has not saved a signal yet: the signal page's card opens the
+    # strategy's older run, which has.
+    with_signals = query(queries.SIGNAL_RUNS)
+    with_signals = with_signals[with_signals["run_id"] != "run-trend"].reset_index(drop=True)
+    of_signals = {
+        queries.ACCOUNT_OVERVIEW_SIGNALS: queries.ACCOUNT_OVERVIEW,
+        queries.RECENT_MARKS_SIGNALS: queries.RECENT_MARKS,
+    }
 
     def read(sql, params=()):
         calls.append(sql)
-        frame = query(sql, params)
-        # A restarted run that has not saved a signal yet: the signal page's card opens the
-        # strategy's older run, which has.
         if sql == queries.SIGNAL_RUNS:
-            frame = frame[frame["run_id"] != "run-trend"].reset_index(drop=True)
-        return frame
+            return with_signals
+        if sql in of_signals:
+            newest = with_signals.drop_duplicates(["strategy_name", "mode"])["run_id"]
+            rows = query(of_signals[sql], params)
+            return rows[rows["run_id"].isin(newest)].reset_index(drop=True)
+        return query(sql, params)
 
     cards = queries.strategy_cards
     monkeypatch.setattr(
@@ -191,10 +200,10 @@ def test_each_card_describes_the_run_it_opens_on_both_pages(signal, monkeypatch)
     assert trend["run_id"] == ("run-trend-2" if signal else "run-trend")
     assert frame["status"].notna().all() and frame["equity"].notna().all()
     assert (frame["accounts"] == 1).all()
-    if not signal:
-        # Each strategy's newest run is all these cards show; every recent run takes seconds.
-        assert {queries.ACCOUNT_OVERVIEW_LATEST, queries.RECENT_MARKS_LATEST} <= set(calls)
-        assert not {queries.ACCOUNT_OVERVIEW, queries.RECENT_MARKS} & set(calls)
+    # The run each card shows is all these reads cover; every recent run takes seconds.
+    latest = {queries.ACCOUNT_OVERVIEW_LATEST, queries.RECENT_MARKS_LATEST}
+    assert (set(of_signals) if signal else latest) <= set(calls)
+    assert not {queries.ACCOUNT_OVERVIEW, queries.RECENT_MARKS} & set(calls)
 
 
 @pytest.mark.parametrize("mode", ["sim", "live"])
@@ -655,6 +664,43 @@ def test_signal_analysis_keeps_its_own_selection_and_never_reads_accounts(monkey
     assert app.session_state[common.RUN_KEY] == "run-signals"
     app.radio(key="test_page").set_value("signal").run()
     assert app.session_state[common.SIGNAL_NAME_KEY] == "Signal Lab"
+
+
+@pytest.mark.parametrize(
+    ("timed_out", "message", "still_drawn"),
+    [
+        (queries.RECENT_MARKS_SIGNALS, "The strategy cards are not shown", "Direction"),
+        (queries.ACCOUNT_OVERVIEW_SIGNALS, "The strategy cards are not shown", "Direction"),
+        (queries.RUN_BARS, "The signal measurements are not shown", "Latest Signals"),
+        (queries.SIGNAL_SUMMARY, "The latest signals are not shown", "Direction"),
+        (queries.SIGNAL_SYMBOLS, "The signal runs are not shown", "Direction Works"),
+        (queries.SIGNAL_RUNS, "The signal runs are not shown", "Signal"),
+    ],
+)
+def test_a_timed_out_read_names_what_is_missing_and_leaves_the_rest_of_the_page(
+    timed_out, message, still_drawn, monkeypatch
+) -> None:
+    from psycopg2.errors import QueryCanceled
+
+    from tests.console.sample_data import query
+
+    def read(sql, params=()):
+        if sql == timed_out:
+            raise QueryCanceled("canceling statement due to statement timeout")
+        return with_signal_runs(query)(sql, params)
+
+    monkeypatch.setattr(db, "query", read)
+    app = AppTest.from_string(
+        "from librae.console import common\n"
+        "from librae.console.views import signal\n"
+        "common.request_signal('run-signal-direction')\n"
+        "common.sidebar()\nsignal.render()",
+    ).run()
+
+    assert not app.exception
+    assert any(message in error.value for error in app.error)
+    assert all("took too long" in error.value for error in app.error)
+    assert still_drawn in _page_text(app)
 
 
 def test_a_deep_link_to_a_run_selects_its_mode_on_both_pages(monkeypatch) -> None:

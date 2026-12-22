@@ -150,6 +150,7 @@ _VOLATILITY_COLUMNS = [
 
 
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
+@common.says_when_unread("The signal measurements")
 def _analysis(
     selected: common.Selection,
     signal_type: str,
@@ -266,6 +267,7 @@ def _few(signals: int) -> str:
 
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
+@common.says_when_unread("The latest signals")
 def _snapshot(run_id: str, signal_type: str, symbol: str, price_col: str) -> None:
     summary = db.query(queries.SIGNAL_SUMMARY, (run_id, signal_type, symbol, queries.HISTORY_ROWS))
     if summary.empty or not summary.iloc[0]["signal_count"]:
@@ -304,6 +306,7 @@ def _snapshot(run_id: str, signal_type: str, symbol: str, price_col: str) -> Non
 
 
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
+@common.says_when_unread("The price bars")
 def _price(run_id: str, signal_type: str, symbol: str, label: str) -> None:
     # The analysis above reads the same rows, and says so when a run holds more.
     signals, bars = (

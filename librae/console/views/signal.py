@@ -6,6 +6,7 @@ from librae.console import common, ui
 from librae.console.views import signals
 
 
+@common.says_when_unread("The signal runs")
 def render() -> None:
     ui.page_topline("Signal")
     header = common.run_selectors(signal=True)

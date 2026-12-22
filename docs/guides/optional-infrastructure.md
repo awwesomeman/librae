@@ -477,7 +477,9 @@ has both.
   `execution_runtime_state`; a backtest has none.
 - Query results are bounded: recent runs, pages of fills, and the newest
   history rows behind the closed-trade table and its chart (a caption
-  identifies truncation), with a 30 s statement timeout. Drawdown,
+  identifies truncation), with a 30 s statement timeout. Where a read of the
+  strategy cards, the run header or the Signal page is cancelled at it, that part
+  says what is missing and the rest of the page still draws. Drawdown,
   in the chart and as Max Equity Drawdown, is computed over the equity rows
   loaded with the same definition as the stored summary
   (`drawdown_from_peak`).
