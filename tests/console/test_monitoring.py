@@ -243,6 +243,10 @@ def test_deployment_trade_figures_are_left_out_rather_than_cut(monkeypatch) -> N
     assert rows["Trades"] == rows["Win Rate"] == rows["Profit Factor"] == "–"
     assert rows["Net P&L (USD)"] == "+5,000"
     assert any("not shown" in caption.value for caption in app.caption)
+    # The hover names the row cap, not a lack of trades.
+    assert _tips(app)["Trade Sharpe"].endswith(
+        "Not shown: the deployment has more than 1 event or financing rows"
+    )
 
 
 def test_a_timed_out_deployment_trade_query_leaves_the_rest_of_the_page(monkeypatch) -> None:

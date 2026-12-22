@@ -54,6 +54,8 @@ _MAE = "% of entry price, from stored bars' highs and lows"
 def _trade_t(kpi: dict) -> str:
     """Whether the mean trade is reliably above zero: its t-statistic and the trades behind it."""
     count, t = kpi.get("trades"), kpi.get("trade_t")
+    if kpi.get("trades_unread"):
+        return f"Not shown: {kpi['trades_unread']}"
     if count is None or pd.isna(count) or t is None or pd.isna(t):
         return "t-statistic: needs two trades with some spread"
     verdict = "reliably above zero" if t >= 2 else "not reliably above zero"
@@ -208,9 +210,11 @@ def _trade_figures(kpi: dict, run_ids: list[str], account_id: str, scope: str) -
         trades, why = _trades(run_ids, account_id, scope)
     except ValueError as exc:
         st.error(queries.trades_refused(exc))
+        kpi["trades_unread"] = "its closed trades cannot be built from the stored events"
         return
     if trades is None:
         st.caption(f"Trade figures are not shown: {why}.")
+        kpi["trades_unread"] = why
         return
     kpi.update(queries.trade_stats(trades))
 
