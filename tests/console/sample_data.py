@@ -102,6 +102,18 @@ CLOSED_RUN = "run-opening-range"
 BANKRUPT_RUN = "run-basis-spread"
 FINAL_EQUITY[BANKRUPT_RUN] = -500.0
 
+# The Momentum Trend and Funding Carry deployments, and every backtest, use USD-main; each
+# other sim or live strategy has an account of its own, as a deployment does.
+_OWN_ACCOUNT = [key for key, _, mode, *_ in [*EXTRA_RUNS, *LONG_RUNS] if mode != "backtest"] + [
+    "run-breakout"
+]
+
+
+def account_of(run_id: str) -> str:
+    """The main account of a sample run."""
+    return f"USD-{run_id.removeprefix('run-')}" if run_id in _OWN_ACCOUNT else "USD-main"
+
+
 _CALENDARS = (
     ("XTAIFEX", "extended"),
     ("SIFMA_US", "regular"),
@@ -161,6 +173,78 @@ _LATEST_QUERIES = {
 }
 
 
+def _buckets(ts: pd.Series, step: pd.Timedelta) -> pd.Series:
+    """Each time's bucket start, as time_bucket places it from ``queries.BUCKET_ORIGIN``."""
+    origin = queries.BUCKET_ORIGIN
+    return origin + ((pd.to_datetime(ts, utc=True) - origin) // step) * step
+
+
+def equity_buckets(points: pd.DataFrame, params: tuple) -> pd.DataFrame:
+    """``EQUITY_BUCKETS`` over ``points``: the first from its start, then each bucket's last."""
+    _, _, start, first_bucket, last_bucket, step, *_ = params
+    step = pd.Timedelta(seconds=step)
+    later = points[points["ts"] >= pd.Timestamp(start)].head(1)
+    inside = points[
+        (points["ts"] >= pd.Timestamp(first_bucket))
+        & (points["ts"] < pd.Timestamp(last_bucket) + step)
+    ]
+    lasts = inside.groupby(_buckets(inside["ts"], step)).tail(1)
+    out = pd.concat([later, lasts]).drop_duplicates("ts").sort_values("ts")
+    return out[["ts", "equity", "gross_exposure", "net_exposure", "concentration"]].reset_index(
+        drop=True
+    )
+
+
+def event_page(events: pd.DataFrame, sql: str, params: tuple) -> pd.DataFrame:
+    """``POSITION_EVENT_COUNT`` or ``POSITION_EVENT_PAGE`` over ``events`` in time order."""
+    own = events[events["symbol"] == params[2]].iloc[::-1]
+    if sql == queries.POSITION_EVENT_COUNT:
+        return pd.DataFrame({"events": [len(own)]})
+    size, offset = params[3:]
+    return own.iloc[offset : offset + size].reset_index(drop=True)
+
+
+def trade_excursions(params: tuple, bars_of) -> pd.DataFrame:
+    """``TRADE_EXCURSIONS`` over the bars ``bars_of(run_id, symbol, start, end)`` returns.
+
+    A bar wholly inside the trade counts its low and high, one holding the entry its close, one
+    holding the exit its open, one holding both nothing, as the SQL's CASE does.
+    """
+    rows = []
+    for trade, run_id, symbol, entry_at, exit_at, step in zip(*params, strict=True):
+        step = pd.Timedelta(seconds=step)
+        bars = bars_of(run_id, symbol, entry_at - step, exit_at)
+        bars = bars[(bars["ts"] > entry_at - step) & (bars["ts"] < exit_at)]
+        ends = bars["ts"] + step
+        whole, first, last = (
+            (bars["ts"] >= entry_at) & (ends <= exit_at),
+            (bars["ts"] < entry_at) & (ends <= exit_at),
+            (bars["ts"] >= entry_at) & (ends > exit_at),
+        )
+        lows = pd.concat([bars["low"][whole], bars["close"][first], bars["open"][last]])
+        highs = pd.concat([bars["high"][whole], bars["close"][first], bars["open"][last]])
+        rows.append((trade, len(bars), lows.min(), highs.max()))
+    return pd.DataFrame(rows, columns=["trade", "bars", "low", "high"])
+
+
+def bar_buckets(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
+    """``RUN_BARS_BUCKETS`` over ``bars``: first open, highest high, lowest low, last close."""
+    seconds, _, _, _, start, end = params
+    step = pd.Timedelta(seconds=seconds)
+    inside = bars[(bars["ts"] >= pd.Timestamp(start)) & (bars["ts"] <= pd.Timestamp(end))]
+    inside = inside.sort_values("ts")
+    grouped = inside.groupby(_buckets(inside["ts"], step))
+    out = pd.DataFrame(
+        {
+            "open": grouped["open"].first(),
+            "high": grouped["high"].max(),
+            "low": grouped["low"].min(),
+            "close": grouped["close"].last(),
+        }
+    )
+    return out.rename_axis("ts").reset_index()
+
+
 def query(sql: str, params: tuple = ()) -> pd.DataFrame:
     """The sample's rows for ``sql``; a run directory Latest query keeps each strategy and
     mode's newest run, as its SQL does."""
@@ -172,38 +256,322 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
     return _query(sql, params)
 
 
+# A minute-bar backtest of twelve years that trades once each weekday, as a night-session
+# futures strategy does: the preview's long run, drawn at display resolutions.
+LONG_RUN = "run-night-long"
+LONG_ACCOUNT = "TWD-night"
+LONG_SYMBOL = "MXFR1"
+LONG_START = pd.Timestamp("2014-03-21 00:45", tz="UTC")
+
+
+def _long_end() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="UTC").normalize() - pd.Timedelta(days=3) + pd.Timedelta("10:39:00")
+
+
+def _weekday_minute(ts: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """Each time, or the Friday 20:59 before it when it falls on a weekend."""
+    back = np.select([ts.weekday == 5, ts.weekday == 6], [1, 2], 0)
+    weekend = back > 0
+    friday = ts.normalize() - pd.to_timedelta(back, unit="D") + pd.Timedelta("20:59:00")
+    return pd.DatetimeIndex(np.where(weekend, friday, ts)).tz_localize(None).tz_localize("UTC")
+
+
+def long_equity(ts: pd.DatetimeIndex) -> np.ndarray:
+    """The long run's equity: a 126% gain with slow swings and a dip inside each day."""
+    days = (ts - LONG_START) / pd.Timedelta(days=1)
+    total = (_long_end() - LONG_START) / pd.Timedelta(days=1)
+    minute = ts.hour * 60 + ts.minute
+    return np.asarray(
+        1_000_000 * (1 + 1.26 * days / total)
+        + 45_000 * np.sin(days / 45)
+        - 6_000 * np.sin(np.pi * minute / 1440)
+    )
+
+
+def long_price(ts: pd.DatetimeIndex) -> np.ndarray:
+    days = (ts - LONG_START) / pd.Timedelta(days=1)
+    minutes = (ts - LONG_START) / pd.Timedelta(minutes=1)
+    return np.asarray(9_000 + 1.9 * days + 900 * np.sin(days / 300) + 40 * np.sin(minutes / 37))
+
+
+def long_bars(start: object, end: object) -> pd.DataFrame:
+    """The long run's minute bars from ``start`` to ``end``, weekdays only."""
+    first = max(pd.Timestamp(start), LONG_START).ceil("min")
+    times = pd.date_range(first, min(pd.Timestamp(end), _long_end()), freq="min")
+    times = times[times.weekday < 5]
+    opens = long_price(times)
+    closes = long_price(times + pd.Timedelta(minutes=1))
+    return pd.DataFrame(
+        {
+            "ts": times,
+            "open": opens,
+            "high": np.maximum(opens, closes) + 4,
+            "low": np.minimum(opens, closes) - 4,
+            "close": closes,
+        }
+    )
+
+
+@functools.cache
+def _long_events(end: pd.Timestamp) -> pd.DataFrame:
+    """One long trade each weekday, in at 07:00 UTC and out at 20:00, every day of the run."""
+    days = pd.date_range(LONG_START.normalize() + pd.Timedelta(days=1), end.normalize(), freq="D")
+    days = days[days.weekday < 5]
+    entry_at, exit_at = days + pd.Timedelta(hours=7), days + pd.Timedelta(hours=20)
+    entry, exit_ = long_price(entry_at), long_price(exit_at)
+    common = {
+        "symbol": LONG_SYMBOL,
+        "side": "long",
+        "fill_quantity": 1.0,
+        "entry_price": entry,
+        "entry_at": entry_at,
+        "commission": 20.0,
+        "slippage": 10.0,
+        "tax": 4.0,
+        "group_id": None,
+    }
+    opened = pd.DataFrame(
+        common
+        | {
+            "ts": entry_at,
+            "event_type": "open",
+            "price": entry,
+            "notional": entry * 50,
+            "cash_flow": -34.0,
+            "realized_pnl": 0.0,
+            "net_return": np.nan,
+            "remaining_quantity": 1.0,
+            "entry_commission": 0.0,
+            "entry_slippage": 0.0,
+            "entry_tax": 0.0,
+            "periods_held": 0,
+            "reason": "Night session entry",
+        }
+    )
+    closed = pd.DataFrame(
+        common
+        | {
+            "ts": exit_at,
+            "event_type": "close",
+            "price": exit_,
+            "notional": exit_ * 50,
+            "cash_flow": (exit_ - entry) * 50 - 34.0,
+            "realized_pnl": (exit_ - entry) * 50,
+            "net_return": (exit_ / entry - 1) * 100,
+            "remaining_quantity": 0.0,
+            "entry_commission": 20.0,
+            "entry_slippage": 10.0,
+            "entry_tax": 4.0,
+            "periods_held": 780,
+            "reason": "Session exit",
+        }
+    )
+    return pd.concat([opened, closed]).sort_values("ts", ignore_index=True)
+
+
+@functools.cache
+def _long_excursions(params: tuple) -> pd.DataFrame:
+    """The long run's trade excursions; a page reads them more than once."""
+    return trade_excursions(params, lambda run_id, symbol, start, end: long_bars(start, end))
+
+
+def _long_query(sql: str, params: tuple) -> pd.DataFrame | None:
+    """The long run's rows for ``sql``, or None when the run is not what ``sql`` asks about."""
+    end = _long_end()
+    if sql in (queries.RUNS, queries.SIGNAL_RUNS):
+        return pd.DataFrame(
+            [
+                {
+                    "run_id": LONG_RUN,
+                    "strategy_name": "Night Long",
+                    "mode": "backtest",
+                    "timeframe": "M1",
+                    "run_at": end + pd.Timedelta(days=1),
+                    "started_at": LONG_START,
+                    "poll_seconds": None,
+                    "last_heartbeat_at": pd.NaT,
+                    "strategy_version": None,
+                    "code_revision": None,
+                    "stopped_at": pd.NaT,
+                }
+            ]
+        )
+    if sql in (queries.ACCOUNT_OVERVIEW, queries.ACCOUNT_OVERVIEW_LATEST):
+        row = _long_query(queries.RUNS, ()).iloc[0].to_dict()
+        first, last = long_equity(pd.DatetimeIndex([LONG_START, end]))
+        return pd.DataFrame(
+            [
+                row
+                | {
+                    "account_id": LONG_ACCOUNT,
+                    "currency": "TWD",
+                    "last_equity_at": end,
+                    "equity": last,
+                    "first_equity": first,
+                    "gross_exposure": 0.0,
+                    "net_exposure": 0.0,
+                    "concentration": 0.0,
+                    "open_positions": 0,
+                    "halted": False,
+                    "bankrupt": False,
+                    "last_decision_bar": end,
+                }
+            ]
+        )
+    if sql in (queries.RECENT_DRAWDOWNS, queries.RECENT_DRAWDOWNS_LATEST):
+        return pd.DataFrame(
+            [{"run_id": LONG_RUN, "account_id": LONG_ACCOUNT, "max_drawdown": -0.2261}]
+        )
+    if sql == queries.TRADE_EXCURSIONS and LONG_RUN in params[1]:
+        return _long_excursions(tuple(tuple(column) for column in params))
+    run_id = params[2] if sql == queries.RUN_BARS_BUCKETS else (params[0] if params else None)
+    if isinstance(run_id, list):
+        run_id = run_id[0] if run_id else None
+    if run_id != LONG_RUN:
+        return None
+    if sql == queries.RUN_ACCOUNTS:
+        return pd.DataFrame({"account_id": [LONG_ACCOUNT], "currency": ["TWD"]})
+    if sql in (queries.FIRST_EQUITY, queries.LATEST_EQUITY):
+        ts = LONG_START if sql == queries.FIRST_EQUITY else end
+        return pd.DataFrame({"ts": [ts], "equity": long_equity(pd.DatetimeIndex([ts]))})
+    if sql == queries.EQUITY_BUCKETS:
+        _, _, start, first_bucket, last_bucket, step, *_ = params
+        step = pd.Timedelta(seconds=step)
+        starts = pd.date_range(pd.Timestamp(first_bucket), pd.Timestamp(last_bucket), freq=step)
+        last = _weekday_minute(starts + step - pd.Timedelta(minutes=1))
+        last = pd.DatetimeIndex(np.minimum(last, end)).tz_convert("UTC")
+        inside = (last >= starts) & (last >= LONG_START)
+        times = pd.DatetimeIndex([max(pd.Timestamp(start), LONG_START), *last[inside]])
+        times = times.drop_duplicates().sort_values()
+        return pd.DataFrame(
+            {
+                "ts": times,
+                "equity": long_equity(times),
+                "gross_exposure": 0.0,
+                "net_exposure": 0.0,
+                "concentration": 0.0,
+            }
+        )
+    if sql == queries.PERFORMANCE:
+        return pd.DataFrame(
+            [
+                {
+                    "currency": "TWD",
+                    "net_pnl": 1_263_079.0,
+                    "total_return": 1.2631,
+                    "max_drawdown": -0.2261,
+                    # Per-bar ratios of minute returns, as the engine stores them.
+                    "period_sharpe": 0.0013,
+                    "period_sortino": 0.0019,
+                    "win_rate": 0.52,
+                    "profit_factor": 1.31,
+                    "trades": len(_long_events(end)) // 2,
+                    "bankrupt": False,
+                }
+            ]
+        )
+    if sql == queries.LATEST_MARKS:
+        return pd.DataFrame(
+            {
+                "symbol": [LONG_SYMBOL],
+                "ts": [end],
+                "close": long_price(pd.DatetimeIndex([end])),
+                "calendar_id": ["24/7"],
+                "session_mode": ["extended"],
+            }
+        )
+    if sql == queries.FIRST_BAR:
+        return pd.DataFrame({"ts": [LONG_START]})
+    if sql == queries.RUN_BARS_BETWEEN:
+        return long_bars(params[2], params[3]).iloc[::-1].reset_index(drop=True)
+    if sql == queries.RUN_BARS_BUCKETS:
+        return bar_buckets(long_bars(params[4], params[5]), params)
+    if sql == queries.POSITION_EVENTS:
+        return _long_events(end).iloc[::-1].head(params[-1]).reset_index(drop=True)
+    if sql in (queries.POSITION_EVENT_COUNT, queries.POSITION_EVENT_PAGE):
+        return event_page(_long_events(end), sql, params)
+    if sql == queries.TRADE_EVENTS:
+        return _long_events(end).assign(run_id=LONG_RUN)
+    if sql == queries.RUN_TIMEFRAMES:
+        return pd.DataFrame({"run_id": [LONG_RUN], "timeframe": ["M1"]})
+    if sql in (queries.FINANCING_CASH_FLOWS, queries.OPEN_POSITIONS, queries.RUN_DATA_GAPS):
+        frame = query(sql, ("run-backtest", *params[1:]))
+        return frame.iloc[:0] if sql != queries.RUN_DATA_GAPS else frame.assign(data_gaps=None)
+    frame = query(sql, ("run-backtest", *params[1:]))
+    if "run_id" in frame:
+        frame = frame.assign(run_id=LONG_RUN)
+    if sql == queries.RUN_INFO:
+        frame = frame.assign(
+            symbols=[[LONG_SYMBOL]],
+            timeframe="M1",
+            started_at=LONG_START,
+            ended_at=end,
+            primary_subscriptions=[
+                [{"symbol": LONG_SYMBOL, "timeframe": "M1", "calendar_id": "XTAIFEX"}]
+            ],
+        )
+    if sql == queries.RUN_ACCOUNT_CASH:
+        frame = frame.assign(account_id=LONG_ACCOUNT, currency="TWD", initial_cash=1_000_000.0)
+    return frame
+
+
 def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
-    """A fresh sim or live run after two runs with different starting capital."""
+    """The preview's rows: ``query``'s, the long run's (``LONG_RUN``), and a deployment.
+
+    The long run is a twelve-year minute-bar backtest that trades once each weekday. The
+    deployment is a fresh sim or live run, after a run with ten times its starting capital
+    and one with the same capital: the capital change makes the earlier run a deployment of
+    its own, in sim run-trend-2, which the run list offers.
+    """
+    long = _long_query(sql, params)
+    if long is not None and not (
+        sql in (queries.RUNS, queries.SIGNAL_RUNS)
+        or sql in (queries.ACCOUNT_OVERVIEW, queries.ACCOUNT_OVERVIEW_LATEST)
+        or sql in (queries.RECENT_DRAWDOWNS, queries.RECENT_DRAWDOWNS_LATEST)
+    ):
+        return long
     latest = ("run-trend", "run-carry")
     end = pd.Timestamp.now(tz="UTC").floor("h") - pd.Timedelta(hours=1)
     days = pd.date_range(end=end.normalize(), periods=4)
     if sql == queries.DEPLOYMENT_HISTORY and params[0] == "USD-main":
+        earlier = "run-trend-2" if params[1] == "sim" else "first"
         current = "run-trend" if params[1] == "sim" else "run-carry"
         return pd.DataFrame(
             {
-                "run_id": ["first", "first", "second", "second", "second", current],
+                "run_id": [earlier] * 2 + ["second"] * 3 + [current],
                 "ts": [days[0], days[1], days[1], days[2], days[3], end],
-                "equity": [100000, 110000, 200000, 170000, 175000, FINAL_EQUITY[current]],
+                "equity": [1_000_000, 1_100_000, 100000, 97000, 105000, FINAL_EQUITY[current]],
+                "initial_cash": [1_000_000.0] * 2 + [100000.0] * 4,
                 "started_at": [days[0]] * 2 + [days[1]] * 3 + [end],
                 "ended_at": [days[1]] * 2 + [days[3]] * 3 + [pd.NaT],
-                "config_hash": ["b" * 32] * 2 + ["a" * 32] * 4,
+                "config_hash": ["c" * 32] * 2 + ["b" * 32] * 3 + ["a" * 32],
                 "strategy_version": VERSIONS["run-trend"],
                 "code_revision": [CODE_REVISIONS["run-trend-2"]] * 5
                 + [CODE_REVISIONS["run-trend"]],
             }
         )
     frame = query(sql, params)
-    if sql == queries.DEPLOYMENT_EVENTS and params[1] == "USD-main":
-        return (
+    if sql == queries.TRADE_EVENTS and params[1] == "USD-main":
+        earlier = "run-trend-2" if "run-trend-2" in params[0] else "first"
+        # Each trade fills at the open of the bars it spans, so its excursions are the bars'.
+        opens = query(queries.RUN_BARS_BETWEEN, ("run-trend", "BTCUSDT", days[0], end))
+        opens = opens.set_index("ts")["open"]
+        closes = (
             frame[frame.event_type == "close"]
             .iloc[:3]
             .assign(
-                run_id=["first", "second", "second"],
-                realized_pnl=[10000, -30000, 5000],
+                run_id=[earlier, "second", "second"],
+                realized_pnl=[100000, -3000, 8000],
                 ts=days[1:],
                 entry_at=days[:-1],
+                entry_price=opens.reindex(days[:-1]).to_numpy(),
+                price=opens.reindex(days[1:]).to_numpy(),
             )
         )
+        closes["notional"] = closes["price"] * closes["fill_quantity"]
+        return closes[closes["run_id"].isin(params[0])]
+    if long is not None:
+        frame = pd.concat([frame, long], ignore_index=True)
     if sql in (queries.RUNS, queries.RUN_INFO, queries.STRATEGY_RUNS):
         frame.loc[frame.run_id.isin(latest), "started_at"] = end
     if sql in (queries.ACCOUNT_OVERVIEW, queries.ACCOUNT_OVERVIEW_LATEST):
@@ -215,9 +583,16 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
     if len(params) >= 2 and params[0] in latest and params[1] == "USD-main":
         if sql == queries.FIRST_EQUITY:
             return frame.assign(equity=FINAL_EQUITY[params[0]])
-        if sql in (queries.POSITION_EVENTS, queries.FINANCING_CASH_FLOWS, queries.OPEN_POSITIONS):
+        if sql in (
+            queries.POSITION_EVENTS,
+            queries.POSITION_EVENT_PAGE,
+            queries.FINANCING_CASH_FLOWS,
+            queries.OPEN_POSITIONS,
+        ):
             return frame.iloc[:0]
-        if sql == queries.EQUITY:
+        if sql == queries.POSITION_EVENT_COUNT:
+            return frame.assign(events=0)
+        if sql == queries.EQUITY_BUCKETS:
             return frame.iloc[:1].assign(gross_exposure=0, net_exposure=0, concentration=0)
         if sql == queries.PERFORMANCE:
             return frame.assign(
@@ -276,7 +651,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
 
     def curve(run_id: str, account_id: str) -> pd.DataFrame:
         """One account's equity, scaled so its last point is the run's latest equity."""
-        final = FINAL_EQUITY[run_id] if account_id == "USD-main" else 25000.0
+        final = FINAL_EQUITY[run_id] if account_id != "USD-secondary" else 25000.0
         equity = base * final / base[-1]
         if run_id == BANKRUPT_RUN:
             # Margin calls eat the account: equity falls through zero at the end.
@@ -465,7 +840,10 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
                     "session_mode": "extended",
                     "data_source": "exchange",
                     "data_source_by_symbol": {"ETHUSDT": "other"} if live else {},
-                    "primary_subscriptions": [],
+                    "primary_subscriptions": [
+                        {"symbol": symbol, "timeframe": "H1", "calendar_id": "24/7"}
+                        for symbol in ("BTCUSDT", "ETHUSDT")
+                    ],
                     "poll_seconds": 30 if live else None,
                     "started_at": current - pd.Timedelta(days=3),
                     "ended_at": pd.NaT if live else current,
@@ -480,6 +858,25 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
         )
     if sql == queries.DEPLOYMENT_HISTORY:
         account, mode, limit = params
+        own = [key for key in _OWN_ACCOUNT if account_of(key) == account]
+        if own:
+            # A strategy with an account of its own is one run so far, sampled daily.
+            run = runs.set_index("run_id").loc[own[0]]
+            equity = curve(own[0], account).set_index("ts")["equity"]
+            daily = equity.groupby(equity.index.normalize()).tail(1)
+            return pd.DataFrame(
+                {
+                    "run_id": own[0],
+                    "config_hash": None,
+                    "strategy_version": run["strategy_version"],
+                    "code_revision": run["code_revision"],
+                    "initial_cash": 100000.0,
+                    "started_at": run["started_at"],
+                    "ended_at": run["stopped_at"],
+                    "ts": [equity.index[0], *daily.index],
+                    "equity": [equity.iloc[0], *daily],
+                }
+            ).drop_duplicates("ts")
         if account not in ("USD-main", "USD-secondary"):
             return pd.DataFrame()
         # Sample one deployment per mode, with a capital reset between the two sim runs.
@@ -498,6 +895,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
                         "started_at": start,
                         "ended_at": end if history else pd.NaT,
                         "config_hash": CONFIG_HASHES[run.run_id],
+                        "initial_cash": 100000.0,
                         "strategy_version": run.strategy_version,
                         "code_revision": run.code_revision,
                         "ts": samples,
@@ -542,17 +940,17 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
         if params[0] == "run-signals":
             return pd.DataFrame(columns=["account_id", "currency"])
         return pd.DataFrame(
-            {"account_id": ["USD-main", "USD-secondary"], "currency": ["USD", "USD"]}
+            {"account_id": [account_of(params[0]), "USD-secondary"], "currency": ["USD", "USD"]}
         )
     if sql == queries.ACCOUNT_OVERVIEW:
         overview = runs.assign(
-            account_id="USD-main",
+            account_id=runs["run_id"].map(account_of),
             currency="USD",
             last_equity_at=times[-1],
             equity=runs["run_id"].map(FINAL_EQUITY),
             first_equity=runs["run_id"].map(
                 lambda run_id: (
-                    curve(run_id, "USD-main")["equity"].iloc[0]
+                    curve(run_id, account_of(run_id))["equity"].iloc[0]
                     if run_id in FINAL_EQUITY
                     else np.nan
                 )
@@ -591,18 +989,23 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
         ] = np.nan
         return overview
     if sql == queries.RECENT_DRAWDOWNS:
+        backtests = runs.loc[runs["mode"] == "backtest", "run_id"]
         rows = [
-            (run_id, "USD-main", queries.with_drawdown(curve(run_id, "USD-main"))["drawdown"].min())
-            for run_id in runs["run_id"]
+            (
+                run_id,
+                account_of(run_id),
+                queries.with_drawdown(curve(run_id, account_of(run_id)))["drawdown"].min(),
+            )
+            for run_id in backtests
             if run_id in FINAL_EQUITY
         ]
         return pd.DataFrame(rows, columns=["run_id", "account_id", "max_drawdown"])
     if sql == queries.FIRST_EQUITY:
-        return curve(params[0], params[1]).iloc[[0]][["equity"]].reset_index(drop=True)
+        return curve(params[0], params[1]).iloc[[0]][["ts", "equity"]].reset_index(drop=True)
     if sql == queries.LATEST_EQUITY:
         return curve(params[0], params[1]).iloc[[-1]][["ts", "equity"]].reset_index(drop=True)
-    if sql == queries.EQUITY:
-        return curve(params[0], params[1]).iloc[::-1].reset_index(drop=True)
+    if sql == queries.EQUITY_BUCKETS:
+        return equity_buckets(curve(params[0], params[1]), params)
     if sql == queries.PERFORMANCE:
         return pd.DataFrame(
             [
@@ -665,16 +1068,31 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
         return pd.concat(
             [marks_of(run_id).assign(run_id=run_id) for run_id in polling], ignore_index=True
         )[["run_id", "symbol", "ts", "calendar_id", "session_mode"]]
-    if sql == queries.DEPLOYMENT_EVENTS:
+    if sql == queries.TRADE_EVENTS:
         return events.assign(run_id=params[0][0])
-    if sql == queries.DEPLOYMENT_FINANCING:
+    if sql == queries.RUN_TIMEFRAMES:
+        return pd.DataFrame({"run_id": params[0], "timeframe": "H1"})
+    if sql == queries.TRADE_EXCURSIONS:
+        return trade_excursions(
+            params,
+            lambda run_id, symbol, start, end: eth_bars if symbol == "ETHUSDT" else long_bars,
+        )
+    if sql == queries.TRADE_FINANCING:
         return financing.iloc[:0].assign(run_id=None)
     if sql == queries.POSITION_EVENTS:
         return events.iloc[::-1].reset_index(drop=True)
+    if sql in (queries.POSITION_EVENT_COUNT, queries.POSITION_EVENT_PAGE):
+        return event_page(events, sql, params)
     if sql == queries.FINANCING_CASH_FLOWS:
         return financing.iloc[::-1].reset_index(drop=True)
     if sql == queries.SIGNAL_SYMBOLS:
         return pd.DataFrame({"symbol": ["BTCUSDT"]})
+    if sql == queries.RUN_BARS_BUCKETS:
+        series = eth_bars if params[3] == "ETHUSDT" else long_bars
+        return bar_buckets(series, params)
+    if sql == queries.FIRST_BAR:
+        series = eth_bars if params[1] == "ETHUSDT" else long_bars
+        return series[["ts"]].head(1)
     if sql == queries.RUN_BARS_BETWEEN:
         start, end = pd.Timestamp(params[2]), pd.Timestamp(params[3])
         series = eth_bars if params[1] == "ETHUSDT" else long_bars

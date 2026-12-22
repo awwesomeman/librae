@@ -208,6 +208,17 @@ def list_heading(title: str, count: int) -> None:
     )
 
 
+def _card_runs(card: pd.Series) -> int:
+    """The runs a card's figures cover: its deployment's in sim and live, else its mode's.
+
+    Zero when the card has no deployment figures (``deployment_note``).
+    """
+    if isinstance(card.get("deployment_note"), str):
+        return 0
+    deployment = card.get("deployment_runs")
+    return int(card["runs"] if deployment is None or pd.isna(deployment) else deployment)
+
+
 def card_notes(card: pd.Series) -> list[str]:
     """The footer's notes: open positions, accounts and runs, each only where it applies."""
     # Positions left at a backtest's end are not monitored, so its card omits them.
@@ -219,8 +230,8 @@ def card_notes(card: pd.Series) -> list[str]:
         )
     if card["accounts"] > 1:
         notes.append(f"{int(card['accounts'])} accounts")
-    if card["runs"] > 1:
-        notes.append(f"{int(card['runs'])} runs")
+    if _card_runs(card) > 1:
+        notes.append(f"{_card_runs(card)} runs")
     return notes
 
 
@@ -231,19 +242,37 @@ LONG_NOTES = 16
 
 
 def card_help(card: pd.Series) -> str | None:
-    """The card's full text as the hover text of the button over it, only where it may be cut."""
+    """The card's hover text, on the button over it.
+
+    A sim or live card always says what its Total Return covers. Otherwise there is hover
+    text only where the name or notes may be cut, and it carries them in full.
+    """
     name = str(card["strategy_name"])
     notes = card_notes(card)
-    if len(name) <= LONG_NAME and len(" \u00b7 ".join(notes)) <= LONG_NOTES:
+    cut = len(name) > LONG_NAME or len(" \u00b7 ".join(notes)) > LONG_NOTES
+    note = [f"Notes: {' \u00b7 '.join(notes)}"] if cut and notes else []
+    if card["mode"] in ("sim", "live"):
+        start = card.get("deployment_start")
+        since = f" {tz.local(start):%Y-%m-%d}" if start is not None and pd.notna(start) else ""
+        runs = _card_runs(card)
+        blank = card.get("deployment_note")
+        covers = (
+            f"Total Return: blank, as {blank}"
+            if isinstance(blank, str)
+            else f"Total Return: since the deployment started{since}, "
+            f"over {runs} run{'s' if runs != 1 else ''}"
+        )
+        return help_tip(name, covers, "Equity: the newest run's", *note)
+    if not cut:
         return None
-    bullets = [f"Mode: {str(card['mode']).title()}"]
-    return help_tip(name, *bullets, *([f"Notes: {' \u00b7 '.join(notes)}"] if notes else []))
+    return help_tip(name, f"Mode: {str(card['mode']).title()}", *note)
 
 
 def strategy_card(card: pd.Series, *, selected: bool) -> str:
     """One strategy's card: name, return and equity, then a footer.
 
-    ``card`` is one row of ``queries.strategy_cards``. The name takes the card's width
+    ``card`` is one row of ``queries.strategy_cards``, with a sim or live card's return over
+    its deployment (``queries.with_deployment_returns``). The name takes the card's width
     and wraps to a second line, even inside one long word (``card_help`` carries what
     still does not fit). Total Return, the only coloured figure, and Equity are labelled
     rows, a dash where there is no equity yet. The footer holds the run state tag, shown
@@ -279,17 +308,22 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
     )
 
 
-def run_summary(items: list[tuple[str, str, str, str]]) -> None:
-    """Headline figures in one row; each is a label, value, tone and definition."""
+def run_summary(rows: list[list[tuple[str, str, str, str]]]) -> None:
+    """Headline figures, one row of tiles per group; each is a label, value, tone and definition."""
     st.html(
-        '<div class="kpis" aria-label="Performance Summary"><div class="kpi-row">'
+        '<div class="kpis" aria-label="Performance Summary">'
         + "".join(
-            f'<div class="kpi{" " + tone if tone else ""}"><div class="kpi-label">'
-            + label_hint(label, explanation)
-            + f'</div><div class="kpi-value">{escape(value)}</div></div>'
-            for label, value, tone, explanation in items
+            '<div class="kpi-row">'
+            + "".join(
+                f'<div class="kpi{" " + tone if tone else ""}"><div class="kpi-label">'
+                + label_hint(label, explanation)
+                + f'</div><div class="kpi-value">{escape(value)}</div></div>'
+                for label, value, tone, explanation in items
+            )
+            + "</div>"
+            for items in rows
         )
-        + "</div></div>"
+        + "</div>"
     )
 
 

@@ -27,6 +27,9 @@ def _connection(dsn: str) -> psycopg2.extensions.connection:
     conn.set_session(readonly=True, autocommit=True)
     with conn.cursor() as cur:
         cur.execute("SET statement_timeout = %s", (STATEMENT_TIMEOUT,))
+        # Stored times are UTC, and so are the console's buckets and days; a session zone
+        # would move any calendar step or date the server computes.
+        cur.execute("SET TIME ZONE 'UTC'")
     return conn
 
 
@@ -67,4 +70,16 @@ def query(sql: str, params: tuple[Any, ...] = ()) -> pd.DataFrame:
         return _fetch(_open_connection(), sql, params)
 
 
-clear_query_cache = query.clear
+SETTLED_SECONDS = 3600
+
+
+@st.cache_data(ttl=SETTLED_SECONDS, show_spinner=False)
+def settled_query(sql: str, params: tuple[Any, ...] = ()) -> pd.DataFrame:
+    """``query`` for rows that stay as they are once written, such as a closed trade's
+    excursions, cached for ``SETTLED_SECONDS`` so a slow read is not repeated each refresh."""
+    return query(sql, params)
+
+
+def clear_query_cache() -> None:
+    query.clear()
+    settled_query.clear()

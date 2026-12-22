@@ -55,6 +55,34 @@ def test_deployment_marks_changes_only_and_emphasizes_settings() -> None:
     assert settings["lines"][-1] == "Return +5.00%"
 
 
+def test_a_deployment_after_a_capital_change_marks_its_start() -> None:
+    times = pd.date_range(NOW, periods=2, freq="D")
+    runs = pd.DataFrame(
+        {
+            "ts": times,
+            "started_at": times,
+            "ended_at": [times[1], pd.NaT],
+            "last_ts": times,
+            "total_return": [0.01, 0.0],
+            "initial_cash": [1_000_000.0] * 2,
+            "config_hash": ["a" * 32] * 2,
+            "code_revision": ["sha256:" + "1" * 64] * 2,
+            "strategy_version": ["v1"] * 2,
+        }
+    )
+    curve = pd.DataFrame({"ts": times, "pnl": [0, 10_000]})
+    assert charts.deployment_pnl(curve, runs, "TWD")["boundaries"] == []
+    (start,) = charts.deployment_pnl(curve, runs, "TWD", 8_000_000.0)["boundaries"]
+    assert start["time"] == spec_time(curve, 0)
+    assert start["kind"] == "New deployment (capital changed)"
+    assert start["lines"][0] == "Starting capital 8,000,000 → 1,000,000 TWD"
+    assert start["lines"][-1] == "Earlier runs: choose one under Run"
+
+
+def spec_time(curve: pd.DataFrame, index: int) -> int:
+    return charts.lines(curve, {"pnl": "P&L"})["series"][0]["data"][index][0]
+
+
 def test_fill_markers_stand_apart_from_the_candles() -> None:
     events = pd.DataFrame(
         {
@@ -136,8 +164,10 @@ def test_marker_text_is_drawn_only_where_it_fits_and_the_position_title_never() 
     # Only neighbours are compared, and the series is touched only when the drawn texts change.
     assert "index - 1, index + 1" in script and "if (key === shown) return;" in script
     # The text is placed again when the view moves or the plot is resized.
-    assert "subscribeVisibleLogicalRangeChange(placeMarkers)" in script
-    assert "new ResizeObserver(() => placeMarkers())" in script
+    assert "subscribeVisibleLogicalRangeChange(() => {\n      placeMarkers();" in script
+    assert (
+        "new ResizeObserver(() => {" in script and "placeMarkers();\n  }).observe(plot);" in script
+    )
     # The open position's label, with its unrealized P&L, is in the legend and never a price-line
     # title, so it cannot cover a marker near the latest bars.
     assert "title:" not in script.split("function setPosition")[1].split("function build")[0]
@@ -491,3 +521,38 @@ def test_a_malformed_gap_date_is_skipped_not_drawn(day: object) -> None:
     spec = charts.equity_and_drawdown(curve, [(day, "x"), ("2026-02-27", "kept")])
 
     assert [band[2] for band in spec["gaps"]["bands"]] == [["kept"]]
+
+
+def test_a_zoomable_chart_asks_for_its_view_and_keeps_it_on_new_bars(monkeypatch) -> None:
+    from librae.console import tz
+
+    script = (FRONTEND / "chart.js").read_text(encoding="utf-8")
+    # The view is sent as the component value, never twice the same, after the reader stops.
+    assert '"streamlit:setComponentValue", { value: { from: span[0], to: span[1] }' in script
+    assert (
+        "if (key === lastSent) return;" in script
+        and "setTimeout(askIfNeeded, ASK_DELAY_MS)" in script
+    )
+    # It asks past the bars' ends where the series goes on, or below the finer-bars length.
+    assert "view[1] - view[0] < finer" in script and "(start === null || first > start)" in script
+    # New bars keep the view on the same times, and where it opens is not a rebuild.
+    assert "if (view && handles[0].data.length) showTimes(view);" in script
+    assert "spec.focus_from," not in script.split("const nextLayout")[1].split("]);")[0]
+
+    spec = charts.zoomable(
+        {}, "H1", (NOW - pd.Timedelta(days=3), None), finer_below=600, request=None
+    )
+    assert spec["lazy"] == {
+        "step": 3600,
+        "bounds": [int(charts._seconds(pd.Series([NOW - pd.Timedelta(days=3)])).iloc[0]), None],
+        "finer_below": 600,
+        "request": None,
+    }
+    # What the chart sends is wall-clock in the display zone; it comes back as UTC.
+    monkeypatch.setattr(tz, "NAME", "Asia/Taipei")
+    sent = charts._seconds(pd.Series([NOW, NOW + pd.Timedelta(hours=5)]))
+    view = charts.requested_view({"from": int(sent.iloc[0]), "to": int(sent.iloc[1])})
+    assert view == (NOW.floor("s"), (NOW + pd.Timedelta(hours=5)).floor("s"))
+    assert charts.requested_view(None) is None
+    assert charts.requested_view({"from": 5, "to": 1}) is None
+    assert charts.requested_view({"from": "x"}) is None

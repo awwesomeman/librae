@@ -140,19 +140,33 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .kv-close, .kv-toggle:checked ~ .kv-label .kv-open { display: none; }
 .kv-toggle:checked ~ .kv-label .kv-close { display: inline; }
 /* A figure tile, one component for the overview's counts and a run's figures; both sit on the white page or card. */
-.kpis { margin: 0; }
+.kpis { display: flex; flex-direction: column; gap: var(--space-3); margin: 0; }
 .kpi-row { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: var(--space-3); }
 .kpi { min-width: 0; box-sizing: border-box; min-height: var(--tile-height); padding: var(--tile-pad); border-radius: var(--radius-card); background: var(--fill); }
 .kpi-label { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 .kpi-label .help-icon { overflow-wrap: anywhere; }
-@media (width > 1100px) {
-  .kpi:nth-child(n+5) .detail-tooltip { left: auto; right: 0; }
+.kpi-label .help-icon > span { white-space: nowrap; }
+/* Each row of tiles is one line where its labels and figures fit; the strip's own width
+   decides, not the window's, as the sidebar takes its share. Narrower, a row of five folds
+   into three and two, each line filling the width, and a row of four stays one line; on a
+   phone every row is two a line. A tooltip opens leftward from the tiles on the right. */
+.kpis { container-type: inline-size; }
+.kpi:nth-child(n+4) .detail-tooltip { left: auto; right: 0; }
+@container (560px <= width < 1000px) {
+  .kpi-row { grid-auto-flow: row; grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .kpi-row > .kpi { grid-column: span 2; }
+  .kpi-row > .kpi:nth-child(n+4):nth-last-child(-n+2):nth-child(-n+5) { grid-column: span 3; }
+  .kpi-row:has(> .kpi:nth-child(4):last-child) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .kpi-row:has(> .kpi:nth-child(4):last-child) > .kpi { grid-column: auto; }
+  .kpi-row > .kpi .detail-tooltip { left: 0; right: auto; }
+  .kpi-row > .kpi:is(:nth-child(3), :nth-child(5)) .detail-tooltip,
+  .kpi-row:has(> .kpi:nth-child(4):last-child) > .kpi:nth-child(4) .detail-tooltip { left: auto; right: 0; }
 }
-@media (640px < width <= 1100px) {
-  .kpi:is(:nth-child(4n+3), :nth-child(4n+4)) .detail-tooltip { left: auto; right: 0; }
-}
-@media (width <= 640px) {
-  .kpi:nth-child(even) .detail-tooltip { left: auto; right: 0; }
+@container (width < 560px) {
+  .kpi-row { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpi-row > .kpi:last-child:nth-child(odd) { grid-column: span 2; }
+  .kpi-row > .kpi .detail-tooltip { left: 0; right: auto; }
+  .kpi-row > .kpi:nth-child(even) .detail-tooltip { left: auto; right: 0; }
 }
 .kpi-value { margin-top: var(--space-1); color: var(--text-primary); font-size: var(--fs-figure); font-weight: var(--fw-figure); line-height: var(--lh-figure); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .kpi.up .kpi-value, .card-return.up { color: var(--gain); }
@@ -219,7 +233,6 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 [data-testid="stAlertContainer"]:has([data-testid="stAlertContentInfo"]) { border: 1px solid var(--border); background: var(--fill) !important; color: var(--text-primary); }
 @media (min-width: 1100px) { [data-testid="stSidebar"] { min-width: 250px !important; max-width: 250px !important; } }
 @media (max-width: 1100px) {
-  .kpi-row { grid-auto-flow: row; grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: var(--space-3); }
   [data-testid="stMainBlockContainer"] { padding-left: 1.7rem; padding-right: 1.7rem; }
     }
 @media (max-width: 640px) {
@@ -230,7 +243,6 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
   .strategy-head-meta { gap: 0 var(--space-3); }
   .st-key-librae_detail { padding: var(--space-4) var(--space-4) var(--space-6); }
   .st-key-librae_strategy_section [role="radiogroup"] p { font-size: var(--fs-body); }
-  .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   [data-testid="stMetric"] > div { grid-template-columns: minmax(0, 1fr); }
   .settings-grid { grid-template-columns: 1fr; }
   .st-key-librae_run_controls > * { flex: 1 1 100%; width: 100% !important; }

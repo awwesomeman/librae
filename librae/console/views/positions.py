@@ -140,6 +140,9 @@ _EVENT_COLUMNS = {
     ),
 }
 
+# One page size for every run's event table, as a reader's preference.
+_EVENT_ROWS_KEY = "librae_positions_event_rows"
+
 # Only these fills realize a result; open and add rows carry no holding time.
 _EXIT_EVENTS = ("reduce", "close")
 
@@ -230,6 +233,7 @@ def _fills(selected: common.Selection) -> None:
     except ValueError as exc:
         trades, refused = queries.trade_list(events.iloc[:0], financing.iloc[:0]), exc
 
+    timeframe = selected.run["timeframe"]
     # One read names the symbols with bars and their newest bar, so the two cannot disagree.
     marks = db.query(queries.LATEST_MARKS, (run_id,))
     bar_symbols = marks["symbol"].tolist()
@@ -253,6 +257,17 @@ def _fills(selected: common.Selection) -> None:
             )
         elif symbol is not None:
             ui.field("Symbol", symbol)
+        # A strategy that trades once a day on minute bars reads on hourly ones.
+        entries = _fills_of(events, symbol)
+        entries = entries.loc[entries["event_type"] == "open", "ts"] if not entries.empty else None
+        auto = (
+            queries.trade_resolution(timeframe, entries) if entries is not None else None
+        ) or timeframe
+        resolution = common.resolution_control(
+            f"librae_positions_bars_{run_id}",
+            queries.resolution_options(timeframe),
+            auto,
+        )
 
     own = _trades_of(trades, symbol)
     table = own.assign(costs=own["commission"] + own["slippage"] + own["tax"])[list(_TRADE_COLUMNS)]
@@ -267,24 +282,55 @@ def _fills(selected: common.Selection) -> None:
     else:
         # A chosen trade is the subject, so the open position matters only on the latest view.
         held = None if trade is not None else _held(run_id, account_id, symbol, marks)
-        start, end = queries.bar_window(
-            selected.run["timeframe"],
-            marks.loc[marks["symbol"] == symbol, "ts"].max(),
-            None if trade is None else (trade["entry_at"], trade["exit_at"]),
-            None if held is None else held["entry_at"],
+        newest = marks.loc[marks["symbol"] == symbol, "ts"].max()
+        chosen = st.session_state.get(f"librae_positions_bars_{run_id}")
+        override = None if chosen in (None, common.AUTO) else chosen
+        # Reduces and the final close of one position share an entry time, so the exit is part
+        # of the key: each trade gets its own chart and is fitted to the view. One chart per
+        # Bars choice too; zooming keeps it and reads the span in view.
+        subject = "latest" if trade is None else f"{trade['entry_at']}_{trade['exit_at']}"
+        key = f"fills_{run_id}_{account_id}_{symbol}_{subject}_{chosen or common.AUTO}"
+        request = st.session_state.get(key)
+        view = charts.requested_view(request)
+        oldest = db.query(queries.FIRST_BAR, (run_id, symbol))
+        bounds = (
+            None if oldest.empty else pd.Timestamp(oldest["ts"].iloc[0]),
+            newest + interval_to_timedelta(timeframe),
         )
-        bars = common.history(queries.RUN_BARS_BETWEEN, (run_id, symbol, start, end))
+        if view is None:
+            start, end = queries.price_window(
+                timeframe,
+                resolution,
+                newest,
+                None if trade is None else (trade["entry_at"], trade["exit_at"]),
+                None if held is None else held["entry_at"],
+            )
+        else:
+            resolution, start, end = queries.view_window(
+                timeframe, view, override, bounds, source_bars=True
+            )
+        if resolution == timeframe:
+            bars = common.history(queries.RUN_BARS_BETWEEN, (run_id, symbol, start, end))
+        else:
+            bars = db.query(
+                queries.RUN_BARS_BUCKETS,
+                (
+                    queries.bucket_seconds(resolution),
+                    queries.BUCKET_ORIGIN,
+                    run_id,
+                    symbol,
+                    start,
+                    end,
+                ),
+            )
         if bars.empty:
             st.info(f"No stored bars for {symbol} in this window.")
         else:
-            step = interval_to_timedelta(selected.run["timeframe"])
+            step = interval_to_timedelta(resolution)
             markers = queries.fill_markers(_fills_of(events, symbol))
             # Fills before the first bar stay: the chart drops their markers but needs them
             # to know what was held when the window opens.
             markers = markers[markers["ts"] < bars["ts"].max() + step]
-            # Reduces and the final close of one position share an entry time, so the exit
-            # is part of the key: each trade gets its own chart and is fitted to the view.
-            span = "latest" if trade is None else f"{trade['entry_at']}_{trade['exit_at']}"
             line = None
             if held is not None:
                 line = charts.open_position(
@@ -294,12 +340,23 @@ def _fills(selected: common.Selection) -> None:
                     held["mtm_pnl"],
                     held["entry_at"],
                 )
-            charts.show(
-                charts.candles_with_markers(
-                    bars, markers, fit_all=trade is not None, position=line
-                ),
-                key=f"fills_{run_id}_{account_id}_{symbol}_{span}",
+            spec = charts.candles_with_markers(
+                bars, markers, fit_all=trade is not None, position=line
             )
+            finer = (
+                None if override else queries.finer_below(timeframe, resolution, source_bars=True)
+            )
+            charts.show(
+                charts.zoomable(spec, resolution, bounds, finer_below=finer, request=request),
+                key=key,
+            )
+            built = (
+                f"{resolution} bars built from the run's {timeframe} bars, in UTC-aligned "
+                "buckets; each fill sits on the bar that holds it. "
+                if resolution != timeframe
+                else ""
+            )
+            st.caption(f"{built}Drag to pan, scroll to zoom: a closer view loads finer bars.")
 
     ui.section_header(
         "Closed Trades",
@@ -320,12 +377,50 @@ def _fills(selected: common.Selection) -> None:
         )
 
     ui.section_header("Position Events", symbol or "")
-    shown = _fills_of(events, symbol)
-    if shown.empty:
-        st.info(f"No fills recorded for {symbol or 'this account'}.")
+    if symbol is None:
+        st.info("No fills recorded for this account.")
         return
-    st.dataframe(
-        _events_table(shown),
-        column_config=_EVENT_COLUMNS,
-        hide_index=True,
-    )
+    _event_page(run_id, account_id, symbol)
+
+
+def _event_page(run_id: str, account_id: str, symbol: str) -> None:
+    """One page of the symbol's fills, newest first, read from the database page by page."""
+    params = (run_id, account_id, symbol)
+    total = int(db.query(queries.POSITION_EVENT_COUNT, params)["events"].iloc[0])
+    if not total:
+        st.info(f"No fills recorded for {symbol}.")
+        return
+    page_key = f"librae_positions_event_page_{run_id}_{account_id}"
+    # Another symbol's table starts on its first page.
+    if st.session_state.get(f"{page_key}_symbol") != symbol:
+        st.session_state[f"{page_key}_symbol"] = symbol
+        st.session_state[page_key] = 1
+    with st.container(
+        horizontal=True, vertical_alignment="center", gap="medium", key="librae_event_pages"
+    ):
+        ui.control_label("Rows")
+        st.session_state.setdefault(_EVENT_ROWS_KEY, queries.EVENT_PAGE_SIZES[1])
+        size = st.segmented_control(
+            "Rows per page",
+            queries.EVENT_PAGE_SIZES,
+            key=_EVENT_ROWS_KEY,
+            required=True,
+            label_visibility="collapsed",
+        )
+        pages = -(-total // size)
+        # A page past the end, after a larger page size, falls back to the last one.
+        st.session_state[page_key] = min(st.session_state.get(page_key, 1), pages)
+        ui.control_label("Page")
+        page = st.number_input(
+            "Page",
+            min_value=1,
+            max_value=pages,
+            step=1,
+            key=page_key,
+            label_visibility="collapsed",
+            width=120,
+        )
+        first = (page - 1) * size
+        ui.control_note(f"{first + 1:,}–{min(first + size, total):,} of {total:,}, newest first")
+    rows = db.query(queries.POSITION_EVENT_PAGE, (*params, size, first))
+    st.dataframe(_events_table(rows), column_config=_EVENT_COLUMNS, hide_index=True)

@@ -206,6 +206,7 @@ def run_selectors(*, signal: bool = False) -> Header | None:
             now(),
             mode,
         )
+        cards = queries.with_deployment_returns(cards, deployment_histories(cards))
         keep_valid(name_key, cards["strategy_name"].tolist())
         strategy = st.session_state[name_key]
         _strategy_cards(cards, strategy, run_key)
@@ -274,6 +275,21 @@ def run_selectors(*, signal: bool = False) -> Header | None:
                     )
                     ui.control_note(f"{len(run_ids)} runs")
     return Header(panel, title, controls, facts)
+
+
+def deployment_histories(table: pd.DataFrame) -> dict[tuple[str, str], pd.DataFrame]:
+    """``DEPLOYMENT_HISTORY`` of each account and mode of the sim and live rows of ``table``.
+
+    The Deployment group of the strategy page runs the same query, so the two share cached rows.
+    """
+    polling = table[table["mode"].isin(["sim", "live"]) & table["account_id"].notna()]
+    keys = polling[["account_id", "mode"]].drop_duplicates().itertuples(index=False)
+    return {
+        (account, mode): db.query(
+            queries.DEPLOYMENT_HISTORY, (account, mode, queries.DEPLOYMENT_RUNS)
+        )
+        for account, mode in keys
+    }
 
 
 def _version_text(version: object) -> str:
@@ -666,6 +682,47 @@ def first_equity(run_id: str, account_id: str) -> float | None:
     return (
         None if first.empty or pd.isna(first["equity"].iloc[0]) else float(first["equity"].iloc[0])
     )
+
+
+def run_span(run_id: str, account_id: str) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    """When the account's first and latest equity points fall; None before the first."""
+    first = db.query(queries.FIRST_EQUITY, (run_id, account_id))
+    latest = db.query(queries.LATEST_EQUITY, (run_id, account_id))
+    if first.empty or latest.empty:
+        return None
+    return pd.Timestamp(first["ts"].iloc[0]), pd.Timestamp(latest["ts"].iloc[0])
+
+
+def equity_buckets(
+    run_id: str, account_id: str, first: pd.Timestamp, last: pd.Timestamp, resolution: str
+) -> pd.DataFrame:
+    """``queries.EQUITY_BUCKETS`` for the account from ``first`` to ``last``."""
+    params = queries.equity_bucket_params(run_id, account_id, first, last, resolution)
+    return db.query(queries.EQUITY_BUCKETS, params)
+
+
+AUTO = "Auto"
+
+
+def resolution_control(key: str, options: list[str], auto: str) -> str:
+    """A chart's resolution: Auto, which is ``auto``, or one of ``options`` the reader picks."""
+    ui.control_label(
+        "Bars",
+        ui.tip(
+            "Resolution the chart draws; the run's own bars are the finest",
+            f"{AUTO}: {auto}, chosen for what the chart shows",
+            "Each bar spans a UTC-aligned bucket",
+        ),
+    )
+    st.session_state.setdefault(key, AUTO)
+    chosen = st.segmented_control(
+        "Bars",
+        [AUTO, *options],
+        key=key,
+        required=True,
+        label_visibility="collapsed",
+    )
+    return auto if chosen in (None, AUTO) else chosen
 
 
 def history(sql: str, params: tuple) -> pd.DataFrame:

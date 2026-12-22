@@ -117,6 +117,56 @@ def show(spec: dict, *, key: str) -> None:
     _component(spec=spec, key=key, default=None)
 
 
+def requested_view(value: object) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    """The span a zoomable chart last asked for, in UTC; its value under its key, if any.
+
+    The chart sends what is in view, as the datafeed of a TradingView chart asks for the bars of
+    its visible range: ``{"from": ..., "to": ...}`` in the chart's own seconds (wall-clock in
+    the display zone, see ``_seconds``).
+    """
+    if not isinstance(value, dict):
+        return None
+    try:
+        first, last = (_utc(float(value[end])) for end in ("from", "to"))
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (first, last) if first < last else None
+
+
+def _utc(seconds: float) -> pd.Timestamp:
+    """A chart time back in UTC; a wall-clock time a zone skips or repeats takes its later one."""
+    wall = pd.Timestamp(seconds, unit="s").floor("s")
+    return wall.tz_localize(tz.NAME, ambiguous=False, nonexistent="shift_forward").tz_convert("UTC")
+
+
+def zoomable(
+    spec: dict,
+    resolution: str,
+    bounds: tuple[object, object],
+    *,
+    finer_below: int | None,
+    request: object,
+) -> dict:
+    """``spec`` drawn as a zoomable chart: it asks for the span in view when the bars it has
+    no longer serve it, past their ends or shorter than ``finer_below`` seconds, where
+    ``queries.view_window`` would read finer bars (``queries.finer_below``; None where the
+    reader chose the bars or they are the finest).
+
+    ``bounds`` is the series' first and last time (either None where unknown), past which
+    there is nothing to ask for; ``request`` is the value this spec answers.
+    """
+    ends = [
+        None if b is None or pd.isna(b) else int(_seconds(pd.Series([b])).iloc[0]) for b in bounds
+    ]
+    spec["lazy"] = {
+        "step": queries.bucket_seconds(resolution),
+        "bounds": ends,
+        "finer_below": finer_below,
+        "request": request if isinstance(request, dict) else None,
+    }
+    return spec
+
+
 def _gap_bands(times: pd.Series, gaps: list[tuple[str, str]]) -> list[list]:
     """``[from, to, lines]`` for each stretch of equity points a data gap falls in.
 
@@ -191,14 +241,36 @@ def lines(frame: pd.DataFrame, columns: dict[str, str], *, percent: bool = False
     )
 
 
-def deployment_pnl(curve: pd.DataFrame, runs: pd.DataFrame, currency: str | None) -> dict:
-    """Mark changes at the new run's first equity point without breaking the curve."""
+def deployment_pnl(
+    curve: pd.DataFrame, runs: pd.DataFrame, currency: str | None, earlier_cash: float | None = None
+) -> dict:
+    """Mark changes at the new run's first equity point without breaking the curve.
+
+    ``earlier_cash`` is the starting capital of the deployment before this one; the chart
+    then marks its own start as a new deployment.
+    """
     unit = f" ({currency})" if currency else ""
     spec = lines(curve, {"pnl": f"Cumulative P&L{unit}"})
     boundaries = []
     runs = runs.assign(time=_seconds(runs["ts"])).fillna(
         {"config_hash": "", "strategy_version": "", "code_revision": ""}
     )
+    if earlier_cash is not None:
+        first = runs.iloc[0]
+        money = f" {currency}" if currency else ""
+        boundaries.append(
+            {
+                "time": int(first.time),
+                "kind": "New deployment (capital changed)",
+                "color": "#33454f",
+                "width": 2,
+                "lines": [
+                    f"Starting capital {earlier_cash:,.0f} → {first.initial_cash:,.0f}{money}",
+                    f"Start {tz.label(first.started_at)}",
+                    "Earlier runs: choose one under Run",
+                ],
+            }
+        )
     for previous, run in pairwise(runs.itertuples()):
         settings = previous.config_hash != run.config_hash
         if (
@@ -445,18 +517,61 @@ def _entry_bar(times: pd.Series, position: dict | None) -> int | None:
     return int(held.iloc[-1] if len(held) else times.iloc[0])
 
 
-def histogram(values: pd.Series, label: str) -> go.Figure:
-    fig = go.Figure(go.Histogram(x=values, name=label, nbinsx=40, marker_color=_EQUITY_COLOR))
+def excursions(trades: pd.DataFrame) -> go.Figure:
+    """Each trade's MAE (x) against its net return (y), winners and losers apart.
+
+    ``trades`` are ``queries.with_excursions`` rows with an MAE. Winners take the rising colour
+    and a circle, losers the falling colour and a cross, so the two differ without colour too.
+    """
+    fig = go.Figure()
+    for name, rows, color, symbol in (
+        ("Winners", trades[trades["net_pnl"] > 0], _UP_COLOR, "circle"),
+        ("Losers", trades[trades["net_pnl"] <= 0], _DOWN_COLOR, "x"),
+    ):
+        exits = pd.to_datetime(rows["exit_at"], utc=True).dt.tz_convert(tz.NAME)
+        fig.add_trace(
+            go.Scattergl(
+                x=rows["mae"],
+                y=rows["net_return"].astype(float),
+                mode="markers",
+                name=name,
+                marker={"color": color, "symbol": symbol, "size": 6, "opacity": 0.7},
+                customdata=np.column_stack(
+                    [rows["mfe"], rows["symbol"].astype(str), exits.dt.strftime("%Y-%m-%d %H:%M")]
+                ),
+                hovertemplate=(
+                    "MAE %{x:.2%}<br>MFE %{customdata[0]:.2%}<br>Return %{y:.2%}"
+                    "<br>%{customdata[1]} · exit %{customdata[2]}<extra></extra>"
+                ),
+            )
+        )
+    _plain(fig, height=300)
+    fig.update_layout(legend={"orientation": "h", "y": 1.02, "yanchor": "bottom", "x": 0})
+    fig.update_xaxes(
+        title_text="MAE: worst move against the entry", tickformat="~%", rangemode="tozero"
+    )
+    fig.update_yaxes(title_text="Net return per trade", tickformat="~%", zerolinecolor="#c2ccd2")
+    return fig
+
+
+def _plain(fig: go.Figure, *, height: int) -> None:
+    """The console's Plotly look: white plot, light grid, Inter text."""
     fig.update_layout(
-        height=260,
+        height=height,
         margin={"l": 48, "r": 24, "t": 24, "b": 40},
-        bargap=0.05,
         template="plotly_white",
         paper_bgcolor="#ffffff",
         plot_bgcolor="#ffffff",
         font={"family": "Inter, system-ui, sans-serif", "size": 12, "color": "#47606d"},
         hoverlabel={"bgcolor": "#ffffff", "font_color": "#172b35", "bordercolor": "#dbe4e9"},
     )
-    fig.update_xaxes(title_text=label, tickformat="~%", gridcolor="#edf1f4", automargin=True)
+    fig.update_xaxes(gridcolor="#edf1f4", automargin=True)
     fig.update_yaxes(gridcolor="#edf1f4", automargin=True)
+
+
+def histogram(values: pd.Series, label: str) -> go.Figure:
+    fig = go.Figure(go.Histogram(x=values, name=label, nbinsx=40, marker_color=_EQUITY_COLOR))
+    _plain(fig, height=300)
+    fig.update_layout(bargap=0.05)
+    fig.update_xaxes(title_text=label, tickformat="~%")
     return fig

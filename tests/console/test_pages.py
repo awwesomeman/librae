@@ -25,6 +25,10 @@ def _marks() -> pd.DataFrame:
     return query(queries.RECENT_MARKS, (queries.RECENT_RUNS,))
 
 
+# A price window ends this long before the next bucket starts.
+_INSTANT = pd.Timedelta(microseconds=1)
+
+
 def _strategy_app(section: str = "Performance") -> AppTest:
     return AppTest.from_string(
         "import streamlit as st\n"
@@ -35,7 +39,6 @@ def _strategy_app(section: str = "Performance") -> AppTest:
         "st.session_state.setdefault(common.STRATEGY_KEY, 'Momentum Trend')\n"
         "st.session_state.setdefault(common.MODE_KEY, 'sim')\n"
         "common.sidebar()\nstrategy.render()",
-        default_timeout=30,
     )
 
 
@@ -179,7 +182,6 @@ def test_each_card_describes_the_run_it_opens_on_both_pages(signal, monkeypatch)
         "from librae.console import common\n"
         "st.session_state.setdefault(common.MODE_KEY, 'sim')\n"
         f"common.run_selectors(signal={signal})",
-        default_timeout=30,
     ).run()
     assert not app.exception
     (frame,) = shown
@@ -209,7 +211,9 @@ def test_performance_opens_on_deployment_pnl_for_the_selected_account(mode, monk
     app.session_state[common.MODE_KEY] = mode
     app.run()
     assert not app.exception
-    assert calls == [("USD-main", mode, queries.DEPLOYMENT_RUNS)]
+    # The cards read their own deployments; the Deployment group reads the selected account's.
+    assert calls[-1] == ("USD-main", mode, queries.DEPLOYMENT_RUNS)
+    assert {params[1:] for params in calls} == {(mode, queries.DEPLOYMENT_RUNS)}
     spec = json.loads(app.get("component_instance")[0].proto.json_args)["spec"]
     assert spec["fit_all"] and spec["series"][0]["name"] == "Cumulative P&L (USD)"
     if mode == "sim":
@@ -396,9 +400,7 @@ def test_the_default_mode_is_live_when_there_is_any(monkeypatch) -> None:
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
-    app = AppTest.from_string(
-        "from librae.console.views import strategy\nstrategy.render()", default_timeout=30
-    ).run()
+    app = AppTest.from_string("from librae.console.views import strategy\nstrategy.render()").run()
     assert app.segmented_control(key=common.STRATEGY_FILTER_KEY).value == "live"
     assert _title(app) == "Funding Carry"
 
@@ -409,9 +411,7 @@ def test_the_default_mode_is_live_when_there_is_any(monkeypatch) -> None:
         return frame
 
     monkeypatch.setattr(db, "query", sim_only)
-    app = AppTest.from_string(
-        "from librae.console.views import strategy\nstrategy.render()", default_timeout=30
-    ).run()
+    app = AppTest.from_string("from librae.console.views import strategy\nstrategy.render()").run()
     assert app.segmented_control(key=common.STRATEGY_FILTER_KEY).value == "sim"
 
 
@@ -462,7 +462,8 @@ def test_switching_sections_preserves_run_and_account_scope(monkeypatch) -> None
     assert app.segmented_control(key=common.ACCOUNT_KEY).value == "USD-secondary"
     assert app.session_state[common.RUN_KEY] == "run-trend-backtest"
     assert not any(
-        sql in (queries.PERFORMANCE, queries.EQUITY, queries.OPEN_POSITIONS) for sql, _ in calls
+        sql in (queries.PERFORMANCE, queries.EQUITY_BUCKETS, queries.OPEN_POSITIONS)
+        for sql, _ in calls
     )
     assert (queries.RUNTIME_EVENTS, ("run-trend-backtest", queries.RECENT_EVENTS)) in calls
     app.radio(key=common.SECTION_KEY).set_value("Positions").run()
@@ -481,7 +482,6 @@ def test_signal_only_run_opens_analysis_without_an_account(monkeypatch) -> None:
         "from librae.console import common\n"
         "from librae.console.views import signal\n"
         "common.sidebar()\nsignal.render()",
-        default_timeout=30,
     ).run()
     app.segmented_control(key=common.SIGNAL_FILTER_KEY).set_value("backtest").run()
     next(b for b in app.button if b.label == "Signal Lab").click().run()
@@ -515,7 +515,6 @@ def test_signal_analysis_keeps_its_own_selection_and_never_reads_accounts(monkey
         "page = st.radio('Page', ['strategy', 'signal', 'overview'], key='test_page')\n"
         "common.sidebar()\n"
         "{'strategy': strategy, 'signal': signal, 'overview': runs}[page].render()",
-        default_timeout=30,
     ).run()
     app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY).set_value("backtest").run()
     app.segmented_control(key=common.ACCOUNT_KEY).set_value("USD-secondary").run()
@@ -555,7 +554,6 @@ def test_a_deep_link_to_a_run_selects_its_mode_on_both_pages(monkeypatch) -> Non
     )
     app = AppTest.from_string(
         script.format(page="strategy", request="request_run", run="run-breakout"),
-        default_timeout=30,
     ).run()
     assert app.segmented_control(key=common.STRATEGY_FILTER_KEY).value == "live"
     assert (
@@ -564,7 +562,7 @@ def test_a_deep_link_to_a_run_selects_its_mode_on_both_pages(monkeypatch) -> Non
     assert "Stalled" in _html(app, 'class="strategy-head"')
 
     app = AppTest.from_string(
-        script.format(page="signal", request="request_signal", run="run-carry"), default_timeout=30
+        script.format(page="signal", request="request_signal", run="run-carry")
     ).run()
     assert not app.exception
     assert app.segmented_control(key=common.SIGNAL_FILTER_KEY).value == "live"
@@ -788,7 +786,6 @@ def test_requesting_signal_analysis_sets_its_run_without_an_account(monkeypatch)
         "from librae.console.views import signal\n"
         "common.request_signal('run-signals')\n"
         "common.sidebar()\nsignal.render()",
-        default_timeout=30,
     ).run()
     app.run()
     assert not app.exception
@@ -985,7 +982,6 @@ def test_a_deep_link_to_a_run_outside_the_recent_list_warns_and_shows_a_valid_ru
         "st.session_state.setdefault(common.MODE_KEY, 'sim')\n"
         "common.request_run('run-gone')\n"
         "common.sidebar()\nstrategy.render()",
-        default_timeout=30,
     ).run()
     assert not app.exception
     assert "no longer in the recent run list" in app.info[0].value
@@ -1192,7 +1188,6 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
         "from librae.console import common\n"
         "from librae.console.views import strategy\n"
         "common.sidebar()\nstrategy.render()",
-        default_timeout=30,
     ).run()
     assert not app.exception
     assert _title(app) == "Funding Carry"
@@ -1209,7 +1204,11 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     # The button over the card owns the hover, so a name that may be cut is its help, not a title.
     assert 'card-name">Funding Carry</div>' in halted
     assert "title=" not in halted
-    assert not next(b for b in app.button if b.label == "Funding Carry").help
+    # A polling card's hover says what its return covers.
+    assert (
+        "since the deployment started"
+        in next(b for b in app.button if b.label == "Funding Carry").help
+    )
     # Two labelled rows, only the return coloured; the footer holds the state and mode tags.
     figures = halted.split('<div class="card-figures">')[1].split('<div class="card-foot">')[0]
     assert figures.index("Total Return") < figures.index('class="card-return up">+')
@@ -1232,21 +1231,26 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
 
     app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("sim").run()
     sim = cards()
-    first = query(queries.ACCOUNT_OVERVIEW).set_index("run_id").loc["run-trend", "first_equity"]
     assert "Running" in sim["Momentum Trend"]
-    assert f"{113200.0 / first - 1.0:+.2%}" in sim["Momentum Trend"]
+    # The deployment's return: run-trend-2 made 2,600 and run-trend 13,200 on 100,000.
+    assert "+15.80%" in sim["Momentum Trend"]
     # A recorded shutdown is Stopped, not Stalled; a name that may be cut is the button's help.
     assert '"run-state state-stopped">Stopped<' in sim["btc_atr_breakout"]
     assert "Stalled" not in sim["btc_atr_breakout"]
     long_name = "funding_rate_arb_binance_btcusdt_perp"
     assert long_name in sim and f'card-name">{long_name}</div>' in sim[long_name]
     assert next(b for b in app.button if b.label == long_name).help.startswith(long_name)
-    # Footer notes that may be cut are the hover text too; a footer that fits adds none.
-    assert (
-        next(b for b in app.button if b.label == "Momentum Trend").help
-        == "Momentum Trend  \n\u2022 Mode: Sim  \n\u2022 Notes: 2 open positions \u00b7 2 runs"
-    )
-    assert not next(b for b in app.button if b.label == "Opening Range").help
+    # A polling card's hover says what its return covers, and carries footer notes that may
+    # be cut; a footer that fits adds none.
+    trend = next(b for b in app.button if b.label == "Momentum Trend").help.split("  \n")
+    assert trend[0] == "Momentum Trend" and trend[1].endswith("over 2 runs")
+    assert trend[1].startswith("\u2022 Total Return: since the deployment started ")
+    assert trend[2:] == [
+        "\u2022 Equity: the newest run's",
+        "\u2022 Notes: 2 open positions \u00b7 2 runs",
+    ]
+    opening = next(b for b in app.button if b.label == "Opening Range").help
+    assert opening.endswith("over 1 run  \n\u2022 Equity: the newest run's")
 
     app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("backtest").run()
     backtest = cards()
@@ -1283,12 +1287,15 @@ def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch)
         "Total Return",
         "Net P&L (USD)",
         "Max Drawdown",
-        "Period Sharpe",
-        "Period Sortino",
+        "Sharpe (ann.)",
+        "Sortino (ann.)",
         "Trades",
         "Win Rate",
         "Profit Factor",
+        "Trade Sharpe",
     ]
+    # The account's figures and its trades' each fill a row of their own.
+    assert [len(row) for row in fromstring(strip).findall("./div[@class='kpi-row']")] == [5, 4]
     icons = fromstring(strip).findall(".//button[@class='hint-icon']")
     assert len(icons) == len(labels)
     for icon, label in zip(icons, labels, strict=True):
@@ -1403,10 +1410,21 @@ def _labels(table) -> dict[str, dict]:
     return json.loads(table.proto.columns)
 
 
-def _positions_page(monkeypatch, reshape=lambda sql, frame: frame):
-    from tests.console.sample_data import query
+def _reading(reshape):
+    """The sample's rows through ``reshape``; a page of events comes from the reshaped events."""
+    from tests.console.sample_data import event_page, query
 
-    monkeypatch.setattr(db, "query", lambda sql, params=(): reshape(sql, query(sql, params)))
+    def read(sql, params=()):
+        if sql in (queries.POSITION_EVENT_COUNT, queries.POSITION_EVENT_PAGE):
+            events = read(queries.POSITION_EVENTS, (*params[:2], queries.HISTORY_ROWS))
+            return event_page(queries.oldest_first(events), sql, params)
+        return reshape(sql, query(sql, params))
+
+    return read
+
+
+def _positions_page(monkeypatch, reshape=lambda sql, frame: frame):
+    monkeypatch.setattr(db, "query", _reading(reshape))
     app = _strategy_app("Positions").run()
     assert not app.exception
     return app
@@ -1482,6 +1500,50 @@ def test_events_closed_trades_refuse_show_the_reason_and_leave_the_page_readable
         assert app.metric
     else:
         assert "event_type" in app.dataframe[-1].value.columns
+
+
+def test_position_events_page_through_every_fill_newest_first(monkeypatch) -> None:
+    """The table pages through the database: a run's oldest fill is reachable, however many."""
+    from librae.console import common
+
+    from tests.console.sample_data import (
+        LONG_RUN,
+        LONG_SYMBOL,
+        _long_end,
+        _long_events,
+        preview_query,
+    )
+
+    reads = []
+
+    def read(sql, params=()):
+        reads.append((sql, params))
+        return preview_query(sql, params)
+
+    monkeypatch.setattr(db, "query", read)
+    app = _strategy_app("Positions")
+    app.session_state[common.STRATEGY_KEY] = "Night Long"
+    app.session_state[common.MODE_KEY] = "backtest"
+    app.run()
+    assert not app.exception
+    fills = _long_events(_long_end()).iloc[::-1].reset_index(drop=True)
+    assert len(fills) > queries.HISTORY_ROWS / 10
+    notes = " ".join(e.proto.body for e in app.get("html") if "field-note" in e.proto.body)
+    assert f"1–100 of {len(fills):,}, newest first" in notes
+    table = app.dataframe[-1].value
+    assert list(table["ts"]) == list(fills["ts"].iloc[:100])
+    pages = [(sql, p) for sql, p in reads if sql == queries.POSITION_EVENT_PAGE]
+    assert pages[-1][1] == (LONG_RUN, "TWD-night", LONG_SYMBOL, 100, 0)
+
+    key = f"librae_positions_event_page_{LONG_RUN}_TWD-night"
+    last = -(-len(fills) // 100)
+    app.number_input(key=key).set_value(last).run()
+    assert list(app.dataframe[-1].value["ts"]) == list(fills["ts"].iloc[(last - 1) * 100 :])
+    # A larger page keeps the reader on a page that exists.
+    app.segmented_control(key="librae_positions_event_rows").set_value(500).run()
+    assert not app.exception
+    assert app.number_input(key=key).value == -(-len(fills) // 500)
+    assert len(app.dataframe[-1].value) == len(fills) - (-(-len(fills) // 500) - 1) * 500
 
 
 def test_bars_held_is_blank_on_fills_that_open_or_add(monkeypatch) -> None:
@@ -1575,20 +1637,27 @@ def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> No
         "Version",
     ]
     rows = table.set_index("run_id")
-    # Return and drawdown read as the Strategy page's KPIs do, from the account's curve.
+    # Return and Max Drawdown read as on the Strategy page: a backtest's from its curve and
+    # stored summary, a sim run's over its deployment, where run-trend-2 made 2,600 and
+    # run-trend 13,200 on 100,000.
     overview = query(queries.ACCOUNT_OVERVIEW).set_index("run_id")
-    trend = overview.loc["run-trend"]
-    assert rows.loc["run-trend", "return_pct"] == pytest.approx(
-        (trend["equity"] / trend["first_equity"] - 1) * 100
+    backtest = overview.loc["run-backtest"]
+    assert rows.loc["run-backtest", "return_pct"] == pytest.approx(
+        (backtest["equity"] / backtest["first_equity"] - 1) * 100
     )
-    drawdown = query(queries.RECENT_DRAWDOWNS).set_index("run_id").loc["run-trend", "max_drawdown"]
-    assert rows.loc["run-trend", "max_drawdown_pct"] == pytest.approx(drawdown * 100)
+    drawdown = (
+        query(queries.RECENT_DRAWDOWNS).set_index("run_id").loc["run-backtest", "max_drawdown"]
+    )
+    assert rows.loc["run-backtest", "max_drawdown_pct"] == pytest.approx(drawdown * 100)
+    assert rows.loc["run-trend", "return_pct"] == pytest.approx(15.8)
+    assert rows.loc["run-trend", "max_drawdown_pct"] == pytest.approx(0.0)
     assert rows.loc["run-trend", "equity_text"] == f"{FINAL_EQUITY['run-trend']:,.0f} USD"
     assert rows.loc["run-trend", "positions"] == "2"
     assert rows.loc["run-backtest", "positions"] == "flat"
     assert pd.isna(rows.loc["run-signals", "equity_text"])
     assert labels["return_pct"]["type_config"]["format"] == "%+.2f%%"
-    assert "50,000 equity points" in labels["max_drawdown_pct"]["help"]
+    assert "cumulative P&L" in labels["max_drawdown_pct"]["help"]
+    assert "every equity point" in labels["max_drawdown_pct"]["help"]
     assert "Run ID" in labels["strategy_name"]["help"]
 
 
@@ -1607,14 +1676,13 @@ def _price_chart(monkeypatch, reshape=lambda sql, frame: frame):
     """Run the Positions page; the bar ranges asked for and the chart specs drawn."""
     from librae.console import charts
 
-    from tests.console.sample_data import query
-
     ranges, specs = [], []
+    through = _reading(reshape)
 
     def read(sql, params=()):
         if sql == queries.RUN_BARS_BETWEEN:
             ranges.append(params[2:4])
-        return reshape(sql, query(sql, params))
+        return through(sql, params)
 
     monkeypatch.setattr(db, "query", read)
     monkeypatch.setattr(charts, "show", lambda spec, key: specs.append(spec))
@@ -1627,7 +1695,8 @@ def test_the_price_chart_opens_on_the_latest_window_and_loads_only_that_range(mo
 
     assert not app.exception
     (start, end) = ranges[-1]
-    assert end - start == pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS)
+    # The range runs to the end of the newest bar's hour, the last instant BETWEEN includes.
+    assert end - start == pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS + 1) - _INSTANT
     spec = specs[-1]
     assert not spec["fit_all"]
     bar_times = {row[0] for row in spec["series"][0]["data"]}
@@ -1667,7 +1736,7 @@ def test_selecting_a_closed_trade_shows_the_bars_around_it(monkeypatch) -> None:
         for m in spec["markers"]
     )
     pad = pd.Timedelta(hours=queries.TRADE_PAD_BARS)
-    assert (start, end) == (entry - pad, exit_ + pad)
+    assert (start, end) == (entry - pad, exit_ + pad + pd.Timedelta(hours=1) - _INSTANT)
     assert len(spec["series"][0]["data"]) == (end - start) // pd.Timedelta(hours=1) + 1
 
     _select_trade(app, None)
@@ -1718,7 +1787,8 @@ def test_a_new_closed_trade_clears_the_selection_instead_of_moving_it(monkeypatc
     assert len(app.dataframe[1].value) == shown + 1
     assert not specs[-1]["fit_all"]
     (start, end) = ranges[-1]
-    assert end - start == pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS)
+    # The range runs to the end of the newest bar's hour, the last instant BETWEEN includes.
+    assert end - start == pd.Timedelta(hours=queries.DEFAULT_WINDOW_BARS + 1) - _INSTANT
 
 
 def _two_symbols(monkeypatch):
@@ -1898,7 +1968,10 @@ def test_a_hedge_trade_is_listed_and_charted_under_each_of_its_symbols(monkeypat
     start, end = ranges[-1]
     pad = pd.Timedelta(hours=queries.TRADE_PAD_BARS)
     assert specs[-1]["fit_all"]
-    assert (start, end) == (trades["entry_at"].iloc[0] - pad, trades["exit_at"].iloc[0] + pad)
+    assert (start, end) == (
+        trades["entry_at"].iloc[0] - pad,
+        trades["exit_at"].iloc[0] + pad + pd.Timedelta(hours=1) - _INSTANT,
+    )
 
     (symbol,) = [s for s in app.selectbox if s.label == "Symbol"]
     symbol.set_value("ETHUSDT").run()
@@ -2046,7 +2119,6 @@ def test_a_bankrupt_account_says_so_on_the_performance_page(monkeypatch) -> None
         "import pandas as pd\n"
         f"run = pd.Series({{'run_id': {BANKRUPT_RUN!r}, 'mode': 'sim', 'timeframe': 'H1'}})\n"
         "performance.render(common.Selection(run, 'USD-main', 'USD'))",
-        default_timeout=30,
     ).run()
     assert not app.exception
     note = _html(app, 'class="state-note"')
@@ -2117,7 +2189,13 @@ def test_the_stylesheet_surfaces_match_the_theme_the_app_sets() -> None:
     assert "var(--tag-bg)" in tag and "var(--tag-border)" in tag and "var(--tag-text)" in tag
     phone = css.split("@media (max-width: 640px)", 1)[1]
     assert "var(--tile-pad)" in phone and "padding: 14px" not in phone
-    assert "repeat(2, minmax(0, 1fr))" in phone
+    # A phone's strip is two tiles a line; the strip's own width decides, as the sidebar
+    # takes its share of a wider window.
+    narrow = css.split("@container (width < 560px)", 1)[1].split("}\n}", 1)[0]
+    assert (
+        ".kpi-row { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }"
+        in narrow
+    )
     assert "var(--surface-page)" in css and "color: var(--text-on-accent)" in css
     assert re.search(r"(?m)^\.kpi \{[^}]*var\(--tile-pad\)", css)
     assert re.search(
@@ -2189,7 +2267,6 @@ def test_the_signal_page_shares_the_header_without_an_account_and_marks_one_card
         "from librae.console import common\n"
         "from librae.console.views import signal\n"
         "common.sidebar()\nsignal.render()",
-        default_timeout=30,
     ).run()
     assert not app.exception
     refresh = [b for b in app.button if b.key == "librae_signal_refresh"]
@@ -2211,7 +2288,6 @@ def test_a_stopped_strategy_shows_stopped_in_its_chip_card_and_overview(monkeypa
         "st.session_state.setdefault(common.MODE_KEY, 'sim')\n"
         "st.session_state.setdefault(common.STRATEGY_KEY, 'btc_atr_breakout')\n"
         "common.sidebar()\nstrategy.render()",
-        default_timeout=30,
     ).run()
     assert not app.exception and app.session_state["librae_run_id"] == STOPPED_RUN
     head = _html(app, 'class="strategy-head"')
@@ -2344,7 +2420,6 @@ def test_a_strategy_with_one_run_has_nothing_to_compare_in_settings(monkeypatch)
         "st.session_state.setdefault(common.STRATEGY_KEY, 'Funding Carry')\n"
         "st.session_state.setdefault(common.MODE_KEY, 'live')\n"
         "common.sidebar()\nstrategy.render()",
-        default_timeout=30,
     ).run()
     assert not app.exception
     assert any("no other run to compare" in info.value for info in app.info)
@@ -2456,8 +2531,12 @@ def test_every_column_and_metric_hover_follows_the_hover_format() -> None:
         performance._TRADES,
         performance._WIN_RATE,
         performance._PROFIT_FACTOR,
-        performance._SHARPE,
-        performance._SORTINO,
+        *(
+            performance._ratio_tip(name, kpi, deployment=deployment)
+            for name in ("Sharpe", "Sortino")
+            for deployment in (False, True)
+            for kpi in ({"per_year": 365, "risk_days": 12}, {"per_year": None, "risk_days": 900})
+        ),
         *queries.RUN_INFO_HINTS.values(),
     ]
     assert len(helps) > 25
@@ -2492,14 +2571,13 @@ def test_every_hover_the_pages_draw_follows_the_hover_format(monkeypatch) -> Non
     apps += [_strategy_app(section) for section in (*SECTIONS, "Settings")]
     shown: list[str] = []
     for app in apps:
-        app.run(timeout=30)
+        app.run()
         assert not app.exception
         shown += _drawn_hovers(app)
     signal = AppTest.from_string(
         "from librae.console import common\n"
         "from librae.console.views import signal\n"
         "common.sidebar()\nsignal.render()",
-        default_timeout=30,
     ).run()
     signal.segmented_control(key=common.SIGNAL_FILTER_KEY).set_value("backtest").run()
     next(b for b in signal.button if b.label == "Signal Lab").click().run()
