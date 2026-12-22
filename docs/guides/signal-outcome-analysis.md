@@ -34,13 +34,18 @@ pattern.
 - Analyze one symbol at a time. Cross-sectional aggregation belongs in the
   research layer, where weighting and sampling assumptions can be explicit.
 - A signal observed on bar T uses the next observed bar's selected price field
-  as its reference. Offset 1 begins on the observed bar after that reference.
+  as its reference. Offset 1 is the observed bar after that reference bar, so
+  offset N ends at the same close whichever field is selected: from `open` it
+  spans the reference bar and N more, from `close` N bars.
 - `direction` is explicit and independent of whether the source event is
   labeled entry or exit.
 - Returns, MFE, and MAE are gross hypothetical percentage outcomes. They do
   not include commissions, slippage, liquidity, position sizing, or other
   execution constraints.
-- MFE and MAE are non-negative excursion magnitudes.
+- MFE and MAE are non-negative excursion magnitudes. From an `open` reference
+  they include the reference bar's own high and low; from any other field they
+  start on the bar after it, because nothing follows a `close` and what follows
+  a `high` or `low` inside its bar is unknown.
 - Recent signals have shorter forward histories. Compare the valid sample count
   at each horizon instead of assuming a constant denominator.
 

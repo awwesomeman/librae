@@ -54,6 +54,7 @@ def _body(selected: common.Selection) -> None:
         help=ui.help_tip(
             "Price that returns are measured from",
             "Taken from the first bar after the signal",
+            "Open: best and worst moves include that bar's own range",
         ),
     )
     symbols = db.query(queries.SIGNAL_SYMBOLS, (run_id, signal_type))["symbol"].tolist()
@@ -142,7 +143,7 @@ def _analysis(
 
     with st.spinner("Measuring forward outcomes"):
         outcomes = _outcomes(signals["ts"], bars, int(n), direction, price_col)
-    ui.section_header("Forward Outcomes", f"Measured over {n} bars")
+    ui.section_header("Forward Outcomes", f"To the close {n} bars after the reference bar")
     cols = st.columns(3)
     cols[0].metric(f"Mean Return T+{n}", _pct(outcomes["forward_return"].mean()))
     cols[1].metric(
@@ -157,7 +158,7 @@ def _analysis(
     cols[2].metric("Signals Measured", len(outcomes))
 
     if outcomes.empty:
-        st.info(f"No signal has {n} bars after it yet.")
+        st.info(f"No signal has {n} bars after its reference bar yet.")
         return
     stats = queries.rolling_signal_stats(outcomes, int(k))
     ui.section_header("Outcome Trends")

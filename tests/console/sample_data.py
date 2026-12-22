@@ -211,16 +211,14 @@ def trade_excursions(params: tuple, bars_of) -> pd.DataFrame:
     holding the exit its open, one holding both nothing, as the SQL's CASE does.
     """
     rows = []
-    for trade, run_id, symbol, entry_at, exit_at, step in zip(*params, strict=True):
+    for trade, run_id, symbol, entry_at, exit_at, price, step in zip(*params, strict=True):
         step = pd.Timedelta(seconds=step)
         bars = bars_of(run_id, symbol, entry_at - step, exit_at)
         bars = bars[(bars["ts"] > entry_at - step) & (bars["ts"] < exit_at)]
         ends = bars["ts"] + step
-        whole, first, last = (
-            (bars["ts"] >= entry_at) & (ends <= exit_at),
-            (bars["ts"] < entry_at) & (ends <= exit_at),
-            (bars["ts"] >= entry_at) & (ends > exit_at),
-        )
+        from_open = (bars["ts"] > entry_at) | ((bars["ts"] == entry_at) & (bars["open"] == price))
+        to_close = ends <= exit_at
+        whole, first, last = from_open & to_close, ~from_open & to_close, from_open & ~to_close
         lows = pd.concat([bars["low"][whole], bars["close"][first], bars["open"][last]])
         highs = pd.concat([bars["high"][whole], bars["close"][first], bars["open"][last]])
         rows.append((trade, len(bars), lows.min(), highs.max()))
@@ -553,7 +551,8 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
     frame = query(sql, params)
     if sql == queries.TRADE_EVENTS and params[1] == "USD-main":
         earlier = "run-trend-2" if "run-trend-2" in params[0] else "first"
-        # Each trade fills at the open of the bars it spans, so its excursions are the bars'.
+        # Each trade fills at the open of the bars it spans, so its excursions are the bars',
+        # except the first's, which counts its close: these rows hold no opening fill.
         opens = query(queries.RUN_BARS_BETWEEN, ("run-trend", "BTCUSDT", days[0], end))
         opens = opens.set_index("ts")["open"]
         closes = (

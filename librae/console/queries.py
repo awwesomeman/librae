@@ -437,7 +437,8 @@ def pooled_trades(events: pd.DataFrame, financing: pd.DataFrame) -> pd.DataFrame
     """The closed trades of every run in ``TRADE_EVENTS`` rows, with their ``run_id``.
 
     Financing is attributed and legs grouped within each run, as ``closed_trades`` does for
-    one, before the runs are pooled.
+    one, before the runs are pooled. ``opening_price`` is that of the fill that opened the
+    trade, NaN when no run in ``events`` recorded it.
     """
     flows = {key: rows for key, rows in financing.groupby("run_id")} if not financing.empty else {}
     parts = [
@@ -449,8 +450,17 @@ def pooled_trades(events: pd.DataFrame, financing: pd.DataFrame) -> pd.DataFrame
     parts = [part for part in parts if not part.empty]
     if not parts:
         empty = closed_trades(events.iloc[:0], financing.iloc[:0])
-        return empty.assign(entry_price=np.nan, exit_price=np.nan, run_id=None)
-    return pd.concat(parts, ignore_index=True)
+        return empty.assign(
+            entry_price=np.nan, exit_price=np.nan, run_id=None, opening_price=np.nan
+        )
+    trades = pd.concat(parts, ignore_index=True)
+    opened = events[events["event_type"] == "open"].drop_duplicates(["symbol", "ts"], keep="last")
+    prices = pd.Series(
+        opened["price"].astype(float).to_numpy(),
+        index=[opened["symbol"], pd.to_datetime(opened["ts"], utc=True)],
+    )
+    keys = [trades["symbol"], pd.to_datetime(trades["entry_at"], utc=True)]
+    return trades.assign(opening_price=prices.reindex(pd.MultiIndex.from_arrays(keys)).to_numpy())
 
 
 def _with_fill_prices(trades: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
@@ -498,24 +508,27 @@ def trade_stats(trades: pd.DataFrame) -> dict[str, float]:
 # its low and high. Inside a bar the order of prices is unknown, so a bar holding the entry fill
 # counts only its close, the one price known to follow the fill, and a bar holding the exit fill
 # only its open; one holding both counts nothing. A fill at a bar's open, as a market order on
-# the next bar is, leaves that bar whole. ``bars`` counts the stored bars the trade's span
-# touched: none means the run stored no bars there, not a quiet market. The parameters are
-# parallel arrays, one entry per trade: its index, run, symbol, entry and exit time and the
-# run's bar length in seconds. Each trade is one range seek on the (run_id, symbol, ts) index.
+# the next bar is, leaves that bar whole. Backtest and sim stamp a limit reached inside a bar with
+# the bar's start too, so the opening fill's price tells the two apart. ``bars`` counts the stored
+# bars the trade's span touched: none means the run stored no bars there, not a quiet market. The
+# parameters are parallel arrays, one entry per trade: its index, run, symbol, entry and exit
+# time, the price of the fill that opened it and the run's bar length in seconds. Each trade is
+# one range seek on the (run_id, symbol, ts) index.
 TRADE_EXCURSIONS = """
     SELECT t.trade, count(b.ts) AS bars,
-      min(CASE WHEN b.ts >= t.entry_at AND b.ts + make_interval(secs => t.step) <= t.exit_at
-                 THEN b.low
-               WHEN b.ts + make_interval(secs => t.step) <= t.exit_at THEN b.close
-               WHEN b.ts >= t.entry_at THEN b.open END) AS low,
-      max(CASE WHEN b.ts >= t.entry_at AND b.ts + make_interval(secs => t.step) <= t.exit_at
-                 THEN b.high
-               WHEN b.ts + make_interval(secs => t.step) <= t.exit_at THEN b.close
-               WHEN b.ts >= t.entry_at THEN b.open END) AS high
+      min(CASE WHEN b.from_open AND b.to_close THEN b.low
+               WHEN b.to_close THEN b.close
+               WHEN b.from_open THEN b.open END) AS low,
+      max(CASE WHEN b.from_open AND b.to_close THEN b.high
+               WHEN b.to_close THEN b.close
+               WHEN b.from_open THEN b.open END) AS high
     FROM unnest(%s::int[], %s::text[], %s::text[], %s::timestamptz[], %s::timestamptz[],
-                %s::int[]) AS t(trade, run_id, symbol, entry_at, exit_at, step)
+                %s::float8[], %s::int[])
+      AS t(trade, run_id, symbol, entry_at, exit_at, opening_price, step)
     LEFT JOIN LATERAL (
-      SELECT DISTINCT ON (ts) ts, open, high, low, close
+      SELECT DISTINCT ON (ts) ts, open, high, low, close,
+        ts > t.entry_at OR (ts = t.entry_at AND open = t.opening_price) AS from_open,
+        ts + make_interval(secs => t.step) <= t.exit_at AS to_close
       FROM run_bars
       WHERE run_id = t.run_id AND symbol = t.symbol
         AND ts > t.entry_at - make_interval(secs => t.step) AND ts < t.exit_at
@@ -558,6 +571,7 @@ def excursion_params(trades: pd.DataFrame, timeframes: pd.DataFrame) -> tuple[tu
         single["symbol"].astype(str).tolist(),
         entry_at.tolist(),
         exit_at.tolist(),
+        single["opening_price"].tolist(),
         step.tolist(),
     ), bars
 

@@ -277,7 +277,9 @@ version and the two fills (`queries.TRADE_EXCURSIONS`, one index range read per
 trade). Inside a bar the order of prices is unknown, so a bar holding the entry
 fill counts only its close, one holding the exit fill only its open, and one
 holding both nothing; a fill at a bar's open, as a market order on the next bar
-is, leaves that bar whole. A multi-leg trade, or one with no stored bars, has
+is, leaves that bar whole. Backtest and sim stamp a limit reached inside a bar
+with the bar's start too, so an entry is at the open only when its fill price is
+the bar's open. A multi-leg trade, or one with no stored bars, has
 none. Its tiles are Avg MAE, Worst MAE and Edge Ratio, average MFE over average
 MAE with both in its hover; unlike Faith's e-ratio it is not normalized by
 volatility (ATR) and runs to the exit, not over a fixed number of bars. Its

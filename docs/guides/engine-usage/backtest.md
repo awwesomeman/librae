@@ -371,7 +371,9 @@ Charting or reporting on any of these DataFrames is caller-owned; see
 MFE/MAE are gross, direction-adjusted percentage-point price excursions;
 costs and notional-weighted portfolio risk remain separate metrics. Adds
 change the weighted-average basis prospectively, while reductions preserve
-it. Full high/low ranges count only between events. On an event bar, analytics
+it. Full high/low ranges count between events and on a bar an event fills at the
+open of, as a market order does. On any other event bar, analytics
 use explicit fill-price state observations because OHLCV cannot establish
 whether the bar extrema occurred before or after the fill. Exact intrabar
-excursion therefore requires finer-grained data.
+excursion therefore requires finer-grained data. The post-entry envelope counts
+its horizons from the bar after the anchor's either way.
