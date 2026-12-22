@@ -16,10 +16,8 @@ import pandas as pd
 
 from librae.console import tz
 from librae.core.metrics import (
-    SignalDirection,
     SignalPriceColumn,
     closed_trades,
-    compute_signal_outcomes,
     drawdown_from_peak,
     solvent_length,
     summarize_performance,
@@ -1261,11 +1259,12 @@ RUN_BARS_BETWEEN = """
     LIMIT %s
 """
 
+# Which symbols a run recorded signals for, and from which feature column.
 SIGNAL_SYMBOLS = """
-    SELECT DISTINCT symbol
+    SELECT DISTINCT signal_type, symbol
     FROM signal_events
-    WHERE run_id = %s AND signal_type = %s
-    ORDER BY symbol
+    WHERE run_id = %s
+    ORDER BY signal_type, symbol
 """
 
 SIGNALS = """
@@ -1953,62 +1952,115 @@ def signal_markers(signals: pd.DataFrame, bars: pd.DataFrame, label: str) -> pd.
     return pd.DataFrame({"ts": placed["ts"], "price": placed["close"], "label": label})
 
 
-def signal_outcomes_at(
+# Horizons the Signal page always lists, in bars after the reference bar.
+SIGNAL_HORIZONS = (1, 4, 12, 24)
+# Below this many signals an average says little, and the page says so.
+FEW_SIGNALS = 30
+# Bars averaged for how volatile it was before a signal. One or two bars are too noisy to tell a
+# volatile stretch from a calm one, so this does not shrink with the horizon.
+RANGE_LOOKBACK = 12
+
+
+def forward_moves(bars: pd.DataFrame, horizon: int, price_col: SignalPriceColumn) -> pd.DataFrame:
+    """What price did after every bar, measured as ``compute_signal_outcomes`` measures a signal.
+
+    ``forward_return`` runs from the next bar's ``price_col`` to the close ``horizon`` bars after
+    that bar, and ``range`` is the highest less the lowest price on the way, the function's MFE
+    plus MAE; both are fractions of the reference price, up positive. ``range_before`` is the
+    average bar's range over the ``RANGE_LOOKBACK`` bars up to and including this one.
+    Every bar is measured, not only the ones with a signal, so whole columns are shifted instead
+    of walking bar by bar.
+    """
+    price = bars[price_col].shift(-1)
+    ahead = -(horizon + 1)
+    # From an open the reference bar's own range follows it; from any other price it does not.
+    span = horizon + 1 if price_col == "open" else horizon
+    highs, lows = bars["high"].rolling(span).max(), bars["low"].rolling(span).min()
+    bar_range = (bars["high"] - bars["low"]) / bars["close"]
+    highest, lowest = np.maximum(highs.shift(ahead), price), np.minimum(lows.shift(ahead), price)
+    return pd.DataFrame(
+        {
+            "ts": bars["ts"],
+            "forward_return": bars["close"].shift(ahead) / price - 1,
+            "range": (highest - lowest) / price,
+            "range_before": bar_range.rolling(RANGE_LOOKBACK).mean(),
+        }
+    )
+
+
+def signal_moves(
     signal_ts: pd.Series,
     bars: pd.DataFrame,
     horizon: int,
-    direction: SignalDirection,
     price_col: SignalPriceColumn,
+    timezone: str = "UTC",
 ) -> pd.DataFrame:
-    """Per-signal forward return, MFE and MAE at ``horizon`` bars, as fractions.
+    """Each measured signal's ``forward_moves``, beside those of bars without a signal.
 
-    Delegates to ``compute_signal_outcomes``, so the console and a Python
-    report agree on the reference bar and the offsets. Signals without
-    ``horizon`` bars after their reference bar, or older than the first bar
-    loaded, are left out.
+    ``usual_return`` and ``usual_range`` average the bars without a signal at the signal's time of
+    day in ``timezone``, as volume and volatility follow the clock. ``similar_range`` averages only
+    those whose ``range_before`` was in the same fifth: what volatility that was already high
+    explains is in it too. Each is NaN for a signal with no such bar. Signals older than the first
+    bar, or without ``horizon`` bars after their reference bar, are left out.
     """
-    columns = ["ts", "forward_return", "mfe", "mae"]
-    if not bars.empty:
-        signal_ts = signal_ts[signal_ts >= bars["ts"].iloc[0]]
-    if signal_ts.empty or bars.empty:
-        return pd.DataFrame(columns=columns)
-    outcomes = compute_signal_outcomes(
-        list(signal_ts),
-        bars.set_index("ts"),
-        max_periods=horizon,
-        direction=direction,
-        price_col=price_col,
+    moves = forward_moves(bars, horizon, price_col)
+    known_on = pd.DatetimeIndex(bars["ts"]).searchsorted(pd.DatetimeIndex(signal_ts), "right") - 1
+    moves["signal"] = np.isin(np.arange(len(moves)), known_on)
+    moves["clock"] = pd.DatetimeIndex(bars["ts"]).tz_convert(timezone).time
+    moves = moves.dropna(subset=["forward_return"])
+    moves["fifth"] = np.ceil(moves.groupby("clock")["range_before"].rank(pct=True) * 5)
+    quiet = moves[~moves["signal"]]
+    usual = quiet.groupby("clock").agg(
+        usual_return=("forward_return", "mean"), usual_range=("range", "mean")
     )
-    at = outcomes[outcomes["bar_offset"] == horizon]
-    out = at[columns].copy()
-    out[["forward_return", "mfe", "mae"]] = out[["forward_return", "mfe", "mae"]] / 100.0
-    return out.sort_values("ts").reset_index(drop=True)
+    similar = quiet.groupby(["clock", "fifth"]).agg(similar_range=("range", "mean"))
+    out = moves[moves["signal"]].join(usual, on="clock").join(similar, on=["clock", "fifth"])
+    return out.drop(columns=["signal", "clock", "fifth"]).reset_index(drop=True)
 
 
-def rolling_signal_stats(outcomes: pd.DataFrame, window: int) -> pd.DataFrame:
-    """Cumulative return, rolling mean return and rolling edge ratio (mean MFE / mean MAE)."""
-    out = outcomes[["ts"]].copy()
-    out["cumulative_return"] = outcomes["forward_return"].cumsum()
-    out["rolling_mean_return"] = outcomes["forward_return"].rolling(window).mean()
-    mean_mae = outcomes["mae"].rolling(window).mean().replace(0, np.nan)
-    out["rolling_edge_ratio"] = outcomes["mfe"].rolling(window).mean() / mean_mae
+def signal_summary(moves: pd.DataFrame) -> dict[str, float]:
+    """One horizon's row of the Signal page, from ``signal_moves``.
+
+    Averages cover the signals with bars to compare with, so a difference is between like and
+    like; ``signals`` and ``similar_signals`` count them. With nothing to compare with, the
+    signals' own average return stands alone.
+    """
+    compared = moves.dropna(subset=["usual_return"])
+    similar = moves.dropna(subset=["similar_range"])
+    shown = moves if compared.empty else compared
+    own, usual = shown["forward_return"].mean(), compared["usual_return"].mean()
+    return {
+        "signals": len(shown),
+        "signal_return": own,
+        "usual_return": usual,
+        "difference": own - usual,
+        "usual_multiple": _ratio(compared["range"].sum(), compared["usual_range"].sum()),
+        "similar_signals": len(similar),
+        "similar_multiple": _ratio(similar["range"].sum(), similar["similar_range"].sum()),
+    }
+
+
+def _ratio(value: float, base: float) -> float:
+    return float(value / base) if base > 0 else float("nan")
+
+
+def signal_trends(moves: pd.DataFrame, window: int) -> pd.DataFrame:
+    """``signal_summary``'s figures over time: the difference summed signal by signal, and each
+    range multiple over the latest ``window`` signals it covers."""
+    out = moves[["ts"]].copy()
+    out["difference"] = (moves["forward_return"] - moves["usual_return"]).cumsum()
+    for column in ("usual", "similar"):
+        seen = moves.dropna(subset=[f"{column}_range"])
+        base = seen[f"{column}_range"].rolling(window).sum()
+        out[column] = seen["range"].rolling(window).sum() / base.where(base > 0)
     return out
 
 
-def edge_ratio(outcomes: pd.DataFrame) -> float:
-    """Mean MFE over mean MAE; NaN when there is no adverse excursion to divide by."""
-    mean_mae = outcomes["mae"].mean()
-    return float(outcomes["mfe"].mean() / mean_mae) if mean_mae else float("nan")
-
-
-def signal_return(
-    reference: float | None, latest_close: float | None, direction: SignalDirection
-) -> float | None:
-    """Return from a known reference; unavailable prices stay unknown."""
+def signal_return(reference: float | None, latest_close: float | None) -> float | None:
+    """Price change from a known reference; unavailable prices stay unknown."""
     if pd.isna(reference) or pd.isna(latest_close) or reference == 0:
         return None
-    sign = 1.0 if direction == "long" else -1.0
-    return sign * (float(latest_close) - float(reference)) / float(reference)
+    return (float(latest_close) - float(reference)) / float(reference)
 
 
 _MODE_ORDER = {"live": 0, "sim": 1, "backtest": 2}

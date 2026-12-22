@@ -330,6 +330,31 @@ def run_summary(rows: list[list[tuple[str, str, str, str]]]) -> None:
     )
 
 
+def figure_table(
+    columns: list[tuple[str, str]], rows: list[list[str]], *, answers: set[int], chosen: int
+) -> None:
+    """A small table of figures read as text: a row label, then one figure per column.
+
+    ``columns`` are headings with their hover text. ``answers`` are the columns the table is
+    read for, set heavier than the ones that support them; ``chosen`` is the row the charts
+    beside the table follow. It fits a phone, where a data grid would hide columns behind a
+    scroll of its own.
+    """
+    head = "".join(f'<th scope="col">{hint(label, text)}</th>' for label, text in columns)
+    body = "".join(
+        f'<tr{" class=chosen" if index == chosen else ""}><th scope="row">{escape(row[0])}</th>'
+        + "".join(
+            f"<td{' class=answer' if column in answers else ''}>{escape(value)}</td>"
+            for column, value in enumerate(row[1:], start=1)
+        )
+        + "</tr>"
+        for index, row in enumerate(rows)
+    )
+    st.html(
+        f'<div class="figures"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
+    )
+
+
 # A line's leading label: up to 24 characters ending in a colon that is followed by a space,
 # the end of the line or a full-width colon's text, so a time such as 12:30 or a URL is not one.
 _LABEL = re.compile(r"^([^:\uff1a\s][^:\uff1a]{0,23})(:(?=\s|$)|\uff1a)")

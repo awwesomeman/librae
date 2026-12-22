@@ -1,4 +1,4 @@
-"""A run's raw signals against the bars it stored, with their forward outcomes."""
+"""A run's raw signals against the bars it stored: what price did after them, and without them."""
 
 from __future__ import annotations
 
@@ -8,71 +8,265 @@ import pandas as pd
 import streamlit as st
 
 from librae.console import charts, common, db, queries, ui
+from librae.core.trading_calendar import calendar_timezone
 
 
 def _pct(value: float | None) -> str:
     return "–" if value is None or math.isnan(value) else f"{value:.2%}"
 
 
+def _change(value: float) -> str:
+    text = "–" if math.isnan(value) else f"{value:+.2%}"
+    return "0.00%" if text in ("+0.00%", "-0.00%") else text
+
+
+def _multiple(value: float) -> str:
+    return "–" if math.isnan(value) else f"{value:.2f}×"
+
+
+def _bars(count: int) -> str:
+    return f"{count} bar" if count == 1 else f"{count} bars"
+
+
 def render(selected: common.Selection) -> None:
-    _body(selected)
-
-
-def _body(selected: common.Selection) -> None:
     run_id = selected.run["run_id"]
-    controls = st.columns(4)
-    signal_type = (
-        controls[0].segmented_control(
-            "Signal",
-            ["entry", "exit"],
-            default="entry",
-            key="librae_signal_type",
+    recorded = db.query(queries.SIGNAL_SYMBOLS, (run_id,))
+    if recorded.empty:
+        st.info("This run recorded no signals.")
+        return
+    types = recorded["signal_type"].unique().tolist()
+    with st.container(horizontal=True, key="librae_signal_controls"):
+        signal_type = types[0]
+        if len(types) > 1:
+            signal_type = (
+                st.segmented_control(
+                    "Signal",
+                    types,
+                    default=types[0],
+                    key="librae_signal_type",
+                    format_func=str.title,
+                    help=ui.help_tip(
+                        "Which of the strategy's two signals to measure",
+                        "Named by the strategy, not by what the signal proves good for",
+                    ),
+                )
+                or types[0]
+            )
+        symbols = recorded.loc[recorded["signal_type"] == signal_type, "symbol"].tolist()
+        if len(symbols) > 1:
+            symbol = st.selectbox("Symbol", symbols, key="librae_signal_symbol", width=160)
+        else:
+            symbol = symbols[0]
+            ui.field("Symbol", symbol, stacked=True)
+        price_col = st.selectbox(
+            "Reference Price",
+            ["open", "close", "high", "low"],
+            key="librae_signal_price",
             format_func=str.title,
-        )
-        or "entry"
-    )
-    direction = (
-        controls[1].segmented_control(
-            "Expected Direction",
-            ["long", "short"],
-            default="long",
-            key="librae_signal_direction",
-            format_func=str.title,
+            width=160,
             help=ui.help_tip(
-                "Price direction the signal bets on",
-                "Long: returns are positive when price rises",
-                "Same for entry and exit signals",
+                "Price that returns are measured from",
+                "Taken from the first bar after the signal",
+                "Open: that bar's own range counts too",
             ),
         )
-        or "long"
-    )
-    price_col = controls[2].selectbox(
-        "Reference Price",
-        ["close", "open", "high", "low"],
-        key="librae_signal_price",
-        format_func=str.title,
-        help=ui.help_tip(
-            "Price that returns are measured from",
-            "Taken from the first bar after the signal",
-            "Open: best and worst moves include that bar's own range",
+        horizon = st.number_input(
+            "Horizon (Bars)",
+            min_value=1,
+            value=24,
+            key="librae_signal_n",
+            width=160,
+            help=ui.help_tip(
+                "Row the charts and the sentences follow",
+                "Counts the bars after the one the Reference Price is on",
+                "Any number: it joins the table when not already there",
+            ),
+        )
+        window = st.number_input(
+            "Rolling Window (Signals)", min_value=2, value=50, key="librae_signal_k", width=160
+        )
+    label = "Signal" if len(types) == 1 else f"{signal_type.title()} signal"
+    _analysis(selected, signal_type, symbol, price_col, int(horizon), int(window))
+    _snapshot(run_id, signal_type, symbol, price_col)
+    _price(run_id, signal_type, symbol, label)
+
+
+_DIRECTION_COLUMNS = [
+    (
+        "Horizon",
+        ui.tip(
+            "Bars after the one the Reference Price is on",
+            "Returns end at that last bar's close",
         ),
-    )
-    symbols = db.query(queries.SIGNAL_SYMBOLS, (run_id, signal_type))["symbol"].tolist()
-    if not symbols:
-        st.info(f"This run recorded no {signal_type} signals.")
+    ),
+    (
+        "Signal",
+        ui.tip("Average return after a signal", "Up is positive; a short earns the opposite"),
+    ),
+    (
+        "No signal",
+        ui.tip(
+            "Average return after bars without a signal",
+            "Only bars at the same time of day as the signals",
+        ),
+    ),
+    (
+        "Difference",
+        ui.tip(
+            "Signal less No signal",
+            "Positive favours a long, negative a short",
+            "Before trading costs",
+        ),
+    ),
+    ("Signals", ui.tip("Signals with bars to compare with", "The averages cover these")),
+]
+_VOLATILITY_COLUMNS = [
+    (
+        "Horizon",
+        ui.tip(
+            "Bars after the one the Reference Price is on",
+            "Range: highest less lowest price on the way",
+        ),
+    ),
+    (
+        "vs usual",
+        ui.tip(
+            "Average range after a signal ÷ without one",
+            "1.00× means the signal changes nothing",
+            "Only bars at the same time of day as the signals",
+        ),
+    ),
+    ("Signals", ui.tip("Signals with bars to compare with")),
+    (
+        "vs similar",
+        ui.tip(
+            "The same, against bars that were as volatile before",
+            "A little above 1.00× can still be recent volatility: the match is coarse",
+            f"As volatile: last {queries.RANGE_LOOKBACK} bars' average range in the same fifth",
+        ),
+    ),
+    ("Signals", ui.tip("Signals with bars as volatile before to compare with")),
+]
+
+
+@st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
+def _analysis(
+    selected: common.Selection,
+    signal_type: str,
+    symbol: str,
+    price_col: str,
+    horizon: int,
+    window: int,
+) -> None:
+    run_id = selected.run["run_id"]
+    signals = common.history(queries.SIGNALS, (run_id, signal_type, symbol))
+    bars = common.history(queries.RUN_BARS, (run_id, symbol))
+    if bars.empty:
+        st.info(
+            "This run stored no bars for this symbol, so there is nothing to measure signals "
+            f"against. {common.missing_bars(selected.run['mode'])}"
+        )
         return
-    if len(symbols) > 1:
-        symbol = controls[3].selectbox("Symbol", symbols, key="librae_signal_symbol")
+    marks = db.query(queries.LATEST_MARKS, (run_id,))
+    calendars = marks.loc[marks["symbol"] == symbol, "calendar_id"]
+    timezone = calendar_timezone(calendars.iloc[0] if len(calendars) else None)
+    horizons = sorted({*queries.SIGNAL_HORIZONS, horizon})
+    moves = {n: _moves(signals["ts"], bars, n, price_col, timezone) for n in horizons}
+    if moves[horizon].empty:
+        st.info(f"No signal has {_bars(horizon)} after its reference bar yet.")
+        return
+    rows = {n: queries.signal_summary(moves[n]) for n in horizons}
+    trends = queries.signal_trends(moves[horizon], window)
+    chosen = rows[horizon]
+    compared = not math.isnan(chosen["difference"])
+    key = f"signal_{run_id}_{signal_type}_{symbol}_{price_col}_{horizon}"
+    direction, volatility = st.container(key="librae_signal_answers").columns(2)
+    with direction:
+        ui.section_header("Direction", "For entries and exits")
+        ui.page_description(_direction_reading(chosen, horizon))
+        ui.figure_table(
+            _DIRECTION_COLUMNS,
+            [
+                [
+                    _bars(n),
+                    _change(row["signal_return"]),
+                    _change(row["usual_return"]),
+                    _change(row["difference"]),
+                    f"{row['signals']:,}",
+                ]
+                for n, row in rows.items()
+            ],
+            answers={3},
+            chosen=horizons.index(horizon),
+        )
+        if compared:
+            st.caption(
+                f"Difference over {_bars(horizon)}, added up signal by signal. A steady slope "
+                "means it keeps working; wandering around zero is noise."
+            )
+            charts.show(
+                charts.lines(trends, {"difference": "Cumulative difference"}, percent=True),
+                key=f"{key}_difference",
+            )
+    with volatility:
+        ui.section_header("Volatility", "For position size and filters")
+        ui.page_description(_volatility_reading(chosen, horizon))
+        ui.figure_table(
+            _VOLATILITY_COLUMNS,
+            [
+                [
+                    _bars(n),
+                    _multiple(row["usual_multiple"]),
+                    "0" if math.isnan(row["usual_multiple"]) else f"{row['signals']:,}",
+                    _multiple(row["similar_multiple"]),
+                    f"{row['similar_signals']:,}",
+                ]
+                for n, row in rows.items()
+            ],
+            answers={1, 3},
+            chosen=horizons.index(horizon),
+        )
+        if compared and chosen["signals"] >= window:
+            st.caption(
+                f"Both multiples over {_bars(horizon)}, for the latest {window} signals. If only "
+                "vs usual is above 1.00×, recent volatility already told you."
+            )
+            charts.show(
+                charts.lines(trends, {"usual": "vs usual", "similar": "vs similar"}),
+                key=f"{key}_multiple_{window}",
+            )
+        elif compared:
+            st.caption(f"The chart needs {window} signals; lower Rolling Window to draw it.")
+
+
+def _direction_reading(row: dict[str, float], horizon: int) -> str:
+    if math.isnan(row["difference"]):
+        return "Every bar at this time of day has a signal, so there is nothing to compare with."
+    size = f"{abs(row['difference']):.2%}"
+    if size == "0.00%":
+        finding = "about the same as without one"
     else:
-        symbol = symbols[0]
-        with controls[3]:
-            ui.field("Symbol", symbol, stacked=True)
-    _snapshot(run_id, signal_type, symbol, direction, price_col)
-    _analysis(selected, signal_type, symbol, direction, price_col)
+        finding = f"{size} {'higher' if row['difference'] > 0 else 'lower'} than without one"
+    return f"{_bars(horizon)} after a signal, price averages {finding}.{_few(row['signals'])}"
+
+
+def _volatility_reading(row: dict[str, float], horizon: int) -> str:
+    if math.isnan(row["usual_multiple"]):
+        return "No bars without a signal to compare the range with."
+    text = f"Range over {_bars(horizon)}: {row['usual_multiple']:.2f}× usual"
+    if not math.isnan(row["similar_multiple"]):
+        text += f", {row['similar_multiple']:.2f}× that of similar bars"
+    return f"{text}.{_few(row['signals'])}"
+
+
+def _few(signals: int) -> str:
+    if signals >= queries.FEW_SIGNALS:
+        return ""
+    return f" Only {signals} signal{'' if signals == 1 else 's'}: too few to judge."
 
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
-def _snapshot(run_id: str, signal_type: str, symbol: str, direction: str, price_col: str) -> None:
+def _snapshot(run_id: str, signal_type: str, symbol: str, price_col: str) -> None:
     summary = db.query(queries.SIGNAL_SUMMARY, (run_id, signal_type, symbol, queries.HISTORY_ROWS))
     if summary.empty or not summary.iloc[0]["signal_count"]:
         st.info("No signals recorded for this selection.")
@@ -84,9 +278,7 @@ def _snapshot(run_id: str, signal_type: str, symbol: str, direction: str, price_
     ui.section_header("Latest Signals")
     value = None
     if not reference.empty and not mark.empty and mark.iloc[0]["ts"] >= reference.iloc[0]["ts"]:
-        value = queries.signal_return(
-            reference.iloc[0][price_col], mark.iloc[0]["close"], direction
-        )
+        value = queries.signal_return(reference.iloc[0][price_col], mark.iloc[0]["close"])
     cols = st.columns(4)
     cols[0].metric(
         "Signals",
@@ -104,7 +296,7 @@ def _snapshot(run_id: str, signal_type: str, symbol: str, direction: str, price_
         "Since Last Signal",
         _pct(value),
         help=ui.help_tip(
-            "Return since the latest signal, in its direction",
+            "Price change since the latest signal",
             "From the Reference Price of the next bar to the latest close",
             "Blank until that next bar is stored",
         ),
@@ -112,82 +304,28 @@ def _snapshot(run_id: str, signal_type: str, symbol: str, direction: str, price_
 
 
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
-def _analysis(
-    selected: common.Selection, signal_type: str, symbol: str, direction: str, price_col: str
-) -> None:
-    ui.section_header("Signal Analysis")
-    run_id = selected.run["run_id"]
-    horizon, window = st.columns(2)
-    n = horizon.number_input("Horizon (Bars)", min_value=1, value=24, key="librae_signal_n")
-    k = window.number_input(
-        "Rolling Window (Signals)", min_value=2, value=50, key="librae_signal_k"
-    )
-
-    signals = common.history(queries.SIGNALS, (run_id, signal_type, symbol))
-    bars = common.history(queries.RUN_BARS, (run_id, symbol))
-    if bars.empty:
-        st.info(
-            "This run stored no bars for this symbol, so there is nothing to measure signals "
-            f"against. {common.missing_bars(selected.run['mode'])}"
+def _price(run_id: str, signal_type: str, symbol: str, label: str) -> None:
+    # The analysis above reads the same rows, and says so when a run holds more.
+    signals, bars = (
+        queries.oldest_first(db.query(sql, (*params, queries.HISTORY_ROWS)))
+        for sql, params in (
+            (queries.SIGNALS, (run_id, signal_type, symbol)),
+            (queries.RUN_BARS, (run_id, symbol)),
         )
+    )
+    if bars.empty:
         return
     shown = common.recent(bars)
     in_view = signals[signals["ts"] >= shown["ts"].min()]
     charts.show(
-        charts.candles_with_markers(
-            shown, queries.signal_markers(in_view, bars, f"{signal_type.title()} signal")
-        ),
+        charts.candles_with_markers(shown, queries.signal_markers(in_view, bars, label)),
         key=f"signal_price_{run_id}_{signal_type}_{symbol}",
     )
     st.caption("Markers sit at the signal bar's close; returns start from the next bar.")
 
-    with st.spinner("Measuring forward outcomes"):
-        outcomes = _outcomes(signals["ts"], bars, int(n), direction, price_col)
-    ui.section_header("Forward Outcomes", f"To the close {n} bars after the reference bar")
-    cols = st.columns(3)
-    cols[0].metric(f"Mean Return T+{n}", _pct(outcomes["forward_return"].mean()))
-    cols[1].metric(
-        f"Edge Ratio T+{n}",
-        f"{queries.edge_ratio(outcomes):.2f}" if not outcomes.empty else "–",
-        help=ui.help_tip(
-            "Average best move ÷ average worst move",
-            "Best and worst: furthest move each way within the horizon",
-            "Above 1: moves in the signal's favour are larger",
-        ),
-    )
-    cols[2].metric("Signals Measured", len(outcomes))
-
-    if outcomes.empty:
-        st.info(f"No signal has {n} bars after its reference bar yet.")
-        return
-    stats = queries.rolling_signal_stats(outcomes, int(k))
-    ui.section_header("Outcome Trends")
-    left, right = st.columns(2)
-    chart_key = f"signal_{run_id}_{signal_type}_{symbol}_{direction}_{price_col}_{n}_{k}"
-    with left:
-        ui.section_header(
-            "Cumulative Return",
-            "Sum of each signal's forward return, each counted independently",
-        )
-        charts.show(
-            charts.lines(stats, {"cumulative_return": "Cumulative return"}, percent=True),
-            key=f"{chart_key}_cumulative",
-        )
-    with right:
-        ui.section_header("Rolling Mean Return")
-        charts.show(
-            charts.lines(stats, {"rolling_mean_return": f"Rolling {k} mean return"}, percent=True),
-            key=f"{chart_key}_mean",
-        )
-    ui.section_header("Rolling Edge Ratio")
-    charts.show(
-        charts.lines(stats, {"rolling_edge_ratio": f"Rolling {k} edge ratio"}),
-        key=f"{chart_key}_edge",
-    )
-
 
 @st.cache_data(ttl=common.HISTORY_REFRESH_SECONDS, show_spinner=False)
-def _outcomes(
-    signal_ts: pd.Series, bars: pd.DataFrame, n: int, direction: str, price_col: str
+def _moves(
+    signal_ts: pd.Series, bars: pd.DataFrame, horizon: int, price_col: str, timezone: str
 ) -> pd.DataFrame:
-    return queries.signal_outcomes_at(signal_ts, bars, n, direction, price_col)
+    return queries.signal_moves(signal_ts, bars, horizon, price_col, timezone)

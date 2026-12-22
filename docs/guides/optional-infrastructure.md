@@ -436,6 +436,27 @@ they can label a standalone analysis without a portfolio backtest.
 `store_bars=True` for charts and forward outcomes. Ad-hoc signals saved
 without a run ID are not selectable in the console.
 
+The page answers two questions, each with a sentence, a table by horizon and a
+chart over time:
+
+- **Direction**, for entries and exits: the average return after a signal, after
+  bars without one, and the difference. Up is positive and there is no
+  long or short setting, as a short earns the opposite.
+- **Volatility**, for position size and filters: how far price ranges after a
+  signal as a multiple of its range after bars without one. *vs usual* compares
+  with all of them. *vs similar* compares only with those whose average range
+  over the last `queries.RANGE_LOOKBACK` bars was in the same fifth, so a signal
+  that merely follows recent volatility falls back toward 1.00×. The match is
+  coarse and leaves some of it: a synthetic signal that carries nothing else
+  still reads about 1.1×.
+
+Bars without a signal count only at the signals' time of day, in the time zone
+of the symbol's calendar, weighted by how many signals each time has. Every
+figure shows how many signals it covers. Horizons overlap and so do nearby
+signals, so the page gives no significance test. A run that recorded one signal
+type calls it Signal; the choice between Entry and Exit appears only when a run
+has both.
+
 - `LIBRAE_CONSOLE_DSN` must name a role that can only `SELECT`: the reference
   schema's `console_reader` (password `POSTGRES_CONSOLE_PASSWORD`). The
   console also opens its session read-only, and it never writes.
@@ -475,11 +496,11 @@ without a run ID are not selectable in the console.
   of each. A sim or live run stores the bars behind its decisions (see
   [data ownership](../architecture/data-ownership.md#data-acquisition-and-ownership-boundary));
   a backtest only when saved with `store_bars=True`, so one saved without it
-  has no price chart, no mark for its open positions, and no forward-return
-  statistics.
-- Signal forward returns, MFE and MAE come from
-  `librae.compute_signal_outcomes()`, so the console and an offline report
-  measure the same thing.
+  has no price chart, no mark for its open positions, and no signal
+  measurements.
+- Signal returns and ranges follow `librae.compute_signal_outcomes()`, so the
+  console and an offline report measure the same thing; the range is its MFE
+  plus its MAE.
 
 To look at the pages before running a real strategy, load the bundled fake
 rows into a development database:

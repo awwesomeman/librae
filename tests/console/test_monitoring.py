@@ -493,7 +493,7 @@ def test_signal_snapshot_reads_new_prices_without_loading_history(monkeypatch) -
     monkeypatch.setattr(db, "query", read)
     app = AppTest.from_string(
         "from librae.console.views.signals import _snapshot\n"
-        "_snapshot('run-signals', 'entry', 'BTCUSDT', 'long', 'close')",
+        "_snapshot('run-signals', 'entry', 'BTCUSDT', 'close')",
     ).run()
     assert not app.exception
     assert app.metric[-1].value == "0.00%"

@@ -172,6 +172,22 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .kpi.up .kpi-value, .card-return.up { color: var(--gain); }
 .kpi.down .kpi-value, .card-return.down { color: var(--loss); }
 .card-return { color: var(--text-muted); font-size: var(--fs-body); font-weight: var(--fw-section); line-height: var(--lh-body); }
+/* A few rows of figures read as text. The answer columns are heavier than those that support
+   them; the chosen row takes the chosen card's wash. A heading's tooltip opens from the table's
+   left edge, under the headings, so it stays on a phone's screen whichever column it is in. */
+.figures { position: relative; }
+.figures table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.figures th, .figures td { padding: 7px var(--space-2); border: 0; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+.figures :is(th, td):first-child { text-align: left; }
+.figures thead th { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
+.figures tbody :is(th, td) { color: var(--text-secondary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
+.figures tbody td.answer { color: var(--text-primary); font-weight: var(--fw-figure); }
+.figures tbody tr.chosen { background: var(--accent-wash); }
+.figures .detail-hint { position: static; }
+.figures .detail-tooltip { top: 36px; text-align: left; }
+/* The two answers sit side by side while each has room for its table. */
+.st-key-librae_signal_answers [data-testid="stHorizontalBlock"] { flex-wrap: wrap; gap: var(--space-4) var(--space-6); }
+.st-key-librae_signal_answers [data-testid="stColumn"] { flex: 1 1 340px; min-width: min(100%, 340px); }
 .st-key-librae_strategy_section { width: 100%; margin-top: var(--space-3); }
 .st-key-librae_strategy_section [role="radiogroup"] { gap: 0 24px; border-bottom: 1px solid var(--border); }
 .st-key-librae_strategy_section [role="radiogroup"] label { margin: 0; padding: 10px 0 12px; border-bottom: 2px solid transparent; }
@@ -244,6 +260,7 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
   .st-key-librae_detail { padding: var(--space-4) var(--space-4) var(--space-6); }
   .st-key-librae_strategy_section [role="radiogroup"] p { font-size: var(--fs-body); }
   [data-testid="stMetric"] > div { grid-template-columns: minmax(0, 1fr); }
+  .figures th, .figures td { padding-left: var(--space-1); padding-right: var(--space-1); }
   .settings-grid { grid-template-columns: 1fr; }
   .st-key-librae_run_controls > * { flex: 1 1 100%; width: 100% !important; }
   .st-key-librae_run_pick [data-testid="stSelectbox"] { flex: 1 1 160px; min-width: 0; width: auto !important; }

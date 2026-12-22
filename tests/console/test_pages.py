@@ -13,6 +13,8 @@ import pytest
 from librae.console import common, db, queries
 from streamlit.testing.v1 import AppTest
 
+from tests.console.signal_samples import RUNS, sample, with_signal_runs
+
 APP = Path(__file__).resolve().parents[2] / "librae" / "console" / "app.py"
 PAGES = ("runs", "strategy", "signal")
 SECTIONS = ("Performance", "Positions", "Runtime Events")
@@ -492,6 +494,123 @@ def test_signal_only_run_opens_analysis_without_an_account(monkeypatch) -> None:
     assert app.session_state[common.SIGNAL_RUN_KEY] == "run-signals"
     assert app.get("component_instance")
     assert common.ACCOUNT_KEY not in [widget.key for widget in app.segmented_control]
+
+
+def _signal_app(monkeypatch, name: str) -> AppTest:
+    """The Signal page opened on one of ``signal_samples``' runs."""
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", with_signal_runs(query))
+    app = AppTest.from_string(
+        "from librae.console import common\n"
+        "from librae.console.views import signal\n"
+        "common.sidebar()\nsignal.render()",
+    ).run()
+    app.segmented_control(key=common.SIGNAL_FILTER_KEY).set_value("backtest").run()
+    next(b for b in app.button if b.label == name).click().run()
+    assert not app.exception
+    return app
+
+
+def _figure_rows(app: AppTest) -> list[list[list[str]]]:
+    """The cells of each table of figures on the page, row by row."""
+    tables = [e.proto.body for e in app.get("html") if 'class="figures"' in e.proto.body]
+    return [
+        [
+            re.findall(r"<t[hd][^>]*>([^<]*)</t[hd]>", row)
+            for row in re.findall(r"<tr[^>]*>(.*?)</tr>", body.split("<tbody>")[1])
+        ]
+        for body in tables
+    ]
+
+
+def _page_text(app: AppTest) -> str:
+    html = " ".join(e.proto.body for e in app.get("html"))
+    return " ".join([html, *(c.value for c in app.caption)])
+
+
+@pytest.mark.parametrize("run_id", ["run-signal-direction", "run-signal-volatility"])
+def test_the_signal_page_prints_the_figures_the_queries_work_out(run_id, monkeypatch) -> None:
+    app = _signal_app(monkeypatch, RUNS[run_id])
+    bars, signals = sample(run_id)
+    direction, volatility = _figure_rows(app)
+
+    assert [row[0] for row in direction] == ["1 bar", "4 bars", "12 bars", "24 bars"]
+    for row, ranges, horizon in zip(direction, volatility, queries.SIGNAL_HORIZONS, strict=True):
+        moves = queries.signal_moves(pd.Series(signals["entry"]), bars, horizon, "open")
+        want = queries.signal_summary(moves)
+        shown = [float(cell.rstrip("%")) for cell in row[1:4]]
+        figures = [want["signal_return"], want["usual_return"], want["difference"]]
+        assert shown == pytest.approx([100 * f for f in figures], abs=0.0051)
+        assert row[4] == str(want["signals"])
+        assert ranges[1:] == [
+            f"{want['usual_multiple']:.2f}×",
+            str(want["signals"]),
+            f"{want['similar_multiple']:.2f}×",
+            str(want["similar_signals"]),
+        ]
+    # The sentence above each table repeats the row the charts follow.
+    text = _page_text(app)
+    size = direction[-1][3].lstrip("+-")
+    way = "lower" if direction[-1][3].startswith("-") else "higher"
+    assert f"24 bars after a signal, price averages {size} {way} than without one." in text
+    assert (
+        f"Range over 24 bars: {volatility[-1][1]} usual, {volatility[-1][3]} that of similar bars."
+        in text
+    )
+
+
+def test_a_horizon_of_ones_own_joins_the_table_and_drives_the_sentences(monkeypatch) -> None:
+    app = _signal_app(monkeypatch, "Direction Works")
+    app.number_input(key="librae_signal_n").set_value(6).run()
+
+    assert not app.exception
+    assert [row[0] for row in _figure_rows(app)[0]] == [
+        "1 bar",
+        "4 bars",
+        "6 bars",
+        "12 bars",
+        "24 bars",
+    ]
+    assert "6 bars after a signal, price averages" in _page_text(app)
+
+
+def test_a_run_with_one_signal_calls_it_signal_and_one_with_two_lets_you_choose(
+    monkeypatch,
+) -> None:
+    one = _signal_app(monkeypatch, "Direction Works")
+    assert "librae_signal_type" not in [w.key for w in one.segmented_control]
+    drawn = _page_text(one) + "".join(c.proto.json_args for c in one.get("component_instance"))
+    assert "Signal" in drawn and "Entry" not in drawn
+
+    two = _signal_app(monkeypatch, "Two Signals")
+    assert two.segmented_control(key="librae_signal_type").options == ["Entry", "Exit"]
+    entry = _figure_rows(two)
+    two.segmented_control(key="librae_signal_type").set_value("exit").run()
+    assert not two.exception
+    assert _figure_rows(two) != entry
+
+
+def test_a_run_with_few_signals_says_they_are_too_few_to_judge(monkeypatch) -> None:
+    app = _signal_app(monkeypatch, "Rare Signal")
+    text = _page_text(app)
+    assert text.count("Only 6 signals: too few to judge.") == 2
+    assert "The chart needs 50 signals" in text
+    assert "too few" not in _page_text(_signal_app(monkeypatch, "Random Signal"))
+
+
+def test_signals_on_every_bar_leave_nothing_to_compare_with(monkeypatch) -> None:
+    from tests.console import signal_samples
+
+    bars, _ = sample("run-signal-random")
+    everywhere = (bars, {"entry": pd.DatetimeIndex(bars["ts"])})
+    monkeypatch.setattr(signal_samples, "sample", lambda _: everywhere)
+    app = _signal_app(monkeypatch, "Random Signal")
+
+    direction, volatility = _figure_rows(app)
+    assert all(row[2:4] == ["–", "–"] and row[1] != "–" for row in direction)
+    assert all(row[1:] == ["–", "0", "–", "0"] for row in volatility)
+    assert "there is nothing to compare with" in _page_text(app)
 
 
 def test_signal_analysis_keeps_its_own_selection_and_never_reads_accounts(monkeypatch) -> None:
@@ -2599,7 +2718,7 @@ def test_every_hover_the_pages_draw_follows_the_hover_format(monkeypatch) -> Non
     """Every tip a page builds as it renders, plus each help= on its metrics and widgets."""
     from html import unescape
 
-    from librae.console import common, ui
+    from librae.console import ui
 
     from tests.console.sample_data import query
 
@@ -2624,20 +2743,14 @@ def test_every_hover_the_pages_draw_follows_the_hover_format(monkeypatch) -> Non
         app.run()
         assert not app.exception
         shown += _drawn_hovers(app)
-    signal = AppTest.from_string(
-        "from librae.console import common\n"
-        "from librae.console.views import signal\n"
-        "common.sidebar()\nsignal.render()",
-    ).run()
-    signal.segmented_control(key=common.SIGNAL_FILTER_KEY).set_value("backtest").run()
-    next(b for b in signal.button if b.label == "Signal Lab").click().run()
-    assert not signal.exception
-    shown += _drawn_hovers(signal)
+    shown += _drawn_hovers(_signal_app(monkeypatch, "Two Signals"))
 
     hovers = set(built) | {unescape(text) for text in shown}
     # The signal, event, header and control hovers are among them, not only the tables'.
     for part in (
-        "Return since the latest signal",
+        "Price change since the latest signal",
+        "Average return after a signal",
+        "Which of the strategy's two signals to measure",
         "state_recovered",
         "Check interval",
         "Reload the whole page",
