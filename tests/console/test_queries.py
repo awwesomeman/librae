@@ -353,7 +353,8 @@ def test_trade_returns_count_hedge_legs_as_one_trade_and_include_financing() -> 
     financing = pd.DataFrame([_funding(NOW - pd.Timedelta(minutes=30), "A", -2.0)])
 
     # A keeps 5 less 2 of funding on 100; the two legs net 4 on 200 of notional.
-    assert queries.trade_returns(events, financing).tolist() == pytest.approx([0.03, 0.02])
+    returns = queries.trade_list(events, financing)["net_return"]
+    assert returns.tolist() == pytest.approx([0.03, 0.02])
 
 
 def test_trade_sharpe_and_its_t_statistic_rest_on_net_trade_returns_of_every_pooled_run() -> None:
@@ -531,7 +532,7 @@ def test_trade_returns_drop_financing_older_than_cut_events(
     events = pd.DataFrame([_exit_event(NOW, "A", 5.0)])
     financing = pd.DataFrame([_funding(NOW - pd.Timedelta(days=1), "A", -2.0)])
 
-    assert queries.trade_returns(events, financing).tolist() == pytest.approx([0.05])
+    assert queries.trade_list(events, financing)["net_return"].tolist() == pytest.approx([0.05])
 
 
 def test_margin_total_is_unknown_when_any_position_lacks_it() -> None:
@@ -1533,6 +1534,29 @@ def test_a_change_in_starting_capital_starts_a_new_deployment() -> None:
     # Capital that returns to an earlier amount is still a change.
     rows.loc[rows["run_id"] == "c", "initial_cash"] = 8_000_000.0
     assert queries.deployment_segment(rows, "c").rows["run_id"].unique().tolist() == ["c"]
+
+
+def test_a_runs_own_drawdown_uses_the_deployments_measure_over_that_run() -> None:
+    days = pd.date_range("2026-01-01", periods=3, tz="UTC")
+    rows = pd.DataFrame(
+        {
+            "run_id": ["b"] * 2 + ["a"] * 3,
+            "ts": [days[1], days[2], *days],
+            "equity": [100.0, 95.0, 200.0, 230.0, 210.0],
+        }
+    )
+    table = pd.DataFrame(
+        {
+            "run_id": ["a", "b", "gone", "b"],
+            "account_id": "acct",
+            "mode": ["sim", "sim", "sim", "backtest"],
+            "max_drawdown": [None, None, None, -0.3],
+        }
+    )
+    out = queries.run_drawdowns(table, {("acct", "sim"): rows, ("other", "live"): pd.DataFrame()})
+    # 20 below the peak on 200 of starting capital, not on the peak of 230.
+    assert out.iloc[[0, 1, 3]].tolist() == pytest.approx([-0.1, -0.05, -0.3])
+    assert np.isnan(out.iloc[2])
 
 
 def test_deployment_returns_are_the_deployment_groups_total_return() -> None:

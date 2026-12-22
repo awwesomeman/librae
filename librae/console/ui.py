@@ -244,7 +244,7 @@ LONG_NOTES = 16
 def card_help(card: pd.Series) -> str | None:
     """The card's hover text, on the button over it.
 
-    A sim or live card always says what its Total Return covers. Otherwise there is hover
+    A sim or live card always says what its figures cover. Otherwise there is hover
     text only where the name or notes may be cut, and it carries them in full.
     """
     name = str(card["strategy_name"])
@@ -256,13 +256,15 @@ def card_help(card: pd.Series) -> str | None:
         since = f" {tz.local(start):%Y-%m-%d}" if start is not None and pd.notna(start) else ""
         runs = _card_runs(card)
         blank = card.get("deployment_note")
-        covers = (
-            f"Total Return: blank, as {blank}"
-            if isinstance(blank, str)
-            else f"Total Return: since the deployment started{since}, "
-            f"over {runs} run{'s' if runs != 1 else ''}"
+        if isinstance(blank, str):
+            return help_tip(name, f"Total Return and Equity: blank, as {blank}", *note)
+        return help_tip(
+            name,
+            f"Total Return: since the deployment started{since}, "
+            f"over {runs} run{'s' if runs != 1 else ''}",
+            "Equity: starting capital + net P&L over the same runs, unrealized included",
+            *note,
         )
-        return help_tip(name, covers, "Equity: the newest run's", *note)
     if not cut:
         return None
     return help_tip(name, f"Mode: {str(card['mode']).title()}", *note)
@@ -271,8 +273,8 @@ def card_help(card: pd.Series) -> str | None:
 def strategy_card(card: pd.Series, *, selected: bool) -> str:
     """One strategy's card: name, return and equity, then a footer.
 
-    ``card`` is one row of ``queries.strategy_cards``, with a sim or live card's return over
-    its deployment (``queries.with_deployment_returns``). The name takes the card's width
+    ``card`` is one row of ``queries.strategy_cards``, with a sim or live card's return and
+    equity over its deployment (``queries.with_deployment_returns``). The name takes the card's width
     and wraps to a second line, even inside one long word (``card_help`` carries what
     still does not fit). Total Return, the only coloured figure, and Equity are labelled
     rows, a dash where there is no equity yet. The footer holds the run state tag, shown
@@ -286,9 +288,10 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
         total_return = f'<span class="card-return {sign}">{card["return"]:+.2%}</span>'
     else:
         total_return = '<span class="card-return none">\u2014</span>'
-    if pd.notna(card["equity"]):
+    amount = card["equity"] if card["mode"] == "backtest" else card.get("deployment_equity")
+    if pd.notna(amount):
         currency = f" {escape(card['currency'])}" if pd.notna(card["currency"]) else ""
-        equity = f'<span class="card-equity">{card["equity"]:,.0f}{currency}</span>'
+        equity = f'<span class="card-equity">{amount:,.0f}{currency}</span>'
     else:
         equity = '<span class="card-equity none">\u2014</span>'
     figures = (

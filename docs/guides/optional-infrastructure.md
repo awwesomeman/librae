@@ -209,9 +209,12 @@ Times display in `LIBRAE_CONSOLE_TIMEZONE` (an IANA name such as
 UTC.
 
 Use **Overview** for the recent run directory; clicking a strategy name opens
-**Strategy** with that run and account. Its Return and Max Drawdown match the
-Strategy page: over the run's deployment in sim and live, and blank where the
-run has no deployment figures. **Strategy** has two surfaces: the list
+**Strategy** with that run and account. Its Return, Max Drawdown, Equity and
+Since share one scope per view. Under **Latest** a sim or live row stands for its
+strategy: the four cover the whole deployment, match the Strategy page and are
+blank where the run has no deployment figures. Under **All** a row is one run
+and the four are that run's own; a run older than the deployment history read
+has no drawdown. A backtest reads the same in both. **Strategy** has two surfaces: the list
 of strategies, then the chosen strategy's own panel. The panel's header holds
 everything that belongs to the whole run, once: the name, timeframe and one
 status chip; the Mode, Run and Account controls; when the run last updated, its
@@ -240,18 +243,43 @@ points on bars older than its predecessor's last bar; those points are drawn at
 that last bar. When an earlier run's recorded end, or the start of its last
 bar, comes after a later run's start, two runs shared the account and the group
 shows an error instead; a run that stopped without recording its end is judged
-by its last bar alone, which misses an overlap shorter than a bar. Total return
+by its last bar alone, which misses an overlap shorter than a bar.
+
+Equity in sim and live, on the card and in this group, is the deployment's: the
+first run's starting equity plus the net P&L of every run, so Equity over
+starting capital is always one plus Total Return. A run's own equity starts over
+at each redeployment. Net P&L includes unrealized P&L and is split in three
+(`queries.split_net_pnl`):
+
+| Part | What it holds |
+|---|---|
+| Closed P&L | Every exit's result: price P&L, exit costs, and its quantity's share of the entry costs and of the financing accrued so far. A partial exit counts its part, and each leg of a multi-leg order counts when it closes |
+| Open P&L | The positions the newest run holds: price P&L, less the entry costs of the quantity still held, plus the financing accrued on it |
+| Left Open P&L | The same for each run that a later one replaced while it held a position: valued at that run's last price, never closed, and held by no run now |
+
+The engine's equity is cash plus positions at their last price, so the two open
+parts are what a run's closed trades leave unexplained of its equity change.
+They need no stored bar: a missing price blanks Unrealized P&L only. A run that
+held nothing must be explained by its closed trades to within rounding; where it
+is not (a fill that was never stored, say), or the trades cannot be read, the
+three parts are blank and a caption says why. Fills and financing count up to
+the end of the bar of the run's last equity point (`queries.recorded_before`),
+so a fill of a bar still being processed waits for that bar's equity.
+
+Total return
 and max drawdown are measured against the first run's starting equity; Sharpe and Sortino
 use the daily changes of that cumulative P&L, daily P&L on a fixed capital (zero
-risk-free rate and target); trades, win rate and profit factor pool every run's closed
-trades, and are left out above `queries.TRADE_ROWS` event or
+risk-free rate and target); trades, win rate, profit factor and Trade Sharpe pool every
+run's closed trades, never an open or left-open position, and are left out above `queries.TRADE_ROWS` event or
 financing rows, because a cut could split a trade. Dark lines on the chart mark settings changes and faint lines mark
 version updates; hover for the old and new config hashes, image revisions and
 versions, plus the new run's period and return. A deployment that follows a
 capital change marks its start with a dark line that gives the old and new
-starting capital. **Current run** holds the
-account's equity, open positions, unrealized P&L and initial margin, which
-describe the selected run only. A backtest has no Deployment group: its results
+starting capital. **Current run** holds the selected run's open positions,
+unrealized P&L (price only, before costs) and initial margin at its last equity
+point. Their percentages are of that run's own equity, not the deployment's: the
+engine sizes positions and checks margin on it, and the weights under Positions
+use it too. A live fill newer than that point shows under Positions first. A backtest has no Deployment group: its results
 row covers the whole run whatever its chart draws. Return and net P&L compare
 the latest equity with the first equity point; max drawdown comes from the
 stored summary, which covers every equity point; the trade figures come from
@@ -266,8 +294,10 @@ the mean over the sample standard deviation of the closed trades' net returns
 (financing included, a multi-leg order's legs as one trade), per trade and not
 annualized. Its hover gives the t-statistic, Trade Sharpe times the square root
 of the number of trades, and that number, to say whether the mean trade is
-reliably above zero (t of 2 or more). A backtest's Trade Returns chart
-covers the same whole-run trades.
+reliably above zero (t of 2 or more). The Trade Returns chart covers the same
+trades: a backtest's whole run, or a deployment's runs, under Deployment P&L.
+With fewer than five distinct returns its bars are narrow and its axis includes
+zero, so a single trade does not fill the chart.
 
 The MAE / MFE section, at the end of Performance, rests on each
 single-leg closed trade's maximum adverse and favourable excursion: MAE is the
@@ -320,9 +350,9 @@ first, and the heading counts the cards. A card shows the strategy's name in
 full (it wraps to a second line; a name or footer that still does not fit is the
 card's hover text), the run
 state of a polling run, its equity and return, and the mode and open positions;
-in sim and live the return is the Deployment group's Total Return for the card's
+in sim and live both are the Deployment group's for the card's
 run, and the hover says when that deployment started and how many runs it
-covers, which the footer also counts, while equity stays the newest run's;
+covers, which the footer also counts;
 it stands for the strategy's newest run of the chosen mode, so a strategy with
 live and sim runs has a card under each, and choosing it opens that run. The
 chosen card is marked with the accent and its panel's top edge shares it. The
@@ -409,10 +439,12 @@ without a run ID are not selectable in the console.
 - `LIBRAE_CONSOLE_DSN` must name a role that can only `SELECT`: the reference
   schema's `console_reader` (password `POSTGRES_CONSOLE_PASSWORD`). The
   console also opens its session read-only, and it never writes.
-- Status panels (run status, equity, open positions, runtime events and latest
-  signals) rerun every `LIBRAE_CONSOLE_REFRESH_SECONDS` (default 30) as
-  Streamlit fragments. Performance, fills and signal analysis refresh every
-  five minutes. The header's whole-page Refresh button reloads every
+- Status panels (run status, strategy cards, sim and live results with their
+  current run, open positions, runtime events and latest signals) rerun every `LIBRAE_CONSOLE_REFRESH_SECONDS` (default 30) as
+  Streamlit fragments. The cards and the Deployment and Current run groups read
+  the same query on the same interval, so their figures are of one moment.
+  Backtest results, the other performance charts, fills and signal analysis
+  refresh every five minutes. The header's whole-page Refresh button reloads every
   section; the data's age and check time are in the header's hover text.
   Queries are cached for a few seconds so open tabs share database reads.
 - A run's state (Running, Market closed, Stalled, Stopped, Halted, Bankrupt) comes from one

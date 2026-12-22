@@ -569,9 +569,27 @@ def _plain(fig: go.Figure, *, height: int) -> None:
     fig.update_yaxes(gridcolor="#edf1f4", automargin=True)
 
 
+# Fewer distinct values than this do not say how wide a histogram's bars should be: Plotly
+# gives a single one a bar from 50 points below it to 50 above.
+_FEW_VALUES = 5
+
+
 def histogram(values: pd.Series, label: str) -> go.Figure:
+    """How often each range of ``values`` occurs.
+
+    A few values get narrow bars on an axis that runs from zero, so a bar's place says how
+    far from zero its value is.
+    """
     fig = go.Figure(go.Histogram(x=values, name=label, nbinsx=40, marker_color=_EQUITY_COLOR))
     _plain(fig, height=300)
     fig.update_layout(bargap=0.05)
+    if values.nunique() < _FEW_VALUES:
+        low, high = min(values.min(), 0.0), max(values.max(), 0.0)
+        width = (high - low) / 40 or 0.001
+        first = np.floor(low / width) * width
+        fig.update_traces(xbins={"start": first, "end": high + width, "size": width})
+        fig.update_xaxes(range=[low - 2 * width, high + 2 * width])
+    if len(values) < _FEW_VALUES:
+        fig.update_yaxes(dtick=1)
     fig.update_xaxes(title_text=label, tickformat="~%")
     return fig
