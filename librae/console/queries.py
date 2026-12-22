@@ -44,7 +44,9 @@ RECENT_EVENTS = 1_000
 # Runs of one strategy offered for comparison: the newest ones, by name rather than
 # among the RECENT_RUNS of every strategy.
 COMPARE_RUNS = 100
-DEPLOYMENT_RUNS = 100
+# Runs of one account and mode chained into deployments. A deployment that goes back further
+# shows no figures: cutting its first runs would move its start and every figure with it.
+DEPLOYMENT_RUNS = 1_000
 # Rows of position events, and again of financing, the trade figures read over every run they
 # pool: a deployment's runs, or a backtest. More shows no trade figures: cutting rows could
 # split a trade.
@@ -207,7 +209,7 @@ DEPLOYMENT_HISTORY = """
           AND e.ts >= d.started_at - interval '366 days'
         ORDER BY ts LIMIT 1
       ) first_point ON true
-      ORDER BY d.started_at DESC, d.run_id LIMIT %s
+      ORDER BY d.started_at DESC, d.run_id DESC LIMIT %s + 1
     )
     SELECT m.run_id, m.config_hash, m.strategy_version, m.code_revision, m.initial_cash,
            m.started_at, m.ended_at, points.ts, points.equity
@@ -250,8 +252,8 @@ class DeploymentSegment:
 
 # Why a sim or live run has no deployment figures.
 NOT_IN_HISTORY = (
-    "the run is outside its deployment history: it has no performance row, or is older "
-    f"than the account's latest {DEPLOYMENT_RUNS} runs of the mode"
+    "the run is outside its deployment history: it has no performance row, or its deployment "
+    f"goes back beyond the account's latest {DEPLOYMENT_RUNS:,} runs of the mode"
 )
 UNCHAINED = "the deployment's runs cannot be chained"
 
@@ -263,7 +265,8 @@ def deployment_segment(rows: pd.DataFrame, run_id: object) -> DeploymentSegment:
     deployment, as a track record starts over after a change in capital. Runs are in start
     order, as ``deployment_history`` chains them. A run not among the rows has no
     deployment here (``NOT_IN_HISTORY``): its rows are empty rather than another
-    deployment's.
+    deployment's. So are those of the oldest deployment when ``rows`` holds more than
+    ``DEPLOYMENT_RUNS`` runs, as its first runs may not have been read.
     """
     if rows.empty or run_id not in set(rows["run_id"]):
         return DeploymentSegment(rows.iloc[:0], None, False)
@@ -271,6 +274,8 @@ def deployment_segment(rows: pd.DataFrame, run_id: object) -> DeploymentSegment:
     cash = runs.set_index("run_id")["initial_cash"].astype(float)
     segment = cash.ne(cash.shift()).cumsum()
     chosen = segment[run_id]
+    if len(runs) > DEPLOYMENT_RUNS and chosen == segment.iloc[0]:
+        return DeploymentSegment(rows.iloc[:0], None, False)
     first = segment.index[segment == chosen][0]
     earlier = cash.shift().get(first)
     return DeploymentSegment(

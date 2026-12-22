@@ -1351,7 +1351,31 @@ def test_deployment_filters_only_account_and_mode_before_limiting_and_sampling()
     assert samples.count("e.account_id = m.account_id") == 2
     assert "generate_series" in samples and "interval '24 hours'" in samples
     assert "UTC" in samples and "/ 365" not in samples and "8760 hours" in samples
-    assert queries.DEPLOYMENT_RUNS == 100
+    # One run more than the limit is read, which tells a cut history from a full one.
+    assert samples.startswith(" + 1 )")
+
+
+def test_a_deployment_reaching_past_the_runs_read_has_no_figures(monkeypatch) -> None:
+    monkeypatch.setattr(queries, "DEPLOYMENT_RUNS", 3)
+    days = pd.date_range(NOW, periods=4)
+    rows = pd.DataFrame(
+        {
+            "run_id": list("abcd"),
+            "initial_cash": [100, 100, 200, 200],
+            "started_at": days,
+            "ended_at": pd.NaT,
+            "ts": days,
+            "equity": [100, 110, 200, 210],
+        }
+    )
+    # Four runs were read where three are allowed: more may precede run a.
+    assert queries.deployment_segment(rows, "a").rows.empty
+    assert queries.deployment_segment(rows, "b").rows.empty
+    newest = queries.deployment_segment(rows, "d")
+    assert newest.rows["run_id"].tolist() == ["c", "d"]
+    assert newest.earlier_cash == 100
+    # Within the limit nothing was cut, so the first deployment is whole.
+    assert queries.deployment_segment(rows.iloc[:3], "a").rows["run_id"].tolist() == ["a", "b"]
 
 
 def test_deployment_chains_cash_changes_across_resets_and_shared_timestamps() -> None:

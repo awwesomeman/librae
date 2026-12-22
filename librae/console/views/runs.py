@@ -25,7 +25,7 @@ _COLUMNS = {
         help=ui.help_tip(
             "Return, as Total Return on the Strategy page",
             "Sim and live: since the deployment started, across its runs",
-            "Sim and live blank: run outside its deployment history, or unchainable runs",
+            "Sim and live blank: no full deployment history for the run, or unchainable runs",
             "Backtest: latest equity ÷ initial cash − 1",
         ),
     ),
@@ -35,7 +35,7 @@ _COLUMNS = {
         help=ui.help_tip(
             "Max Drawdown, as on the Strategy page",
             "Sim and live: worst drop in cumulative P&L at daily closes (UTC) ÷ initial capital",
-            "Sim and live blank: run outside its deployment history, or unchainable runs",
+            "Sim and live blank: no full deployment history for the run, or unchainable runs",
             "Backtest: largest fall from a previous peak, over every equity point",
         ),
     ),
