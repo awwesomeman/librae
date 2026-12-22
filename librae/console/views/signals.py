@@ -145,9 +145,9 @@ def _analysis(
         outcomes = _outcomes(signals["ts"], bars, int(n), direction, price_col)
     ui.section_header("Forward Outcomes", f"To the close {n} bars after the reference bar")
     cols = st.columns(3)
-    cols[0].metric(f"Mean Return T+{n}", _pct(outcomes["forward_return"].mean()))
+    cols[0].metric(f"Mean Return, {n} Bars", _pct(outcomes["forward_return"].mean()))
     cols[1].metric(
-        f"Edge Ratio T+{n}",
+        f"Edge Ratio, {n} Bars",
         f"{queries.edge_ratio(outcomes):.2f}" if not outcomes.empty else "–",
         help=ui.help_tip(
             "Average best move ÷ average worst move",

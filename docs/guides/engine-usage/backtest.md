@@ -349,7 +349,14 @@ end-of-sample lifecycles are reported but excluded from completed-lifecycle
 summaries.
 
 Trade analytics require `Mapping[str, pd.DataFrame]`, with one sorted, unique,
-timezone-aware OHLCV frame per event symbol. Horizons advance by subsequent
+timezone-aware OHLCV frame per event symbol. `open` is required along with
+`high`, `low` and `close`, and a frame without it raises `ValueError`. Pass the
+bars the run traded on, or those it stored (`load_run_bars`): a fill counts as a
+market order at the open only when its price equals its bar's `open`, so on
+rounded or back-adjusted bars the entry bar's range silently drops out. Fills
+outside their bar's range prove such a mismatch and are logged as a warning;
+small roundings are not caught. A fill whose own bar is missing is placed in the
+bar before it. Horizons advance by subsequent
 observed bars of that symbol, never by a portfolio-wide row shift. A frame
 that names each bar's `contract` ends an anchor's horizons at its contract's
 last bar, as `compute_signal_outcomes` does: past it, the gap between two
@@ -371,9 +378,10 @@ Charting or reporting on any of these DataFrames is caller-owned; see
 MFE/MAE are gross, direction-adjusted percentage-point price excursions;
 costs and notional-weighted portfolio risk remain separate metrics. Adds
 change the weighted-average basis prospectively, while reductions preserve
-it. Full high/low ranges count between events and on a bar an event fills at the
-open of, as a market order does. On any other event bar, analytics
-use explicit fill-price state observations because OHLCV cannot establish
-whether the bar extrema occurred before or after the fill. Exact intrabar
-excursion therefore requires finer-grained data. The post-entry envelope counts
-its horizons from the bar after the anchor's either way.
+it. They cover every price known to fall while the position was held: the fills,
+the full high/low range of the bars between them and of a bar an event fills at
+the open of, as a market order does, the close of a bar filled inside, and the
+open of the bar the next event falls in. The rest of an event's bar is left out
+because OHLCV cannot establish whether its extrema came before or after the
+fill, so exact intrabar excursion requires finer-grained data. The post-entry
+envelope counts its horizons from the bar after the anchor's either way.

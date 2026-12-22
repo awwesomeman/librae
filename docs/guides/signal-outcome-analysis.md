@@ -33,19 +33,21 @@ pattern.
 
 - Analyze one symbol at a time. Cross-sectional aggregation belongs in the
   research layer, where weighting and sampling assumptions can be explicit.
-- A signal observed on bar T uses the next observed bar's selected price field
-  as its reference. Offset 1 is the observed bar after that reference bar, so
-  offset N ends at the same close whichever field is selected: from `open` it
-  spans the reference bar and N more, from `close` N bars.
+- Three bars matter: the signal's own bar, the *reference bar* right after it,
+  whose selected price field returns start from, and the bar each horizon ends
+  on. Offset N counts from the reference bar and ends at the close N observed
+  bars after it, which is N + 1 bars after the signal's. That close is the same
+  whichever field is selected: from `open` an offset spans the reference bar and
+  N more, from `close` N bars. The console's horizons count the same way.
 - `direction` is explicit and independent of whether the source event is
   labeled entry or exit.
 - Returns, MFE, and MAE are gross hypothetical percentage outcomes. They do
   not include commissions, slippage, liquidity, position sizing, or other
   execution constraints.
 - MFE and MAE are non-negative excursion magnitudes. From an `open` reference
-  they include the reference bar's own high and low; from any other field they
-  start on the bar after it, because nothing follows a `close` and what follows
-  a `high` or `low` inside its bar is unknown.
+  they include the reference bar's own high and low. What follows a `high` or
+  `low` inside its bar is unknown except the close, so from any other field they
+  count the reference bar's close and then the bars after it.
 - Recent signals have shorter forward histories. Compare the valid sample count
   at each horizon instead of assuming a constant denominator.
 

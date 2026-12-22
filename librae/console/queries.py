@@ -507,9 +507,11 @@ def trade_stats(trades: pd.DataFrame) -> dict[str, float]:
 # last version, as RUN_BARS reads them. A bar wholly between the entry and the exit fill counts
 # its low and high. Inside a bar the order of prices is unknown, so a bar holding the entry fill
 # counts only its close, the one price known to follow the fill, and a bar holding the exit fill
-# only its open; one holding both counts nothing. A fill at a bar's open, as a market order on
-# the next bar is, leaves that bar whole. Backtest and sim stamp a limit reached inside a bar with
-# the bar's start too, so the opening fill's price tells the two apart. ``bars`` counts the stored
+# only its open; one holding both adds nothing to the fills. A fill at a bar's open, as a market
+# order on the next bar is, leaves that bar whole. Backtest and sim stamp every fill with its bar's
+# start, a limit or stop reached inside the bar included: an opening fill's price tells the two
+# apart, and an exit's bar counts only its open either way. This is the library's
+# ``compute_trade_lifecycle_outcomes`` for one exit. ``bars`` counts the stored
 # bars the trade's span touched: none means the run stored no bars there, not a quiet market. The
 # parameters are parallel arrays, one entry per trade: its index, run, symbol, entry and exit
 # time, the price of the fill that opened it and the run's bar length in seconds. Each trade is
@@ -531,7 +533,7 @@ TRADE_EXCURSIONS = """
         ts + make_interval(secs => t.step) <= t.exit_at AS to_close
       FROM run_bars
       WHERE run_id = t.run_id AND symbol = t.symbol
-        AND ts > t.entry_at - make_interval(secs => t.step) AND ts < t.exit_at
+        AND ts > t.entry_at - make_interval(secs => t.step) AND ts <= t.exit_at
       ORDER BY ts, observed_at DESC NULLS LAST, available_at DESC
     ) b ON true
     GROUP BY t.trade

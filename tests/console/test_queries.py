@@ -21,6 +21,7 @@ from tests.sql_schema_check import (
     strip_non_columns,
     unknown_columns,
 )
+from tests.trade_excursion_contract import TRADE_EXCURSION_CASES, trade_excursion_bars
 
 NOW = pd.Timestamp("2026-03-01 12:00", tz="UTC")
 STATEMENTS = {
@@ -416,7 +417,7 @@ def test_excursions_count_whole_bars_and_only_what_follows_a_fill_inside_a_bar()
         ["A"] * 4,
         # At a bar's open, as a next-bar market order fills: bars 0 to 2 are whole.
         # Inside bar 0 and inside bar 3: bar 0 counts its close, bars 1-2 whole, bar 3 its open.
-        # Inside one bar from entry to exit: nothing is known.
+        # Inside one bar from entry to exit: nothing but the fills is known.
         # A limit reached inside bar 0, stamped with its start: the close alone follows it.
         [at, at + pd.Timedelta(minutes=30), at + pd.Timedelta(minutes=10), at],
         [
@@ -436,10 +437,24 @@ def test_excursions_count_whole_bars_and_only_what_follows_a_fill_inside_a_bar()
     assert rows.loc[3, ["low", "high"]].tolist() == [101, 101]
     sql = " ".join(queries.TRADE_EXCURSIONS.split())
     assert "DISTINCT ON (ts)" in sql and "ORDER BY ts, observed_at DESC NULLS LAST" in sql
-    assert "ts > t.entry_at - make_interval(secs => t.step) AND ts < t.exit_at" in sql
+    assert "ts > t.entry_at - make_interval(secs => t.step) AND ts <= t.exit_at" in sql
     assert "ts > t.entry_at OR (ts = t.entry_at AND open = t.opening_price) AS from_open" in sql
     for branch in ("THEN b.low", "THEN b.high", "THEN b.close", "THEN b.open"):
         assert branch in sql
+
+
+@pytest.mark.parametrize(("entry", "exit_", "rows", "mfe", "mae"), TRADE_EXCURSION_CASES)
+def test_excursions_are_the_librarys_for_the_same_fills(entry, exit_, rows, mfe, mae) -> None:
+    from tests.console.sample_data import trade_excursions
+
+    bars = trade_excursion_bars(rows)
+    at = [bars.index[0] + pd.Timedelta(minutes=minutes) for minutes, _ in (entry, exit_)]
+    params = ([0], ["r"], ["A"], [at[0]], [at[1]], [entry[1]], [3600])
+    read = trade_excursions(params, lambda *_: bars.rename_axis("ts").reset_index())
+    trades = pd.DataFrame({"side": ["long"], "entry_price": [entry[1]], "exit_price": [exit_[1]]})
+
+    out = queries.with_excursions(trades, read).iloc[0]
+    assert [100 * out["mfe"], 100 * out["mae"]] == pytest.approx([mfe, mae])
 
 
 def test_mae_and_mfe_are_moves_against_and_for_the_side_in_entry_price_terms() -> None:

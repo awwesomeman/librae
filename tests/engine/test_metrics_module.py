@@ -707,7 +707,7 @@ class TestComputeSignalOutcomes:
 
     @pytest.mark.parametrize("price_col", ["open", "high", "low", "close"])
     def test_only_an_open_reference_counts_its_own_bars_range(self, price_col):
-        """Nothing in a bar follows its close, and what follows its high or low is unknown."""
+        """After a high or a low, only the bar's close is known to follow."""
         ohlcv = _signal_fixture_ohlcv()
         outcome = compute_signal_outcomes(
             [ohlcv.index[0]], ohlcv, max_periods=1, price_col=price_col
@@ -717,8 +717,10 @@ class TestComputeSignalOutcomes:
         price = reference[price_col]
         held = ohlcv.iloc[1:3] if price_col == "open" else ohlcv.iloc[2:3]
         assert np.isclose(outcome["forward_return"], (forward["close"] / price - 1) * 100)
-        assert np.isclose(outcome["mfe"], max(held["high"].max() / price - 1, 0) * 100)
-        assert np.isclose(outcome["mae"], max(1 - held["low"].min() / price, 0) * 100)
+        highest = max(held["high"].max(), reference["close"], price)
+        lowest = min(held["low"].min(), reference["close"], price)
+        assert np.isclose(outcome["mfe"], (highest / price - 1) * 100)
+        assert np.isclose(outcome["mae"], (1 - lowest / price) * 100)
 
     def test_signal_near_end_of_data_yields_fewer_rows_not_nan(self):
         ohlcv = _signal_fixture_ohlcv()
