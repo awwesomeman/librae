@@ -14,6 +14,9 @@ _SCOPE_KEY = "librae_runs_scope"
 LATEST, ALL = "Latest", "All"
 _LATEST_SET = "the newest run of each strategy and mode"
 _ALL_SET = f"the latest {queries.RECENT_RUNS} runs recorded"
+_DEPLOYMENT = "the whole deployment, across its runs"
+_NO_DEPLOYMENT = "no full deployment history for the run, or unchainable runs"
+_RUN_ALONE = "Sim and live: starts over at each redeployment, unlike the Strategy page's"
 
 _COLUMNS = {
     "strategy_name": st.column_config.TextColumn("Strategy"),
@@ -24,8 +27,8 @@ _COLUMNS = {
         format="%+.2f%%",
         help=ui.help_tip(
             "Return, as Total Return on the Strategy page",
-            "Sim and live: since the deployment started, across its runs",
-            "Sim and live blank: no full deployment history for the run, or unchainable runs",
+            f"Sim and live: {_DEPLOYMENT}",
+            f"Sim and live blank: {_NO_DEPLOYMENT}",
             "Backtest: latest equity ÷ initial cash − 1",
         ),
     ),
@@ -34,20 +37,31 @@ _COLUMNS = {
         format="%.2f%%",
         help=ui.help_tip(
             "Max Drawdown, as on the Strategy page",
-            "Sim and live: worst drop in cumulative P&L at daily closes (UTC) ÷ initial capital",
-            "Sim and live blank: no full deployment history for the run, or unchainable runs",
+            "Sim and live: whole deployment; worst drop in cumulative P&L at daily closes (UTC) "
+            "÷ starting capital",
+            f"Sim and live blank: {_NO_DEPLOYMENT}",
             "Backtest: largest fall from a previous peak, over every equity point",
         ),
     ),
     "since": st.column_config.DatetimeColumn(
-        "Since", format="YYYY-MM-DD", timezone=tz.NAME, help=ui.help_tip("When the run started")
+        "Since",
+        format="YYYY-MM-DD",
+        timezone=tz.NAME,
+        help=ui.help_tip(
+            "Start of what Return, Max Drawdown and Equity cover",
+            "Sim and live: when the deployment's first run started",
+            f"Sim and live blank: {_NO_DEPLOYMENT}",
+            "Backtest: when the run started",
+        ),
     ),
     "equity_text": st.column_config.TextColumn(
-        "Run Equity",
+        "Equity",
         help=ui.help_tip(
-            "This run's own latest equity, in the account's currency",
-            "Cash plus open positions at the latest close",
-            "Sim and live: starts over at each redeployment, unlike the Strategy page's Equity",
+            "Equity, in the account's currency",
+            "Sim and live: starting capital + the whole deployment's net P&L, as on the "
+            "Strategy page",
+            f"Sim and live blank: {_NO_DEPLOYMENT}",
+            "Backtest: the run's latest equity",
         ),
     ),
     "positions": st.column_config.TextColumn(
@@ -89,6 +103,39 @@ _COLUMNS = {
             "Same ID: same code image and strategy settings",
             "Ignores mode, dates, data source, broker and account",
             "Unversioned: no version recorded",
+        ),
+    ),
+}
+# The All view's: a row is one run, so its results are that run's alone.
+_RUN_COLUMNS = _COLUMNS | {
+    "return_pct": st.column_config.NumberColumn(
+        "Return",
+        format="%+.2f%%",
+        help=ui.help_tip(
+            "This run's own return",
+            "Latest equity ÷ the run's first equity − 1",
+            _RUN_ALONE,
+        ),
+    ),
+    "max_drawdown_pct": st.column_config.NumberColumn(
+        "Max Drawdown",
+        format="%.2f%%",
+        help=ui.help_tip(
+            "This run's own max drawdown",
+            "Sim and live: worst drop in the run's P&L at daily closes (UTC) ÷ its first equity",
+            "Sim and live blank: the run is older than the deployment history read",
+            "Backtest: largest fall from a previous peak, over every equity point",
+        ),
+    ),
+    "since": st.column_config.DatetimeColumn(
+        "Since", format="YYYY-MM-DD", timezone=tz.NAME, help=ui.help_tip("When this run started")
+    ),
+    "equity_text": st.column_config.TextColumn(
+        "Equity",
+        help=ui.help_tip(
+            "This run's own latest equity, in the account's currency",
+            "Cash plus open positions at the latest close",
+            _RUN_ALONE,
         ),
     ),
 }
@@ -172,8 +219,8 @@ def _overview() -> None:
             "Show",
             ui.tip(
                 "Which runs the table and the counts include",
-                f"{LATEST}: {_LATEST_SET}",
-                f"{ALL}: {_ALL_SET}",
+                f"{LATEST}: {_LATEST_SET}; sim and live results over {_DEPLOYMENT}",
+                f"{ALL}: {_ALL_SET}; each one's own results",
             ),
         )
         st.segmented_control(
@@ -185,7 +232,10 @@ def _overview() -> None:
             label_visibility="collapsed",
         )
     table = directory_rows(
-        queries.directory_order(table), drawdowns, common.deployment_histories(table)
+        queries.directory_order(table),
+        drawdowns,
+        common.deployment_histories(table),
+        by_deployment=latest,
     )
     st.session_state[_SHOWN_KEY] = table["run_id"].tolist()
     st.session_state[_ACCOUNTS_KEY] = (
@@ -194,7 +244,7 @@ def _overview() -> None:
     st.dataframe(
         table[list(_COLUMNS)],
         column_config={
-            **_COLUMNS,
+            **(_COLUMNS if latest else _RUN_COLUMNS),
             "strategy_name": st.column_config.ButtonColumn(
                 "Strategy",
                 type="tertiary",
@@ -222,14 +272,16 @@ def directory_rows(
     table: pd.DataFrame,
     drawdowns: pd.DataFrame,
     histories: dict[tuple[str, str], pd.DataFrame],
+    *,
+    by_deployment: bool,
 ) -> pd.DataFrame:
     """The run directory's cells, from ``with_health`` rows in directory order.
 
-    Return and Max Drawdown match the Strategy page: a backtest's latest equity over its
-    first equity point and stored drawdown (``RECENT_DRAWDOWNS``), and in sim and live the
-    figures of the deployment holding the run, from ``histories``
-    (``common.deployment_histories``). A run with several accounts has one row each, the
-    account after its name.
+    Return, Max Drawdown, Equity and Since of a row share one scope. In sim and live that is
+    the deployment holding the run (``by_deployment``), as on the Strategy page, or the run
+    alone; both drawdowns come from ``histories`` (``common.deployment_histories``). A
+    backtest is one run either way, with its stored drawdown (``RECENT_DRAWDOWNS``). A run
+    with several accounts has one row each, the account after its name.
     """
     out = table.merge(
         drawdowns[["run_id", "account_id", "max_drawdown"]],
@@ -243,10 +295,16 @@ def directory_rows(
     )
     first = out["first_equity"].astype(float)
     out["return"] = out["equity"].astype(float) / first.where(first > 0) - 1.0
-    out = queries.with_deployment_returns(out, histories)
+    out["since"] = queries.started(out)
+    if by_deployment:
+        out = queries.with_deployment_returns(out, histories)
+        backtest = ~out["mode"].isin(["sim", "live"])
+        out["equity"] = out["equity"].where(backtest, out["deployment_equity"])
+        out["since"] = out["since"].where(backtest, out["deployment_start"])
+    else:
+        out["max_drawdown"] = queries.run_drawdowns(out, histories)
     out["return_pct"] = out["return"] * 100
     out["max_drawdown_pct"] = out["max_drawdown"].astype(float) * 100
-    out["since"] = queries.started(out)
     out["equity_text"] = [
         None
         if pd.isna(equity)

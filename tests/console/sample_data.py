@@ -584,6 +584,9 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
         fresh = frame.run_id.isin(latest)
         frame.loc[fresh, "first_equity"] = frame.loc[fresh, "equity"]
         frame.loc[fresh, "open_positions"] = 0
+        # Its run alone is a deployment, so both views of the run directory agree on it.
+        earlier = frame.run_id == "run-trend-2"
+        frame.loc[earlier, ["first_equity", "equity"]] = [1_000_000.0, 1_100_000.0]
     if sql == queries.RUN_ACCOUNT_CASH and params[0] in latest:
         return frame.assign(initial_cash=FINAL_EQUITY[params[0]])
     if len(params) >= 2 and params[0] in latest and params[1] == "USD-main":

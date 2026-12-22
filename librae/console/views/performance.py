@@ -214,9 +214,16 @@ def _trade_rows(
     return (events, financing), ""
 
 
-def _trades(run_ids: list[str], account_id: str, scope: str) -> tuple[pd.DataFrame | None, str]:
-    """Every closed trade of ``run_ids``, or None and why; see ``_trade_rows``."""
+def _trades(
+    run_ids: list[str], account_id: str, scope: str, runs: pd.DataFrame | None = None
+) -> tuple[pd.DataFrame | None, str]:
+    """Every closed trade of ``run_ids``, or None and why; see ``_trade_rows``.
+
+    With a deployment's ``runs``, those in their last equity, as its trade figures count.
+    """
     rows, why = _trade_rows(run_ids, account_id, scope)
+    if rows is not None and runs is not None:
+        rows = tuple(queries.recorded_rows(frame, runs) for frame in rows)
     return (None if rows is None else queries.pooled_trades(*rows)), why
 
 
@@ -246,8 +253,10 @@ def _trade_figures(
     account_id: str,
     scope: str,
     deployment: tuple[pd.DataFrame, bool] | None = None,
-) -> None:
+) -> pd.DataFrame | None:
     """Add the trade figures of ``run_ids`` to ``kpi``, saying why where they cannot be read.
+
+    Returns the trades they count, or None there.
 
     ``deployment`` is the runs of ``queries.deployment_history`` and whether a newer
     deployment follows. The trades are then those in the runs' last equity, and the parts of
@@ -262,12 +271,12 @@ def _trade_figures(
     except ValueError as exc:
         st.error(queries.trades_refused(exc))
         kpi["trades_unread"] = "its closed trades cannot be built from the stored events"
-        return
+        return None
     if trades is None:
         what = "Trade figures are" if deployment is None else "Trade figures and P&L parts are"
         st.caption(f"{what} not shown: {why}.")
         kpi["trades_unread"] = why
-        return
+        return None
     kpi.update(queries.trade_stats(trades))
     if deployment is not None:
         runs, replaced = deployment
@@ -275,6 +284,7 @@ def _trade_figures(
             kpi.update(queries.split_net_pnl(runs, rows[0], trades, replaced=replaced))
         except ValueError as exc:
             st.caption(f"Closed, open and left-open P&L are not shown: {exc}.")
+    return trades
 
 
 def _annualize(kpi: dict, run_id: str) -> None:
@@ -506,7 +516,7 @@ def _deployment_results(selected: common.Selection, rows: pd.DataFrame) -> None:
             "Starting capital changed after this deployment, which began a new one. "
             "Choose a newer run under Run to see it."
         )
-    _trade_figures(
+    trades = _trade_figures(
         kpi, runs.index.tolist(), account, "deployment", deployment=(runs, segment.later)
     )
     _annualize(kpi, selected.run["run_id"])
@@ -517,6 +527,7 @@ def _deployment_results(selected: common.Selection, rows: pd.DataFrame) -> None:
         caption += " · Hover over a vertical line to see what changed"
     ui.section_header("Deployment P&L", caption)
     charts.show(spec, key=f"pnl_{mode}_{account}")
+    _trade_returns(trades, kpi.get("trades_unread", ""), f"trade_returns_{mode}_{account}")
 
 
 def _excursion_chart(trades: pd.DataFrame, key: str) -> None:
@@ -533,8 +544,6 @@ def _excursion_chart(trades: pd.DataFrame, key: str) -> None:
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
 def _history(selected: common.Selection) -> None:
     run_id, account_id = selected.run["run_id"], selected.account_id
-    events = common.history(queries.POSITION_EVENTS, (run_id, account_id))
-    financing = common.history(queries.FINANCING_CASH_FLOWS, (run_id, account_id))
     span = common.run_span(run_id, account_id)
     if span is None:
         st.info("No equity points for this account.")
@@ -552,43 +561,35 @@ def _history(selected: common.Selection) -> None:
         percent=True,
     )
     exposure_note = "Notional as a share of equity; Largest is the biggest single position"
-    left, right = st.columns(2)
+    # A deployment's trade returns are drawn with its results, not below its newest run's.
+    backtest = selected.run["mode"] == "backtest"
+    left, right = st.columns(2) if backtest else (st.container(), None)
     with left:
         ui.section_header("Exposure", exposure_note)
         charts.show(exposure, key=f"exposure_{run_id}_{account_id}")
-    with right:
-        _history_returns(selected, events, financing)
+    if right is not None:
+        with right:
+            _run_returns(run_id, account_id)
 
 
-def _history_returns(
-    selected: common.Selection, events: pd.DataFrame, financing: pd.DataFrame
-) -> None:
-    """Trade Returns: a backtest's over the whole run, as its trade figures are; a sim or live
-    run's over its own newest rows."""
-    run_id, account_id = selected.run["run_id"], selected.account_id
-    key = f"trade_returns_{run_id}_{account_id}"
+def _run_returns(run_id: str, account_id: str) -> None:
+    """Trade Returns of a whole backtest, as its trade figures are."""
     try:
-        if selected.run["mode"] != "backtest":
-            _trade_returns(queries.trade_returns(events, financing), key)
-            return
         trades, why = _trades([run_id], account_id, "run")
     except ValueError as exc:
         ui.section_header("Trade Returns", _TRADE_RETURNS)
         st.error(queries.trades_refused(exc))
         return
-    if trades is None:
-        ui.section_header("Trade Returns", _TRADE_RETURNS)
-        st.info(f"Not shown: {why}.")
-        return
-    _trade_returns(trades["net_return"].astype(float), key)
+    _trade_returns(trades, why, f"trade_returns_{run_id}_{account_id}")
 
 
-def _trade_runs(selected: common.Selection) -> tuple[list[str], str] | None:
-    """The runs whose trades the excursions cover, and what they are: a backtest, or the
-    deployment holding a sim or live run; None where the deployment cannot be read."""
+def _trade_runs(selected: common.Selection) -> tuple[list[str], str, pd.DataFrame | None] | None:
+    """The runs whose trades the excursions cover, what they are, and a deployment's
+    ``deployment_history`` runs: a backtest, or the deployment holding a sim or live run;
+    None where the deployment cannot be read."""
     run_id = selected.run["run_id"]
     if selected.run["mode"] not in ("sim", "live"):
-        return [run_id], "run"
+        return [run_id], "run", None
     rows = db.query(
         queries.DEPLOYMENT_HISTORY,
         (selected.account_id, selected.run["mode"], queries.DEPLOYMENT_RUNS),
@@ -600,7 +601,7 @@ def _trade_runs(selected: common.Selection) -> tuple[list[str], str] | None:
         _, runs = queries.deployment_history(segment.rows)
     except ValueError:
         return None
-    return runs.index.tolist(), "deployment"
+    return runs.index.tolist(), "deployment", runs
 
 
 _EDGE = "Not volatility-normalized (Faith's e-ratio uses ATR); measured to exit"
@@ -615,7 +616,7 @@ def _trade_excursions(selected: common.Selection) -> None:
     scope = _trade_runs(selected)
     if scope is None:
         return
-    run_ids, what = scope
+    run_ids, what, runs = scope
     account_id = selected.account_id
     ui.section_header(
         "MAE / MFE",
@@ -623,7 +624,7 @@ def _trade_excursions(selected: common.Selection) -> None:
         "while held",
     )
     try:
-        trades, why = _trades(run_ids, account_id, what)
+        trades, why = _trades(run_ids, account_id, what, runs)
     except ValueError as exc:
         st.error(queries.trades_refused(exc))
         return
@@ -723,9 +724,14 @@ def _equity_chart(
 _TRADE_RETURNS = "Per exit, financing included; a multi-leg order counts once"
 
 
-def _trade_returns(returns: pd.Series, key: str) -> None:
+def _trade_returns(trades: pd.DataFrame | None, why: str, key: str) -> None:
+    """The net returns of ``trades``, or ``why`` they are missing."""
     ui.section_header("Trade Returns", _TRADE_RETURNS)
-    if returns.empty:
+    if trades is None:
+        st.info(f"Not shown: {why}.")
+        return
+    returns = trades["net_return"].astype(float)
+    if returns.isna().all():
         st.info("No closed trades yet.")
         return
     st.plotly_chart(

@@ -1496,15 +1496,19 @@ def test_events_closed_trades_refuse_show_the_reason_and_leave_the_page_readable
 
     def without_entry_times(sql, params=()):
         frame = query(sql, params)
-        return frame.assign(entry_at=pd.NaT) if sql == queries.POSITION_EVENTS else frame
+        refused = sql in (queries.POSITION_EVENTS, queries.TRADE_EVENTS)
+        return frame.assign(entry_at=pd.NaT) if refused else frame
 
     monkeypatch.setattr(db, "query", without_entry_times)
     app = _strategy_app(section).run()
 
     assert not app.exception
-    [error] = app.error
-    assert queries.TRADES_UNREADABLE in error.value and "entry_at" in error.value
+    # Performance builds trades twice: for its results, and for MAE / MFE.
+    assert len(app.error) == (2 if section == "Performance" else 1)
+    for error in app.error:
+        assert queries.TRADES_UNREADABLE in error.value and "entry_at" in error.value
     if section == "Performance":
+        assert any("closed trades cannot be built" in info.value for info in app.info)
         # The equity and exposure charts still draw beside the refused trades.
         assert len(app.get("component_instance")) >= 2
         assert app.metric
@@ -1639,7 +1643,7 @@ def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> No
         "Return",
         "Max Drawdown",
         "Since",
-        "Run Equity",
+        "Equity",
         "Positions",
         "Status",
         "Data",
@@ -1661,7 +1665,8 @@ def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> No
     assert rows.loc["run-backtest", "max_drawdown_pct"] == pytest.approx(drawdown * 100)
     assert rows.loc["run-trend", "return_pct"] == pytest.approx(15.8)
     assert rows.loc["run-trend", "max_drawdown_pct"] == pytest.approx(0.0)
-    assert rows.loc["run-trend", "equity_text"] == f"{FINAL_EQUITY['run-trend']:,.0f} USD"
+    assert rows.loc["run-trend", "equity_text"] == "115,800 USD"
+    assert rows.loc["run-backtest", "equity_text"] == f"{FINAL_EQUITY['run-backtest']:,.0f} USD"
     assert rows.loc["run-trend", "positions"] == "2"
     assert rows.loc["run-backtest", "positions"] == "flat"
     assert pd.isna(rows.loc["run-signals", "equity_text"])
@@ -1669,6 +1674,41 @@ def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> No
     assert "cumulative P&L" in labels["max_drawdown_pct"]["help"]
     assert "every equity point" in labels["max_drawdown_pct"]["help"]
     assert "Run ID" in labels["strategy_name"]["help"]
+
+
+def test_each_directory_view_keeps_a_rows_results_to_one_scope(monkeypatch) -> None:
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    names = ["return_pct", "max_drawdown_pct", "equity_text"]
+    latest, every = _overview_app(), _overview_app("All")
+    assert not latest.exception and not every.exception
+    whole, own = (_directory(app).set_index("run_id") for app in (latest, every))
+    started = query(queries.RUNS).set_index("run_id")["started_at"]
+
+    # Latest: the deployment that run-trend-2 (+2,600) started and run-trend (+13,200) is in.
+    assert whole.loc["run-trend", names].tolist() == pytest.approx([15.8, 0.0, "115,800 USD"])
+    assert whole.loc["run-trend", "since"] == started["run-trend-2"]
+    # All: each run from its own first equity, 113,200 and 102,600 last.
+    overview = query(queries.ACCOUNT_OVERVIEW).set_index("run_id")
+    for run_id, equity in (("run-trend", "113,200 USD"), ("run-trend-2", "102,600 USD")):
+        row = overview.loc[run_id]
+        assert own.loc[run_id, "equity_text"] == equity
+        assert own.loc[run_id, "since"] == started[run_id]
+        assert own.loc[run_id, "return_pct"] == pytest.approx(
+            (row["equity"] / row["first_equity"] - 1) * 100
+        )
+        assert own.loc[run_id, "max_drawdown_pct"] == pytest.approx(0.0)
+    # A backtest is one run, so both views show the same.
+    columns = [*names, "since"]
+    assert whole.loc["run-backtest", columns].tolist() == own.loc["run-backtest", columns].tolist()
+
+    helps = [_labels(app.dataframe[0]) for app in (latest, every)]
+    for name in names:
+        assert "deployment" in helps[0][name]["help"].split("Backtest")[0]
+        assert helps[1][name]["help"].startswith("This run's own")
+    assert "deployment's first run" in helps[0]["since"]["help"]
+    assert helps[1]["since"]["help"] == "When this run started"
 
 
 def test_runtime_events_list_the_event_types_the_engine_writes(monkeypatch) -> None:
@@ -2577,7 +2617,7 @@ def test_every_hover_the_pages_draw_follows_the_hover_format(monkeypatch) -> Non
     for name in ("tip", "help_tip"):
         monkeypatch.setattr(ui, name, recorder(getattr(ui, name)))
 
-    apps = [AppTest.from_string("from librae.console.views import runs\nruns.render()")]
+    apps = [_overview_app(), _overview_app("All")]
     apps += [_strategy_app(section) for section in (*SECTIONS, "Settings")]
     shown: list[str] = []
     for app in apps:

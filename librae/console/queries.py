@@ -511,6 +511,33 @@ def with_deployment_returns(
     return out
 
 
+def run_drawdowns(table: pd.DataFrame, histories: dict[tuple[str, str], pd.DataFrame]) -> pd.Series:
+    """``table``'s ``max_drawdown`` with each sim and live row's measured over that run alone.
+
+    From the same ``histories`` and by the same measure as ``with_deployment_returns``, so a
+    deployment of one run has the same drawdown either way. Blank for a run they do not hold.
+    """
+    parts = {}
+    for (account, mode), rows in histories.items():
+        if rows.empty:
+            continue
+        ordered = rows.sort_values(["run_id", "ts"])
+        equity = ordered["equity"].astype(float).groupby(ordered["run_id"])
+        drop = (ordered["equity"].astype(float) - equity.cummax()).groupby(ordered["run_id"]).min()
+        first = equity.first()
+        for run_id, value in (drop / first.where(first > 0)).items():
+            parts[account, mode, run_id] = value
+    own = zip(table["account_id"], table["mode"], table["run_id"], strict=True)
+    return pd.Series(
+        [
+            parts.get(key, np.nan) if key[1] in ("sim", "live") else stored
+            for key, stored in zip(own, table["max_drawdown"], strict=True)
+        ],
+        index=table.index,
+        dtype=float,
+    )
+
+
 def pooled_trades(events: pd.DataFrame, financing: pd.DataFrame) -> pd.DataFrame:
     """The closed trades of every run in ``TRADE_EVENTS`` rows, with their ``run_id``.
 
@@ -765,7 +792,7 @@ ACCOUNT_OVERVIEW = """
 
 # The worst drawdown of each recent backtest's accounts, from its stored summary (over every
 # equity point). Sim and live overview drawdowns come from ``DEPLOYMENT_HISTORY`` via
-# ``with_deployment_returns``.
+# ``with_deployment_returns`` and ``run_drawdowns``.
 RECENT_DRAWDOWNS = """
     WITH recent_runs AS (
       SELECT run_id, mode
@@ -1433,11 +1460,6 @@ def trade_list(events: pd.DataFrame, financing: pd.DataFrame) -> pd.DataFrame:
         financing = financing[financing["ts"] > events["ts"].min()]
     trades = closed_trades(events, financing)
     return trades.assign(cumulative_pnl=trades["net_pnl"].astype(float).cumsum())
-
-
-def trade_returns(events: pd.DataFrame, financing: pd.DataFrame) -> pd.Series:
-    """Net return per closed trade; see ``trade_list``."""
-    return trade_list(events, financing)["net_return"].astype(float)
 
 
 def run_status(

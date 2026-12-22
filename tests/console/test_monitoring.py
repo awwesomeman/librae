@@ -173,6 +173,7 @@ def test_cards_and_the_overview_show_the_deployment_total_return(mode, monkeypat
     run_id = "run-trend" if mode == "sim" else "run-carry"
     assert f"{rows.loc[run_id, 'return_pct']:+.2f}%" == tile
     assert f"{rows.loc[run_id, 'max_drawdown_pct']:.2f}%" == drawdown
+    assert rows.loc[run_id, "equity_text"] == _card_figure(app, name, "card-equity")
     # A backtest keeps its own return and drawdown.
     backtest = query(queries.ACCOUNT_OVERVIEW).set_index("run_id").loc["run-backtest"]
     expected = (backtest["equity"] / backtest["first_equity"] - 1) * 100
@@ -239,6 +240,11 @@ def test_a_run_outside_the_deployment_history_shows_no_deployment_figures(monkey
     rows = _directory(_overview_app()).set_index("run_id")
     assert pd.isna(rows.loc["run-trend", "return_pct"])
     assert pd.isna(rows.loc["run-trend", "max_drawdown_pct"])
+    assert pd.isna(rows.loc["run-trend", "equity_text"]) and pd.isna(rows.loc["run-trend", "since"])
+    # The run's own results need no deployment, except the drawdown its history holds.
+    own = _directory(_overview_app("All")).set_index("run_id").loc["run-trend"]
+    assert own["return_pct"] == 0 and own["equity_text"] == "113,200 USD"
+    assert pd.isna(own["max_drawdown_pct"]) and pd.notna(own["since"])
 
 
 def _sim_results(monkeypatch, read) -> tuple[AppTest, dict[str, str]]:
@@ -358,6 +364,75 @@ def _points(values: list | dict) -> int:
     import numpy as np
 
     return len(np.frombuffer(base64.b64decode(values["bdata"]), dtype=values["dtype"]))
+
+
+def test_trade_returns_cover_the_deployments_closed_trades_not_its_newest_runs(
+    monkeypatch,
+) -> None:
+    """The same trades as Trades, Win Rate and MAE / MFE, drawn with the deployment's results."""
+    reads = []
+
+    def read(sql, params=()):
+        reads.append(sql)
+        frame = preview_query(sql, params)
+        if sql == queries.TRADE_EVENTS:
+            # A close of the bar in progress waits for that bar's equity point.
+            late = frame[frame["event_type"] == "close"].iloc[-1:]
+            late = late.assign(
+                run_id="run-trend", ts=pd.Timestamp.now(tz="UTC") + pd.Timedelta("1D")
+            )
+            frame = pd.concat([frame, late], ignore_index=True)
+        return frame
+
+    monkeypatch.setattr(db, "query", read)
+    app = _strategy_app().run()
+    assert not app.exception
+    assert _results(app)["Trades"] == "2"
+    figures = [json.loads(c.proto.spec)["data"] for c in app.get("plotly_chart")]
+    (bars,) = [data[0] for data in figures if data[0]["type"] == "histogram"]
+    (scatter,) = [data for data in figures if data[0]["type"] == "scattergl"]
+    # The newest run has closed none of them.
+    assert _points(bars["x"]) == sum(_points(trace["x"]) for trace in scatter) == 2
+    headings = [
+        fromstring(e.proto.body).find("h2").text
+        for e in app.get("html")
+        if "section-heading" in e.proto.body
+    ]
+    order = ["Deployment", "Deployment P&L", "Trade Returns", "Current run", "Exposure"]
+    assert [heading for heading in headings if heading in order] == order
+    # One bounded read of the deployment's fills serves them all.
+    assert queries.POSITION_EVENTS not in reads and queries.FINANCING_CASH_FLOWS not in reads
+
+
+@pytest.mark.parametrize(
+    ("returns", "axis"),
+    [
+        ([0.012], (0.0, 0.012)),
+        ([-0.02], (-0.02, 0.0)),
+        ([-0.01, 0.03], (-0.01, 0.03)),
+        ([0.01] * 9, (0.0, 0.01)),
+        ([0.0], (0.0, 0.0)),
+    ],
+)
+def test_a_few_trade_returns_draw_narrow_bars_measured_from_zero(returns, axis) -> None:
+    from librae.console import charts
+
+    figure = charts.histogram(pd.Series(returns), "Return")
+    bins, (low, high) = figure.data[0].xbins, figure.layout.xaxis.range
+    assert low < axis[0] and axis[1] < high
+    assert 0 < bins.size <= max(axis[1] - axis[0], 0.04) / 40 * 1.001
+    assert (high - low) / bins.size > 3
+    assert bins.start <= min(returns) and max(returns) < bins.end
+    # Trades are whole numbers.
+    assert figure.layout.yaxis.dtick == (1 if len(returns) < 5 else None)
+
+
+def test_enough_trade_returns_keep_plotlys_own_bars() -> None:
+    from librae.console import charts
+
+    figure = charts.histogram(pd.Series([-0.02, -0.01, 0.0, 0.01, 0.03]), "Return")
+    assert figure.data[0].nbinsx == 40 and figure.data[0].xbins.size is None
+    assert figure.layout.xaxis.range is None
 
 
 def test_trade_excursions_chart_each_trades_mae_against_its_return_after_the_page(

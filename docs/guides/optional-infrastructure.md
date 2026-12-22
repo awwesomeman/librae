@@ -209,9 +209,12 @@ Times display in `LIBRAE_CONSOLE_TIMEZONE` (an IANA name such as
 UTC.
 
 Use **Overview** for the recent run directory; clicking a strategy name opens
-**Strategy** with that run and account. Its Return and Max Drawdown match the
-Strategy page: over the run's deployment in sim and live, and blank where the
-run has no deployment figures. Its Run Equity is each run's own. **Strategy** has two surfaces: the list
+**Strategy** with that run and account. Its Return, Max Drawdown, Equity and
+Since share one scope per view. Under **Latest** a sim or live row stands for its
+strategy: the four cover the whole deployment, match the Strategy page and are
+blank where the run has no deployment figures. Under **All** a row is one run
+and the four are that run's own; a run older than the deployment history read
+has no drawdown. A backtest reads the same in both. **Strategy** has two surfaces: the list
 of strategies, then the chosen strategy's own panel. The panel's header holds
 everything that belongs to the whole run, once: the name, timeframe and one
 status chip; the Mode, Run and Account controls; when the run last updated, its
@@ -291,8 +294,10 @@ the mean over the sample standard deviation of the closed trades' net returns
 (financing included, a multi-leg order's legs as one trade), per trade and not
 annualized. Its hover gives the t-statistic, Trade Sharpe times the square root
 of the number of trades, and that number, to say whether the mean trade is
-reliably above zero (t of 2 or more). A backtest's Trade Returns chart
-covers the same whole-run trades.
+reliably above zero (t of 2 or more). The Trade Returns chart covers the same
+trades: a backtest's whole run, or a deployment's runs, under Deployment P&L.
+With fewer than five distinct returns its bars are narrow and its axis includes
+zero, so a single trade does not fill the chart.
 
 The MAE / MFE section, at the end of Performance, rests on each
 single-leg closed trade's maximum adverse and favourable excursion: MAE is the
