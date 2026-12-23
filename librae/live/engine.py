@@ -1291,8 +1291,8 @@ class LiveTrader:
             ):
                 # One run is one strategy version: a sim on another revision
                 # starts a new run, which goes on with the old one's account.
-                # The old run's rows stay. Live refuses instead
-                # (_validate_checkpoint).
+                # The old run keeps the rows this checkpoint holds (_link_to).
+                # Live refuses instead (_validate_checkpoint).
                 logger.warning(
                     "Sim checkpoint %s was written by runtime revision %r, not %r; "
                     "run %s continues run %s",
@@ -1825,8 +1825,9 @@ class LiveTrader:
 
         Rows ``continued_from`` wrote past its checkpoint are not in the
         account taken over: this run makes them again under its own id, as a
-        restart would have over the old ones. The sink ends the old run at the
-        checkpoint with these, so that each row counts in one run.
+        restart would have over the old ones. With these the sink ends the old
+        run at the checkpoint and opens this one with the equity taken over, so
+        that the two add up to the account.
         """
         tick = timedelta(microseconds=1)
         never = datetime.min.replace(tzinfo=UTC)
@@ -1838,7 +1839,7 @@ class LiveTrader:
                 continue
             # Every bar before the oldest kept is paid, and none after it is
             # (_mark_funding_paid). A flat bar does not say whether it was, so
-            # its payments are left in place.
+            # its payments are left in place, even one this run makes again.
             oldest = min(bars)
             bar = bars[oldest]
             funding_from[symbol] = oldest + (
@@ -1862,9 +1863,17 @@ class LiveTrader:
         """The equity point ``_prev_equity`` is of, without the equity; None before any bar.
 
         A halt reset values the account anew and clears the point's time: that
-        value is as of the last bar filled.
+        value is as of the last bar filled. A point is stamped with its event,
+        which on mixed grids is later than any bar's start.
         """
-        ts = self._prev_equity_ts or max(self._last_execution_bar_ts.values(), default=None)
+        ts = self._prev_equity_ts or max(
+            (
+                at
+                for at in (*self._last_execution_bar_ts.values(), self._last_cycle_ts)
+                if at is not None
+            ),
+            default=None,
+        )
         if ts is None:
             return None
         equity, base, peak = self._prev_equity, self._prev_equity_base, self._equity_peak
@@ -1880,29 +1889,12 @@ class LiveTrader:
         }
 
     def _open_continued_run(self, continued_from: str) -> None:
-        """Write a continuing run's opening equity and first checkpoint, and announce its halt.
+        """Write a continuing run's first checkpoint, and announce its halt.
 
-        The checkpoint replaces the old run's, so it comes last: a start that
-        fails or dies before it leaves the old one, and the next start does all
-        of this again.
+        The checkpoint replaces the old run's, so it comes after the link and
+        the old run's KPIs: a start that fails or dies before it leaves the old
+        one, and the next start does all of this again.
         """
-        point = self._last_point()
-        if self._on_bar and point is not None:
-            self._on_bar(
-                self._run_id,
-                # Just before its bar, which this run decides again when another
-                # symbol's comes late: that point must not replace this one.
-                datetime.fromisoformat(point["ts"]) - timedelta(microseconds=1),
-                self._account_id,
-                self._currency,
-                self._prev_equity,
-                point["drawdown"],
-                0.0,
-                point["gross_exposure"],
-                point["net_exposure"],
-                point["concentration"],
-                0.0,
-            )
         if self._on_performance:
             # Its stored KPIs date from its last close, or count rows the link removed.
             self._on_performance(continued_from, self._account_id)

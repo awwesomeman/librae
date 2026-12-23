@@ -686,7 +686,14 @@ class _TimescaleCallbacks:
     def on_performance(self, run_id: str, account_id: str) -> None:
         from librae.db.timescale_writer import refresh_performance
 
-        self._write(refresh_performance, run_id, account_id, config=self._config, bounded=False)
+        self._write(
+            refresh_performance,
+            run_id,
+            account_id,
+            config=self._config,
+            ended=run_id != self._run_id,
+            bounded=False,
+        )
 
 
 def build_live_trader(

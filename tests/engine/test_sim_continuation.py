@@ -23,6 +23,12 @@ from librae.live.state import LiveRuntimeState, MemoryLiveStateStore
 
 from tests.conftest import make_test_cfg
 from tests.engine.live_factories import capture_alerts
+from tests.engine.test_bar_grid_alignment import (
+    _mixed_data,
+    _publications,
+    _Recorder,
+    _Runtime,
+)
 from tests.engine.test_financing_cash_flows import (
     _MARGIN,
     _RISING,
@@ -79,20 +85,14 @@ class _Database:
         self.runtime_events: list[tuple[str, RuntimeEvent]] = []
         # Raised in place of recording a runtime event, while set.
         self.refuses: Exception | None = None
-        # The write that fails, or that the process dies in.
-        self.loses_openings = False
-        self.dies_in: str | None = None
+        # Whether the process dies as a run's successor has its KPIs recomputed.
+        self.dies_ending_a_run = False
 
     def on_run_registered(self, run_id: str) -> None:
         if run_id not in self.runs:
             self.runs.append(run_id)
 
     def on_bar(self, run_id, ts, _account, _currency, equity, drawdown, *_rest) -> None:
-        if _is_opening(ts):
-            if self.dies_in == "opening":
-                raise _Crash
-            if self.loses_openings:
-                return
         self.equity[run_id, ts] = (equity, drawdown)
 
     def on_position_event(self, event, sequence: int) -> None:
@@ -109,13 +109,13 @@ class _Database:
             self._end_run(event.detail)
 
     def on_performance(self, run_id: str, account_id: str) -> None:
-        if self.dies_in == "performance" and run_id != self.runs[-1]:
+        if self.dies_ending_a_run and run_id != self.runs[-1]:
             raise _Crash
         if self.refresh is not None:
             self.refresh(run_id, account_id)
 
     def _end_run(self, link) -> None:
-        """What ``save_run_continuation`` does to the run ``link`` continues."""
+        """What ``save_run_continuation`` writes besides ``link`` itself."""
         ended, point = link["continued_from"], link["last_point"]
         for number in self.fills_of(ended):
             if number > link["event_sequence"]:
@@ -127,10 +127,12 @@ class _Database:
         for ts in self.curve_of(ended):
             if point is None or ts > datetime.fromisoformat(point["ts"]):
                 del self.equity[ended, ts]
-        left = [equity for equity, _ in self.curve_of(ended).values()]
-        if point is not None and left[-1:] != [link["opening_equity"]]:
-            at = datetime.fromisoformat(point["ts"])
-            self.equity[ended, at] = (link["opening_equity"], point["drawdown"])
+        if point is None:
+            return
+        at, opening = datetime.fromisoformat(point["ts"]), link["opening_equity"]
+        if [equity for equity, _ in self.curve_of(ended).values()][-1:] != [opening]:
+            self.equity[ended, at] = (opening, point["drawdown"])
+        self.equity[self.runs[-1], at - timedelta(microseconds=1)] = (opening, point["drawdown"])
 
     def link(self, run_id: str) -> tuple[str, float] | None:
         """The run ``run_id`` continues and the equity it took over."""
@@ -192,11 +194,9 @@ class _Sim:
         risk: RiskPolicy | None = None,
         initial_cash: float = 100_000.0,
         cost_model=None,
-        loses_openings: bool = False,
     ) -> None:
         self.now = _hour(0).to_pydatetime()
         self.db = _Database()
-        self.db.loses_openings = loses_openings
         self.cost_model = cost_model or _cost_model()
         self.store = _JsonStore()
         self.strategy = strategy or (lambda: _Targets(_pair_targets()))
@@ -480,6 +480,36 @@ def test_a_point_rewritten_after_the_last_checkpoint_is_set_back(save) -> None:
     assert sim.db.pnl() == pytest.approx(sim.pnl())
 
 
+@pytest.mark.parametrize("polls", range(1, len(_publications()) + 1))
+def test_a_reset_sim_on_mixed_grids_keeps_every_point_its_checkpoint_holds(polls) -> None:
+    """A point there is stamped with its event, which is later than the start
+    of any bar decided in it."""
+    store, links = _JsonStore(), []
+    published = _publications()[:polls]
+    first = _Runtime(
+        _Recorder(buy=("A", "B"), when=lambda _ctx: True),
+        _mixed_data(),
+        published,
+        state_store=store,
+        trader={"runtime_revision": "image-1"},
+    )
+    first.trader.request_halt("operator")
+    first.trader._sleep = lambda _seconds: first.trader.request_halt_reset()
+    first.trader.run(max_iterations=2)
+    assert not first.trader._halted
+    assert first.trader._prev_equity_ts is None
+
+    _Runtime(
+        _Recorder(),
+        _mixed_data(),
+        published[-1:],
+        state_store=store,
+        trader={"runtime_revision": "image-2", "on_runtime_event": links.append},
+    )
+
+    assert links[0].detail["last_point"]["ts"] == first.equity_ts[-1].isoformat()
+
+
 @pytest.mark.parametrize(
     ("funding_bars", "first_not_taken_over"),
     [
@@ -511,20 +541,19 @@ def test_payments_the_checkpoint_does_not_hold_are_told_by_its_watermarks(
     assert datetime.fromisoformat(first["borrow"]["ALT"]).year == 1
 
 
-@pytest.mark.parametrize("dies_in", ["opening", "performance"])
-def test_a_start_that_dies_before_its_checkpoint_is_made_again_by_the_next(dies_in) -> None:
+def test_a_start_that_dies_before_its_checkpoint_is_made_again_by_the_next() -> None:
     """Everything the new run owes the old one is done before its checkpoint
     replaces the old one's, so a later start does it all again."""
     unbroken = _play(_EVERY_HOUR)
     sim = _play(_EVERY_HOUR[:3])
     first, before = sim.runner.run_id, deepcopy(sim.store._states)
 
-    sim.db.dies_in = dies_in
+    sim.db.dies_ending_a_run = True
     with pytest.raises(_Crash):
         sim.replace_image()
     assert sim.store._states == before
 
-    sim.db.dies_in = None
+    sim.db.dies_ending_a_run = False
     sim.replace_image()
     assert [sim.db.link(run) and sim.db.link(run)[0] for run in sim.db.runs] == [None, first, first]
     for hour in range(4, _BARS + 1):
@@ -543,6 +572,7 @@ def test_a_start_that_cannot_record_the_link_leaves_the_account_to_the_next_one(
     with pytest.raises(RuntimeError, match="database down"):
         sim.replace_image()
     assert sim.store._states == before
+    assert sim.db.curve_of(sim.db.runs[1]) == {}
 
     sim.db.refuses = None
     # Registered before it failed, with nothing else to its name.

@@ -109,21 +109,24 @@ shown beside the version, not hidden.
   - A halt is kept, since it is about the account; the new run announces it
     (*Halt Carried Over*) and waits for an operator's reset.
   - The link is the new run's `state_recovered` event, whose `detail` gains
-    `continued_from` (the old run), `event_sequence` (the last of its fills the
-    checkpoint holds) and `opening_equity` (the equity taken over). It is written
+    `continued_from` (the old run), `opening_equity` (the equity taken over) and
+    where the old run ends: `event_sequence` (the last of its fills the
+    checkpoint holds), `last_point` (its last equity point) and `financing_from`
+    (the first payment time not held, by kind and symbol). It is written
     before the new run's first checkpoint, and a start that cannot write it
     fails and leaves the old checkpoint for the next one. No table changes.
   - The old run ends at the checkpoint. Rows it wrote after that one, such as
     those of the bar a failing strategy halts on, are not in the account taken
     over, and the new run writes them again. A restart of the same run writes
-    them under the same keys; under a new `run_id` they would stand twice. So the link's own
-    transaction deletes the old run's later fills, financing payments and
+    them under the same keys; under a new `run_id` they would stand twice. So the
+    link's own transaction deletes the old run's later fills, financing payments and
     equity points, and makes its last point the equity taken over; `detail`
     keeps the counts under `removed`. Only a sim's hand-over does this, only to
     the run it continues. Then the old run's `strategy_performance` is
     recomputed. All of it comes before the first checkpoint, so a start that
     dies on the way is done again by the next.
-  - The new run's equity curve opens with the equity it took over, a microsecond
+  - The new run's equity curve opens with the equity it took over, written in the
+    link's transaction, so no link stands without it. It is stamped a microsecond
     before the bar that equity is of: the new run decides that bar again when
     another symbol's comes late, and the point it then writes must not replace
     the opening one. Its `strategy_performance.net_pnl` counts from
@@ -136,6 +139,12 @@ shown beside the version, not hidden.
     runs, such as one reduced before the image change and closed after it: it
     is one trade in each, of that run's exits, and the number of trades adds up
     to one more than the account's.
+  - One case leaves a financing payment in both runs: an order group fills on a
+    bar the checkpoint holds as flat, once another symbol's late bar arrives, a
+    settlement falls inside that bar, and the process dies before the next
+    checkpoint. The checkpoint does not say whether a flat bar was charged, so
+    what the old run wrote for it stays. Financing then counts that payment
+    twice; P&L, which is taken from the equity curve, does not.
   - Signals, bars and other runtime events are not cut: the bar decided again
     has them in both runs. They record what each run saw and did, and add up to
     nothing.

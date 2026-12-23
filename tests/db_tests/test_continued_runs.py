@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -66,7 +67,8 @@ def read_runs(monkeypatch) -> list[str]:
     def refresh(db, run_id, account_id):
         current.append(db)
         with patch("librae.db.timescale_writer.write_strategy_performance") as write:
-            refresh_performance(run_id, account_id, config=db.config)
+            ended = run_id != db.runs[-1]
+            refresh_performance(run_id, account_id, config=db.config, ended=ended)
         if write.called:
             *_, initial_cash, final_equity, net_pnl, metrics = write.call_args.args
             db.kpis[run_id] = {
@@ -95,11 +97,9 @@ def _total(sim: _Sim) -> dict[str, float]:
     return {name: sum(row[name] or 0 for row in sim.db.kpis.values()) for name in _COUNTED}
 
 
-@pytest.mark.parametrize("loses_openings", [False, True])
 @pytest.mark.parametrize("scenario", _SCENARIOS)
-def test_the_runs_of_one_account_add_up_to_it(scenario, loses_openings) -> None:
-    """P&L, trades and costs are counted once each, in the run that made them,
-    whether or not a run's opening equity was written."""
+def test_the_runs_of_one_account_add_up_to_it(scenario) -> None:
+    """P&L, trades and costs are counted once each, in the run that made them."""
     options, polls = _SCENARIOS[scenario]
     options = {**options, "cost_model": _COSTS}
     unbroken = _play(polls, **options)
@@ -109,7 +109,7 @@ def test_the_runs_of_one_account_add_up_to_it(scenario, loses_openings) -> None:
 
     cuts = range(len(polls))
     for replaced_after in [*((cut,) for cut in cuts), (2, 4), cuts]:
-        sim = _play(polls, replaced_after=replaced_after, loses_openings=loses_openings, **options)
+        sim = _play(polls, replaced_after=replaced_after, **options)
 
         assert _total(sim) == pytest.approx(whole), replaced_after
         assert {row["initial_cash"] for row in sim.db.kpis.values()} == {100_000.0}
@@ -210,6 +210,25 @@ def test_a_run_that_continues_none_counts_from_its_configured_cash() -> None:
     assert sim.db.kpis[run]["net_pnl"] == pytest.approx(sim.pnl()) != 0
 
 
+@pytest.mark.parametrize("scenario", _SCENARIOS)
+def test_a_run_of_one_bar_keeps_its_baseline_until_it_ends(scenario) -> None:
+    """No costs known is not costs of nothing; once it ends, its KPIs must not
+    count what its successor makes again."""
+    options, polls = _SCENARIOS[scenario]
+    sim = _Sim(cost_model=_COSTS, **options)
+    # A restart recomputes the KPIs at the next point, here the first.
+    sim.deploy()
+    hour, feed = polls[0]
+    sim.poll(hour, **feed)
+    [run] = sim.db.runs
+    assert len(sim.db.curve_of(run)) == 1
+    assert sim.db.kpis == {}
+
+    sim.replace_image()
+    assert sim.db.kpis[run]["net_pnl"] == 0.0
+    assert set(sim.db.kpis) == {run}
+
+
 def test_earlier_runs_are_read_only_back_to_the_open_of_what_the_run_touched(read_runs) -> None:
     sim = _play(_EVERY_HOUR, replaced_after=(0, 3, 6))
     first, second, third, fourth = sim.db.runs
@@ -252,17 +271,18 @@ def test_the_link_is_read_from_the_runs_own_events(row) -> None:
 class _Cursor:
     """Answers ``save_run_continuation``'s reads and keeps what it executed."""
 
-    def __init__(self, *, mode: str | None, last_equity: float | None) -> None:
+    def __init__(self, *, mode: str | None, last_row: tuple | None = None) -> None:
         self.executed: list[tuple[str, tuple]] = []
         self.rowcount = 1
-        self._mode, self._last_equity = mode, last_equity
+        self._mode, self._last_row = mode, last_row
 
     def execute(self, sql: str, params: tuple) -> None:
         self.executed.append((" ".join(sql.split()), params))
 
     def fetchone(self):
-        value = self._mode if "SELECT mode" in self.executed[-1][0] else self._last_equity
-        return None if value is None else (value,)
+        if "SELECT mode" in self.executed[-1][0]:
+            return self._mode and (self._mode,)
+        return self._last_row
 
     def __enter__(self):
         return self
@@ -309,9 +329,23 @@ def _continue(cursor: _Cursor) -> list[tuple[str, tuple]]:
     return cursor.executed
 
 
-@pytest.mark.parametrize("last_equity", [100_250.5, 100_000.0, None])
-def test_the_link_ends_the_earlier_run_in_its_own_transaction(last_equity) -> None:
-    executed = _continue(_Cursor(mode="sim", last_equity=last_equity))
+_LAST_TS = datetime(2026, 1, 1, 3, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("last_row", "rewritten_as_exposed"),
+    [
+        pytest.param((100_250.5, _LAST_TS, False), None, id="as the checkpoint has it"),
+        pytest.param((100_000.0, _LAST_TS, False), False, id="decided again since"),
+        pytest.param((100_000.0, _LAST_TS, None), True, id="written before exposure was kept"),
+        pytest.param((100_000.0, _hour(2), False), True, id="never written"),
+        pytest.param(None, True, id="no point written"),
+    ],
+)
+def test_the_link_ends_the_earlier_run_in_its_own_transaction(
+    last_row, rewritten_as_exposed
+) -> None:
+    executed = _continue(_Cursor(mode="sim", last_row=last_row))
 
     deletes = [(sql, params) for sql, params in executed if sql.startswith("DELETE")]
     assert [sql.split()[2] for sql, _ in deletes] == [
@@ -321,25 +355,27 @@ def test_the_link_ends_the_earlier_run_in_its_own_transaction(last_equity) -> No
         "equity_curve",
     ]
     assert all(params[:2] == ("run-1", "alpha") for _, params in deletes)
-    points = [params for sql, params in executed if sql.startswith("INSERT INTO equity_curve")]
-    assert [(point[1], point[4]) for point in points] == (
-        [] if last_equity == 100_250.5 else [("run-1", 100_250.5)]
+    columns = ("ts", "run_id", "equity", "period_return", "gross_exposure", "turnover", "exposed")
+    points = [
+        dict(zip(re.findall(r"\w+", sql.split("(")[1].split(")")[0]), params, strict=True))
+        for sql, params in executed
+        if sql.startswith("INSERT INTO equity_curve")
+    ]
+    rewritten = (_LAST_TS, "run-1", 100_250.5, 0.002, 0.5, 0.1, rewritten_as_exposed)
+    opening = (_LAST_TS - timedelta(microseconds=1), "run-2", 100_250.5, 0.0, 0.5, 0.0, True)
+    assert [tuple(point[column] for column in columns) for point in points] == (
+        [opening] if rewritten_as_exposed is None else [rewritten, opening]
     )
     sql, (_, run_id, event_type, _, detail) = executed[-1]
     assert sql.startswith("INSERT INTO runtime_events")
     assert (run_id, event_type) == ("run-2", "state_recovered")
-    assert json.loads(detail) == {
-        "halted": False,
-        "continued_from": "run-1",
-        "event_sequence": 6,
-        "opening_equity": 100_250.5,
-        "removed": {"position_events": 1, "financing_cash_flows": 2, "equity_curve": 1},
-    }
+    removed = {"position_events": 1, "financing_cash_flows": 2, "equity_curve": 1}
+    assert json.loads(detail) == _LINK | {"removed": removed}
 
 
 @pytest.mark.parametrize("mode", ["live", "backtest", None])
 def test_only_a_sim_is_ever_ended(mode) -> None:
-    cursor = _Cursor(mode=mode, last_equity=100_250.5)
+    cursor = _Cursor(mode=mode)
 
     with pytest.raises(ValueError, match="can only continue a stored sim run, not run-1"):
         _continue(cursor)

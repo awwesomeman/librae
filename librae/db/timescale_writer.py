@@ -18,7 +18,7 @@ import logging
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import psycopg2
@@ -1231,11 +1231,6 @@ def write_runtime_event(
         )
 
 
-# The parts of a continuing run's ``state_recovered`` detail that say where the
-# run before it ends: used once, to end it there, and not stored.
-_CONTINUATION_ENDS = ("last_point", "financing_from")
-
-
 def save_run_continuation(
     run_id: str,
     ts: datetime,
@@ -1251,15 +1246,14 @@ def save_run_continuation(
     ``detail`` is the ``state_recovered`` event's (``LiveTrader._link_to``).
     The run writes again, under its own id, whatever ``continued_from`` wrote
     past the checkpoint: those fills, financing payments and equity points are
-    deleted from ``continued_from``, and its last point is the equity taken
-    over, so the rows and P&L of the two add up to the account's. One
-    transaction with the link, whose detail keeps the numbers deleted; done
-    again, it finds nothing more to delete.
+    deleted from ``continued_from``, whose last point is the equity taken over,
+    as ``run_id``'s first is. The rows and P&L of the two thus add up to the
+    account's. One transaction with the link, whose detail also keeps the
+    numbers deleted; done again, it finds nothing more to delete.
 
     Raises ``ValueError``, writing nothing, unless ``continued_from`` is a sim.
     """
-    earlier = str(detail["continued_from"])
-    link = {name: value for name, value in detail.items() if name not in _CONTINUATION_ENDS}
+    earlier, opening_equity = str(detail["continued_from"]), detail["opening_equity"]
     last_point = detail["last_point"]
     with get_conn(dsn) as conn, conn.cursor() as cur:
         cur.execute("SELECT mode FROM backtest_runs WHERE run_id = %s", (earlier,))
@@ -1290,25 +1284,36 @@ def save_run_continuation(
         )
         removed["equity_curve"] = cur.rowcount
         if last_point is not None:
+            point = {
+                **last_point,
+                "ts": datetime.fromisoformat(last_point["ts"]),
+                "account_id": account_id,
+                "currency": currency,
+                "equity": opening_equity,
+                "strategy_name": strategy_name,
+                "exposed": last_point["gross_exposure"] > 0,
+            }
             cur.execute(
-                """SELECT equity FROM equity_curve WHERE run_id = %s AND account_id = %s
-                   ORDER BY ts DESC LIMIT 1""",
+                """SELECT equity, ts, exposed FROM equity_curve
+                   WHERE run_id = %s AND account_id = %s ORDER BY ts DESC LIMIT 1""",
                 (earlier, account_id),
             )
-            # It differs when the last bar was decided again after the
-            # checkpoint, and is missing when its write failed.
-            if cur.fetchone() != (detail["opening_equity"],):
-                write_equity_curve_point(
-                    run_id=earlier,
-                    account_id=account_id,
-                    currency=currency,
-                    equity=detail["opening_equity"],
-                    strategy_name=strategy_name,
-                    **last_point,
-                    cur=cur,
-                )
+            equity, at, exposed = cur.fetchone() or (None, None, None)
+            if equity != opening_equity:
+                # The bar was decided again after the checkpoint, or its point
+                # was never written.
+                kept = {"exposed": exposed} if at == point["ts"] and exposed is not None else {}
+                write_equity_curve_point(run_id=earlier, **point | kept, cur=cur)
+            # Just before its bar, which the run decides again when another
+            # symbol's comes late: that point must not replace this one.
+            opening = {
+                "ts": point["ts"] - timedelta(microseconds=1),
+                "period_return": 0.0,
+                "turnover": 0.0,
+            }
+            write_equity_curve_point(run_id=run_id, **point | opening, cur=cur)
         write_runtime_event(
-            run_id, ts, "state_recovered", None, link | {"removed": removed}, cur=cur
+            run_id, ts, "state_recovered", None, {**detail, "removed": removed}, cur=cur
         )
     logger.log(
         logging.WARNING if any(removed.values()) else logging.INFO,
@@ -1440,6 +1445,8 @@ def refresh_performance(
     run_id: str,
     account_id: str,
     config: RunConfig | None = None,
+    *,
+    ended: bool = False,
     dsn: str | None = None,
 ) -> None:
     """Recompute KPI metrics from DB equity_curve + position_events and upsert.
@@ -1451,7 +1458,9 @@ def refresh_performance(
 
     The live engine calls it after a close, reduce or financing cash flow, on
     the first equity point after a restore, and for a run that another now
-    continues, to keep the KPIs current.
+    continues (``ended``), to keep the KPIs current. A run with a single point
+    keeps its baseline, unless it ended: its KPIs may count points it no longer
+    has.
     Only the upsert is bounded (``_bounded_statements``): the reads cover the
     whole run, so a long run may legitimately take longer than the bound.
     """
@@ -1463,7 +1472,7 @@ def refresh_performance(
     )
 
     eq_df = load_equity_curve(run_id, account_id=account_id)
-    if eq_df.empty:
+    if eq_df.empty or (len(eq_df) < 2 and not ended):
         return
 
     continued_from, opening_equity = get_continued_run(run_id) or (None, None)

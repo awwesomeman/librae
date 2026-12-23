@@ -939,8 +939,9 @@ new run's `state_recovered` event names the run it continues and the equity it
 took over, from which its `strategy_performance.net_pnl` counts. The old run
 ends at its last checkpoint: the fills, financing payments and equity points it
 wrote after that, such as those of a bar its strategy failed on, are deleted
-from it, since the new run writes them again. The deleted rows are counted in
-the event's `removed` and in the log, and the old run's KPIs are recomputed.
+from it, since the new run writes them again. The event keeps where the old run
+was cut and, in `removed`, how many rows that deleted, as the log does; the old
+run's KPIs are recomputed.
 The P&L, fills and costs of the linked runs therefore add up to the account's.
 A trade held across them counts once, in the run that closes it, except an
 order group with exits in two runs, which counts as one trade in each. The

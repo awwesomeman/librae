@@ -993,7 +993,8 @@ def test_timescale_callbacks_record_a_stop_as_one_bounded_write() -> None:
 
 
 def test_timescale_callbacks_leave_the_kpi_refresh_reads_unbounded() -> None:
-    """Its reads cover the whole run, so a long run may exceed the bound."""
+    """Its reads cover the whole run, so a long run may exceed the bound. A run
+    that is not the registered one has ended."""
     import librae.db as db
 
     config = make_test_cfg(mode="sim")
@@ -1002,9 +1003,12 @@ def test_timescale_callbacks_leave_the_kpi_refresh_reads_unbounded() -> None:
 
     with patch("librae.db.timescale_writer.refresh_performance", autospec=True) as refresh:
         refresh.side_effect = lambda *args, **kwargs: bounded.append(db._bounded.get())
+        callbacks._run_id = "run-2"
         callbacks.on_performance("run-1", config.account_id)
+        callbacks.on_performance("run-2", config.account_id)
 
-    assert bounded == [False]
+    assert bounded == [False, False]
+    assert [call.kwargs["ended"] for call in refresh.call_args_list] == [True, False]
 
 
 def test_register_run_seeds_zero_baseline_strategy_performance() -> None:
