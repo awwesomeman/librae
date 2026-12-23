@@ -88,7 +88,8 @@ During a run, `ExecutionReport` is the only source that changes the local
 position ledger. `execution_runtime_state` atomically checkpoints the cycle
 timestamp, per-symbol bar watermarks, pending intent, cash, positions, last
 prices, equity peak, halt and entry-pause flags, risk counters,
-target-rebalance lifecycle, funding watermarks, and active order queue. The
+target-rebalance lifecycle, funding watermarks and the bars unread funding is
+charged on, and active order queue. The
 current runtime-state schema persists scalar account state, the caller-owned `runtime_revision`, and exact/rolling contract
 identity nested in active `OrderRequest` values. Only the current
 checkpoint is accepted; every older schema requires an explicit external

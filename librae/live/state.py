@@ -20,6 +20,7 @@ from librae.core.run_config import LiveMode
 from librae.core.strategy import (
     OrderIntent,
     PortfolioWeights,
+    PositionSide,
     PositionState,
     StrategyDecision,
 )
@@ -50,7 +51,7 @@ def _timestamps_from_dict(raw: dict, *, field: str) -> dict[str, datetime]:
 # Bump whenever this document or a persisted nested dataclass changes shape
 # or meaning. Old checkpoints are deliberately rejected instead of silently
 # defaulted.
-_STATE_SCHEMA_VERSION = 40
+_STATE_SCHEMA_VERSION = 41
 # The one exception: previous versions that lack only fields no build writing
 # them recorded, which load empty, as that build's own restart would. Each bump
 # decides afresh which of its previous versions are additive in the same way.
@@ -61,8 +62,11 @@ _STATE_SCHEMA_VERSION = 40
 # tracked order's ``not_before``, ``roll`` and ``roll_group_id``, which only a
 # live roll sets, and none of them ran one. Versions 36 to 39 lack
 # ``owed_roll_opens``, which none of them recorded; loaded empty, a series a
-# roll left flat stays flat, as their own restart leaves it.
-_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS: tuple[int, ...] = (36, 37, 38, 39)
+# roll left flat stays flat, as their own restart leaves it. Versions 36 to 40
+# lack ``funding_bars``, which none of them recorded and only a sim has; loaded
+# empty, a settlement unpaid at the restart is charged on the first bar after
+# it, as their own restart charges it.
+_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS: tuple[int, ...] = (36, 37, 38, 39, 40)
 
 
 def normalize_runtime_revision(
@@ -386,6 +390,56 @@ class OwedRollOpen:
         )
 
 
+# The bars a sim keeps for funding settlements it has not read yet, per
+# perpetual. A minute run holds 480 between settlements 8 hours apart, and this
+# rides out more than a day without the venue's funding history; past it the
+# oldest is dropped, so a history that never answers cannot grow the checkpoint
+# without limit.
+MAX_FUNDING_BARS = 2_000
+
+
+@dataclass(frozen=True, slots=True)
+class FundingBar:
+    """What a funding settlement in one bar is charged on, however late it is read.
+
+    The position the bar's fills left and the bar's price. ``payments`` counts
+    what the bar has been charged, which tells its payments' times apart.
+    """
+
+    side: PositionSide
+    quantity: float
+    mark_price: float
+    entry_at: datetime
+    group_id: str | None = None
+    payments: int = 0
+
+    def __post_init__(self) -> None:
+        if self.side not in ("long", "short"):
+            raise ValueError(f"a funding bar is long or short, not {self.side!r}")
+        if not _is_positive_quantity(self.quantity) or not _is_positive_quantity(self.mark_price):
+            raise ValueError(
+                f"a funding bar of {self.quantity!r} at {self.mark_price!r} is not a "
+                "positive quantity at a positive price"
+            )
+
+    def to_dict(self) -> dict:
+        return {**asdict(self), "entry_at": self.entry_at.isoformat()}
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> FundingBar:
+        entry_at = _to_utc(raw["entry_at"])
+        if entry_at is None:
+            raise ValueError("a funding bar requires its position's entry_at")
+        return cls(
+            side=raw["side"],
+            quantity=raw["quantity"],
+            mark_price=raw["mark_price"],
+            entry_at=entry_at,
+            group_id=str(raw["group_id"]) if raw["group_id"] is not None else None,
+            payments=int(raw["payments"]),
+        )
+
+
 @dataclass
 class LiveRuntimeState:
     """One restartable strategy deployment checkpoint."""
@@ -406,11 +460,15 @@ class LiveRuntimeState:
     last_feature_as_of: datetime | None = None
     last_bar_ts: dict[str, datetime] = field(default_factory=dict)
     last_financing_ts: dict[str, datetime] = field(default_factory=dict)
-    # Every funding settlement at or before this time has been paid, or came
-    # before the first bar the run charged. The settlements themselves are
-    # not kept: a restart fetches them again, and this alone keeps any from
-    # being paid twice.
+    # Every funding settlement at or before this time has been paid, came
+    # before the first bar the run charged, or fell in a bar dropped from
+    # ``funding_bars``. The settlements themselves are not kept: a restart
+    # fetches them again, and this alone keeps any from being paid twice.
     last_funding_settled_at: dict[str, datetime] = field(default_factory=dict)
+    # Simulation only. Each perpetual's bars, by start, that end after that
+    # time, None where the bar left no position: a settlement read bars late
+    # is charged on its own bar.
+    funding_bars: dict[str, dict[datetime, FundingBar | None]] = field(default_factory=dict)
     pending_decision: StrategyDecision = field(default_factory=list)
     # Bar timestamp each pending intent FIRST rested on, keyed by symbol
     # (validate_strategy_decision allows one intent per symbol, or a reversal
@@ -550,6 +608,13 @@ class LiveRuntimeState:
                 symbol: timestamp.isoformat()
                 for symbol, timestamp in self.last_funding_settled_at.items()
             },
+            "funding_bars": {
+                symbol: {
+                    start.isoformat(): bar.to_dict() if bar is not None else None
+                    for start, bar in bars.items()
+                }
+                for symbol, bars in self.funding_bars.items()
+            },
             "pending_decision": _pending_decision_to_dict(self.pending_decision),
             "pending_ohlcv": [pending.to_dict() for pending in self.pending_ohlcv],
             "pending_resting_since": {
@@ -661,6 +726,19 @@ class LiveRuntimeState:
             ),
             last_funding_settled_at=_timestamps_from_dict(
                 raw["last_funding_settled_at"], field="last_funding_settled_at"
+            ),
+            funding_bars=(
+                {
+                    str(symbol): {
+                        start: FundingBar.from_dict(bars[at]) if bars[at] is not None else None
+                        for at, start in _timestamps_from_dict(
+                            {at: at for at in bars}, field="funding_bars"
+                        ).items()
+                    }
+                    for symbol, bars in raw["funding_bars"].items()
+                }
+                if schema_version > 40
+                else {}
             ),
             pending_decision=_pending_decision_from_dict(raw["pending_decision"]),
             pending_ohlcv=[PendingOhlcvDelivery.from_dict(item) for item in raw["pending_ohlcv"]],

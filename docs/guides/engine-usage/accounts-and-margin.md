@@ -168,13 +168,13 @@ bar holds several, or the next bar when it falls in a gap. It also writes
 Shadow simulation pays each settlement once, from a perpetual source's
 `fetch_funding_rate_history`. It fetches from the last settlement paid, not
 from the bars it just fetched, so a settlement published bars late, or one in
-bars a restart replays from a `warmup_fetcher`, is still paid. Only that
-settlement time is checkpointed, so a restart fetches the settlements again and
-pays none twice. The `funding_rate` on sim bars is the per-bar sum, for the
-strategy to read, and grows when a later fetch brings a settlement the bar
-holds. Fetched sim bars carrying `funding_rate` whose source has no
-`fetch_funding_rate_history` are refused before they reach the run, rather than
-left unpaid.
+bars a restart replays from a `warmup_fetcher`, is still paid. The settlements
+are not checkpointed, only that time and what the bars since it are charged on,
+so a restart fetches the settlements again and pays none twice. The
+`funding_rate` on sim bars is the per-bar sum, for the strategy to read, and
+grows when a later fetch brings a settlement the bar holds. Fetched sim bars
+carrying `funding_rate` whose source has no `fetch_funding_rate_history` are
+refused before they reach the run, rather than left unpaid.
 
 A backtest refuses:
 
@@ -211,12 +211,14 @@ a venue charges the position open at the funding time at that time's mark price
 ([Binance](https://www.binance.com/en/support/faq/detail/360033525031)).
 
 - The payment's `ts` is the bar it charges, as in a backtest, so its trade
-  carries it even when already closed. One added to a bar that may already have
-  a payment has its own settlement time instead. Cash and the equity curve take
-  it when it is paid; earlier points are not rewritten.
-- A restart keeps only what the last processed bar left. A settlement still
-  unpaid from an earlier bar is charged on that instead, so it is off when the
-  position changed between the two.
+  carries it even when already closed. Each further payment to the same bar is a
+  microsecond later, since the `ts` tells a symbol's payments apart.
+- Cash and the equity curve take it when it is paid; earlier points are not
+  rewritten.
+- Sim keeps what each bar left since the last settlement paid, up to
+  `MAX_FUNDING_BARS` (`librae/live/state.py`). When the history fails for longer
+  than that, settlements in the bars dropped are never charged, and sim logs one
+  warning.
 
 ### Short borrow interest
 

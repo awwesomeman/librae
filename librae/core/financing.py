@@ -30,14 +30,14 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from math import isclose, isfinite, isnan
-from typing import Literal
+from typing import Literal, Protocol
 
 import pandas as pd
 
 from librae.core import EPSILON
 from librae.core.cost_model import CostModel
 from librae.core.executor import side_multiplier
-from librae.core.strategy import PositionEventType, PositionSide, PositionState
+from librae.core.strategy import PositionEventType, PositionSide
 from librae.core.utils import interval_to_timedelta
 
 FUNDING_RATE_FIELD = "funding_rate"
@@ -46,6 +46,19 @@ FUNDING_MARK_PRICE_FIELD = "funding_mark_price"
 BORROW_RATE_FIELD = "borrow_rate"
 
 FinancingKind = Literal["funding", "borrow"]
+
+
+class FinancedPosition(Protocol):
+    """What an accrual reads of the position it charges."""
+
+    @property
+    def side(self) -> PositionSide: ...
+    @property
+    def quantity(self) -> float: ...
+    @property
+    def entry_at(self) -> datetime: ...
+    @property
+    def group_id(self) -> str | None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,10 +276,15 @@ def _mark_price(bar: Mapping[str, object], symbol: str, *, override_field: str |
     return price
 
 
+def funding_mark_price(symbol: str, bar: Mapping[str, object]) -> float:
+    """The price a funding settlement in ``bar`` is valued at."""
+    return _mark_price(bar, symbol, override_field=FUNDING_MARK_PRICE_FIELD)
+
+
 def _accrue(
     ts: datetime,
     bars: Mapping[str, Mapping[str, object]],
-    positions: Mapping[str, PositionState],
+    positions: Mapping[str, FinancedPosition],
     *,
     get_cost_model: Callable[[str], CostModel],
     rate_field: str,
@@ -319,7 +337,7 @@ def _accrue(
 def calculate_funding_cash_flows(
     ts: datetime,
     bars: Mapping[str, Mapping[str, object]],
-    positions: Mapping[str, PositionState],
+    positions: Mapping[str, FinancedPosition],
     *,
     get_cost_model: Callable[[str], CostModel],
 ) -> tuple[tuple[str, ...], list[FinancingCashFlow]]:
@@ -347,7 +365,7 @@ def calculate_funding_cash_flows(
 def calculate_borrow_cash_flows(
     ts: datetime,
     bars: Mapping[str, Mapping[str, object]],
-    positions: Mapping[str, PositionState],
+    positions: Mapping[str, FinancedPosition],
     *,
     get_cost_model: Callable[[str], CostModel],
 ) -> tuple[tuple[str, ...], list[FinancingCashFlow]]:
