@@ -223,8 +223,8 @@ and the whole-page Refresh. A run's description, when it stores one, follows as
 written. The selected account applies to Performance and Positions.
 Runtime Events and Settings cover the whole run.
 
-In sim and live, Performance has two groups. **Deployment** covers the
-deployment the selected run belongs to: the runs of the same account and mode,
+In sim and live, Performance opens with **Deployment**: the
+runs of the same account and mode,
 among the latest `queries.DEPLOYMENT_RUNS`, since the starting capital last
 changed. A run whose configured initial cash (`strategy_performance.initial_cash`)
 differs from the previous run's starts a new deployment, as a track record
@@ -235,7 +235,8 @@ A run without a performance row, or whose deployment goes back beyond those
 runs, has no deployment figures: its card, its
 Overview row and the group leave them blank and say why, rather than show
 another deployment's.
-The group is a results row and a cumulative P&L chart sampled at each UTC day's
+The group is a five-tile results row (Total Return, Net P&L, Max Drawdown,
+Sharpe (ann.), Sortino (ann.)) and a cumulative P&L chart sampled at each UTC day's
 last point (each run's latest 365 days). Each run's
 P&L counts from its own first equity, and runs are summed, so a restart whose
 equity starts over does not move earlier results. A restarted run can record its first
@@ -245,24 +246,26 @@ bar, comes after a later run's start, two runs shared the account and the group
 shows an error instead; a run that stopped without recording its end is judged
 by its last bar alone, which misses an overlap shorter than a bar.
 
-Equity in sim and live, on the card and in this group, is the deployment's: the
+Equity in sim and live, on the card and in the Deployment section's caption beside
+starting capital (`capital → equity`), is the deployment's: the
 first run's starting equity plus the net P&L of every run, so Equity over
 starting capital is always one plus Total Return. A run's own equity starts over
 at each redeployment. Net P&L includes unrealized P&L and is split in three
-(`queries.split_net_pnl`):
+(`queries.split_net_pnl`), shown as one quiet line under the row with a single
+tooltip whenever more than one part is non-zero (zero parts are omitted):
 
 | Part | What it holds |
 |---|---|
-| Closed P&L | Every exit's result: price P&L, exit costs, and its quantity's share of the entry costs and of the financing accrued so far. A partial exit counts its part, and each leg of a multi-leg order counts when it closes |
-| Open P&L | The positions the newest run holds: price P&L, less the entry costs of the quantity still held, plus the financing accrued on it |
-| Left Open P&L | The same for each run that a later one replaced while it held a position: valued at that run's last price, never closed, and held by no run now |
+| closed | Every exit's result: price P&L, exit costs, and its quantity's share of the entry costs and of the financing accrued so far. A partial exit counts its part, and each leg of a multi-leg order counts when it closes |
+| open | The positions the newest run holds: price P&L, less the entry costs of the quantity still held, plus the financing accrued on it |
+| left open at redeploys | The same for each run that a later one replaced while it held a position: valued at that run's last price, never closed, and held by no run now |
 
 The engine's equity is cash plus positions at their last price, so the two open
 parts are what a run's closed trades leave unexplained of its equity change.
-They need no stored bar: a missing price blanks Unrealized P&L only. A run that
+They need no stored bar. A run that
 held nothing must be explained by its closed trades to within rounding; where it
 is not (a fill that was never stored, say), or the trades cannot be read, the
-three parts are blank and a caption says why. Fills and financing count up to
+parts line is omitted and a caption says why. Fills and financing count up to
 the end of the bar of the run's last equity point (`queries.recorded_before`),
 so a fill of a bar still being processed waits for that bar's equity.
 
@@ -275,11 +278,12 @@ financing rows, because a cut could split a trade. Dark lines on the chart mark 
 version updates; hover for the old and new config hashes, image revisions and
 versions, plus the new run's period and return. A deployment that follows a
 capital change marks its start with a dark line that gives the old and new
-starting capital. **Current run** holds the selected run's open positions,
-unrealized P&L (price only, before costs) and initial margin at its last equity
-point. Their percentages are of that run's own equity, not the deployment's: the
-engine sizes positions and checks margin on it, and the weights under Positions
-use it too. A live fill newer than that point shows under Positions first. A backtest has no Deployment group: its results
+starting capital. The selected run's open position count and initial margin at its
+last equity point appear in the Exposure section's caption (or on their own when
+there is no Exposure section), with the bar time and that the share is of that run's
+own equity — not the deployment's — in a help tooltip: the engine sizes positions and
+checks margin on that equity, and the weights under Positions use it too. Per-position
+unrealized P&L stays on the Positions tab. A live fill newer than that point shows under Positions first. A backtest has no Deployment group: its results
 row covers the whole run whatever its chart draws. Return and net P&L compare
 the latest equity with the first equity point; max drawdown comes from the
 stored summary, which covers every equity point; the trade figures come from
@@ -289,7 +293,9 @@ the stored summary's); Sharpe and Sortino use the daily returns of each UTC day'
 equity, since per-bar returns of minute bars read 0.00 whatever the strategy
 earned.
 
-The trade figures sit on a row of their own below the account's. Trade Sharpe is
+The trade figures sit on a row of their own below the account's. When no trade has
+closed, the trade tiles, Trade Returns and MAE / MFE sections are omitted and one
+line reads "No closed trades yet." (for both deployments and backtests). Trade Sharpe is
 the mean over the sample standard deviation of the closed trades' net returns
 (financing included, a multi-leg order's legs as one trade), per trade and not
 annualized. Its hover gives the t-statistic, Trade Sharpe times the square root
@@ -474,9 +480,9 @@ are bars from before the calendar starts in 2000.
 - `LIBRAE_CONSOLE_DSN` must name a role that can only `SELECT`: the reference
   schema's `console_reader` (password `POSTGRES_CONSOLE_PASSWORD`). The
   console also opens its session read-only, and it never writes.
-- Status panels (run status, strategy cards, sim and live results with their
-  current run, open positions, runtime events and latest signals) rerun every `LIBRAE_CONSOLE_REFRESH_SECONDS` (default 30) as
-  Streamlit fragments. The cards and the Deployment and Current run groups read
+- Status panels (run status, strategy cards, sim and live results and exposure,
+  open positions, runtime events and latest signals) rerun every `LIBRAE_CONSOLE_REFRESH_SECONDS` (default 30) as
+  Streamlit fragments. The cards and the sim or live Performance fragment read
   the same query on the same interval, so their figures are of one moment.
   Backtest results, the other performance charts, fills and signal analysis
   refresh every five minutes. The header's whole-page Refresh button reloads every

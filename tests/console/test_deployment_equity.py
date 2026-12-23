@@ -210,8 +210,14 @@ def test_pnl_that_no_stored_trade_explains_is_refused_not_guessed() -> None:
         _parts(run)
 
 
-def _page(monkeypatch, runs: tuple[Run, ...], *, marks: dict[str, float]) -> tuple[AppTest, list]:
-    """The Performance section's deployment and current run over ``runs``, and its reads."""
+def _page(
+    monkeypatch,
+    runs: tuple[Run, ...],
+    *,
+    with_exposure: bool = True,
+    missing_margin: bool = False,
+) -> tuple[AppTest, list]:
+    """The Performance section's deployment fragment over ``runs``, and its reads."""
     calls = []
     newest = runs[-1]
 
@@ -226,9 +232,28 @@ def _page(monkeypatch, runs: tuple[Run, ...], *, marks: dict[str, float]) -> tup
         if sql == queries.OPEN_POSITIONS_BEFORE:
             last = pd.DataFrame(newest.events, columns=["symbol", *_POSITION_FIELDS, "ts"])
             last = last[last["ts"] < params[2]].drop_duplicates("symbol", keep="last")
-            return last[last["remaining_quantity"] > 0].assign(leverage=1.0)
-        if sql == queries.LATEST_MARKS_BEFORE:
-            return pd.DataFrame({"symbol": list(marks), "close": list(marks.values())})
+            open_rows = last[last["remaining_quantity"] > 0].assign(leverage=1.0)
+            if missing_margin and not open_rows.empty:
+                open_rows = open_rows.assign(initial_margin=float("nan"))
+            return open_rows
+        if sql == queries.FIRST_EQUITY:
+            if not with_exposure:
+                return pd.DataFrame(columns=["ts", "equity"])
+            ts, equity = newest.points[0]
+            return pd.DataFrame({"ts": [ts], "equity": [equity]})
+        if sql == queries.LATEST_EQUITY:
+            ts, equity = newest.points[-1]
+            return pd.DataFrame({"ts": [ts], "equity": [equity]})
+        if sql == queries.EQUITY_BUCKETS:
+            return pd.DataFrame(
+                {
+                    "ts": [ts for ts, _ in newest.points],
+                    "equity": [equity for _, equity in newest.points],
+                    "gross_exposure": 0.0,
+                    "net_exposure": 0.0,
+                    "concentration": 0.0,
+                }
+            )
         if sql == queries.PERFORMANCE:
             return pd.DataFrame()
         if sql == queries.RUN_INFO:
@@ -259,29 +284,68 @@ _POSITION_FIELDS = (
 )
 
 
-@pytest.mark.parametrize("priced", [True, False])
-def test_a_missing_price_blanks_only_what_needs_it(priced, monkeypatch) -> None:
+@pytest.mark.parametrize("with_exposure", [True, False])
+@pytest.mark.parametrize("missing_margin", [False, True])
+def test_deployment_shows_equity_parts_and_margin_caption_with_one_history_read(
+    with_exposure, missing_margin, monkeypatch
+) -> None:
     from tests.console.test_monitoring import _results
 
     newest = Run("c", START + 8 * HOUR).fill("buy", 1, 100).bar(A=110)
-    app, calls = _page(monkeypatch, (_held_run(), newest), marks={"A": 110.0} if priced else {})
+    app, calls = _page(
+        monkeypatch,
+        (_held_run(), newest),
+        with_exposure=with_exposure,
+        missing_margin=missing_margin,
+    )
     tiles = _results(app)
-    # The recorded equity carries the engine's own price, so the parts do not need a stored bar.
-    assert tiles["Equity (USD)"] == "1,294" and tiles["Net P&L (USD)"] == "+294"
-    assert (tiles["Closed P&L"], tiles["Open P&L"], tiles["Left Open P&L"]) == ("+0", "+97", "+197")
-    metrics = {metric.label: metric for metric in app.metric}
-    assert list(metrics) == ["Open Positions", "Unrealized P&L", "Initial Margin"]
-    assert metrics["Unrealized P&L"].value == ("100.00" if priced else "–")
-    assert any("lack a price" in caption.value for caption in app.caption) is not priced
-    # Both shares are of the run's own 1,097, not the deployment's 1,294.
-    assert metrics["Initial Margin"].value == "22.8%"
-    if priced:
-        assert metrics["Unrealized P&L"].delta == "9.1% of run equity"
-    # Positions and prices are read up to the end of the bar the equity point stands for.
+    html = "".join(item.proto.body for item in app.get("html"))
+    # Equity sits in the Deployment caption; Net P&L parts sit on one quiet line under the row.
+    assert "1,000 → 1,294 USD" in html
+    assert tiles["Net P&L (USD)"] == "+294"
+    assert set(tiles) == {
+        "Total Return",
+        "Net P&L (USD)",
+        "Max Drawdown",
+        "Sharpe (ann.)",
+        "Sortino (ann.)",
+    }
+    parts = next(c for c in app.caption if c.value.startswith("Net P&L:"))
+    assert parts.value == "Net P&L: open +97 · left open at redeploys +197"
+    assert "Closed:" in parts.proto.help
+    assert "Open:" in parts.proto.help
+    assert "Left open at redeploys:" in parts.proto.help
+    assert [c.value for c in app.caption].count("No closed trades yet.") == 1
+    assert ">Trade Returns<" not in html
+    assert not app.metric and ">Current run<" not in html
+    assert (">Exposure<" in html) is with_exposure
+    pos = next(c for c in app.caption if "open position" in c.value)
+    if missing_margin:
+        assert pos.value == (
+            "1 open position · initial margin unavailable (a position lacks a margin value)"
+        )
+    else:
+        # Share is of the run's own 1,097, not the deployment's 1,294.
+        assert pos.value == "1 open position · initial margin 22.8% (250 USD)"
+    assert "this run's own equity, 1,097 USD" in pos.proto.help
+    assert "2026-01-05 09:00 UTC bar" in pos.proto.help
+    # Positions are read up to the end of the bar the equity point stands for, and history once.
     reads = {sql: params for sql, params in calls}
     ends = newest.points[-1][0] + HOUR
     assert reads[queries.OPEN_POSITIONS_BEFORE] == ("c", ACCOUNT, ends)
-    assert reads[queries.LATEST_MARKS_BEFORE] == ("c", ends)
+    assert [sql for sql, _ in calls].count(queries.DEPLOYMENT_HISTORY) == 1
+
+
+def test_pnl_parts_line_omits_when_only_one_part_is_nonzero_and_shows_all_three_when_present(
+    monkeypatch,
+) -> None:
+    single, _ = _page(monkeypatch, (_closed_run(),))
+    assert not any(c.value.startswith("Net P&L:") for c in single.caption)
+
+    newest = Run("c", START + 8 * HOUR).fill("buy", 1, 100).bar(A=110)
+    all_three, _ = _page(monkeypatch, (_closed_run(), _held_run(), newest))
+    parts = next(c for c in all_three.caption if c.value.startswith("Net P&L:"))
+    assert parts.value == "Net P&L: closed -106 · open +97 · left open at redeploys +197"
 
 
 def test_parts_that_cannot_be_explained_are_blank_with_the_reason(monkeypatch) -> None:
@@ -289,17 +353,14 @@ def test_parts_that_cannot_be_explained_are_blank_with_the_reason(monkeypatch) -
 
     run = _closed_run()
     run.events.clear()
-    app, _ = _page(monkeypatch, (run,), marks={})
+    app, _ = _page(monkeypatch, (run,))
     tiles = _results(app)
-    assert tiles["Equity (USD)"] == "894" and tiles["Net P&L (USD)"] == "-106"
-    assert {tiles[name] for name in ("Closed P&L", "Open P&L", "Left Open P&L")} == {"–"}
+    html = "".join(item.proto.body for item in app.get("html"))
+    assert "1,000 → 894 USD" in html and tiles["Net P&L (USD)"] == "-106"
+    assert not any(c.value.startswith("Net P&L:") for c in app.caption)
     assert any("closed trades do not explain" in caption.value for caption in app.caption)
 
 
 def test_reads_before_a_time_differ_from_the_plain_ones_only_by_that_bound() -> None:
-    for plain, before in (
-        (queries.OPEN_POSITIONS, queries.OPEN_POSITIONS_BEFORE),
-        (queries.LATEST_MARKS, queries.LATEST_MARKS_BEFORE),
-    ):
-        assert before.replace(" AND ts < %s", "") == plain
-        assert before.count("%s") == plain.count("%s") + 1
+    assert queries.OPEN_POSITIONS_BEFORE.replace(" AND ts < %s", "") == queries.OPEN_POSITIONS
+    assert queries.OPEN_POSITIONS_BEFORE.count("%s") == queries.OPEN_POSITIONS.count("%s") + 1

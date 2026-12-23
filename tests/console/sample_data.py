@@ -1084,7 +1084,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
             marks = marks.assign(ts=newest, calendar_id=calendar_id, session_mode=session_mode)
         return marks
 
-    if sql in (queries.LATEST_MARKS, queries.LATEST_MARKS_BEFORE):
+    if sql == queries.LATEST_MARKS:
         return marks_of(params[0])
     if sql == queries.RECENT_MARKS:
         polling = runs.loc[runs["mode"] != "backtest", "run_id"]

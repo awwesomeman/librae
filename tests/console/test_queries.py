@@ -1304,7 +1304,6 @@ def test_marks_find_the_newest_bar_on_the_index_before_choosing_its_version() ->
     # over both would sort every bar of the run.
     for sql in (
         queries.LATEST_MARKS,
-        queries.LATEST_MARKS_BEFORE,
         queries.RECENT_MARKS,
         queries.RECENT_MARKS_LATEST,
         queries.RECENT_MARKS_SIGNALS,

@@ -1051,7 +1051,7 @@ TRADE_FINANCING = f"""
 # run_bars keeps every version of a bar it received; a run used the last one.
 # Bars a backtest stored have no observed_at and fall back to available_at. The
 # calendar and session mode say when the symbol's next bar is due.
-_LATEST_MARKS = """
+LATEST_MARKS = """
     WITH RECURSIVE run_symbols AS (
       SELECT (SELECT MIN(symbol) FROM run_bars WHERE run_id = r.run_id) AS symbol, r.run_id
       FROM (SELECT %s::text AS run_id) r
@@ -1068,7 +1068,7 @@ _LATEST_MARKS = """
       FROM run_bars
       WHERE run_id = s.run_id AND symbol = s.symbol AND ts = (
         SELECT ts FROM run_bars
-        WHERE run_id = s.run_id AND symbol = s.symbol{before}
+        WHERE run_id = s.run_id AND symbol = s.symbol
         ORDER BY ts DESC
         LIMIT 1
       )
@@ -1078,8 +1078,6 @@ _LATEST_MARKS = """
     WHERE s.symbol IS NOT NULL
     ORDER BY s.symbol
 """
-LATEST_MARKS = _LATEST_MARKS.format(before="")
-LATEST_MARKS_BEFORE = _LATEST_MARKS.format(before=" AND ts < %s")
 
 RUN_BARS = """
     SELECT DISTINCT ON (ts) ts, open, high, low, close

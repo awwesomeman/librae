@@ -153,10 +153,12 @@ def test_strategy_sections_keep_account_data_and_charts_available(section, monke
     assert _title(app)
     assert app.dataframe or app.get("component_instance")
     if section == "Performance":
-        assert "of run equity, 113,200 USD" in app.metric[1].help
+        pos = next(c for c in app.caption if "open position" in c.value)
+        assert "this run's own equity, 113,200 USD" in pos.proto.help
         app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
         assert not app.exception
-        assert "of run equity, 25,000 USD" in app.metric[1].help
+        pos = next(c for c in app.caption if "open position" in c.value)
+        assert "this run's own equity, 25,000 USD" in pos.proto.help
 
 
 @pytest.mark.parametrize("signal", [False, True])
@@ -1474,42 +1476,50 @@ def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch)
     app.run()
     assert not app.exception
     bodies = [e.proto.body for e in app.get("html")]
-    strip = next(b for b in bodies if 'class="kpis"' in b)
+    strips = [b for b in bodies if 'class="kpis"' in b and "Avg MAE" not in b]
     assert not any("results-grid" in b for b in bodies)
     assert app.radio(key=common.SECTION_KEY).value == "Performance"
-    assert "kpi-group" not in strip and "kpi-group-title" not in strip
+    assert all("kpi-group" not in strip and "kpi-group-title" not in strip for strip in strips)
+    trees = [fromstring(strip) for strip in strips]
     labels = [
         kpi.find(".//span[@class='detail-hint help-icon']/span").text
-        for kpi in fromstring(strip).iter("div")
+        for tree in trees
+        for kpi in tree.iter("div")
         if (kpi.get("class") or "").split()[:1] == ["kpi"]
     ]
-    # A backtest is one run: its equity never starts over, so it has no parts to show.
-    parts = ["Equity (USD)", "Closed P&L", "Open P&L", "Left Open P&L"] * (mode != "backtest")
     assert labels == [
         "Total Return",
         "Net P&L (USD)",
         "Max Drawdown",
         "Sharpe (ann.)",
         "Sortino (ann.)",
-        *parts,
         "Trades",
         "Win Rate",
         "Profit Factor",
         "Trade Sharpe",
     ]
-    # The account's figures, its equity and the parts of its P&L, and its trades' each fill a
-    # row of their own.
-    sizes = [len(row) for row in fromstring(strip).findall("./div[@class='kpi-row']")]
-    assert sizes == ([5, 4, 4] if parts else [5, 4])
-    icons = fromstring(strip).findall(".//button[@class='hint-icon']")
+    # The account's five figures and the closed trades' four each fill a row of their own.
+    sizes = [len(row) for tree in trees for row in tree.findall("./div[@class='kpi-row']")]
+    assert sizes == [5, 4]
+    icons = [icon for tree in trees for icon in tree.findall(".//button[@class='hint-icon']")]
     assert len(icons) == len(labels)
     for icon, label in zip(icons, labels, strict=True):
         assert icon.text == "ⓘ" and icon.get("aria-label").startswith(f"Help for {label}. ")
-    tips = fromstring(strip).findall(".//span[@role='tooltip']")
+    tips = [tip for tree in trees for tip in tree.findall(".//span[@role='tooltip']")]
     assert len(tips) == len(labels) and all(tip.text for tip in tips)
-    run_tiles = ["Open Positions", "Unrealized P&L", "Initial Margin"]
-    assert [m.label for m in app.metric] == [*([] if parts else ["Equity (USD)"]), *run_tiles]
-    assert all(metric.help for metric in app.metric)
+    if mode == "backtest":
+        assert [m.label for m in app.metric] == [
+            "Equity (USD)",
+            "Open Positions",
+            "Unrealized P&L",
+            "Initial Margin",
+        ]
+        assert all(metric.help for metric in app.metric)
+    else:
+        assert not app.metric
+        assert not any(">Current run<" in b for b in bodies)
+        pos = next(c for c in app.caption if "open position" in c.value)
+        assert "initial margin" in pos.value and pos.proto.help
     assert len(labels) == len(set(labels))
     assert not [m for m in app.metric if m.label in labels]
 
@@ -1708,7 +1718,7 @@ def test_events_closed_trades_refuse_show_the_reason_and_leave_the_page_readable
         assert any("closed trades cannot be built" in info.value for info in app.info)
         # The equity and exposure charts still draw beside the refused trades.
         assert len(app.get("component_instance")) >= 2
-        assert app.metric
+        assert any("open position" in c.value for c in app.caption)
     else:
         assert "event_type" in app.dataframe[-1].value.columns
 
@@ -2304,7 +2314,8 @@ def test_a_single_account_is_plain_text_and_several_keep_their_selector(monkeypa
         '<span class="field-label">Account</span><span class="field-value">USD-main · USD</span>'
         in "".join(e.proto.body for e in app.get("html"))
     )
-    assert "of run equity, 113,200 USD" in app.metric[1].help
+    pos = next(c for c in app.caption if "open position" in c.value)
+    assert "this run's own equity, 113,200 USD" in pos.proto.help
 
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app().run()
@@ -2774,6 +2785,10 @@ def test_every_column_and_metric_hover_follows_the_hover_format() -> None:
         performance._TOTAL_RETURN,
         performance._NET_PNL,
         performance._MAX_DRAWDOWN,
+        performance._DEPLOYMENT_RETURN,
+        performance._DEPLOYMENT_PNL,
+        performance._PNL_PARTS_HELP,
+        performance._DEPLOYMENT_DRAWDOWN,
         performance._BANKRUPT,
         performance._TRADES,
         performance._WIN_RATE,
@@ -2841,9 +2856,10 @@ def test_every_hover_the_pages_draw_follows_the_hover_format(monkeypatch) -> Non
 
 
 def _drawn_hovers(app: AppTest) -> list[str]:
-    """The help= of every metric and widget, and every tooltip in the page's HTML."""
+    """The help= of every metric, widget and caption, and every tooltip in the page's HTML."""
     widgets = [*app.metric, *app.button, *app.selectbox, *app.segmented_control, *app.number_input]
     helps = [w.help for w in widgets if getattr(w, "help", None)]
+    helps += [c.proto.help for c in app.caption if c.proto.help]
     html = " ".join(e.proto.body for e in app.get("html"))
     return helps + re.findall(r'<span class="detail-tooltip" role="tooltip">([^<]*)</span>', html)
 
