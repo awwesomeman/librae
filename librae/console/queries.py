@@ -25,6 +25,7 @@ from librae.core.metrics import (
     summarize_performance,
 )
 from librae.core.readiness import next_expected_close
+from librae.core.rolled_series import contract_end
 from librae.core.run_config import HEARTBEAT_STALE_AFTER_POLLS, DecideAt
 from librae.core.trading_calendar import (
     ALWAYS_OPEN_CALENDAR,
@@ -451,7 +452,7 @@ def pooled_trades(events: pd.DataFrame, financing: pd.DataFrame) -> pd.DataFrame
     if not parts:
         empty = closed_trades(events.iloc[:0], financing.iloc[:0])
         return empty.assign(
-            entry_price=np.nan, exit_price=np.nan, run_id=None, opening_price=np.nan
+            entry_price=np.nan, exit_price=np.nan, contract=None, run_id=None, opening_price=np.nan
         )
     trades = pd.concat(parts, ignore_index=True)
     opened = events[events["event_type"] == "open"].drop_duplicates(["symbol", "ts"], keep="last")
@@ -464,12 +465,13 @@ def pooled_trades(events: pd.DataFrame, financing: pd.DataFrame) -> pd.DataFrame
 
 
 def _with_fill_prices(trades: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
-    """``trades`` with each single-leg trade's average entry and exit fill price.
+    """``trades`` with each single-leg trade's average entry and exit fill price and contract.
 
     ``closed_trades`` keeps exits in event order, so a run's single-leg trades are its exits
-    without a group, one for one. A multi-leg trade has no one price and keeps NaN.
+    without a group, one for one. A multi-leg trade has no one price and keeps NaN. ``contract``
+    is None where the symbol is not a rolled series.
     """
-    out = trades.assign(entry_price=np.nan, exit_price=np.nan)
+    out = trades.assign(entry_price=np.nan, exit_price=np.nan, contract=None)
     if out.empty:
         return out
     exits = events[events["event_type"].isin(("reduce", "close")) & events["group_id"].isna()]
@@ -478,6 +480,7 @@ def _with_fill_prices(trades: pd.DataFrame, events: pd.DataFrame) -> pd.DataFram
         raise ValueError("closed trades do not match the run's exit events")
     out.loc[single, "entry_price"] = exits["entry_price"].astype(float).to_numpy()
     out.loc[single, "exit_price"] = exits["price"].astype(float).to_numpy()
+    out.loc[single, "contract"] = exits["contract"].to_numpy()
     return out
 
 
@@ -510,12 +513,13 @@ def trade_stats(trades: pd.DataFrame) -> dict[str, float]:
 # only its open; one holding both adds nothing to the fills. A fill at a bar's open, as a market
 # order on the next bar is, leaves that bar whole. Backtest and sim stamp every fill with its bar's
 # start, a limit or stop reached inside the bar included: an opening fill's price tells the two
-# apart, and an exit's bar counts only its open either way. This is the library's
-# ``compute_trade_lifecycle_outcomes`` for one exit. ``bars`` counts the stored
+# apart, and an exit's bar counts only its open either way. Bars of a rolled series count up to
+# its switch, as an exit there trades the expiring contract and the bar is the next one's. This is
+# the library's ``compute_trade_lifecycle_outcomes`` for one exit. ``bars`` counts the stored
 # bars the trade's span touched: none means the run stored no bars there, not a quiet market. The
 # parameters are parallel arrays, one entry per trade: its index, run, symbol, entry and exit
-# time, the price of the fill that opened it and the run's bar length in seconds. Each trade is
-# one range seek on the (run_id, symbol, ts) index.
+# time, the price of the fill that opened it, the run's bar length in seconds and whether the
+# exit time is the switch. Each trade is one range seek on the (run_id, symbol, ts) index.
 TRADE_EXCURSIONS = """
     SELECT t.trade, count(b.ts) AS bars,
       min(CASE WHEN b.from_open AND b.to_close THEN b.low
@@ -525,8 +529,8 @@ TRADE_EXCURSIONS = """
                WHEN b.to_close THEN b.close
                WHEN b.from_open THEN b.open END) AS high
     FROM unnest(%s::int[], %s::text[], %s::text[], %s::timestamptz[], %s::timestamptz[],
-                %s::float8[], %s::int[])
-      AS t(trade, run_id, symbol, entry_at, exit_at, opening_price, step)
+                %s::float8[], %s::int[], %s::bool[])
+      AS t(trade, run_id, symbol, entry_at, exit_at, opening_price, step, switched)
     LEFT JOIN LATERAL (
       SELECT DISTINCT ON (ts) ts, open, high, low, close,
         ts > t.entry_at OR (ts = t.entry_at AND open = t.opening_price) AS from_open,
@@ -534,6 +538,7 @@ TRADE_EXCURSIONS = """
       FROM run_bars
       WHERE run_id = t.run_id AND symbol = t.symbol
         AND ts > t.entry_at - make_interval(secs => t.step) AND ts <= t.exit_at
+        AND NOT (t.switched AND ts = t.exit_at)
       ORDER BY ts, observed_at DESC NULLS LAST, available_at DESC
     ) b ON true
     GROUP BY t.trade
@@ -566,6 +571,15 @@ def excursion_params(trades: pd.DataFrame, timeframes: pd.DataFrame) -> tuple[tu
     step = single["run_id"].map(steps).astype(int)
     entry_at = pd.to_datetime(single["entry_at"], utc=True)
     exit_at = pd.to_datetime(single["exit_at"], utc=True)
+    switch = pd.Series(
+        [
+            contract_end(contract, start, end) if contract else None
+            for contract, start, end in zip(single["contract"], entry_at, exit_at, strict=True)
+        ],
+        index=single.index,
+        dtype=entry_at.dtype,
+    )
+    exit_at = switch.fillna(exit_at)
     bars = int(((exit_at - entry_at).dt.total_seconds() / step + 2).sum())
     return (
         [int(i) for i in single.index],
@@ -575,6 +589,7 @@ def excursion_params(trades: pd.DataFrame, timeframes: pd.DataFrame) -> tuple[tu
         exit_at.tolist(),
         single["opening_price"].tolist(),
         step.tolist(),
+        switch.notna().tolist(),
     ), bars
 
 
@@ -889,7 +904,7 @@ FINANCING_CASH_FLOWS = f"""
 # Limit by the runs pooled, plus one row past TRADE_ROWS to tell a cut from a
 # fit. Never use a cut result: it can split a trade or its financing.
 TRADE_EVENTS = f"""
-    SELECT run_id, {_EVENT_FIELDS}
+    SELECT run_id, contract, {_EVENT_FIELDS}
     FROM position_events
     WHERE run_id = ANY(%s) AND account_id = %s
     ORDER BY run_id, ts, length(event_id), event_id

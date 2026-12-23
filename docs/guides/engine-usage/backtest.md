@@ -383,5 +383,7 @@ the full high/low range of the bars between them and of a bar an event fills at
 the open of, as a market order does, the close of a bar filled inside, and the
 open of the bar the next event falls in. The rest of an event's bar is left out
 because OHLCV cannot establish whether its extrema came before or after the
-fill, so exact intrabar excursion requires finer-grained data. The post-entry
+fill, so exact intrabar excursion requires finer-grained data. On a rolled series
+they end at the last bar of the contract held: an exit on the switch bar trades the
+expiring contract, and that bar's prices are the next one's. The post-entry
 envelope counts its horizons from the bar after the anchor's either way.
