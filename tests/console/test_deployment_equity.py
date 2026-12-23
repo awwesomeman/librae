@@ -12,7 +12,7 @@ from librae.core.executor import Fill, apply_execution_fill, calc_equity
 from librae.core.margin import MarginSpec
 from streamlit.testing.v1 import AppTest
 
-from tests.console.sample_data import query
+from tests.console.sample_data import equity_drawdowns, query
 
 ACCOUNT, CASH = "acct", 1_000.0
 START = pd.Timestamp("2026-01-05", tz="UTC")
@@ -225,6 +225,8 @@ def _page(
         calls.append((sql, params))
         if sql == queries.DEPLOYMENT_HISTORY:
             return _history(*runs)
+        if sql == queries.EQUITY_DRAWDOWNS:
+            return equity_drawdowns(_history(*runs), params)
         if sql == queries.TRADE_EVENTS:
             return _rows(tuple(run for run in runs if run.run_id in params[0]), "events")
         if sql == queries.TRADE_FINANCING:

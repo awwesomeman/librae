@@ -204,6 +204,21 @@ def equity_buckets(points: pd.DataFrame, params: tuple) -> pd.DataFrame:
     )
 
 
+def equity_drawdowns(points: pd.DataFrame, params: tuple) -> pd.DataFrame:
+    """``EQUITY_DRAWDOWNS`` over ``points`` (run_id, ts, equity) of one account."""
+    worst = {}
+    for chain, run_id, base, first, last in zip(*params[1:], strict=True):
+        own = points[(points["run_id"] == run_id) & points["ts"].between(first, last)]
+        worst.setdefault(chain, []).append(own.sort_values("ts")["equity"].astype(float) + base)
+    return pd.DataFrame(
+        [
+            (chain, queries.with_drawdown(pd.concat(parts).to_frame("equity"))["drawdown"].min())
+            for chain, parts in worst.items()
+        ],
+        columns=["run_id", "max_drawdown"],
+    )
+
+
 def event_page(events: pd.DataFrame, sql: str, params: tuple) -> pd.DataFrame:
     """``POSITION_EVENT_COUNT`` or ``POSITION_EVENT_PAGE`` over ``events`` in time order."""
     own = events[events["symbol"] == params[2]].iloc[::-1]
@@ -562,6 +577,12 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
                 + [CODE_REVISIONS["run-trend"]],
             }
         )
+    if sql == queries.EQUITY_DRAWDOWNS and params[0] == "USD-main":
+        history = [
+            preview_query(queries.DEPLOYMENT_HISTORY, (params[0], mode, queries.DEPLOYMENT_RUNS))
+            for mode in ("sim", "live")
+        ]
+        return equity_drawdowns(pd.concat(history).drop_duplicates(["run_id", "ts"]), params)
     frame = query(sql, params)
     if sql == queries.TRADE_EVENTS and params[1] == "USD-main":
         earlier = "run-trend-2" if "run-trend-2" in params[0] else "first"
@@ -930,6 +951,12 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
             )
             end = start - pd.Timedelta(hours=1)
         return pd.concat(history, ignore_index=True)
+    if sql == queries.EQUITY_DRAWDOWNS:
+        history = [
+            query(queries.DEPLOYMENT_HISTORY, (params[0], mode, queries.DEPLOYMENT_RUNS))
+            for mode in ("sim", "live")
+        ]
+        return equity_drawdowns(pd.concat(history), params)
     if sql == queries.STRATEGY_RUNS:
         of_strategy = runs[runs["strategy_name"] == params[0]]
         return of_strategy[

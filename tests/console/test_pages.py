@@ -2008,7 +2008,6 @@ def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> No
     assert rows.loc["run-backtest", "positions"] == "flat"
     assert pd.isna(rows.loc["run-signals", "equity_text"])
     assert labels["return_pct"]["type_config"]["format"] == "%+.2f%%"
-    assert "cumulative P&L" in labels["max_drawdown_pct"]["help"]
     assert "every equity point" in labels["max_drawdown_pct"]["help"]
     assert "Run ID" in labels["strategy_name"]["help"]
 

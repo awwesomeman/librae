@@ -270,7 +270,10 @@ the end of the bar of the run's last equity point (`queries.recorded_before`),
 so a fill of a bar still being processed waits for that bar's equity.
 
 Total return
-and max drawdown are measured against the first run's starting equity; Sharpe and Sortino
+is measured against the first run's starting equity. Max drawdown is a backtest's
+measure, the worst fall from the highest equity so far as a share of that high, over
+every equity point of the runs (`queries.EQUITY_DRAWDOWNS`); the chart, at daily
+closes, can miss it. Sharpe and Sortino
 use the daily changes of that cumulative P&L, daily P&L on a fixed capital (zero
 risk-free rate and target); trades, win rate, profit factor and Trade Sharpe pool every
 run's closed trades, never an open or left-open position, and are left out above `queries.TRADE_ROWS` event or
@@ -343,8 +346,7 @@ returns are not, so scaling their ratio by bars per year misstates it. Daily
 aggregation is what makes runs of any timeframe comparable. The hover gives the
 days used and calls fewer than `queries.SMALL_SAMPLE_DAYS` a small sample. The Overview's Max Drawdown of a backtest is the stored one
 too; a sim or live run's is its deployment's Max Drawdown, the worst drop in
-cumulative P&L over initial capital, sampled at each UTC day's close, so a
-drop recovered within the day does not show.
+equity from its highest so far, or under **All** the run's own.
 
 A backtest whose
 history source reported trading sessions without bars (`HistorySource`) saved

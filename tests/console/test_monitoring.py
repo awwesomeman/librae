@@ -8,7 +8,7 @@ import pytest
 from librae.console import common, db, queries
 from streamlit.testing.v1 import AppTest
 
-from tests.console.sample_data import preview_query, query
+from tests.console.sample_data import equity_drawdowns, preview_query, query
 from tests.console.test_pages import _strategy_app
 
 
@@ -182,6 +182,29 @@ def test_cards_and_the_overview_show_the_deployment_total_return(mode, monkeypat
         query(queries.RECENT_DRAWDOWNS).set_index("run_id").loc["run-backtest", "max_drawdown"]
     )
     assert rows.loc["run-backtest", "max_drawdown_pct"] == pytest.approx(backtest_dd * 100)
+
+
+def test_a_fall_between_daily_closes_counts_in_every_sim_drawdown(monkeypatch) -> None:
+    from tests.console.test_pages import _directory, _overview_app
+
+    def read(sql, params=()):
+        if sql != queries.EQUITY_DRAWDOWNS or params[0] != "USD-main":
+            return preview_query(sql, params)
+        key = (params[0], "sim", queries.DEPLOYMENT_RUNS)
+        points = preview_query(queries.DEPLOYMENT_HISTORY, key)
+        # The earlier run of the deployment fell to 80,000 and back within a day.
+        noon = points.iloc[[3]].assign(ts=lambda row: row["ts"] - pd.Timedelta(hours=6))
+        return equity_drawdowns(pd.concat([points, noon.assign(equity=80_000.0)]), params)
+
+    monkeypatch.setattr(db, "query", read)
+    app = _strategy_app().run()
+    assert not app.exception
+    assert _results(app)["Max Drawdown"] == "-20.00%"
+    assert "Over every equity point of the deployment" in _tips(app)["Max Drawdown"]
+    whole, alone = (_directory(_overview_app(*view)).set_index("run_id") for view in ((), ("All",)))
+    assert whole.loc["run-trend", "max_drawdown_pct"] == pytest.approx(-20.0)
+    # The newest run, which is fresh, has no part in it.
+    assert alone.loc["run-trend", "max_drawdown_pct"] == pytest.approx(0.0)
 
 
 def test_an_earlier_capital_is_its_own_deployment_chosen_from_the_run_list(monkeypatch) -> None:

@@ -13,6 +13,7 @@ from librae.console import queries
 from librae.core.metrics import compute_trade_lifecycle_outcomes
 from librae.core.utils import interval_to_timedelta
 
+from tests.console.sample_data import equity_drawdowns
 from tests.console.signal_samples import sample
 from tests.signal_outcome_contract import (
     SIGNAL_OUTCOME_LONG_FRACTIONS,
@@ -1896,7 +1897,6 @@ def test_deployment_result_measures_every_run_against_the_first_runs_capital() -
     # Run a +100, run b −300, run c has not moved: −200 on 1,000 of initial capital.
     assert result["net_pnl"] == pytest.approx(-200)
     assert result["total_return"] == pytest.approx(-0.2)
-    assert result["max_drawdown"] == pytest.approx(-0.3)
     # Each UTC day's last cumulative P&L gives daily changes of +100, −300 and 0.
     assert result["period_sharpe"] == pytest.approx(-200 / 3 / np.std([100, -300, 0], ddof=1))
     assert result["period_sortino"] == pytest.approx(-200 / 3 / np.sqrt(30000))
@@ -1938,27 +1938,45 @@ def test_a_change_in_starting_capital_starts_a_new_deployment() -> None:
     assert queries.deployment_segment(rows, "c").rows["run_id"].unique().tolist() == ["c"]
 
 
-def test_a_runs_own_drawdown_uses_the_deployments_measure_over_that_run() -> None:
-    days = pd.date_range("2026-01-01", periods=3, tz="UTC")
-    rows = pd.DataFrame(
-        {
-            "run_id": ["b"] * 2 + ["a"] * 3,
-            "ts": [days[1], days[2], *days],
-            "equity": [100.0, 95.0, 200.0, 230.0, 210.0],
-        }
+def test_a_sim_drawdown_is_a_backtests_over_every_equity_point() -> None:
+    day = pd.Timestamp("2026-01-05", tz="UTC")
+    hour = pd.Timedelta(hours=1)
+
+    def run(run_id: str, start: int, *equity: float) -> pd.DataFrame:
+        ts = [day + (start + i) * hour for i in range(len(equity))]
+        return pd.DataFrame({"run_id": run_id, "ts": ts, "equity": equity})
+
+    # Run a dips to 1,000 and recovers within the day. Run b restarts from other cash: its fall
+    # of 300 starts at the 1,150 the deployment had reached.
+    points = pd.concat(
+        [run("a", 0, 1_000, 1_250, 1_000, 1_150), run("b", 24, 500, 200, 600), run("c", 48, 700)]
     )
-    table = pd.DataFrame(
-        {
-            "run_id": ["a", "b", "gone", "b"],
-            "account_id": "acct",
-            "mode": ["sim", "sim", "sim", "backtest"],
-            "max_drawdown": [None, None, None, -0.3],
-        }
+    history = points.assign(
+        started_at=points.groupby("run_id")["ts"].transform("min"),
+        ended_at=pd.NaT,
+        initial_cash=1_000.0,
     )
-    out = queries.run_drawdowns(table, {("acct", "sim"): rows, ("other", "live"): pd.DataFrame()})
-    # 20 below the peak on 200 of starting capital, not on the peak of 230.
-    assert out.iloc[[0, 1, 3]].tolist() == pytest.approx([-0.1, -0.05, -0.3])
-    assert np.isnan(out.iloc[2])
+    closes = history.drop_duplicates(["run_id"], keep="last")
+    rows = pd.concat([history.drop_duplicates(["run_id"]), closes]).drop_duplicates()
+
+    def drawdowns(run_ids: list[str], *, by_deployment: bool) -> dict[str, float]:
+        params = queries.drawdown_params(rows, run_ids, "acct", by_deployment=by_deployment)
+        assert params[0] == "acct"
+        return equity_drawdowns(points, params).set_index("run_id")["max_drawdown"].to_dict()
+
+    chained = pd.Series([1_000, 1_250, 1_000, 1_150, 1_150, 850, 1_250, 1_250], dtype=float)
+    worst = (chained / chained.cummax() - 1).min()
+    assert worst == pytest.approx(850 / 1_250 - 1)
+    # Whichever of its runs is chosen, a deployment has one drawdown.
+    whole = drawdowns(["c", "a"], by_deployment=True)
+    assert whole == {"c": pytest.approx(worst), "a": pytest.approx(worst)}
+    # A run alone reads as a backtest of the same points.
+    alone = drawdowns(["a", "b", "c", "gone"], by_deployment=False)
+    assert alone == {"a": pytest.approx(-0.2), "b": pytest.approx(-0.6), "c": 0.0}
+
+    assert queries.drawdown_params(rows, ["gone"], "acct", by_deployment=True) is None
+    overlapping = rows.assign(started_at=day)
+    assert queries.drawdown_params(overlapping, ["c"], "acct", by_deployment=True) is None
 
 
 def test_deployment_returns_are_the_deployment_groups_total_return() -> None:
@@ -1969,38 +1987,26 @@ def test_deployment_returns_are_the_deployment_groups_total_return() -> None:
             "account_id": ["acct", "acct", "acct", None],
             "mode": ["sim", "sim", "backtest", "live"],
             "return": [0.01, -0.0125, 0.3, 0.4],
-            "max_drawdown": [-0.05, -0.02, -0.15, -0.25],
         }
     )
     out = queries.with_deployment_returns(table, {("acct", "sim"): rows})
     assert out["return"].tolist() == pytest.approx([0.02, -0.0125, 0.3, 0.4])
-    assert out["max_drawdown"].tolist() == pytest.approx([0.0, -0.0125, -0.15, -0.25])
     assert out["deployment_runs"].tolist()[:2] == [2, 1]
     assert out["deployment_start"].tolist()[:2] == [rows["started_at"][2], rows["started_at"][0]]
     assert out[["deployment_runs", "deployment_start"]].iloc[2:].isna().all().all()
     assert out["deployment_note"].isna().all()
-    # Callers without a max_drawdown column (such as strategy cards) still get deployment figures.
-    cards = queries.with_deployment_returns(
-        table.drop(columns="max_drawdown"), {("acct", "sim"): rows}
-    )
-    assert cards["return"].tolist() == pytest.approx([0.02, -0.0125, 0.3, 0.4])
-    assert cards["max_drawdown"].iloc[:2].tolist() == pytest.approx([0.0, -0.0125])
-    assert cards["max_drawdown"].iloc[2:].isna().all()
-    # Runs that cannot be chained leave both return and drawdown blank rather than the run's own.
+    # Runs that cannot be chained leave the return blank rather than the run's own.
     overlapping = rows.assign(ended_at=pd.NaT, ts=rows["ts"] + pd.Timedelta(days=5))
     out = queries.with_deployment_returns(table, {("acct", "sim"): overlapping})
-    assert np.isnan(out["return"].iloc[0]) and np.isnan(out["max_drawdown"].iloc[0])
-    assert out["return"].iloc[2] == 0.3 and out["max_drawdown"].iloc[2] == -0.15
+    assert np.isnan(out["return"].iloc[0]) and out["return"].iloc[2] == 0.3
     assert out["deployment_note"].iloc[0] == queries.UNCHAINED
     # A run the history does not hold, such as one past its latest runs, shows no figures and
-    # says why, rather than the latest deployment's return, drawdown and run count.
+    # says why, rather than the latest deployment's return and run count.
     outside = table.assign(run_id=["gone", "a", "x", "y"])
     out = queries.with_deployment_returns(outside, {("acct", "sim"): rows})
-    assert np.isnan(out["return"].iloc[0]) and np.isnan(out["max_drawdown"].iloc[0])
-    assert np.isnan(out["deployment_runs"].iloc[0])
+    assert np.isnan(out["return"].iloc[0]) and np.isnan(out["deployment_runs"].iloc[0])
     assert out["deployment_note"].iloc[0] == queries.NOT_IN_HISTORY
     assert out["return"].iloc[1] == pytest.approx(-0.0125)
-    assert out["max_drawdown"].iloc[1] == pytest.approx(-0.0125)
 
 
 def test_pooled_trades_stay_empty_before_the_first_exit() -> None:

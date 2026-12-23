@@ -339,6 +339,26 @@ def deployment_histories(table: pd.DataFrame) -> dict[tuple[str, str], pd.DataFr
     }
 
 
+def equity_drawdowns(
+    table: pd.DataFrame, histories: dict[tuple[str, str], pd.DataFrame], *, by_deployment: bool
+) -> pd.DataFrame:
+    """The max drawdown of the sim and live runs of ``table``, over every equity point.
+
+    Of the deployment holding each run (``by_deployment``) or of the run alone, by run and
+    account as ``RECENT_DRAWDOWNS`` has a backtest's. ``histories`` is
+    ``deployment_histories(table)``; a run they have no figures for is left out.
+    """
+    found = [pd.DataFrame(columns=["run_id", "account_id", "max_drawdown"])]
+    for (account, mode), rows in histories.items():
+        chosen = table.loc[(table["account_id"] == account) & (table["mode"] == mode), "run_id"]
+        params = queries.drawdown_params(
+            rows, chosen.tolist(), account, by_deployment=by_deployment
+        )
+        if params is not None:
+            found.append(db.query(queries.EQUITY_DRAWDOWNS, params).assign(account_id=account))
+    return pd.concat(found[1:] or found, ignore_index=True)
+
+
 def _version_text(version: object) -> str:
     """A run's version as a run-list label: ``version`` and its code, or ``unversioned``."""
     code = queries.version_code(version)

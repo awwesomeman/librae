@@ -108,9 +108,10 @@ _PNL_PARTS_HELP = ui.help_tip(
     "Left open at redeploys: open when a run was replaced, at its last price, never closed",
 )
 _DEPLOYMENT_DRAWDOWN = ui.tip(
-    "Worst drop in cumulative P&L ÷ starting capital",
-    "From the running peak of daily marked-to-market P&L, unrealized included",
-    _CAPITAL,
+    "Largest fall in the deployment's equity from a previous high",
+    "(Equity − highest equity so far) ÷ highest so far, as for a backtest",
+    "Equity: starting capital + every run's P&L so far, unrealized included",
+    "Over every equity point of the deployment",
 )
 _EXPOSURE_NOTE = "Notional as a share of equity; Largest is the biggest single position"
 
@@ -532,6 +533,12 @@ def _deployment_results(selected: common.Selection, rows: pd.DataFrame) -> None:
         st.error(str(exc))
         return
     kpi = queries.deployment_result(curve, runs)
+    worst = common.equity_drawdowns(
+        pd.DataFrame({"run_id": [selected.run["run_id"]], "account_id": account, "mode": mode}),
+        {(account, mode): rows},
+        by_deployment=True,
+    )
+    kpi["max_drawdown"] = float("nan") if worst.empty else float(worst["max_drawdown"].iloc[0])
     count = len(runs)
     unit = f" {selected.currency}" if selected.currency else ""
     ui.section_header(
@@ -551,7 +558,7 @@ def _deployment_results(selected: common.Selection, rows: pd.DataFrame) -> None:
     _annualize(kpi, selected.run["run_id"])
     _results(kpi, selected.currency, deployment=True)
     spec = charts.deployment_pnl(curve, runs, selected.currency, segment.earlier_cash)
-    caption = "Run starts and daily closes (UTC)"
+    caption = "Daily closes (UTC), which can miss Max Drawdown"
     if spec["boundaries"]:
         caption += " · Hover over a vertical line to see what changed"
     ui.section_header("Deployment P&L", caption)

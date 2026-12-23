@@ -36,11 +36,10 @@ _COLUMNS = {
         "Max Drawdown",
         format="%.2f%%",
         help=ui.help_tip(
-            "Max Drawdown, as on the Strategy page",
-            "Sim and live: whole deployment; worst drop in cumulative P&L at daily closes (UTC) "
-            "÷ starting capital",
+            "Largest fall from a previous high, as on the Strategy page",
+            "Over every equity point, unrealized P&L included",
+            f"Sim and live: {_DEPLOYMENT}, on starting capital + P&L so far",
             f"Sim and live blank: {_NO_DEPLOYMENT}",
-            "Backtest: largest fall from a previous peak, over every equity point",
         ),
     ),
     "since": st.column_config.DatetimeColumn(
@@ -123,10 +122,10 @@ _RUN_COLUMNS = _COLUMNS | {
         "Max Drawdown",
         format="%.2f%%",
         help=ui.help_tip(
-            "This run's own max drawdown",
-            "Sim and live: worst drop in the run's P&L at daily closes (UTC) ÷ its first equity",
+            "This run's own largest fall from a previous high",
+            "Over every equity point, unrealized P&L included",
             "Sim and live blank: the run is older than the deployment history read",
-            "Backtest: largest fall from a previous peak, over every equity point",
+            _RUN_ALONE,
         ),
     ),
     "since": st.column_config.DatetimeColumn(
@@ -237,10 +236,12 @@ def _overview() -> None:
             required=True,
             label_visibility="collapsed",
         )
+    histories = common.deployment_histories(table)
+    polling = common.equity_drawdowns(table, histories, by_deployment=latest)
     table = directory_rows(
         queries.directory_order(table),
-        drawdowns,
-        common.deployment_histories(table),
+        pd.concat([drawdowns, polling], ignore_index=True) if len(polling) else drawdowns,
+        histories,
         by_deployment=latest,
     )
     st.session_state[_SHOWN_KEY] = table["run_id"].tolist()
@@ -286,9 +287,10 @@ def directory_rows(
 
     Return, Max Drawdown, Equity and Since of a row share one scope. In sim and live that is
     the deployment holding the run (``by_deployment``), as on the Strategy page, or the run
-    alone; both drawdowns come from ``histories`` (``common.deployment_histories``). A
-    backtest is one run either way, with its stored drawdown (``RECENT_DRAWDOWNS``). A run
-    with several accounts has one row each, the account after its name.
+    alone; ``histories`` is ``common.deployment_histories``. A backtest is one run either way.
+    ``drawdowns`` holds each row's in the same scope: ``RECENT_DRAWDOWNS`` for the backtests and
+    ``common.equity_drawdowns``. A run with several accounts has one row each, the account after
+    its name.
     """
     out = table.merge(
         drawdowns[["run_id", "account_id", "max_drawdown"]],
@@ -308,8 +310,6 @@ def directory_rows(
         backtest = ~out["mode"].isin(["sim", "live"])
         out["equity"] = out["equity"].where(backtest, out["deployment_equity"])
         out["since"] = out["since"].where(backtest, out["deployment_start"])
-    else:
-        out["max_drawdown"] = queries.run_drawdowns(out, histories)
     out["return_pct"] = out["return"] * 100
     out["max_drawdown_pct"] = out["max_drawdown"].astype(float) * 100
     out["equity_text"] = [
