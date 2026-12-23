@@ -569,6 +569,38 @@ def test_the_signal_page_prints_the_figures_the_queries_work_out(run_id, monkeyp
     )
 
 
+def test_a_futures_run_leaves_out_what_crosses_a_contract_change(monkeypatch) -> None:
+    from tests.console.sample_data import query
+
+    since = pd.Timestamp("2026-11-18 05:00", tz="UTC")  # half an hour before November's last trade
+    latest = [since + pd.Timedelta(minutes=20)]
+
+    def read(sql, params=()):
+        frame = with_signal_runs(query)(sql, params)
+        if sql == queries.LATEST_MARKS:
+            return frame.assign(ts=latest[0], calendar_id="XTAIFEX")
+        return frame.assign(ts=since) if sql == queries.SIGNAL_REFERENCE else frame
+
+    monkeypatch.setattr(db, "query", read)
+    app = AppTest.from_string(
+        "from librae.console import common\n"
+        "from librae.console.views import signal\n"
+        "common.request_signal('run-signal-direction')\n"
+        "common.sidebar()\nsignal.render()",
+    ).run()
+    assert not app.exception
+
+    def since_last_signal():
+        return next(m.value for m in app.metric if m.label == "Since Last Signal")
+
+    assert since_last_signal().endswith("%")
+    latest[0] = since + pd.Timedelta(minutes=30)
+    app.run()
+    assert since_last_signal() == "–"
+    app.number_input(key="librae_signal_n").set_value(24 * 40).run()
+    assert any("on the same futures contract" in info.value for info in app.info)
+
+
 def test_a_horizon_of_ones_own_joins_the_table_and_drives_the_sentences(monkeypatch) -> None:
     app = _signal_app(monkeypatch, "Direction Works")
     app.number_input(key="librae_signal_n").set_value(6).run()

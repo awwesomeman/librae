@@ -83,7 +83,7 @@ def with_signal_runs(query: Callable[..., pd.DataFrame]) -> Callable[..., pd.Dat
             return query(sql, params)
         bars, signals = sample(params[0])
         if sql == queries.SIGNAL_SYMBOLS:
-            return pd.DataFrame({"signal_type": sorted(signals), "symbol": SYMBOL})
+            return pd.DataFrame({"signal_type": sorted(signals), "symbol": SYMBOL, "rolled": False})
         if sql == queries.RUN_BARS:
             return bars.iloc[::-1].reset_index(drop=True)
         if sql == queries.SIGNALS:

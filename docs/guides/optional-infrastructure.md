@@ -452,11 +452,21 @@ chart over time:
   still reads about 1.1×.
 
 Bars without a signal count only at the signals' time of day, in the time zone
-of the symbol's calendar, weighted by how many signals each time has. Every
+of the symbol's calendar, weighted by how many signals each time has. Only a
+signal's own bar is kept out of them: a bar just before or after one still counts,
+so signals that come at short, regular intervals understate the difference. Every
 figure shows how many signals it covers. Horizons overlap and so do nearby
 signals, so the page gives no significance test. A run that recorded one signal
 type calls it Signal; the choice between Entry and Exit appears only when a run
 has both.
+
+A TAIFEX index futures series jumps where it goes over to its next contract, and
+stored bars do not name theirs. A horizon that crosses the change is left out, for
+signals and for the bars they are compared with, and Since Last Signal goes blank.
+The time comes from the exchange calendar: the start of the roll session for a
+series librae rolls, which its fills show by naming their contract, and the
+expiring month's last trade for a venue's alias. A rolled series that has not
+filled yet is read as an alias, and other markets' futures are not checked.
 
 - `LIBRAE_CONSOLE_DSN` must name a role that can only `SELECT`: the reference
   schema's `console_reader` (password `POSTGRES_CONSOLE_PASSWORD`). The

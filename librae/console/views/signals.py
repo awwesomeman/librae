@@ -8,7 +8,6 @@ import pandas as pd
 import streamlit as st
 
 from librae.console import charts, common, db, queries, ui
-from librae.core.trading_calendar import calendar_timezone
 
 
 def _pct(value: float | None) -> str:
@@ -86,8 +85,9 @@ def render(selected: common.Selection) -> None:
             "Rolling Window (Signals)", min_value=2, value=50, key="librae_signal_k", width=160
         )
     label = "Signal" if len(types) == 1 else f"{signal_type.title()} signal"
-    _analysis(selected, signal_type, symbol, price_col, int(horizon), int(window))
-    _snapshot(run_id, signal_type, symbol, price_col)
+    rolled = bool(recorded.loc[recorded["symbol"] == symbol, "rolled"].iloc[0])
+    _analysis(selected, signal_type, symbol, price_col, int(horizon), int(window), rolled)
+    _snapshot(run_id, signal_type, symbol, price_col, rolled)
     _price(run_id, signal_type, symbol, label)
 
 
@@ -118,7 +118,14 @@ _DIRECTION_COLUMNS = [
             "Before trading costs",
         ),
     ),
-    ("Signals", ui.tip("Signals with bars to compare with", "The averages cover these")),
+    (
+        "Signals",
+        ui.tip(
+            "Signals with bars to compare with",
+            "The averages cover these",
+            "Left out: a horizon that crosses a futures contract change",
+        ),
+    ),
 ]
 _VOLATILITY_COLUMNS = [
     (
@@ -136,7 +143,13 @@ _VOLATILITY_COLUMNS = [
             "Only bars at the same time of day as the signals",
         ),
     ),
-    ("Signals", ui.tip("Signals with bars to compare with")),
+    (
+        "Signals",
+        ui.tip(
+            "Signals with bars to compare with",
+            "Left out: a horizon that crosses a futures contract change",
+        ),
+    ),
     (
         "vs similar",
         ui.tip(
@@ -158,6 +171,7 @@ def _analysis(
     price_col: str,
     horizon: int,
     window: int,
+    rolled: bool,
 ) -> None:
     run_id = selected.run["run_id"]
     signals = common.history(queries.SIGNALS, (run_id, signal_type, symbol))
@@ -170,11 +184,15 @@ def _analysis(
         return
     marks = db.query(queries.LATEST_MARKS, (run_id,))
     calendars = marks.loc[marks["symbol"] == symbol, "calendar_id"]
-    timezone = calendar_timezone(calendars.iloc[0] if len(calendars) else None)
+    calendar_id = calendars.iloc[0] if len(calendars) else None
     horizons = sorted({*queries.SIGNAL_HORIZONS, horizon})
-    moves = {n: _moves(signals["ts"], bars, n, price_col, timezone) for n in horizons}
+    moves = {n: _moves(signals["ts"], bars, n, price_col, calendar_id, rolled) for n in horizons}
     if moves[horizon].empty:
-        st.info(f"No signal has {_bars(horizon)} after its reference bar yet.")
+        futures = len(queries.contract_changes(bars["ts"], calendar_id, rolled=rolled)) > 0
+        st.info(
+            f"No signal has {_bars(horizon)} after its reference bar yet"
+            f"{', on the same futures contract' if futures else ''}."
+        )
         return
     rows = {n: queries.signal_summary(moves[n]) for n in horizons}
     trends = queries.signal_trends(moves[horizon], window)
@@ -268,7 +286,7 @@ def _few(signals: int) -> str:
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
 @common.says_when_unread("The latest signals")
-def _snapshot(run_id: str, signal_type: str, symbol: str, price_col: str) -> None:
+def _snapshot(run_id: str, signal_type: str, symbol: str, price_col: str, rolled: bool) -> None:
     summary = db.query(queries.SIGNAL_SUMMARY, (run_id, signal_type, symbol, queries.HISTORY_ROWS))
     if summary.empty or not summary.iloc[0]["signal_count"]:
         st.info("No signals recorded for this selection.")
@@ -280,7 +298,12 @@ def _snapshot(run_id: str, signal_type: str, symbol: str, price_col: str) -> Non
     ui.section_header("Latest Signals")
     value = None
     if not reference.empty and not mark.empty and mark.iloc[0]["ts"] >= reference.iloc[0]["ts"]:
-        value = queries.signal_return(reference.iloc[0][price_col], mark.iloc[0]["close"])
+        since, latest = reference.iloc[0]["ts"], mark.iloc[0]["ts"]
+        changes = queries.contract_changes(
+            pd.Series([since, latest]), mark.iloc[0]["calendar_id"], rolled=rolled
+        )
+        if not ((changes > since) & (changes <= latest)).any():
+            value = queries.signal_return(reference.iloc[0][price_col], mark.iloc[0]["close"])
     cols = st.columns(4)
     cols[0].metric(
         "Signals",
@@ -300,7 +323,7 @@ def _snapshot(run_id: str, signal_type: str, symbol: str, price_col: str) -> Non
         help=ui.help_tip(
             "Price change since the latest signal",
             "From the Reference Price of the next bar to the latest close",
-            "Blank until that next bar is stored",
+            "Blank until that next bar is stored, or after a futures contract change",
         ),
     )
 
@@ -329,6 +352,11 @@ def _price(run_id: str, signal_type: str, symbol: str, label: str) -> None:
 
 @st.cache_data(ttl=common.HISTORY_REFRESH_SECONDS, show_spinner=False)
 def _moves(
-    signal_ts: pd.Series, bars: pd.DataFrame, horizon: int, price_col: str, timezone: str
+    signal_ts: pd.Series,
+    bars: pd.DataFrame,
+    horizon: int,
+    price_col: str,
+    calendar_id: str | None,
+    rolled: bool,
 ) -> pd.DataFrame:
-    return queries.signal_moves(signal_ts, bars, horizon, price_col, timezone)
+    return queries.signal_moves(signal_ts, bars, horizon, price_col, calendar_id, rolled=rolled)

@@ -24,11 +24,15 @@ from librae.core.metrics import (
 )
 from librae.core.readiness import next_expected_close
 from librae.core.run_config import HEARTBEAT_STALE_AFTER_POLLS, DecideAt
+from librae.core.taifex import taifex_last_trading_close, taifex_roll_session
 from librae.core.trading_calendar import (
     ALWAYS_OPEN_CALENDAR,
+    TAIFEX_INDEX_CALENDAR,
+    calendar_timezone,
     decision_clock_text,
     next_segment_open_after,
     segment_closes,
+    session_bounds,
     trading_days_per_year,
 )
 from librae.core.utils import interval_to_timedelta
@@ -1286,10 +1290,15 @@ RUN_BARS_BETWEEN = """
 """
 
 # Which symbols a run recorded signals for, and from which feature column.
+# ``rolled``: librae rolls the symbol's series, as its fills then name their contract.
 SIGNAL_SYMBOLS = """
-    SELECT DISTINCT signal_type, symbol
-    FROM signal_events
-    WHERE run_id = %s
+    SELECT signal_type, symbol, EXISTS (
+      SELECT 1 FROM position_events e
+      WHERE e.run_id = s.run_id AND e.symbol = s.symbol AND e.contract IS NOT NULL
+    ) AS rolled
+    FROM (
+      SELECT DISTINCT run_id, signal_type, symbol FROM signal_events WHERE run_id = %s
+    ) s
     ORDER BY signal_type, symbol
 """
 
@@ -1987,7 +1996,34 @@ FEW_SIGNALS = 30
 RANGE_LOOKBACK = 12
 
 
-def forward_moves(bars: pd.DataFrame, horizon: int, price_col: SignalPriceColumn) -> pd.DataFrame:
+def contract_changes(ts: pd.Series, calendar_id: str | None, *, rolled: bool) -> pd.DatetimeIndex:
+    """When a TAIFEX index futures series goes over to its next contract, each month ``ts`` covers.
+
+    Prices on either side are two contracts', and the stored bars do not name theirs. A series
+    librae rolls (``rolled``, as SIGNAL_SYMBOLS tells) changes as the roll session starts, a
+    venue's alias as the expiring month stops trading, a session later. Empty for other calendars.
+    """
+    if calendar_id != TAIFEX_INDEX_CALENDAR or ts.empty:
+        return pd.DatetimeIndex([], tz="UTC")
+    months = pd.date_range(ts.min().normalize().replace(day=1), ts.max(), freq="MS")
+    return pd.DatetimeIndex(
+        [
+            session_bounds(taifex_roll_session(month), calendar_id)[0]
+            if rolled
+            else taifex_last_trading_close(month)
+            for month in months.strftime("%Y%m")
+        ]
+    )
+
+
+def forward_moves(
+    bars: pd.DataFrame,
+    horizon: int,
+    price_col: SignalPriceColumn,
+    calendar_id: str | None = None,
+    *,
+    rolled: bool = False,
+) -> pd.DataFrame:
     """What price did after every bar, measured as ``compute_signal_outcomes`` measures a signal.
 
     ``forward_return`` runs from the next bar's ``price_col`` to the close ``horizon`` bars after
@@ -1995,7 +2031,8 @@ def forward_moves(bars: pd.DataFrame, horizon: int, price_col: SignalPriceColumn
     plus MAE; both are fractions of the reference price, up positive. ``range_before`` is the
     average bar's range over the ``RANGE_LOOKBACK`` bars up to and including this one.
     Every bar is measured, not only the ones with a signal, so whole columns are shifted instead
-    of walking bar by bar.
+    of walking bar by bar. A window across one of ``contract_changes`` has no return or range, as
+    the gap between two contracts is not a move.
     """
     price = bars[price_col].shift(-1)
     ahead = -(horizon + 1)
@@ -2006,7 +2043,7 @@ def forward_moves(bars: pd.DataFrame, horizon: int, price_col: SignalPriceColumn
     bar_range = (bars["high"] - bars["low"]) / bars["close"]
     highest = np.maximum(highs.shift(ahead), known.max(axis=1))
     lowest = np.minimum(lows.shift(ahead), known.min(axis=1))
-    return pd.DataFrame(
+    moves = pd.DataFrame(
         {
             "ts": bars["ts"],
             "forward_return": bars["close"].shift(ahead) / price - 1,
@@ -2014,6 +2051,15 @@ def forward_moves(bars: pd.DataFrame, horizon: int, price_col: SignalPriceColumn
             "range_before": bar_range.rolling(RANGE_LOOKBACK).mean(),
         }
     )
+    changes = contract_changes(bars["ts"], calendar_id, rolled=rolled)
+    if len(changes):
+        # A bar ends where the next starts, so one with a change inside it is on both contracts.
+        started = pd.Series(changes.searchsorted(bars["ts"], side="right"), index=bars.index)
+        ends = bars["ts"].shift(-1).fillna(bars["ts"].iloc[-1])
+        ended = pd.Series(changes.searchsorted(ends, side="left"), index=bars.index)
+        crossing = started.shift(-1) < ended.shift(ahead)
+        moves.loc[crossing, ["forward_return", "range"]] = np.nan
+    return moves
 
 
 def signal_moves(
@@ -2021,20 +2067,22 @@ def signal_moves(
     bars: pd.DataFrame,
     horizon: int,
     price_col: SignalPriceColumn,
-    timezone: str = "UTC",
+    calendar_id: str | None = None,
+    *,
+    rolled: bool = False,
 ) -> pd.DataFrame:
     """Each measured signal's ``forward_moves``, beside those of bars without a signal.
 
     ``usual_return`` and ``usual_range`` average the bars without a signal at the signal's time of
-    day in ``timezone``, as volume and volatility follow the clock. ``similar_range`` averages only
+    day where ``calendar_id`` trades, as volume and volatility follow the clock. ``similar_range`` averages only
     those whose ``range_before`` was in the same fifth: what volatility that was already high
     explains is in it too. Each is NaN for a signal with no such bar. Signals older than the first
-    bar, or without ``horizon`` bars after their reference bar, are left out.
+    bar, or without ``horizon`` bars after their reference bar on one contract, are left out.
     """
-    moves = forward_moves(bars, horizon, price_col)
+    moves = forward_moves(bars, horizon, price_col, calendar_id, rolled=rolled)
     known_on = pd.DatetimeIndex(bars["ts"]).searchsorted(pd.DatetimeIndex(signal_ts), "right") - 1
     moves["signal"] = np.isin(np.arange(len(moves)), known_on)
-    moves["clock"] = pd.DatetimeIndex(bars["ts"]).tz_convert(timezone).time
+    moves["clock"] = pd.DatetimeIndex(bars["ts"]).tz_convert(calendar_timezone(calendar_id)).time
     moves = moves.dropna(subset=["forward_return"])
     moves["fifth"] = np.ceil(moves.groupby("clock")["range_before"].rank(pct=True) * 5)
     quiet = moves[~moves["signal"]]

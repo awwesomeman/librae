@@ -487,13 +487,14 @@ def test_signal_snapshot_reads_new_prices_without_loading_history(monkeypatch) -
         if sql == queries.SIGNAL_REFERENCE:
             return pd.DataFrame({"ts": [reference_ts], "close": [100.0]})
         if sql == queries.LATEST_MARKS:
-            return pd.DataFrame({"symbol": ["BTCUSDT"], "ts": [reference_ts], "close": [price]})
+            mark = {"symbol": "BTCUSDT", "ts": reference_ts, "close": price, "calendar_id": "24/7"}
+            return pd.DataFrame([mark])
         raise AssertionError("Snapshot must not load history or account data")
 
     monkeypatch.setattr(db, "query", read)
     app = AppTest.from_string(
         "from librae.console.views.signals import _snapshot\n"
-        "_snapshot('run-signals', 'entry', 'BTCUSDT', 'close')",
+        "_snapshot('run-signals', 'entry', 'BTCUSDT', 'close', False)",
     ).run()
     assert not app.exception
     assert app.metric[-1].value == "0.00%"

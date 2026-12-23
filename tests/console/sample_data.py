@@ -1107,7 +1107,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
     if sql == queries.FINANCING_CASH_FLOWS:
         return financing.iloc[::-1].reset_index(drop=True)
     if sql == queries.SIGNAL_SYMBOLS:
-        return pd.DataFrame({"signal_type": ["entry"], "symbol": ["BTCUSDT"]})
+        return pd.DataFrame({"signal_type": ["entry"], "symbol": ["BTCUSDT"], "rolled": False})
     if sql == queries.RUN_BARS_BUCKETS:
         series = eth_bars if params[3] == "ETHUSDT" else long_bars
         return bar_buckets(series, params)

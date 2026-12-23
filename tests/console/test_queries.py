@@ -745,9 +745,9 @@ def test_signals_are_compared_with_bars_at_the_same_local_time() -> None:
     winter = bars["ts"].iloc[:5]
     assert set(winter.dt.hour) == {14} and set(bars["ts"].iloc[5:].dt.hour) == {13}
 
-    local = queries.signal_moves(winter, bars, 1, "open", "America/New_York")
+    local = queries.signal_moves(winter, bars, 1, "open", "XNYS")
     assert local["usual_return"].tolist() == pytest.approx([0.01] * 5)
-    row = queries.signal_summary(queries.signal_moves(winter, bars, 1, "open", "UTC"))
+    row = queries.signal_summary(queries.signal_moves(winter, bars, 1, "open"))
     # Nothing to compare with: the signals' own average stands alone.
     assert row["signals"] == 5 and row["signal_return"] == pytest.approx(0.01)
     assert np.isnan(row["difference"]) and np.isnan(row["usual_multiple"])
@@ -759,6 +759,61 @@ def test_signal_moves_leave_out_signals_the_bars_cannot_measure() -> None:
 
     assert queries.signal_moves(before, bars, 1, "open").empty
     assert queries.signal_moves(bars["ts"].head(1), bars, 5, "open").empty
+
+
+# November's month last trades at 13:30 Taipei on the 18th; librae's rolled series leaves it as
+# the 17th's session starts, at 15:00 on the 16th.
+_ROLL = pd.Timestamp("2026-11-16 15:00", tz="Asia/Taipei").tz_convert("UTC")
+_LAST_TRADE = pd.Timestamp("2026-11-18 13:30", tz="Asia/Taipei").tz_convert("UTC")
+
+
+@pytest.mark.parametrize(
+    ("change", "rolled"),
+    [(_ROLL, True), (_LAST_TRADE, False)],
+    ids=["rolled series", "venue alias"],
+)
+def test_a_futures_contract_change_is_not_a_move(change, rolled) -> None:
+    clock = pd.date_range(change - pd.Timedelta(minutes=50), periods=10, freq="10min")
+    # Flat at 20,000, then at the next contract's 19,850.
+    price = np.where(clock < change, 20_000.0, 19_850.0)
+    bars = pd.DataFrame({"ts": clock, "open": price, "close": price})
+    bars = bars.assign(high=price + 10, low=price - 10)
+    assert queries.contract_changes(bars["ts"], "XTAIFEX", rolled=rolled).tolist() == [change]
+
+    unaware = queries.forward_moves(bars, 2, "open")["forward_return"]
+    moves = queries.forward_moves(bars, 2, "open", "XTAIFEX", rolled=rolled)
+    # Bar 5 opens the next contract. The windows of bars 2 and 3 cross into it, both from a
+    # reference bar before it; bar 4's reference is bar 5 itself.
+    assert unaware.iloc[[2, 3]].tolist() == pytest.approx([-0.0075] * 2)
+    assert moves[["forward_return", "range"]].isna().all(axis=1).tolist() == (
+        [False, False, True, True, False, False, False, True, True, True]
+    )
+    assert moves["forward_return"].dropna().tolist() == [0.0] * 5
+    # Signals and the bars they are compared with leave the same windows out.
+    fired = bars["ts"].iloc[[0, 2, 3]]
+    kept = queries.signal_moves(fired, bars, 2, "open", "XTAIFEX", rolled=rolled)
+    assert kept["ts"].tolist() == [clock[0]]
+    # Any other market's bars are one instrument throughout.
+    assert queries.contract_changes(bars["ts"], "24/7", rolled=rolled).empty
+
+
+@pytest.mark.parametrize("horizon", [1, 2, 3])
+def test_a_rolled_series_moves_are_the_librarys_where_bars_name_their_contract(horizon) -> None:
+    from tests.engine.test_futures_roll import NOV_ROLLED
+
+    bars = NOV_ROLLED.rename_axis("ts").reset_index()
+    library = compute_signal_outcomes(bars["ts"].tolist(), NOV_ROLLED, max_periods=horizon)
+    library = library[library["bar_offset"] == horizon]
+    ours = queries.forward_moves(bars, horizon, "open", "XTAIFEX", rolled=True)
+    ours = ours.dropna(subset=["forward_return"])
+
+    assert len(ours) and ours["ts"].tolist() == library["ts"].tolist()
+    assert (100 * ours["forward_return"]).tolist() == pytest.approx(
+        library["forward_return"].tolist()
+    )
+    assert (100 * ours["range"]).tolist() == pytest.approx(
+        (library["mfe"] + library["mae"]).tolist()
+    )
 
 
 def test_signal_trends_add_up_and_roll() -> None:
