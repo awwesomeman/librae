@@ -1095,6 +1095,10 @@ class LiveTrader:
         self._execution_bar_filled_quantities: dict[str, float] = {}
         self._last_feature_as_of: datetime | None = None
         self._last_bar_ts: dict[str, datetime] = {}
+        # Each symbol's newest bar whose decision window was offered to the
+        # audit sink. Behind ``_last_bar_ts`` after a cycle that failed once
+        # its bar was decided; the next one's window then reaches back.
+        self._window_offered_to: dict[str, datetime] = {}
         self._last_financing_ts: dict[str, datetime] = {}
         self._last_funding_settled_at: dict[str, datetime] = {}
         self._stale_alerted: dict[MarketDataSubscription, bool] = {}
@@ -1921,6 +1925,7 @@ class LiveTrader:
         self._execution_bar_filled_quantities = state.execution_bar_filled_quantities
         self._last_feature_as_of = state.last_feature_as_of
         self._last_bar_ts = state.last_bar_ts
+        self._window_offered_to = dict(state.last_bar_ts)
         self._last_financing_ts = state.last_financing_ts
         self._last_funding_settled_at = state.last_funding_settled_at
         for symbol in self._funding_bars:
@@ -6284,14 +6289,12 @@ class LiveTrader:
         audit_bars: Mapping[str, dict[str, object]],
         audit_histories: Mapping[str, pd.DataFrame],
         bar_ts: Mapping[str, datetime],
-        decided_before: Mapping[str, datetime],
     ) -> None:
         """Checkpoint the cycle with its bars queued, then record them.
 
         Every return after a decision comes through here, a halt included. The
-        window behind the bars, back to each symbol's ``decided_before``, is
-        collected only now, after any order went out, so audit work never
-        delays one.
+        window behind the bars is collected only now, after any order went
+        out, so audit work never delays one.
         """
         self._persist_state()
         try:
@@ -6303,8 +6306,9 @@ class LiveTrader:
             window_rows: list[tuple[str, datetime, dict[str, object]]] = []
             for symbol, history in audit_histories.items():
                 window_rows.extend(
-                    self._unrecorded_window(symbol, history, decided_before.get(symbol))
+                    self._unrecorded_window(symbol, history, self._window_offered_to.get(symbol))
                 )
+                self._window_offered_to[symbol] = bar_ts[symbol]
             self._offer_decision_window(window_rows)
         except Exception:
             # The checkpoint above holds the decided bars; a failure past it
@@ -6315,13 +6319,14 @@ class LiveTrader:
     def _unrecorded_window(
         self, symbol: str, history: pd.DataFrame, previous: datetime | None
     ) -> list[tuple[str, datetime, dict[str, object]]]:
-        """Bars this decision reads that no earlier decision of the symbol did.
+        """Bars this decision reads that no earlier decision of the symbol recorded.
 
         ``history`` is the decision's window, indexed by ts and ending at the
-        decided bar, which records itself, and ``previous`` the bar the symbol
-        last decided. In steady state this is empty; it holds the window at a
-        start, bars that arrived while warmup was short, and catch-up bars a
-        live run stepped over.
+        decided bar, which records itself, and ``previous`` the bar of the
+        symbol's last recorded decision. In steady state this is empty; it
+        holds the window at a start, bars that arrived while warmup was short,
+        catch-up bars a live run stepped over, and the bar of a cycle that
+        failed after its decision.
         """
         read = history.iloc[:-1]
         if previous is not None:
@@ -7526,8 +7531,9 @@ class LiveTrader:
 
         ``on_queued`` runs right before the checkpoint that first holds the
         queue, or the target rebalance, so that checkpoint also holds what it
-        sets. Nothing has gone out by then, and it is not called when the
-        decision queues nothing.
+        sets, before any of it goes out. Intents refused, or that leave nothing
+        to send, return without it; a target always runs it, though its legs
+        are planned after and there may be none.
 
         With ``switches`` (``_live_switches``) the queue follows the switch
         bar: an intent for a switched symbol that carries a price is skipped
@@ -9756,7 +9762,6 @@ class LiveTrader:
             if (decided := self._last_bar_ts.get(symbol)) is not None and decided >= bar_ts[symbol]
         }
         decides_again = bool(decided_before)
-        last_decided = dict(self._last_bar_ts)
         execution_symbols: set[str] = set()
         for symbol in resolved_active_symbols:
             execution_watermark = self._last_execution_bar_ts.get(symbol)
@@ -9884,7 +9889,7 @@ class LiveTrader:
                 close_bars()
             elif not closed:
                 self._queue_cycle_bars(audit_bars, bar_ts)
-            self._commit_cycle_bars(audit_bars, audit_histories, bar_ts, last_decided)
+            self._commit_cycle_bars(audit_bars, audit_histories, bar_ts)
 
         def observe_sessions(start: datetime, bars: Mapping[str, Mapping[str, float]]) -> None:
             if self._adv_lookback_sessions is not None:
@@ -10184,7 +10189,8 @@ class LiveTrader:
                     on_queued=close_bars,
                 )
                 if not execution_complete and self._halted:
-                    # Refused before it queued anything, the bar stays undecided.
+                    # Halted after it queued, the bar is decided (``close_bars``
+                    # ran); refused before that, it stays undecided.
                     commit_bars(decided=False)
                     return None
 

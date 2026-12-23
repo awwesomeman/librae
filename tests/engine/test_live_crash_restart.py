@@ -91,6 +91,7 @@ class _World:
         *,
         slow: bool = False,
         batch: bool = False,
+        durable_audit: bool = True,
         polls: list[int] | None = None,
         late: list[int] | None = None,
         dies_at: int | None = None,
@@ -101,6 +102,7 @@ class _World:
         between: dict[int, Callable[[_World], object]] | None = None,
     ) -> None:
         self._script, self._slow, self._batch = script, slow, batch
+        self._durable_audit = durable_audit
         self._polls = polls or _POLLS[slow]
         self._arrived = {"AAA": self._polls, "BBB": late or self._polls}
         self._dies_at = dies_at
@@ -115,6 +117,9 @@ class _World:
         self.sent: list[tuple[int, str, str, float]] = []
         self.calls: list[int] = []
         self.held: dict[int, dict[str, int]] = {}
+        # The newest bar of each symbol that the features of each bar read.
+        self.read: dict[int, dict[str, int]] = {}
+        self._available: dict[tuple[str, int], datetime] = {}
         self.audited: Counter[tuple[str, int]] = Counter()
         self.alerts: list[dict] = []
         self.events: list = []
@@ -138,6 +143,15 @@ class _World:
     @property
     def now(self) -> datetime:
         return datetime(2025, 1, 1, self.bars, 1 + self.poll, tzinfo=UTC)
+
+    def frame(self, symbol: str) -> pd.DataFrame:
+        """The bars that have arrived, a late one available from when it did."""
+        bars = range(1, self.arrived(symbol) + 1)
+        for bar in bars:
+            closed = datetime(2025, 1, 1, bar, tzinfo=UTC)
+            late = self.poll > 0 and bar < self.bars
+            self._available.setdefault((symbol, bar), self.now if late else closed)
+        return _bars(len(bars)).assign(available_at=[self._available[symbol, bar] for bar in bars])
 
     def reach(self, point: str, outage: type[Exception]) -> None:
         self.points.append((self.bars, point))
@@ -243,20 +257,25 @@ class _World:
         def audit(symbol, _timeframe, _bar, ts) -> None:
             world.audited[symbol, ts.hour + 1] += 1
 
-        audit.durable_ohlcv_delivery = True
+        audit.durable_ohlcv_delivery = self._durable_audit
 
         def batch_features(batch: FeatureBatch):
-            return {
+            read = {
                 subscription: batch.market_data.history(subscription)
-                for subscription in batch.active_primary_subscriptions
+                for subscription in batch.primary_subscriptions
             }
+            world.read[batch.event_ts.hour + 1] = {
+                subscription.symbol: history.index[-1].hour + 1
+                for subscription, history in read.items()
+            }
+            return {active: read[active] for active in batch.active_primary_subscriptions}
 
         alerts = Alerts()
         capture_alerts(alerts, self.alerts)
         self.starts += 1
         self.trader = make_live_runner(
             Blind(),
-            lambda symbol, *_args, **_kwargs: _bars(world.arrived(symbol)),
+            lambda symbol, *_args, **_kwargs: world.frame(symbol),
             batch_feature_fn=batch_features if self._batch else None,
             config=_test_cfg(
                 mode="live",
@@ -325,9 +344,9 @@ class _World:
     def decided_again(self) -> bool:
         return self.under_way and self.calls.count(_DECISION) > 1
 
-    def recorded(self) -> bool:
-        """Whether the audit sink has the decision's bar of every symbol."""
-        return all(self.audited[symbol, _DECISION] for symbol in _SYMBOLS)
+    def recorded(self, bar: int = _DECISION) -> bool:
+        """Whether the audit sink has the bar of every symbol."""
+        return all(self.audited[symbol, bar] for symbol in _SYMBOLS)
 
     def sent_on(self, bar: int) -> set[tuple[str, str]]:
         return {(symbol, effect) for sent_on, symbol, effect, _ in self.sent if sent_on == bar}
@@ -377,11 +396,11 @@ def _clean(script: dict[int, object], **run) -> _World:
 
 
 def _sweep(
-    kind: str, script: dict[int, object], *, fails_for: int = 1, **run
+    kind: str, script: dict[int, object], *, on: int = _DECISION, fails_for: int = 1, **run
 ) -> Iterator[tuple[str, _World]]:
-    """A run for each point a clean one passes on the decision's bar, dying or failing there."""
+    """A run for each point a clean one passes on the bar ``on``, dying or failing there."""
     for at, (bar, point) in enumerate(_clean(script, **run).points, start=1):
-        if bar == _DECISION:
+        if bar == on:
             yield f"{at} {point}", _World(script, **{kind: at}, fails_for=fails_for, **run).run()
 
 
@@ -434,6 +453,7 @@ def test_a_bar_is_decided_once_wherever_the_process_dies(decision, run) -> None:
         pytest.param("pair", {}, id="pair, at once"),
         pytest.param("entry", {"slow": True}, id="entry, in parts"),
         pytest.param("entry", {"batch": True}, id="entry, batch features"),
+        pytest.param("entry", {"durable_audit": False}, id="entry, best-effort audit"),
         pytest.param(
             "pair", {"fails_for": 3, "polls": [5, 6, 6, 6, 6, 7]}, id="pair, three points in a row"
         ),
@@ -527,19 +547,23 @@ def test_a_position_is_as_old_as_in_a_backtest_and_each_bar_is_recorded_once(slo
     )
 
 
-def test_a_decided_bar_is_written_by_the_poll_after_one_that_failed() -> None:
-    """Not with the next bar, which can be a day away: a restart until then would decide it again."""
-    unwritten: dict[int, bool] = {}
-    between = {
-        poll: lambda world: unwritten.update({world.poll: world.trader._checkpoint_failing})
-        for poll in (2, 3)
-    }
-    failed = 0
+@pytest.mark.parametrize("decision", ["nothing", "entry"])
+def test_a_decided_bar_is_written_by_the_poll_after_one_that_failed(decision) -> None:
+    """Not with the next bar, which can be a day away.
 
-    for _ in _sweep("fails_at", _DECISIONS["nothing"], between=between):
-        if unwritten[2]:
-            failed += 1
-            assert not unwritten[3]
+    A restart until then would decide it again, and the audit sink not have it.
+    """
+    unwritten: dict[int, bool] = {}
+    recorded: dict[int, bool] = {}
+
+    def look(world: _World) -> None:
+        unwritten[world.poll] = world.trader._checkpoint_failing
+        recorded[world.poll] = world.recorded()
+
+    failed = 0
+    for point, _ in _sweep("fails_at", _DECISIONS[decision], between={2: look, 3: look}):
+        failed += unwritten[2]
+        assert recorded[3] and not unwritten[3], point
 
     assert failed
 
@@ -558,15 +582,63 @@ def test_a_reset_does_not_decide_again_the_bar_whose_fill_halted(batch) -> None:
     assert world.calls == [_SETUP, _DECISION, _NEXT]
 
 
-def test_a_bar_held_back_by_a_waiting_order_is_decided_once_that_fills() -> None:
-    """Its cycle ended before the strategy was asked, so it does not count as decided."""
+def test_a_reset_does_not_decide_again_the_bar_whose_target_was_halted_unsent() -> None:
+    """A store outage fails the poll that decides, and an operator halts before the next."""
+    script = {_DECISION: PortfolioWeights({"AAA": 0.1})}
+    points = _clean(script).points
+
+    def halt_and_reset(world: _World) -> None:
+        world.trader.halt()
+        world.trader.reset_halt()
+
+    for at in [at for at, point in enumerate(points, start=1) if point == (_DECISION, "save")]:
+        world = _World(script, fails_at=at, between={2: halt_and_reset}).run()
+        assert world.calls == [_SETUP, _DECISION, _NEXT]
+
+
+@pytest.mark.parametrize(
+    ("batch", "calls"),
+    [(True, [_SETUP, _DECISION, _NEXT]), (False, [_SETUP, _DECISION])],
+    ids=["batch features", "bar features"],
+)
+def test_a_bar_held_back_by_a_waiting_order_is_recorded(batch, calls) -> None:
+    """Its cycle ends before the strategy is asked, so it does not count as decided.
+
+    With batch features the bar is decided once the order fills; with bar
+    features it is passed over.
+    """
     world = _clean(
         {_DECISION: [_short("BBB", 6.0)]},
         slow=True,
-        batch=True,
+        batch=batch,
         polls=[5, 6, 7, 7, 7, 7],
         late=[5, 5, 7, 7, 7, 7],
     )
 
     assert world.sent == [(_NEXT, "BBB", "entry", 6.0)]
-    assert world.calls == [_SETUP, _DECISION, _NEXT]
+    assert world.calls == calls
+    assert world.recorded(_NEXT)
+
+
+def test_a_bar_held_back_by_an_unfinished_target_ages_the_positions() -> None:
+    world = _clean(
+        {
+            _SETUP: [_long("AAA", 5.0)],
+            _DECISION: PortfolioWeights({"AAA": 0.02, "BBB": 0.02}),
+        },
+        slow=True,
+        polls=[bars for bars in (_SETUP, _DECISION, _NEXT, 8) for _ in range(3)],
+    )
+
+    assert world.calls == [_SETUP, _DECISION, 8]
+    assert world.held[8]["AAA"] == 2
+
+
+def test_a_restart_reads_every_bar_the_process_before_it_read() -> None:
+    """BBB's bar comes after AAA's next one closed, so that one's own availability hides it."""
+    run = {"batch": True, "polls": [5, 6, 7], "late": [5, 5, 6]}
+    clean = _clean({}, **run)
+    assert clean.read[_NEXT] == {"AAA": 7, "BBB": 6}
+
+    for point, world in _sweep("dies_at", {}, on=_NEXT, **run):
+        assert world.read == clean.read, point

@@ -292,10 +292,10 @@ and writes `run_bars`; a retry never re-runs a strategy decision or a broker
 order, because it is a persistence concern only.
 
 Each decision also offers, for each symbol it advances, the bars of its
-window that no earlier decision of that symbol read: the whole window at a
+window that no earlier decision of that symbol recorded: the whole window at a
 start, bars that arrived while warmup was short, catch-up bars a live run
-stepped over. It does so after the decision's orders go out, so recording
-never delays one. After a restart, the fetch offers the window the last
+stepped over, the bar of a live cycle that failed after its decision. It does
+so after the decision's orders go out, so recording never delays one. After a restart, the fetch offers the window the last
 decision before it read, to backfill rows a crash kept from the table; older
 bars it fetched are left out, since a fetch can reach further back than any
 decision read and a crash can lose only that last window. Neither is
