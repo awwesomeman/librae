@@ -81,7 +81,7 @@ cites them.
 | Level | Push | Examples |
 |---|---|---|
 | 🔴 action | Rings in live; repeats every `REPEAT_INTERVAL` while it lasts; one silent ✅ when it clears, with how long it lasted | Halted, Broker Session Lost, Order Stuck, Reconciliation Drift, Flatten Refused, Waiting or Failed, Poll Failing, Decision Skipped |
-| 🟡 notice | Silent, once per problem; its end is not pushed | Stale Data, Fetch Failed, Market Data Not Ready, Entries Paused, Warm-Up Incomplete, Store Write Failing |
+| 🟡 notice | Silent, once per problem; its end is not pushed | Stale Data, Fetch Failed, Market Data Not Ready, Entries Paused, Warm-Up Incomplete, Store Write Failing, Funding Not Charged |
 | record | Never pushed: only logged | Run Started and Stopped, Catch-Up Bars Skipped, Bar Rejected, Halt Progress |
 
 A simulation never rings: every push is silent. Two audiences:

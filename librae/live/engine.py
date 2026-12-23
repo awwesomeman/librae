@@ -68,10 +68,12 @@ from librae.core.executor import (
 from librae.core.financing import (
     FUNDING_RATE_FIELD,
     FUNDING_SETTLED_AT_FIELD,
+    FinancingCashFlow,
     attach_borrow_rate,
     attach_funding_rate,
     calculate_borrow_cash_flows,
     calculate_funding_cash_flows,
+    funding_mark_price,
 )
 from librae.core.liquidity import calculate_lagged_adv
 from librae.core.margin import (
@@ -179,7 +181,9 @@ from .interfaces import (
     WarmupFetcher,
 )
 from .state import (
+    MAX_FUNDING_BARS,
     MAX_PENDING_OHLCV,
+    FundingBar,
     HaltResetReadiness,
     LiveRebalance,
     LiveRuntimeState,
@@ -941,6 +945,10 @@ class LiveTrader:
             symbol: {} for symbol in self._funding_histories
         }
         self._funding_history_failing: set[str] = set()
+        # What a settlement in each bar since the last paid one is charged on.
+        self._funding_bars: dict[str, dict[datetime, FundingBar | None]] = {
+            symbol: {} for symbol in self._funding_histories
+        }
         self._fetchers = {
             symbol: _bind_market_data_source(
                 sources[symbol],
@@ -1621,6 +1629,7 @@ class LiveTrader:
             last_bar_ts=dict(self._last_bar_ts),
             last_financing_ts=dict(self._last_financing_ts),
             last_funding_settled_at=dict(self._last_funding_settled_at),
+            funding_bars={symbol: dict(bars) for symbol, bars in self._funding_bars.items()},
             pending_decision=deepcopy(self._pending_decision),
             pending_resting_since=dict(self._pending_resting_since),
             pending_decided_at=dict(self._pending_decided_at),
@@ -1738,6 +1747,15 @@ class LiveTrader:
         self._last_bar_ts = state.last_bar_ts
         self._last_financing_ts = state.last_financing_ts
         self._last_funding_settled_at = state.last_funding_settled_at
+        for symbol in self._funding_bars:
+            self._funding_bars[symbol] = state.funding_bars.get(symbol, {})
+            if symbol in state.last_execution_bar_ts and not self._funding_bars[symbol]:
+                # Only a checkpoint from before they were kept has none.
+                logger.warning(
+                    "%s has no record of what its bars before the restart held; a funding "
+                    "settlement unpaid from them is charged on the first bar after it",
+                    symbol,
+                )
         self._pending_decision = state.pending_decision
         self._pending_resting_since = dict(state.pending_resting_since)
         self._pending_decided_at = dict(state.pending_decided_at)
@@ -9611,6 +9629,10 @@ class LiveTrader:
                     continue
                 history = audit_history.drop(columns=[AVAILABLE_AT_COLUMN], errors="ignore")
                 raw_bar = self._raw_bar(symbol, history, start)
+                if symbol in self._funding_bars:
+                    # Refused here: once a bar of the event has filled, a bad
+                    # mark would leave its fills booked and the bar retried.
+                    funding_mark_price(symbol, raw_bar)
                 step_bars.setdefault(start, {})[symbol] = raw_bar
                 if symbol in self._rolled:
                     try:
@@ -10421,12 +10443,8 @@ class LiveTrader:
         per-symbol gate: both are consumed together or not at all.
         """
         bar_start = pd.Timestamp(ts).to_pydatetime()
-        for symbol in bars.keys() & self._funding_settlements.keys():
-            # Settlements before the first bar this run charges are not its
-            # own, so none of them is ever due.
-            self._last_funding_settled_at.setdefault(symbol, bar_start - timedelta(microseconds=1))
         eligible_bars = {
-            symbol: self._unpaid_funding(symbol, bar_start, bar)
+            symbol: bar
             for symbol, bar in bars.items()
             if ts
             > self._last_financing_ts.get(
@@ -10434,12 +10452,19 @@ class LiveTrader:
                 datetime.min.replace(tzinfo=UTC),
             )
         }
-        observed_symbols, cash_flows = calculate_funding_cash_flows(
-            ts,
-            eligible_bars,
-            self._positions,
-            get_cost_model=self._get_cost_model,
-        )
+        due_funding: dict[str, dict[datetime, list[datetime]]] = {}
+        for symbol in sorted(bars.keys() & self._funding_bars.keys()):
+            # Settlements before the first bar this run charges are not its
+            # own, so none of them is ever due.
+            self._last_funding_settled_at.setdefault(symbol, bar_start - timedelta(microseconds=1))
+            self._record_funding_bar(symbol, bar_start, bars[symbol])
+            if symbol in eligible_bars and (due := self._due_funding(symbol, bar_start)):
+                due_funding[symbol] = due
+        cash_flows = [
+            cash_flow
+            for symbol, due in due_funding.items()
+            for cash_flow in self._charge_funding(symbol, due)
+        ]
         borrow_symbols, borrow_cash_flows = calculate_borrow_cash_flows(
             ts,
             eligible_bars,
@@ -10447,21 +10472,128 @@ class LiveTrader:
             get_cost_model=self._get_cost_model,
         )
         cash_flows.extend(borrow_cash_flows)
-        for symbol in (*observed_symbols, *borrow_symbols):
+        for symbol in (*due_funding, *borrow_symbols):
             self._last_financing_ts[symbol] = ts
-        for symbol in observed_symbols:
-            self._last_funding_settled_at[symbol] = eligible_bars[symbol][FUNDING_SETTLED_AT_FIELD]
-        for symbol in bars.keys() & self._funding_settlements.keys():
-            paid_through = self._last_funding_settled_at[symbol]
-            settlements = self._funding_settlements[symbol]
-            for settled_at in [at for at in settlements if at <= paid_through]:
-                del settlements[settled_at]
+        for symbol, due in due_funding.items():
+            self._mark_funding_paid(symbol, due)
+        for symbol in bars.keys() & self._funding_bars.keys():
+            self._bound_funding_bars(symbol)
         for cash_flow in cash_flows:
             self._cash += cash_flow.cash_flow
             if self._on_financing_cash_flow:
                 self._on_financing_cash_flow(cash_flow)
         if cash_flows:
             self._performance_dirty = True
+
+    def _record_funding_bar(
+        self, symbol: str, bar_start: datetime, bar: Mapping[str, object]
+    ) -> None:
+        """Keep what a settlement in this bar is charged on, however late it is read."""
+        recorded = self._funding_bars[symbol]
+        position = self._positions.get(symbol)
+        again = recorded.get(bar_start)
+        recorded[bar_start] = (
+            FundingBar(
+                side=position.side,
+                quantity=float(position.quantity),
+                mark_price=funding_mark_price(symbol, bar),
+                entry_at=position.entry_at,
+                group_id=position.group_id,
+                payments=again.payments if again is not None else 0,
+            )
+            if position is not None
+            else None
+        )
+
+    def _due_funding(self, symbol: str, bar_start: datetime) -> dict[datetime, list[datetime]]:
+        """Every settlement due through this bar and not yet paid, by the bar it charges.
+
+        A settlement charges the first bar ending after it, the bar
+        ``attach_funding_rate`` puts it on, and stays due until paid, so one
+        read only after its bar was processed is paid on a later bar instead
+        of never. Each is paid once: a later settlement inside a bar already
+        paid for is due alone.
+        """
+        paid_through = self._last_funding_settled_at[symbol]
+        bar_end = bar_start + self._interval_delta
+        due: dict[datetime, list[datetime]] = {}
+        for settled_at in sorted(self._funding_settlements[symbol]):
+            if paid_through < settled_at < bar_end:
+                charged = min(
+                    start
+                    for start in self._funding_bars[symbol]
+                    if settled_at < start + self._interval_delta
+                )
+                due.setdefault(charged, []).append(settled_at)
+        return due
+
+    def _charge_funding(
+        self, symbol: str, due: Mapping[datetime, Sequence[datetime]]
+    ) -> list[FinancingCashFlow]:
+        """Each bar's due settlements, charged on the position and price the bar left.
+
+        However late they are read, as a backtest charges them; the position
+        held by then may be another one. A payment is stamped with the bar it
+        charges, so it is attributed to the quantity then open, and each
+        further one to the same bar a microsecond later, since the time tells
+        a symbol's payments apart. The settlement's own time would not do: in
+        a gap it comes before the fills of the bar it charges. Everything the
+        stamp depends on is checkpointed, so a payment made again after a
+        crash replaces its first copy.
+        """
+        cash_flows: list[FinancingCashFlow] = []
+        for start, settled in due.items():
+            bar = self._funding_bars[symbol][start]
+            if bar is None:
+                continue
+            rate = sum(self._funding_settlements[symbol][at] for at in settled)
+            _, payments = calculate_funding_cash_flows(
+                start + timedelta(microseconds=bar.payments),
+                {symbol: {"close": bar.mark_price, FUNDING_RATE_FIELD: rate}},
+                {symbol: bar},
+                get_cost_model=self._get_cost_model,
+            )
+            cash_flows.extend(payments)
+        return cash_flows
+
+    def _mark_funding_paid(self, symbol: str, due: Mapping[datetime, Sequence[datetime]]) -> None:
+        """Move the paid watermark past ``due`` and forget what it leaves behind."""
+        paid_through = max(at for settled in due.values() for at in settled)
+        self._last_funding_settled_at[symbol] = paid_through
+        self._funding_settlements[symbol] = {
+            at: rate for at, rate in self._funding_settlements[symbol].items() if at > paid_through
+        }
+        self._funding_bars[symbol] = {
+            start: replace(bar, payments=bar.payments + 1) if bar and start in due else bar
+            for start, bar in self._funding_bars[symbol].items()
+            if start + self._interval_delta > paid_through
+        }
+
+    def _bound_funding_bars(self, symbol: str) -> None:
+        """Keep at most ``MAX_FUNDING_BARS``, dropping the oldest.
+
+        No settlement in a dropped bar is due any more: what it would be
+        charged on is gone, which the operator is told once until a
+        settlement is paid. A flat bar gives up nothing.
+        """
+        recorded = self._funding_bars[symbol]
+        if len(recorded) <= MAX_FUNDING_BARS:
+            self._alerts.resolve("funding_uncharged", symbol=symbol)
+            return
+        dropped = min(recorded)
+        held = recorded.pop(dropped) is not None
+        self._last_funding_settled_at[symbol] = (
+            dropped + self._interval_delta - timedelta(microseconds=1)
+        )
+        if held:
+            self._alerts.fire(
+                "funding_uncharged",
+                f"no funding settlement read for {MAX_FUNDING_BARS} bars; until one is, any in "
+                f"the bars from {self._alerts.format_time(dropped)} on is given up, so cash and "
+                "P&L leave it out",
+                symbol=symbol,
+                key=f"{symbol} funding given up",
+            )
 
     def _refresh_funding_settlements(self, symbol: str, frame: pd.DataFrame | None) -> None:
         """Fetch every settlement after the paid watermark into the ledger.
@@ -10516,36 +10648,6 @@ class LiveTrader:
         ledger = self._funding_settlements[symbol]
         for settled_at, rate in zip(times, settlements[FUNDING_RATE_FIELD], strict=True):
             ledger[settled_at.floor("us").to_pydatetime()] = float(rate)
-
-    def _unpaid_funding(
-        self,
-        symbol: str,
-        bar_start: datetime,
-        bar: Mapping[str, object],
-    ) -> Mapping[str, object]:
-        """The bar, carrying every settlement due through it and not yet paid.
-
-        A settlement is due on the bar whose end is after it, the bar
-        ``attach_funding_rate`` puts it on, and stays due until paid: one
-        published after its bar was processed is paid on the next bar instead
-        of never, as a backtest pays one that fell in a gap. Each settlement
-        is paid once, so a later settlement inside a bar already paid for is
-        paid alone. The bar's own ``funding_rate`` is the display sum and is
-        never paid.
-        """
-        settlements = self._funding_settlements.get(symbol)
-        if settlements is None:
-            return bar
-        paid_through = self._last_funding_settled_at[symbol]
-        bar_end = bar_start + self._interval_delta
-        due = sorted(at for at in settlements if paid_through < at < bar_end)
-        if not due:
-            return {**bar, FUNDING_RATE_FIELD: float("nan"), FUNDING_SETTLED_AT_FIELD: pd.NaT}
-        return {
-            **bar,
-            FUNDING_RATE_FIELD: sum(settlements[at] for at in due),
-            FUNDING_SETTLED_AT_FIELD: due[-1],
-        }
 
     def _book_past(self, ts: datetime) -> bool:
         """Whether a later event is committed, bar executed or equity point written.
