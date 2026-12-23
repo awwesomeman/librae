@@ -470,6 +470,16 @@ trades, or 24 bars where there are none. From the top:
 
 **Over time** splits the signals into equal groups, oldest first, and shows each group's
 difference from the average bar and its ratio to the same time of day in its own period.
+The ratio is left out, and the page says why, where what is usual comes from a sample: that is
+too small to share out over the groups.
+
+Two things can make **How much does price move?** answer without the signal telling anything:
+
+- Signals that come in streaks, while volatility lasts too, are easily called more or less
+  than usual: the interval counts streaks close to each other as separate observations.
+- Where trading hours change partway through the run, as when a night session starts, the same
+  time of day before and after the change is not alike. Judge such a run over time, or with a
+  run over a shorter period.
 
 A heading answers from the 95% interval at the chosen look-ahead alone, 1.96 standard
 errors either side of the signals' average; the shorter lengths in the table do not
@@ -477,9 +487,9 @@ change it. Signals closer together than a length share most of its bars, so the 
 error divides by the signals that do not overlap: taken in order, each window starting
 after the last one counted has ended. Where one of those stands for a streak of signals and
 others for one each, the average is mostly the streak's, and it divides by fewer: by as
-many as would tell as much if all counted alike. With fewer than `queries.FEW_SIGNALS` signals
-that do not overlap the page gives no answer, interval or chart. An interval that takes in no difference does not show there is
-none, only that these signals cannot tell.
+many as would tell as much if all counted alike. With fewer than `queries.FEW_SIGNALS`
+signals that do not overlap the page gives no answer, interval or chart. An interval that
+takes in no difference does not show there is none, only that these signals cannot tell.
 
 A signal's sign is the side of the position it opens or closes, as
 [the schema](../architecture/database.md#signal-inputs) says. A run that stores both

@@ -638,6 +638,25 @@ def test_a_long_runs_averages_say_what_they_are_taken_over(monkeypatch) -> None:
     assert "<p>More than usual</p>" in text
 
 
+def test_a_sample_is_not_split_over_time_and_the_page_says_why(monkeypatch) -> None:
+    for name, most in (("MOST_BARS", 1_000), ("MOST_OTHERS", 1_500)):
+        monkeypatch.setattr(queries, name, most)
+    app = _signal_page(monkeypatch, "run-signal-direction")
+    app.number_input(key="librae_signal_ahead_run-signal-direction_BTCUSDT").set_value(3).run()
+    tables = _figure_rows(app)
+    why = "Not shown over time for this run: what is usual comes from a random sample of its bars"
+    assert why not in _page_text(app) and len(app.get("plotly_chart")) == 2
+    app.segmented_control(key="librae_signal_view").set_value("Over time").run()
+    assert not app.exception
+    text = _page_text(app)
+    assert f"{why}, too few to split into 5 groups." in text
+    assert "each compared with the same time of day in its own period" not in text
+    # The change after each group is measured on the signals alone, and stays.
+    (chart,) = app.get("plotly_chart")
+    assert max(len(trace["x"]) for trace in json.loads(chart.proto.spec)["data"]) == 5
+    assert "Signals split into 5 equal groups" in text and _figure_rows(app) == tables
+
+
 def test_an_average_over_some_bars_widens_the_interval_by_its_own_error(monkeypatch) -> None:
     def far_off(rows: pd.DataFrame) -> pd.DataFrame:
         return rows.assign(deviation=100 * rows["deviation"])

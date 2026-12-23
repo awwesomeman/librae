@@ -2592,7 +2592,7 @@ class SignalMoves:
 
     ``windows`` are the signals' own. ``period`` is which one each is in. ``usual`` is the average
     range at the signal's time of day in its period, over every bar there, with a signal or
-    without, and ``similar`` the same over those that were as volatile before, at the last step.
+    without (of the whole run where it is from a sample), and ``similar`` the same over those that were as volatile before, at the last step.
     ``usual_error`` is the standard error of ``usual``, 0 where it is not from a sample, and
     ``usual_from`` tells which signals share one average, and so its error.
     ``others`` counts the bars without a signal at those times, per step.
@@ -2641,7 +2641,8 @@ def signal_moves(
     volatile before. Either way each time of day has its own average, which counts as often as
     signals fired at it: how many of its days have a bar does not matter.
 
-    ``periods`` are the times a new period starts at: bars are compared within their own.
+    ``periods`` are the times a new period starts at: bars are compared within their own, but for
+    a sample, which is too small to share out and always stands for the whole run.
     """
     ts = pd.DatetimeIndex(windows.rows["ts"])
     is_signal, ranges = ts.isin(fired), windows.ranges
@@ -2664,14 +2665,11 @@ def signal_moves(
         place = ts.get_indexer(drawn)
         place = place[place >= 0]
         place = place[np.isfinite(ranges[place, -1])]
-        usual, usual_error = np.full((2, is_signal.sum(), ranges.shape[1]), np.nan)
-        for each in np.unique(period[is_signal]):
-            signals, draws = period[is_signal] == each, place[period[place] == each]
-            shared, of_draws = _times_together(clock[is_signal][signals], clock[draws])
-            by_time = pd.DataFrame(ranges[draws]).groupby(of_draws)
-            usual[signals] = by_time.mean().reindex(shared)
-            usual_error[signals] = by_time.sem().reindex(shared)
-            usual_from[signals] = usual_from.max() + 1 + shared
+        usual_from, of_draws = _times_together(clock[is_signal], clock[place])
+        by_time = pd.DataFrame(ranges[place]).groupby(of_draws)
+        usual, usual_error = (
+            each.reindex(usual_from).to_numpy() for each in (by_time.mean(), by_time.sem())
+        )
     return SignalMoves(
         steps=signal_steps(horizon),
         windows=Windows(

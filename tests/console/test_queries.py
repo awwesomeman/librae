@@ -1072,16 +1072,14 @@ def two_halves(monkeypatch) -> tuple[pd.DataFrame, pd.DatetimeIndex]:
     return bars, ts[fires & (np.arange(len(ts)) < len(ts) - 2)]
 
 
-def _drawn(
-    bars: pd.DataFrame, fired: pd.DatetimeIndex, periods: tuple[pd.Timestamp, ...] = ()
-) -> queries.SignalMoves:
+def _drawn(bars: pd.DataFrame, fired: pd.DatetimeIndex) -> queries.SignalMoves:
     """One bar ahead, against a random draw of the bars at the signals' times of day."""
     ts = pd.DatetimeIndex(bars["ts"])
     times, sampled = queries.times_like(fired, "24/7", ts[0], ts[-1])
     assert sampled
     at = ts[ts.isin(fired.union(times.unique()))]
     windows = queries.measure_windows(bars, at, ts[:0], "open", 1, "M10")
-    return queries.signal_moves(windows, fired, "24/7", 1, periods=periods, drawn=times)
+    return queries.signal_moves(windows, fired, "24/7", 1, drawn=times)
 
 
 def test_a_sample_counts_each_time_of_day_as_often_as_signals_fired_at_it(two_halves) -> None:
@@ -1107,16 +1105,6 @@ def test_a_sample_is_drawn_at_the_times_of_every_signal_not_of_the_oldest(two_ha
         assert ours.mean() == pytest.approx(share, abs=0.03)
 
 
-def test_a_sample_is_weighted_by_each_periods_own_signals(two_halves) -> None:
-    bars, fired = two_halves
-    periods = tuple(fired[len(fired) * n // 5] for n in range(1, 5))
-    exact = queries.signal_group_summary(_moves(pd.Series(fired), bars, 1, periods=periods))
-    drawn = queries.signal_group_summary(_drawn(bars, fired, periods))
-    # Signals go from the calm half of the day to the other, and what is usual goes with them.
-    assert exact["usual"].iloc[-1] > 1.3 * exact["usual"].min()
-    assert drawn["times"].tolist() == pytest.approx([1.0] * 5, abs=0.05)
-
-
 def test_times_of_day_with_few_draws_share_an_average_with_the_ones_beside_them() -> None:
     draws = np.repeat([1, 2, 3, 4, 5, 6], [30, 10, 25, 200, 29, 3])
     of_signals, of_draws = queries._times_together(np.array([1, 2, 3, 4, 5, 6, 7]), draws)
@@ -1129,23 +1117,6 @@ def test_times_of_day_with_few_draws_share_an_average_with_the_ones_beside_them(
         0,
     ]
     assert queries._times_together(np.array([1, 2]), np.array([1]))[0].tolist() == [0, 0]
-
-
-def test_a_sample_is_split_into_periods_as_the_signals_are(monkeypatch) -> None:
-    """Price moves a percent more in the second half, and signals no more than usual in either."""
-    bars, signals = sample("run-signal-random")
-    bars = bars.assign(high=bars["high"] * np.where(bars.index < 4000, 1.0, 1.01))
-    ts, half = pd.DatetimeIndex(bars["ts"]), (bars["ts"][4000],)
-    monkeypatch.setattr(queries, "MOST_OTHERS", 2_000)
-    times, _ = queries.times_like(signals["entry"], "24/7", ts[0], ts[-1])
-    at = ts[ts.isin(signals["entry"].union(times.unique()))]
-    windows = queries.measure_windows(bars, at, ts[:0], "open", 6, "H1")
-    drawn = queries.signal_group_summary(
-        queries.signal_moves(windows, signals["entry"], "24/7", 6, periods=half, drawn=times)
-    )
-    exact = queries.signal_group_summary(_moves(pd.Series(signals["entry"]), bars, 6, periods=half))
-    assert exact["usual"][1] > 1.5 * exact["usual"][0]
-    assert drawn["usual"].tolist() == pytest.approx(exact["usual"].tolist(), rel=0.05)
 
 
 @pytest.mark.parametrize("every", [1, 7])

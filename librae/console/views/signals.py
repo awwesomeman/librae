@@ -528,6 +528,7 @@ def _times_decimals(error: float) -> int:
 
 _FEW_ANSWER = "Not enough signals yet"
 _ALONE_ANSWER = "Nothing to compare with"
+_FEW_CHART = f"The chart appears after {queries.FEW_SIGNALS} signals."
 
 
 def _panel_head(question: str, answer: str) -> None:
@@ -538,10 +539,8 @@ def _panel_note(text: str) -> None:
     st.html(f'<p class="signal-note small">{text}</p>')
 
 
-def _no_chart() -> None:
-    st.html(
-        f'<div class="signal-no-chart">The chart appears after {queries.FEW_SIGNALS} signals.</div>'
-    )
+def _no_chart(why: str) -> None:
+    st.html(f'<div class="signal-no-chart">{why}</div>')
 
 
 def _direction(
@@ -574,7 +573,7 @@ def _direction(
     ahead = _count(reading.horizon)
     _panel_head("Which way does price go?", answer)
     if few:
-        _no_chart()
+        _no_chart(_FEW_CHART)
         _panel_note(f"Average change from the start price. {_averaged(every)}.")
     elif groups is not None:
         st.plotly_chart(
@@ -676,7 +675,13 @@ def _volatility(
     about = "Average distance between the highest and lowest price since the start price."
     _panel_head("How much does price move?", answer)
     if few:
-        _no_chart()
+        _no_chart(_FEW_CHART)
+        _panel_note(about)
+    elif groups is not None and moves.sampled:
+        _no_chart(
+            "Not shown over time for this run: what is usual comes from a random sample of its "
+            f"bars, too few to split into {len(starts)} groups."
+        )
         _panel_note(about)
     elif groups is not None and not alone:
         st.plotly_chart(
