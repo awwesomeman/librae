@@ -1757,8 +1757,11 @@ class LiveTrader:
         continued_from: str | None = None,
     ) -> None:
         """Go on from ``state``: as its run, or as a new one continuing ``continued_from``."""
-        # Before validation, which moves quantities onto this run's grid.
-        book = describe_checkpoint_book(state.to_dict())
+        # Before validation, which moves quantities onto this run's grid. It names
+        # the run that wrote the checkpoint: the new one is not stored yet.
+        book = describe_checkpoint_book(
+            state.to_dict() | {"run_id": continued_from or state.run_id}
+        )
         try:
             self._validate_checkpoint(state)
         except ValueError as exc:
@@ -1812,43 +1815,97 @@ class LiveTrader:
                         "active_orders": len(self._active_orders),
                         "halted": self._halted,
                         "entries_paused": self._entries_paused,
-                        **(
-                            {}
-                            if continued_from is None
-                            else {
-                                # The new run's link to the old one, the only record of
-                                # it. The old run's events past ``event_sequence`` are
-                                # not in the checkpoint: this run fills them again.
-                                "continued_from": continued_from,
-                                "event_sequence": self._event_sequence,
-                            }
-                        ),
+                        **(self._link_to(continued_from) if continued_from else {}),
                     },
                 )
             )
 
+    def _link_to(self, continued_from: str) -> dict[str, object]:
+        """The new run's link to the one it continues, and where that one's account ends.
+
+        Rows ``continued_from`` wrote past its checkpoint are not in the
+        account taken over: this run makes them again under its own id, as a
+        restart would have over the old ones. The sink ends the old run at the
+        checkpoint with these, so that each row counts in one run.
+        """
+        tick = timedelta(microseconds=1)
+        never = datetime.min.replace(tzinfo=UTC)
+        funding_from: dict[str, datetime] = {}
+        for symbol, bars in self._funding_bars.items():
+            if not bars:
+                # Without a bar, or from a checkpoint that did not keep them.
+                funding_from[symbol] = self._last_execution_bar_ts.get(symbol, never) + tick
+                continue
+            # Every bar before the oldest kept is paid, and none after it is
+            # (_mark_funding_paid). A flat bar does not say whether it was, so
+            # its payments are left in place.
+            oldest = min(bars)
+            bar = bars[oldest]
+            funding_from[symbol] = oldest + (
+                self._interval_delta if bar is None else bar.payments * tick
+            )
+        return {
+            "continued_from": continued_from,
+            "event_sequence": self._event_sequence,
+            "opening_equity": self._prev_equity,
+            "last_point": self._last_point(),
+            "financing_from": {
+                "funding": {symbol: ts.isoformat() for symbol, ts in funding_from.items()},
+                "borrow": {
+                    symbol: (self._last_financing_ts.get(symbol, never) + tick).isoformat()
+                    for symbol in self._symbols
+                },
+            },
+        }
+
+    def _last_point(self) -> dict[str, object] | None:
+        """The equity point ``_prev_equity`` is of, without the equity; None before any bar.
+
+        A halt reset values the account anew and clears the point's time: that
+        value is as of the last bar filled.
+        """
+        ts = self._prev_equity_ts or max(self._last_execution_bar_ts.values(), default=None)
+        if ts is None:
+            return None
+        equity, base, peak = self._prev_equity, self._prev_equity_base, self._equity_peak
+        gross, net, concentration = self._exposures(equity)
+        return {
+            "ts": ts.isoformat(),
+            "drawdown": (equity - peak) / peak if peak > 0 else 0.0,
+            "period_return": equity / base - 1.0 if base else 0.0,
+            "gross_exposure": gross,
+            "net_exposure": net,
+            "concentration": concentration,
+            "turnover": self._prev_equity_traded_notional / equity if equity > EPSILON else 0.0,
+        }
+
     def _open_continued_run(self, continued_from: str) -> None:
         """Write a continuing run's opening equity and first checkpoint, and announce its halt.
 
-        The checkpoint replaces the old run's and comes after the run, its
-        link and its opening equity are recorded, so a start that fails on any
-        of them leaves the old run's for the next start to continue.
+        The checkpoint replaces the old run's, so it comes last: a start that
+        fails or dies before it leaves the old one, and the next start does all
+        of this again.
         """
-        # A halt reset clears the time of the last point, whose bar is the last decided.
-        opened_at = self._prev_equity_ts or max(self._last_bar_ts.values(), default=None)
-        if self._on_bar and opened_at is not None:
-            equity, peak = self._prev_equity, self._equity_peak
+        point = self._last_point()
+        if self._on_bar and point is not None:
             self._on_bar(
                 self._run_id,
-                opened_at,
+                # Just before its bar, which this run decides again when another
+                # symbol's comes late: that point must not replace this one.
+                datetime.fromisoformat(point["ts"]) - timedelta(microseconds=1),
                 self._account_id,
                 self._currency,
-                equity,
-                (equity - peak) / peak if peak > 0 else 0.0,
+                self._prev_equity,
+                point["drawdown"],
                 0.0,
-                *self._exposures(equity),
+                point["gross_exposure"],
+                point["net_exposure"],
+                point["concentration"],
                 0.0,
             )
+        if self._on_performance:
+            # Its stored KPIs date from its last close, or count rows the link removed.
+            self._on_performance(continued_from, self._account_id)
         self._persist_state()
         if self._halted:
             # A new revision may fix what halted the run, but the halt is about

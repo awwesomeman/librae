@@ -109,22 +109,36 @@ shown beside the version, not hidden.
   - A halt is kept, since it is about the account; the new run announces it
     (*Halt Carried Over*) and waits for an operator's reset.
   - The link is the new run's `state_recovered` event, whose `detail` gains
-    `continued_from` (the old run) and `event_sequence` (the last of its fills
-    the checkpoint holds; the new run makes any later one again). It is written
+    `continued_from` (the old run), `event_sequence` (the last of its fills the
+    checkpoint holds) and `opening_equity` (the equity taken over). It is written
     before the new run's first checkpoint, and a start that cannot write it
     fails and leaves the old checkpoint for the next one. No table changes.
-  - The new run's equity curve opens with the equity it took over, on the bar
-    that equity is of, and its `strategy_performance.net_pnl` counts from there;
-    `initial_cash` stays the configured cash. The runs of one account thus add
-    up to its P&L. A trade that crosses runs counts once, whole, in the run that
-    closes it. A run that continues none is measured from its configured cash,
-    as before.
-  - One bar can be in both runs: one the old run recorded but did not
-    checkpoint, such as the bar a failing strategy halts on. The new run decides
-    it again, and the old run's rows stay as its record, its
-    `strategy_performance` included. A reader of the whole account leaves out
-    the old run's fills past `event_sequence` and its equity points after the
-    new run's first, and counts a financing payment both hold once.
+  - The old run ends at the checkpoint. Rows it wrote after that one, such as
+    those of the bar a failing strategy halts on, are not in the account taken
+    over, and the new run writes them again. A restart of the same run writes
+    them under the same keys; under a new `run_id` they would stand twice. So the link's own
+    transaction deletes the old run's later fills, financing payments and
+    equity points, and makes its last point the equity taken over; `detail`
+    keeps the counts under `removed`. Only a sim's hand-over does this, only to
+    the run it continues. Then the old run's `strategy_performance` is
+    recomputed. All of it comes before the first checkpoint, so a start that
+    dies on the way is done again by the next.
+  - The new run's equity curve opens with the equity it took over, a microsecond
+    before the bar that equity is of: the new run decides that bar again when
+    another symbol's comes late, and the point it then writes must not replace
+    the opening one. Its `strategy_performance.net_pnl` counts from
+    `opening_equity`; `initial_cash` stays the configured cash. A run that
+    continues none is measured from its configured cash, as before.
+  - The runs' P&L, fills, costs and financing thus add up to the account's, with
+    no rule for the reader. An exit counts in the run that makes it, with all
+    the costs and financing its position had accrued, so a trade that crosses
+    runs counts once. The exception is an order group whose exits fall in two
+    runs, such as one reduced before the image change and closed after it: it
+    is one trade in each, of that run's exits, and the number of trades adds up
+    to one more than the account's.
+  - Signals, bars and other runtime events are not cut: the bar decided again
+    has them in both runs. They record what each run saw and did, and add up to
+    nothing.
   - The state schema version still does not change: the checkpoint has the same
     fields with the same meaning, whichever run wrote it. A bump would make
     every sim refuse its checkpoint at the very redeploy that brings this in.
@@ -256,6 +270,9 @@ and live arguments; `trade.sh backtest` runs the same checks with mode
   from its backtest would never match its own backtest.
 - **A sim keeps one run across images.** Its record would mix two programs
   under one run, which is the ambiguity the version exists to remove.
+- **Leave the old run's rows past its checkpoint and have readers skip them.**
+  Every reader of an account would need the rule, and one without it counts a
+  bar twice.
 - **Copy the open positions into the new run as fills at the hand-over.** Each
   run would then read whole on its own, but the tables would hold fills that
   never happened, and the trade's costs and holding time would be split or
@@ -273,7 +290,7 @@ and live arguments; `trade.sh backtest` runs the same checks with mode
 - A sim's record splits at each image change; the versions tell the runs
   apart. *Amended 2026-12-23:* its account does not: each run continues the one
   before, so a figure of one run covers that image's period only, and the
-  account's comes from reading the linked runs together.
+  account's is the sum over the linked runs.
 - Backtests on the deployment host share it with the database and the sims;
   `--memory` bounds each one, and they run one at a time.
 - A strategy repo whose backtest bypasses the engine has no backtest in the

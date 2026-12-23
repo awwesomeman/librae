@@ -2,142 +2,224 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+import json
+from dataclasses import asdict, replace
+from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
+from librae.core.cost_model import CostModel
 from librae.core.metrics import closed_trades
-from librae.core.utils import make_event_id
 from librae.db import timescale_reader
 from librae.db.timescale_reader import derive_closed_trades, get_continued_run
-from librae.db.timescale_writer import refresh_performance
+from librae.db.timescale_writer import refresh_performance, save_run_continuation
+from librae.live.engine import LiveTrader
 
-from tests.engine.test_sim_continuation import _EVERY_HOUR, _SCENARIOS, _play, _Sim
+from tests.engine.test_financing_cash_flows import _hour, _Targets
+from tests.engine.test_sim_continuation import (
+    _EVERY_HOUR,
+    _SCENARIOS,
+    _Database,
+    _FailsOnTheFourthBar,
+    _pair_targets,
+    _play,
+    _play_through_a_crash,
+    _Sim,
+)
+
+_COSTS = CostModel(
+    multiplier=10.0,
+    commission_rate=0.001,
+    min_commission=0.0,
+    slippage_ticks=1.0,
+    tick_size=0.01,
+    tax_rate=0.0005,
+)
+_COUNTED = ("net_pnl", "trades", "total_commission", "total_slippage", "total_tax")
 
 
-@pytest.fixture
-def stored(monkeypatch):
-    """The readers over what a ``_Sim``'s runs wrote, and the runs whose events were read."""
+@pytest.fixture(autouse=True)
+def read_runs(monkeypatch) -> list[str]:
+    """The KPIs are recomputed when the engine asks, over what the runs wrote.
+
+    Returns the runs whose events are read, in order.
+    """
     read: list[str] = []
+    current: list[_Database] = []
 
-    def install(sim: _Sim) -> list[str]:
-        db = sim.db
+    def table(rows) -> pd.DataFrame:
+        return pd.DataFrame(rows).rename(columns={"ts": "_time"})
 
-        def events(run_id, *, account_id, **_kwargs):
-            read.append(run_id)
-            rows = [
-                {"event_id": make_event_id(run_id, number), **asdict(fill)}
-                for number, fill in db.fills_of(run_id).items()
-            ]
-            return pd.DataFrame(rows).rename(columns={"ts": "_time"})
+    def events(run_id, *, account_id, **_kwargs):
+        read.append(run_id)
+        return table([asdict(fill) for fill in current[-1].fills_of(run_id).values()])
 
-        def payments(run_id, *, account_id, **_kwargs):
-            rows = [asdict(paid) for key, paid in db.payments.items() if key[0] == run_id]
-            return pd.DataFrame(rows).rename(columns={"ts": "_time"})
+    def payments(run_id, *, account_id, **_kwargs):
+        paid = sorted(current[-1].payments.items(), key=lambda item: item[0][3])
+        return table([asdict(payment) for key, payment in paid if key[0] == run_id])
 
-        def curve(run_id, *, account_id, **_kwargs):
-            points = db.curve_of(run_id).items()
-            return pd.DataFrame([{"_time": ts, "equity": equity} for ts, (equity, _) in points])
+    def curve(run_id, *, account_id, **_kwargs):
+        points = current[-1].curve_of(run_id).items()
+        return pd.DataFrame([{"_time": ts, "equity": equity} for ts, (equity, _) in points])
 
-        monkeypatch.setattr(timescale_reader, "load_position_events", events)
-        monkeypatch.setattr(timescale_reader, "load_financing_cash_flows", payments)
-        monkeypatch.setattr(timescale_reader, "load_equity_curve", curve)
-        monkeypatch.setattr(timescale_reader, "get_continued_run", db.link)
-        return read
-
-    return install
-
-
-def _performance_of(sim: _Sim) -> list[dict]:
-    """Each run's ``strategy_performance`` row, refreshed from what is stored."""
-    config = sim.runner._config
-    rows = []
-    for run_id in sim.db.runs:
+    def refresh(db, run_id, account_id):
+        current.append(db)
         with patch("librae.db.timescale_writer.write_strategy_performance") as write:
-            refresh_performance(run_id, config.account_id, config=config)
-        _, _, _, initial_cash, final_equity, net_pnl, metrics = write.call_args.args
-        rows.append(
-            {
+            refresh_performance(run_id, account_id, config=db.config)
+        if write.called:
+            *_, initial_cash, final_equity, net_pnl, metrics = write.call_args.args
+            db.kpis[run_id] = {
                 "initial_cash": initial_cash,
                 "final_equity": final_equity,
                 "net_pnl": net_pnl,
                 **asdict(metrics),
             }
-        )
-    return rows
+
+    monkeypatch.setattr(timescale_reader, "load_position_events", events)
+    monkeypatch.setattr(timescale_reader, "load_financing_cash_flows", payments)
+    monkeypatch.setattr(timescale_reader, "load_equity_curve", curve)
+    monkeypatch.setattr(timescale_reader, "get_continued_run", lambda run: current[-1].link(run))
+    monkeypatch.setattr(_Database, "refresh", refresh)
+    return read
 
 
-@pytest.mark.parametrize(
-    "scenario",
-    [
-        "a position added to, reduced and reversed",
-        "a grouped decision queued",
-        "a drawdown exit queued",
-    ],
-)
-def test_the_runs_of_one_account_add_up_to_it(stored, scenario) -> None:
-    """Three runs of an account nobody replaced: P&L, trades and costs are
-    counted once each, in the run that made them."""
+def _trades_of(sim: _Sim, run_id: str) -> list[dict]:
+    earlier, _ = sim.db.link(run_id) or (None, None)
+    trades = derive_closed_trades(run_id, sim.db.config.account_id, continued_from=earlier)
+    return trades.to_dict("records")
+
+
+def _total(sim: _Sim) -> dict[str, float]:
+    """The runs' stored KPIs added up; a run without any has made nothing yet."""
+    return {name: sum(row[name] or 0 for row in sim.db.kpis.values()) for name in _COUNTED}
+
+
+@pytest.mark.parametrize("loses_openings", [False, True])
+@pytest.mark.parametrize("scenario", _SCENARIOS)
+def test_the_runs_of_one_account_add_up_to_it(scenario, loses_openings) -> None:
+    """P&L, trades and costs are counted once each, in the run that made them,
+    whether or not a run's opening equity was written."""
     options, polls = _SCENARIOS[scenario]
+    options = {**options, "cost_model": _COSTS}
     unbroken = _play(polls, **options)
-    stored(unbroken)
-    [whole] = _performance_of(unbroken)
-    sim = _play(polls, replaced_after=(2, 4), **options)
-    stored(sim)
+    whole = _total(unbroken)
+    assert whole["net_pnl"] == pytest.approx(unbroken.pnl()) != 0
+    assert whole["total_commission"] > 0
 
-    runs = _performance_of(sim)
+    cuts = range(len(polls))
+    for replaced_after in [*((cut,) for cut in cuts), (2, 4), cuts]:
+        sim = _play(polls, replaced_after=replaced_after, loses_openings=loses_openings, **options)
 
-    assert len(runs) == 3
-    assert {row["initial_cash"] for row in runs} == {100_000.0}
-    assert whole["net_pnl"] == pytest.approx(sim.runner._cash - 100_000.0)
-    for total in ("net_pnl", "trades", "total_commission", "total_slippage", "total_tax"):
-        assert sum(row[total] or 0 for row in runs) == pytest.approx(whole[total]), total
-    account = sim.runner._config.account_id
-    trades = [
-        trade
-        for run_id in sim.db.runs
-        for trade in derive_closed_trades(run_id, account, continued=sim.db.link(run_id)).to_dict(
-            "records"
-        )
-    ]
-    assert trades == unbroken.db.account()["trades"]
-    assert sum(trade["net_pnl"] for trade in trades) == pytest.approx(whole["net_pnl"])
+        assert _total(sim) == pytest.approx(whole), replaced_after
+        assert {row["initial_cash"] for row in sim.db.kpis.values()} == {100_000.0}
 
 
-def test_fills_the_earlier_run_made_past_its_checkpoint_are_not_read(stored) -> None:
-    """It adds to the position twice in the tables, once in the account."""
-    from copy import deepcopy
+@pytest.mark.parametrize("save", [1, 2])
+@pytest.mark.parametrize("scenario", _SCENARIOS)
+def test_they_add_up_when_the_earlier_run_died_before_its_checkpoint(scenario, save) -> None:
+    """Its KPIs counted the bar it had written, which the next run counts now."""
+    options, polls = _SCENARIOS[scenario]
+    options = {**options, "cost_model": _COSTS}
+    whole = _total(_play(polls, **options))
 
-    sim = _play(_EVERY_HOUR[:3])
-    checkpointed = deepcopy(sim.store)
-    sim.poll(4)
-    sim.store = checkpointed
+    for at in range(len(polls)):
+        sim = _play_through_a_crash(polls, at=at, save=save, **options)
+
+        assert _total(sim) == pytest.approx(whole), at
+
+
+@pytest.mark.parametrize("reset_first", [False, True])
+def test_they_add_up_as_soon_as_a_halted_run_is_replaced(reset_first) -> None:
+    """The bar it failed on is the next run's, whichever image lifts the halt."""
+    unbroken = _play(_EVERY_HOUR, cost_model=_COSTS)
+    sim = _play(_EVERY_HOUR[:3], strategy=_FailsOnTheFourthBar, cost_model=_COSTS)
+    first = sim.runner.run_id
+    sim.at(4)
+    halted = LiveTrader.CONSECUTIVE_ERROR_THRESHOLD
+    if reset_first:
+        # Lifted while the old image still runs, which then fails on the bar again.
+        runner = sim.runner
+        runner._sleep = lambda _seconds: runner._halted and runner.request_halt_reset()
+        runner.run(max_iterations=halted + 1)
+    else:
+        sim.runner.run(max_iterations=halted)
+    assert sim.runner._halted is not reset_first
+    sim.strategy = lambda: _Targets(_pair_targets())
     sim.replace_image()
-    for hour, _ in _EVERY_HOUR[3:]:
+
+    # The reset valued the account on the bar's fills; without one, the bar's
+    # P&L waits for its point, which the next poll writes.
+    taken_over = sim.runner._prev_equity - sim.initial_cash
+    kept = sim.db.curve_of(first)
+    assert max(kept) == _hour(3 if reset_first else 2)
+    # A reset starts the drawdown over, but no point changes its equity.
+    curve = unbroken.db.account()["curve"]
+    assert {ts: equity for ts, (equity, _) in kept.items()} == {ts: curve[ts][0] for ts in kept}
+    assert (taken_over == pytest.approx(sim.pnl())) is reset_first
+    assert _total(sim)["net_pnl"] == pytest.approx(taken_over) != 0
+    assert sim.db.pnl() == pytest.approx(taken_over)
+    for hour in range(4, 9 if reset_first else 5):
         sim.poll(hour)
-    stored(sim)
-    second = sim.db.runs[1]
-
-    trades = derive_closed_trades(
-        second, sim.runner._config.account_id, continued=sim.db.link(second)
-    )
-
-    assert trades.to_dict("records") == sim.db.account()["trades"]
+    assert (sim.runner._positions == {}) is reset_first
+    assert _total(sim)["net_pnl"] == pytest.approx(sim.pnl())
+    assert sim.db.pnl() == pytest.approx(sim.pnl())
 
 
-def test_earlier_runs_are_read_only_back_to_the_open_of_what_the_run_touched(stored) -> None:
+def test_a_trade_held_across_runs_is_whole_in_the_one_that_closes_it() -> None:
+    unbroken = _play(_EVERY_HOUR, cost_model=_COSTS)
+    sim = _play(_EVERY_HOUR, replaced_after=(2, 4), cost_model=_COSTS)
+
+    trades = [_trades_of(sim, run) for run in sim.db.runs]
+
+    assert [len(made) for made in trades] == [0, 2, 4]
+    assert [trade for made in trades for trade in made] == unbroken.db.account()["trades"]
+    assert all(trade["financing"] for trade in trades[1])
+
+
+class _ReducedHedge(_Targets):
+    """PERP against ALT as one order group, halved on one bar and closed on a later one."""
+
+    def __init__(self) -> None:
+        steps = {_hour(1): 4.0, _hour(3): 2.0, _hour(5): 0.0}
+        super().__init__({"PERP": steps, "ALT": {at: -size for at, size in steps.items()}})
+
+    def on_bar(self, ctx):
+        return [replace(intent, group_id="hedge") for intent in super().on_bar(ctx)]
+
+
+def test_a_group_with_exits_in_two_runs_is_a_trade_in_each() -> None:
+    options = {"strategy": _ReducedHedge, "cost_model": _COSTS}
+    whole = _total(_play(_EVERY_HOUR, **options))
+    sim = _play(_EVERY_HOUR, replaced_after=(4,), **options)
+
+    assert whole["trades"] == 1
+    assert [sim.db.kpis[run]["trades"] for run in sim.db.runs] == [1, 1]
+    assert _total(sim) == pytest.approx(whole | {"trades": 2})
+
+
+def test_a_run_that_continues_none_counts_from_its_configured_cash() -> None:
+    """Whatever its first stored point is."""
+    sim = _play(_EVERY_HOUR[:4], cost_model=_COSTS)
+    [run] = sim.db.runs
+    for ts in list(sim.db.curve_of(run))[:2]:
+        del sim.db.equity[run, ts]
+
+    sim.db.on_performance(run, sim.db.config.account_id)
+
+    assert sim.db.kpis[run]["net_pnl"] == pytest.approx(sim.pnl()) != 0
+
+
+def test_earlier_runs_are_read_only_back_to_the_open_of_what_the_run_touched(read_runs) -> None:
     sim = _play(_EVERY_HOUR, replaced_after=(0, 3, 6))
-    read = stored(sim)
-    account = sim.runner._config.account_id
     first, second, third, fourth = sim.db.runs
     assert [len(sim.db.fills_of(run)) for run in sim.db.runs] == [0, 4, 6, 2]
 
     expected = {second: [second], third: [third, second], fourth: [fourth, third], first: [first]}
     for run_id, runs in expected.items():
-        read.clear()
-        derive_closed_trades(run_id, account, continued=sim.db.link(run_id))
-        assert read == runs
+        read_runs.clear()
+        _trades_of(sim, run_id)
+        assert read_runs == runs
 
 
 def test_carried_events_shape_later_trades_without_being_trades() -> None:
@@ -153,7 +235,7 @@ def test_carried_events_shape_later_trades_without_being_trades() -> None:
     assert closed_trades(events, payments, carried_events=len(events)).empty
 
 
-@pytest.mark.parametrize("row", [("run-1", 7), None])
+@pytest.mark.parametrize("row", [("run-1", 100_250.5), None])
 def test_the_link_is_read_from_the_runs_own_events(row) -> None:
     connection = MagicMock()
     connection.__enter__.return_value = connection
@@ -165,3 +247,101 @@ def test_the_link_is_read_from_the_runs_own_events(row) -> None:
     sql, params = connection.cursor.return_value.execute.call_args.args
     assert "detail->>'continued_from'" in sql
     assert params == ("run-2",)
+
+
+class _Cursor:
+    """Answers ``save_run_continuation``'s reads and keeps what it executed."""
+
+    def __init__(self, *, mode: str | None, last_equity: float | None) -> None:
+        self.executed: list[tuple[str, tuple]] = []
+        self.rowcount = 1
+        self._mode, self._last_equity = mode, last_equity
+
+    def execute(self, sql: str, params: tuple) -> None:
+        self.executed.append((" ".join(sql.split()), params))
+
+    def fetchone(self):
+        value = self._mode if "SELECT mode" in self.executed[-1][0] else self._last_equity
+        return None if value is None else (value,)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        pass
+
+
+_LINK = {
+    "halted": False,
+    "continued_from": "run-1",
+    "event_sequence": 6,
+    "opening_equity": 100_250.5,
+    "last_point": {
+        "ts": "2026-01-01T03:00:00+00:00",
+        "drawdown": -0.01,
+        "period_return": 0.002,
+        "gross_exposure": 0.5,
+        "net_exposure": 0.0,
+        "concentration": 0.25,
+        "turnover": 0.1,
+    },
+    "financing_from": {
+        "funding": {"PERP": "2026-01-01T03:00:00+00:00"},
+        "borrow": {"PERP": "0001-01-01T00:00:00.000001+00:00"},
+    },
+}
+
+
+def _continue(cursor: _Cursor) -> list[tuple[str, tuple]]:
+    connection = MagicMock()
+    connection.__enter__.return_value = connection
+    connection.cursor.return_value = cursor
+    with patch("librae.db.timescale_writer.get_conn", return_value=connection) as get_conn:
+        save_run_continuation(
+            "run-2",
+            datetime(2026, 1, 1, 5, tzinfo=UTC),
+            _LINK,
+            account_id="alpha",
+            currency="USDT",
+            strategy_name="pair",
+        )
+    get_conn.assert_called_once()
+    return cursor.executed
+
+
+@pytest.mark.parametrize("last_equity", [100_250.5, 100_000.0, None])
+def test_the_link_ends_the_earlier_run_in_its_own_transaction(last_equity) -> None:
+    executed = _continue(_Cursor(mode="sim", last_equity=last_equity))
+
+    deletes = [(sql, params) for sql, params in executed if sql.startswith("DELETE")]
+    assert [sql.split()[2] for sql, _ in deletes] == [
+        "position_events",
+        "financing_cash_flows",
+        "financing_cash_flows",
+        "equity_curve",
+    ]
+    assert all(params[:2] == ("run-1", "alpha") for _, params in deletes)
+    points = [params for sql, params in executed if sql.startswith("INSERT INTO equity_curve")]
+    assert [(point[1], point[4]) for point in points] == (
+        [] if last_equity == 100_250.5 else [("run-1", 100_250.5)]
+    )
+    sql, (_, run_id, event_type, _, detail) = executed[-1]
+    assert sql.startswith("INSERT INTO runtime_events")
+    assert (run_id, event_type) == ("run-2", "state_recovered")
+    assert json.loads(detail) == {
+        "halted": False,
+        "continued_from": "run-1",
+        "event_sequence": 6,
+        "opening_equity": 100_250.5,
+        "removed": {"position_events": 1, "financing_cash_flows": 2, "equity_curve": 1},
+    }
+
+
+@pytest.mark.parametrize("mode", ["live", "backtest", None])
+def test_only_a_sim_is_ever_ended(mode) -> None:
+    cursor = _Cursor(mode=mode, last_equity=100_250.5)
+
+    with pytest.raises(ValueError, match="can only continue a stored sim run, not run-1"):
+        _continue(cursor)
+
+    assert len(cursor.executed) == 1

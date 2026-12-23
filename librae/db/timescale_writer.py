@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -75,6 +76,18 @@ def _to_dt(ts: Any) -> datetime | None:
             )
         return ts.astimezone(UTC)
     return ts
+
+
+@contextmanager
+def _cursor(cur: PgCursor | None, dsn: str | None) -> Iterator[PgCursor]:
+    """``cur``, on its owner's transaction, or one on a transaction of its own."""
+    if cur is not None:
+        yield cur
+        return
+    with get_conn(dsn) as conn:
+        own = conn.cursor()
+        yield own
+        own.close()
 
 
 _SIGNAL_INSERT_SQL = """INSERT INTO signal_events
@@ -998,11 +1011,12 @@ def write_equity_curve_point(
     concentration: float | None = None,
     turnover: float | None = None,
     exposed: bool | None = None,
+    *,
+    cur: PgCursor | None = None,
     dsn: str | None = None,
 ) -> None:
-    """Write one account equity point."""
-    with get_conn(dsn) as conn:
-        cur = conn.cursor()
+    """Write one account equity point, on the caller's transaction when given ``cur``."""
+    with _cursor(cur, dsn) as cur:
         cur.execute(
             """INSERT INTO equity_curve
                (ts, run_id, account_id, currency,
@@ -1035,7 +1049,6 @@ def write_equity_curve_point(
                 strategy_name,
             ),
         )
-        cur.close()
 
 
 def write_trade_event(
@@ -1194,11 +1207,15 @@ def write_runtime_event(
     event_type: str,
     symbol: str | None = None,
     detail: Mapping[str, object] | None = None,
+    *,
+    cur: PgCursor | None = None,
     dsn: str | None = None,
 ) -> None:
-    """Write one idempotent operational-audit event (not a fill)."""
-    with get_conn(dsn) as conn:
-        cur = conn.cursor()
+    """Write one idempotent operational-audit event (not a fill).
+
+    On the caller's transaction when given ``cur``.
+    """
+    with _cursor(cur, dsn) as cur:
         cur.execute(
             """INSERT INTO runtime_events (ts, run_id, event_type, symbol, detail)
                VALUES (%s,%s,%s,%s,%s)
@@ -1212,7 +1229,94 @@ def write_runtime_event(
                 json.dumps(_storable_json(detail)) if detail is not None else None,
             ),
         )
-        cur.close()
+
+
+# The parts of a continuing run's ``state_recovered`` detail that say where the
+# run before it ends: used once, to end it there, and not stored.
+_CONTINUATION_ENDS = ("last_point", "financing_from")
+
+
+def save_run_continuation(
+    run_id: str,
+    ts: datetime,
+    detail: Mapping[str, object],
+    *,
+    account_id: str,
+    currency: str,
+    strategy_name: str,
+    dsn: str | None = None,
+) -> None:
+    """Link a sim run to the one it continues, and end that one at the checkpoint taken over.
+
+    ``detail`` is the ``state_recovered`` event's (``LiveTrader._link_to``).
+    The run writes again, under its own id, whatever ``continued_from`` wrote
+    past the checkpoint: those fills, financing payments and equity points are
+    deleted from ``continued_from``, and its last point is the equity taken
+    over, so the rows and P&L of the two add up to the account's. One
+    transaction with the link, whose detail keeps the numbers deleted; done
+    again, it finds nothing more to delete.
+
+    Raises ``ValueError``, writing nothing, unless ``continued_from`` is a sim.
+    """
+    earlier = str(detail["continued_from"])
+    link = {name: value for name, value in detail.items() if name not in _CONTINUATION_ENDS}
+    last_point = detail["last_point"]
+    with get_conn(dsn) as conn, conn.cursor() as cur:
+        cur.execute("SELECT mode FROM backtest_runs WHERE run_id = %s", (earlier,))
+        stored = cur.fetchone()
+        if stored is None or stored[0] != "sim":
+            raise ValueError(f"run {run_id} can only continue a stored sim run, not {earlier}")
+        removed = dict.fromkeys(("position_events", "financing_cash_flows", "equity_curve"), 0)
+        cur.execute(
+            """DELETE FROM position_events
+               WHERE run_id = %s AND account_id = %s
+                 AND substring(event_id from '-e([0-9]+)$')::integer > %s""",
+            (earlier, account_id, detail["event_sequence"]),
+        )
+        removed["position_events"] = cur.rowcount
+        for kind, first_by_symbol in detail["financing_from"].items():
+            for symbol, first in first_by_symbol.items():
+                cur.execute(
+                    """DELETE FROM financing_cash_flows
+                       WHERE run_id = %s AND account_id = %s
+                         AND kind = %s AND symbol = %s AND ts >= %s""",
+                    (earlier, account_id, kind, symbol, first),
+                )
+                removed["financing_cash_flows"] += cur.rowcount
+        cur.execute(
+            """DELETE FROM equity_curve
+               WHERE run_id = %s AND account_id = %s AND ts > %s::timestamptz""",
+            (earlier, account_id, last_point["ts"] if last_point else "-infinity"),
+        )
+        removed["equity_curve"] = cur.rowcount
+        if last_point is not None:
+            cur.execute(
+                """SELECT equity FROM equity_curve WHERE run_id = %s AND account_id = %s
+                   ORDER BY ts DESC LIMIT 1""",
+                (earlier, account_id),
+            )
+            # It differs when the last bar was decided again after the
+            # checkpoint, and is missing when its write failed.
+            if cur.fetchone() != (detail["opening_equity"],):
+                write_equity_curve_point(
+                    run_id=earlier,
+                    account_id=account_id,
+                    currency=currency,
+                    equity=detail["opening_equity"],
+                    strategy_name=strategy_name,
+                    **last_point,
+                    cur=cur,
+                )
+        write_runtime_event(
+            run_id, ts, "state_recovered", None, link | {"removed": removed}, cur=cur
+        )
+    logger.log(
+        logging.WARNING if any(removed.values()) else logging.INFO,
+        "Run %s continues run %s; rows deleted from it that its checkpoint does not hold: %s",
+        run_id,
+        earlier,
+        removed,
+    )
 
 
 def _storable_json(value: object) -> object:
@@ -1341,12 +1445,13 @@ def refresh_performance(
     """Recompute KPI metrics from DB equity_curve + position_events and upsert.
 
     A run that continues another (``get_continued_run``) reports its own
-    period: ``net_pnl`` counts from the equity it took over, its first point,
-    while ``initial_cash`` stays the account's configured cash. Any other
-    run's ``net_pnl`` counts from that cash.
+    period: ``net_pnl`` counts from the equity it took over, while
+    ``initial_cash`` stays the account's configured cash. Any other run's
+    ``net_pnl`` counts from that cash.
 
-    The live engine calls it after a close, reduce or financing cash flow, and
-    on the first equity point after a restore, to keep the KPIs current.
+    The live engine calls it after a close, reduce or financing cash flow, on
+    the first equity point after a restore, and for a run that another now
+    continues, to keep the KPIs current.
     Only the upsert is bounded (``_bounded_statements``): the reads cover the
     whole run, so a long run may legitimately take longer than the bound.
     """
@@ -1358,11 +1463,11 @@ def refresh_performance(
     )
 
     eq_df = load_equity_curve(run_id, account_id=account_id)
-    if eq_df.empty or len(eq_df) < 2:
+    if eq_df.empty:
         return
 
-    continued = get_continued_run(run_id)
-    trades = derive_closed_trades(run_id, account_id, continued=continued)
+    continued_from, opening_equity = get_continued_run(run_id) or (None, None)
+    trades = derive_closed_trades(run_id, account_id, continued_from=continued_from)
     eq_records = eq_df.to_dict("records")
     equity_values = [float(r["equity"]) for r in eq_records]
     timestamps = [r["_time"] for r in eq_records]
@@ -1397,7 +1502,8 @@ def refresh_performance(
         raise ValueError(f"unknown account_id: {account_id!r}")
     account = config.account
     final_equity = equity_values[-1]
-    opening_equity = account.initial_cash if continued is None else equity_values[0]
+    if opening_equity is None:
+        opening_equity = account.initial_cash
     with _bounded_statements():
         write_strategy_performance(
             run_id,

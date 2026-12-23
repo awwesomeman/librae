@@ -1396,20 +1396,30 @@ def test_a_continuing_run_does_not_start_without_its_link() -> None:
     """Any other runtime event is best-effort: a restart must not fail on one."""
     from librae.core.executor import RuntimeEvent
 
-    callbacks, alerts = _alerting_callbacks(make_test_cfg(mode="sim"))
-    link = {"continued_from": "run-1", "event_sequence": 3}
-    with patch(
-        "librae.db.timescale_writer.write_runtime_event",
-        autospec=True,
-        side_effect=RuntimeError("db down"),
+    config = make_test_cfg(mode="sim")
+    callbacks, alerts = _alerting_callbacks(config)
+    ts, link = datetime.now(UTC), {"continued_from": "run-1"}
+    refused = RuntimeError("db down")
+    with (
+        patch("librae.db.timescale_writer.write_runtime_event", autospec=True, side_effect=refused),
+        patch(
+            "librae.db.timescale_writer.save_run_continuation", autospec=True, side_effect=refused
+        ) as save,
     ):
-        callbacks.on_runtime_event(RuntimeEvent(datetime.now(UTC), "state_recovered"))
+        callbacks.on_runtime_event(RuntimeEvent(ts, "state_recovered"))
         assert alerts == []
+        save.assert_not_called()
         with pytest.raises(RuntimeError, match="trading did not start"):
-            callbacks.on_runtime_event(
-                RuntimeEvent(datetime.now(UTC), "state_recovered", detail=link)
-            )
+            callbacks.on_runtime_event(RuntimeEvent(ts, "state_recovered", detail=link))
 
+    save.assert_called_once_with(
+        run_id=callbacks._run_id,
+        ts=ts,
+        detail=link,
+        account_id=config.account_id,
+        currency=config.account.currency,
+        strategy_name=config.strategy_name,
+    )
     assert [alert["kind"] for alert in alerts] == ["startup_failed"]
 
 

@@ -216,14 +216,12 @@ def load_financing_cash_flows(
     return _utc_times(df)
 
 
-def get_continued_run(run_id: str, dsn: str | None = None) -> tuple[str, int] | None:
-    """The run that ``run_id`` continues, with the last of its event sequences it took over.
+def get_continued_run(run_id: str, dsn: str | None = None) -> tuple[str, float] | None:
+    """The run that ``run_id`` continues, with the equity it took over from it.
 
-    None for a run that started its own account. The sequence is the one of
-    ``make_event_id``; the earlier run's events after it were never in the
-    checkpoint, and the continuing run records those fills itself.
+    None for a run that started its own account.
     """
-    sql = """SELECT detail->>'continued_from', (detail->>'event_sequence')::integer
+    sql = """SELECT detail->>'continued_from', (detail->>'opening_equity')::float8
              FROM runtime_events
              WHERE run_id = %s AND event_type = 'state_recovered'
                AND detail->>'continued_from' IS NOT NULL
@@ -240,14 +238,15 @@ def derive_closed_trades(
     run_id: str,
     account_id: str,
     *,
-    continued: tuple[str, int] | None,
+    continued_from: str | None,
 ) -> pd.DataFrame:
     """One account's ``closed_trades`` in a run, each trade whole.
 
-    A position the run took over (``continued``, from ``get_continued_run``)
+    A position the run took over from ``continued_from`` (``get_continued_run``)
     was opened, and charged financing, in an earlier run: those rows are read
     too, going back only as far as the open of every position the run touched.
-    The earlier runs' own exits stay theirs, so a trade counts in one run.
+    The earlier runs' own exits stay theirs, so an exit counts in one run; an
+    order group with exits in two counts as one trade in each.
     """
     from librae.core.metrics import closed_trades
 
@@ -268,26 +267,23 @@ def derive_closed_trades(
 
     events, financing = rows_of(run_id)
     carried = 0
-    while continued is not None:
+    while continued_from is not None:
         opens = events if events.empty else events[events["event_type"] == "open"]
         taken_over = positions_of(events) | positions_of(financing)
         taken_over -= positions_of(opens)
         if not taken_over:
             break
-        earlier_run, last_sequence = continued
-        earlier_events, earlier_financing = rows_of(earlier_run)
+        earlier_events, earlier_financing = rows_of(continued_from)
         if not earlier_events.empty:
-            sequences = earlier_events["event_id"].str.rpartition("-e")[2].astype(int)
-            earlier_events = held(earlier_events[sequences <= last_sequence], taken_over)
+            earlier_events = held(earlier_events, taken_over)
             events = pd.concat([earlier_events, events], ignore_index=True)
             carried += len(earlier_events)
         if not earlier_financing.empty:
-            # A payment made again after the checkpoint replaces the earlier
-            # run's, as it would have within that run.
             financing = pd.concat(
                 [held(earlier_financing, taken_over), financing], ignore_index=True
-            ).drop_duplicates(["symbol", "kind", "ts"], keep="last")
-        continued = get_continued_run(earlier_run)
+            )
+        earlier = get_continued_run(continued_from)
+        continued_from = earlier[0] if earlier else None
     return closed_trades(events, financing, carried_events=carried)
 
 

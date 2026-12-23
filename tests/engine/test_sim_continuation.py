@@ -1,7 +1,7 @@
 """A sim deployed on another image goes on with the account the old one left.
 
-The new image is a new run, so each run's rows stay its own; read together
-they are the account of one run that was never replaced.
+The new image is a new run, so each run's rows stay its own; put together
+they are the rows of one run that was never replaced.
 """
 
 from __future__ import annotations
@@ -36,8 +36,25 @@ _BARS = 8
 _SETTLEMENTS = {"2026-01-01T02:30Z": 0.01, "2026-01-01T04:30Z": 0.02}
 
 
+class _Crash(BaseException):
+    """The process dies: nothing in it handles this."""
+
+
 class _JsonStore(MemoryLiveStateStore):
-    """Keeps each checkpoint as the document the database holds."""
+    """Keeps each checkpoint as the document the database holds.
+
+    The process dies in the ``dies_in``-th save from now, before it lands.
+    """
+
+    dies_in: int | None = None
+
+    def save(self, state, orders=()) -> None:
+        if self.dies_in is not None:
+            self.dies_in -= 1
+            if self.dies_in == 0:
+                self.dies_in = None
+                raise _Crash
+        super().save(state, orders)
 
     def load(self, state_key: str) -> LiveRuntimeState | None:
         state = super().load(state_key)
@@ -49,20 +66,33 @@ class _JsonStore(MemoryLiveStateStore):
 class _Database:
     """What the runs of one account wrote, one row per key as the tables keep them."""
 
+    # Recomputes a run's KPIs, where a test wants them.
+    refresh = None
+
     def __init__(self) -> None:
+        self.config = None
         self.runs: list[str] = []
+        self.kpis: dict[str, dict[str, float]] = {}
         self.equity: dict[tuple[str, datetime], tuple[float, float]] = {}
         self.fills: dict[tuple[str, int], object] = {}
         self.payments: dict[tuple[str, str, str, datetime], object] = {}
         self.runtime_events: list[tuple[str, RuntimeEvent]] = []
         # Raised in place of recording a runtime event, while set.
         self.refuses: Exception | None = None
+        # The write that fails, or that the process dies in.
+        self.loses_openings = False
+        self.dies_in: str | None = None
 
     def on_run_registered(self, run_id: str) -> None:
         if run_id not in self.runs:
             self.runs.append(run_id)
 
     def on_bar(self, run_id, ts, _account, _currency, equity, drawdown, *_rest) -> None:
+        if _is_opening(ts):
+            if self.dies_in == "opening":
+                raise _Crash
+            if self.loses_openings:
+                return
         self.equity[run_id, ts] = (equity, drawdown)
 
     def on_position_event(self, event, sequence: int) -> None:
@@ -75,12 +105,38 @@ class _Database:
         if self.refuses is not None:
             raise self.refuses
         self.runtime_events.append((self.runs[-1], event))
+        if "continued_from" in event.detail:
+            self._end_run(event.detail)
 
-    def link(self, run_id: str) -> tuple[str, int] | None:
-        """The run ``run_id`` continues and the last fill it took over."""
+    def on_performance(self, run_id: str, account_id: str) -> None:
+        if self.dies_in == "performance" and run_id != self.runs[-1]:
+            raise _Crash
+        if self.refresh is not None:
+            self.refresh(run_id, account_id)
+
+    def _end_run(self, link) -> None:
+        """What ``save_run_continuation`` does to the run ``link`` continues."""
+        ended, point = link["continued_from"], link["last_point"]
+        for number in self.fills_of(ended):
+            if number > link["event_sequence"]:
+                del self.fills[ended, number]
+        for run, symbol, kind, ts in list(self.payments):
+            first = datetime.fromisoformat(link["financing_from"][kind][symbol])
+            if run == ended and ts >= first:
+                del self.payments[run, symbol, kind, ts]
+        for ts in self.curve_of(ended):
+            if point is None or ts > datetime.fromisoformat(point["ts"]):
+                del self.equity[ended, ts]
+        left = [equity for equity, _ in self.curve_of(ended).values()]
+        if point is not None and left[-1:] != [link["opening_equity"]]:
+            at = datetime.fromisoformat(point["ts"])
+            self.equity[ended, at] = (link["opening_equity"], point["drawdown"])
+
+    def link(self, run_id: str) -> tuple[str, float] | None:
+        """The run ``run_id`` continues and the equity it took over."""
         for run, event in self.runtime_events:
             if run == run_id and "continued_from" in event.detail:
-                return event.detail["continued_from"], event.detail["event_sequence"]
+                return event.detail["continued_from"], event.detail["opening_equity"]
         return None
 
     def curve_of(self, run_id: str) -> dict[datetime, tuple[float, float]]:
@@ -92,20 +148,20 @@ class _Database:
         }
 
     def account(self) -> dict[str, object]:
-        """The runs' rows as one account's: each run's up to where the next took over."""
-        curve: dict[datetime, tuple[float, float]] = {}
-        fills: dict[int, object] = {}
-        payments: dict[tuple[str, str, datetime], object] = {}
-        for run in self.runs:
-            points = self.curve_of(run)
-            if (link := self.link(run)) is not None:
-                fills = {number: fill for number, fill in fills.items() if number <= link[1]}
-                curve = {ts: point for ts, point in curve.items() if ts < min(points)}
-            curve |= points
-            fills |= self.fills_of(run)
-            payments |= {key[1:]: paid for key, paid in self.payments.items() if key[0] == run}
-        events = [asdict(fills[number]) for number in sorted(fills)]
-        flows = [asdict(payments[key]) for key in sorted(payments)]
+        """Every run's rows put together, without a rule for where one run ends.
+
+        A bar decided again by the next run has a point in both, as a symbol's
+        late bar rewrites it within one run: the later stands.
+        """
+        curve = {
+            ts: point
+            for run in self.runs
+            for ts, point in self.curve_of(run).items()
+            if not _is_opening(ts)
+        }
+        numbered = sorted(self.fills, key=lambda key: (key[1], self.runs.index(key[0])))
+        events = [asdict(self.fills[key]) for key in numbered]
+        flows = [asdict(self.payments[key]) for key in sorted(self.payments, key=lambda k: k[1:])]
         trades = closed_trades(pd.DataFrame(events), pd.DataFrame(flows))
         return {
             "curve": curve,
@@ -113,6 +169,16 @@ class _Database:
             "payments": flows,
             "trades": trades.to_dict("records"),
         }
+
+    def pnl(self) -> float:
+        """Every run's own change in equity, added up."""
+        curves = [[equity for equity, _ in self.curve_of(run).values()] for run in self.runs]
+        return sum(curve[-1] - curve[0] for curve in curves if curve)
+
+
+def _is_opening(ts: datetime) -> bool:
+    """Whether a point is a continuing run's opening equity: no bar starts then."""
+    return ts.microsecond != 0
 
 
 class _Sim:
@@ -125,9 +191,13 @@ class _Sim:
         prices=_RISING[:_BARS],
         risk: RiskPolicy | None = None,
         initial_cash: float = 100_000.0,
+        cost_model=None,
+        loses_openings: bool = False,
     ) -> None:
         self.now = _hour(0).to_pydatetime()
         self.db = _Database()
+        self.db.loses_openings = loses_openings
+        self.cost_model = cost_model or _cost_model()
         self.store = _JsonStore()
         self.strategy = strategy or (lambda: _Targets(_pair_targets()))
         self.risk = risk or RiskPolicy()
@@ -162,6 +232,7 @@ class _Sim:
                 for symbol in self.venues
             },
         )
+        self.db.config = config
         alerts = Alerts()
         self.alerts = capture_alerts(alerts)
         self.runner = LiveTrader(
@@ -169,7 +240,7 @@ class _Sim:
             lambda frame: frame,
             config=config,
             adapter=self.venues,
-            cost_model=_cost_model(),
+            cost_model=self.cost_model,
             state_store=self.store,
             clock=lambda: self.now,
             alerts=alerts,
@@ -179,6 +250,7 @@ class _Sim:
             on_position_event=self.db.on_position_event,
             on_financing_cash_flow=self.db.on_financing_cash_flow,
             on_runtime_event=self.db.on_runtime_event,
+            on_performance=self.db.on_performance,
         )
         self.runner._sleep = lambda _seconds: None
 
@@ -195,6 +267,10 @@ class _Sim:
             venue.funding_down = symbol in funding_down
         self.venues["ALT"].withheld_from = None if alt_from is None else _hour(alt_from)
         self.now = _hour(hour).to_pydatetime() + LiveTrader.COHORT_HOLD + timedelta(seconds=5)
+
+    def pnl(self) -> float:
+        """What the account made: its equity now, over the cash it started with."""
+        return self.runner._calc_account_snapshot()[0] - self.initial_cash
 
     def outcome(self) -> dict[str, object]:
         runner = self.runner
@@ -308,6 +384,7 @@ def test_the_account_is_the_same_whenever_the_image_is_replaced(scenario) -> Non
 
         assert len(replaced.db.runs) == len(replaced_after) + 1
         assert replaced.outcome() == unbroken.outcome(), replaced_after
+        assert replaced.db.pnl() == pytest.approx(replaced.pnl()), replaced_after
 
 
 def test_the_scenarios_do_what_they_are_named_for() -> None:
@@ -335,9 +412,9 @@ def test_a_run_that_continues_another_opens_at_the_equity_it_took_over() -> None
     sim.replace_image()
 
     second = sim.db.runs[1]
-    assert sim.db.link(second) == (first, 2)
-    last = max(sim.db.curve_of(first))
-    assert sim.db.curve_of(second) == {last: sim.db.curve_of(first)[last]}
+    last, point = list(sim.db.curve_of(first).items())[-1]
+    assert sim.db.link(second) == (first, point[0])
+    assert sim.db.curve_of(second) == {last - timedelta(microseconds=1): point}
     assert sim.db.fills_of(second) == {}
     [stored] = sim.store._states.values()
     assert (stored.run_id, stored.runtime_revision) == (second, "image-2")
@@ -348,24 +425,112 @@ def test_a_run_that_continues_another_opens_at_the_equity_it_took_over() -> None
     assert "continued_from" not in sim.db.runtime_events[-1][1].detail
 
 
-@pytest.mark.parametrize("lost", [3, 5, 6])
-def test_fills_written_after_the_last_checkpoint_are_made_again_by_the_next_run(lost) -> None:
-    """The process dies with a bar's fills and funding written but its
-    checkpoint not: the next image starts from the one before."""
-    unbroken = _play(_EVERY_HOUR)
-    sim = _play(_EVERY_HOUR[: lost - 1])
-    checkpointed = deepcopy(sim.store)
-    sim.poll(lost)
-    sim.store = checkpointed
+def _play_through_a_crash(polls, *, at: int, save: int, **options) -> _Sim:
+    """The process dies in poll ``at``, in its ``save``-th checkpoint; the next image goes on."""
+    sim = _play(polls[:at], **options)
+    hour, feed = polls[at]
+    sim.store.dies_in = save
+    with pytest.raises(_Crash):
+        sim.poll(hour, **feed)
     sim.replace_image()
-    for hour in range(lost, _BARS + 1):
-        sim.poll(hour)
+    for hour, feed in polls[at:]:
+        sim.poll(hour, **feed)
+    return sim
+
+
+@pytest.mark.parametrize("save", [1, 2])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "a position added to, reduced and reversed",
+        "a funding settlement read late",
+        "a second symbol served late",
+    ],
+)
+def test_rows_written_after_the_last_checkpoint_are_only_the_next_runs(scenario, save) -> None:
+    """The process dies with some of a bar's rows written and its checkpoint
+    not. The next image makes them again, and the old run no longer has them."""
+    options, polls = _SCENARIOS[scenario]
+    unbroken = _play(polls, **options)
+
+    for at in range(len(polls)):
+        sim = _play_through_a_crash(polls, at=at, save=save, **options)
+
+        assert sim.outcome() == unbroken.outcome(), at
+        assert sim.db.pnl() == pytest.approx(sim.pnl()), at
+
+
+# The poll that brings ALT's late bars decides 02:00, 03:00 and 04:00 in turn,
+# each in two checkpoints; the old image had a point on the first two.
+_LATE_POLL, _LATE_SAVES = 4, range(1, 7)
+
+
+@pytest.mark.parametrize("save", _LATE_SAVES)
+def test_a_point_rewritten_after_the_last_checkpoint_is_set_back(save) -> None:
+    """The old run's last point is the equity the next one takes over, and not
+    what the late symbol's bar had made of it before the process died."""
+    options, polls = _SCENARIOS["a second symbol served late"]
+    unbroken = _play(polls, **options)
+    sim = _play_through_a_crash(polls, at=_LATE_POLL, save=save, **options)
 
     first, second = sim.db.runs
-    _, taken_over = sim.db.link(second)
-    assert max(sim.db.fills_of(first)) > taken_over
-    assert min(sim.db.fills_of(second)) == taken_over + 1
+    _, opening_equity = sim.db.link(second)
+    assert list(sim.db.curve_of(first).values())[-1][0] == opening_equity
     assert sim.outcome() == unbroken.outcome()
+    assert sim.db.pnl() == pytest.approx(sim.pnl())
+
+
+@pytest.mark.parametrize(
+    ("funding_bars", "first_not_taken_over"),
+    [
+        # A payment is stamped with its bar, each further one a microsecond on.
+        ({2: 0, 3: 0}, _hour(2)),
+        ({2: 2, 3: 0}, _hour(2) + timedelta(microseconds=2)),
+        # Flat by now: whether it was charged before is not known.
+        ({2: None, 3: 0}, _hour(3)),
+        # An older checkpoint kept no bars: through the last one filled.
+        ({}, _hour(3) + timedelta(microseconds=1)),
+    ],
+)
+def test_payments_the_checkpoint_does_not_hold_are_told_by_its_watermarks(
+    funding_bars, first_not_taken_over
+) -> None:
+    runner = _play(_EVERY_HOUR[:4]).runner
+    held = next(bar for bar in runner._funding_bars["PERP"].values() if bar)
+    runner._funding_bars["PERP"] = {
+        _hour(hour): None if payments is None else replace(held, payments=payments)
+        for hour, payments in funding_bars.items()
+    }
+    runner._last_financing_ts = {"PERP": _hour(2)}
+
+    first = runner._link_to("run-1")["financing_from"]
+
+    assert first["funding"]["PERP"] == first_not_taken_over.isoformat()
+    assert first["borrow"]["PERP"] == (_hour(2) + timedelta(microseconds=1)).isoformat()
+    # Never charged, so no payment of it is in the checkpoint.
+    assert datetime.fromisoformat(first["borrow"]["ALT"]).year == 1
+
+
+@pytest.mark.parametrize("dies_in", ["opening", "performance"])
+def test_a_start_that_dies_before_its_checkpoint_is_made_again_by_the_next(dies_in) -> None:
+    """Everything the new run owes the old one is done before its checkpoint
+    replaces the old one's, so a later start does it all again."""
+    unbroken = _play(_EVERY_HOUR)
+    sim = _play(_EVERY_HOUR[:3])
+    first, before = sim.runner.run_id, deepcopy(sim.store._states)
+
+    sim.db.dies_in = dies_in
+    with pytest.raises(_Crash):
+        sim.replace_image()
+    assert sim.store._states == before
+
+    sim.db.dies_in = None
+    sim.replace_image()
+    assert [sim.db.link(run) and sim.db.link(run)[0] for run in sim.db.runs] == [None, first, first]
+    for hour in range(4, _BARS + 1):
+        sim.poll(hour)
+    assert sim.outcome() == unbroken.outcome()
+    assert sim.db.pnl() == pytest.approx(sim.pnl())
 
 
 def test_a_start_that_cannot_record_the_link_leaves_the_account_to_the_next_one() -> None:
@@ -401,17 +566,18 @@ class _FailsOnTheFourthBar(_Targets):
 
 @pytest.mark.parametrize("failed_polls", [1, 2])
 def test_a_fixed_image_decides_the_bar_the_old_one_failed_on(failed_polls) -> None:
-    """The failed bar's fills and equity are written, its checkpoint is not."""
+    """The failed bar's fills and equity were written, its checkpoint was not."""
     unbroken = _play(_EVERY_HOUR)
     sim = _play(_EVERY_HOUR[:3], strategy=_FailsOnTheFourthBar)
     for _ in range(failed_polls):
         with pytest.raises(ValueError, match="strategy bug"):
             sim.poll(4)
     first = sim.runner.run_id
+    assert max(sim.db.curve_of(first)) == _hour(3)
     sim.strategy = lambda: _Targets(_pair_targets())
     sim.replace_image()
 
-    assert max(sim.db.curve_of(first)) > min(sim.db.curve_of(sim.runner.run_id))
+    assert max(sim.db.curve_of(first)) == _hour(2)
     for hour in range(4, _BARS + 1):
         sim.poll(hour)
     assert sim.outcome() == unbroken.outcome()
@@ -488,6 +654,7 @@ def test_a_checkpoint_that_cannot_be_resumed_names_what_a_reset_drops(image, mon
     state.positions["GONE"] = deepcopy(state.positions["PERP"])
     with pytest.raises(ValueError, match="'GONE', which is not an instrument") as refused:
         sim.deploy(image)
+    assert f"run {first} holds" in str(refused.value)
     assert "PERP long 3.0, ALT short 3.0, GONE long 3.0; --reset-state drops" in str(refused.value)
     assert sim.db.runs == [first]
     del state.positions["GONE"]

@@ -935,14 +935,15 @@ shadow-simulation checkpoint may be discarded and recreated.
 
 A sim started on a different runtime revision continues the checkpoint's
 account as a new run: the same cash, positions, pending decisions and halt. The
-new run's first equity point is the equity it took over, its
-`strategy_performance.net_pnl` counts from there, and its `state_recovered`
-event names the run it continues, so the P&L of the linked runs adds up to the
-account's. A trade held across them counts once, in the run that closes it. The
-exception is a bar the old run recorded but did not checkpoint, such as the one
-a failing strategy halted on: the new run decides it again, and both runs' rows
-hold it. To read the account, leave out the old run's fills numbered past the
-event's `event_sequence` and its equity points after the new run's first. The
+new run's `state_recovered` event names the run it continues and the equity it
+took over, from which its `strategy_performance.net_pnl` counts. The old run
+ends at its last checkpoint: the fills, financing payments and equity points it
+wrote after that, such as those of a bar its strategy failed on, are deleted
+from it, since the new run writes them again. The deleted rows are counted in
+the event's `removed` and in the log, and the old run's KPIs are recomputed.
+The P&L, fills and costs of the linked runs therefore add up to the account's.
+A trade held across them counts once, in the run that closes it, except an
+order group with exits in two runs, which counts as one trade in each. The
 strategy object is built anew, as on any restart. A changed setting changes
 `config_hash` and starts from the configured cash instead. A checkpoint the new
 revision cannot read is refused; the message names the cash and positions it

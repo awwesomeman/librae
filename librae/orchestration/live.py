@@ -533,14 +533,22 @@ class _TimescaleCallbacks:
         )
 
     def on_runtime_event(self, event: RuntimeEvent) -> None:
-        from librae.db.timescale_writer import write_runtime_event
+        from librae.db.timescale_writer import save_run_continuation, write_runtime_event
 
-        # The only record that this run continues another: without it, the old
-        # run's position reads as left open and this run's as from nowhere.
-        write = (
-            self._write_required_run_metadata if "continued_from" in event.detail else self._write
-        )
-        write(
+        if "continued_from" in event.detail:
+            # The only record that this run continues another: without it, the old
+            # run's position reads as left open and this run's as from nowhere.
+            self._write_required_run_metadata(
+                save_run_continuation,
+                run_id=self._run_id,
+                ts=event.ts,
+                detail=event.detail,
+                account_id=self._config.account_id,
+                currency=self._config.account.currency,
+                strategy_name=self._config.strategy_name,
+            )
+            return
+        self._write(
             write_runtime_event,
             run_id=self._run_id,
             ts=event.ts,
