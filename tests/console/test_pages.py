@@ -2836,6 +2836,23 @@ def test_a_stopped_run_is_not_called_stalled_anywhere_and_keeps_a_halt_reason(mo
     assert runs.freshness_label(row) == "Current"
 
 
+def test_a_run_without_runtime_events_says_what_that_means_for_its_mode(monkeypatch) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import query
+
+    def without_events(sql, params=()):
+        frame = query(sql, params)
+        return frame.iloc[:0] if sql == queries.RUNTIME_EVENTS else frame
+
+    monkeypatch.setattr(db, "query", without_events)
+    app = _strategy_app("Runtime Events").run()
+    assert "the run has not restarted" in " ".join(i.value for i in app.info)
+    app.session_state[common.MODE_KEY] = "backtest"
+    told = " ".join(i.value for i in app.run().info)
+    assert "a backtest stores none" in told and "has not restarted" not in told
+
+
 def test_a_versioned_run_shows_its_version_code_and_an_unversioned_one_says_so(
     monkeypatch,
 ) -> None:
