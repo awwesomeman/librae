@@ -2204,6 +2204,12 @@ def test_ratios_annualize_daily_figures_by_the_trading_days_of_the_runs_calendar
         {"sharpe": 0.1 * np.sqrt(252), "sortino": 0.2 * np.sqrt(252)}
     )
     assert all(np.isnan(v) for v in queries.annualized(daily, None).values())
+    # Under sixty days both are withheld, and one place says so.
+    assert queries.annualized(daily | {"risk_days": 60}, 252)["sharpe"] > 0
+    assert queries.too_few_days(60) is None and queries.too_few_days(None) is None
+    assert all(np.isnan(v) for v in queries.annualized(daily | {"risk_days": 59}, 252).values())
+    assert queries.too_few_days(59) == "59 days, needs 60"
+    assert queries.too_few_days(1) == "1 day, needs 60"
     # The days a ratio rests on: daily returns after the first point, or daily P&L changes.
     times = pd.date_range("2026-11-01", periods=5, freq="D", tz="UTC")
     curve = pd.DataFrame({"ts": times, "equity": [100.0, 101, 99, 102, 103]})

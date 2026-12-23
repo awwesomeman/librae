@@ -1,6 +1,7 @@
 """Monitoring totals, refresh behaviour and account boundaries without a database."""
 
 import json
+import re
 from xml.etree.ElementTree import fromstring
 
 import pandas as pd
@@ -72,6 +73,7 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
         return preview_query(sql, params)
 
     monkeypatch.setattr(db, "query", read)
+    monkeypatch.setattr(queries, "MIN_RATIO_DAYS", 2)
     app = _strategy_app()
     app.session_state[common.MODE_KEY] = mode
     app.run()
@@ -118,7 +120,7 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
     assert "Closed:" in parts.proto.help and "Left open at redeploys:" in parts.proto.help
     tip = _tips(app)["Sharpe (ann.)"]
     assert "Times √365: a market open every day" in tip
-    assert "Days used: 2; small sample, under 60" in tip
+    assert tip.endswith("Days used: 2")
 
 
 def _note(app: AppTest, label: str) -> str | None:
@@ -329,6 +331,21 @@ def test_a_timed_out_deployment_trade_query_leaves_the_rest_of_the_page(monkeypa
     assert any("took too long" in caption.value for caption in app.caption)
 
 
+@pytest.mark.parametrize("mode", ["sim", "backtest"])
+def test_an_annualized_ratio_over_too_few_days_says_so_instead(mode, monkeypatch) -> None:
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app()
+    app.session_state[common.MODE_KEY] = mode
+    app.run()
+    assert not app.exception
+    rows, tips = _results(app), _tips(app)
+    for label in ("Sharpe (ann.)", "Sortino (ann.)"):
+        days = int(re.search(r"Days used: (\d+)", tips[label]).group(1))
+        assert 0 < days < 60
+        assert rows[label] == "–"
+        assert _note(app, label) == f"{days} days, needs 60"
+
+
 def test_backtest_results_cover_the_whole_run_whatever_resolution_the_chart_draws(
     monkeypatch,
 ) -> None:
@@ -340,6 +357,8 @@ def test_backtest_results_cover_the_whole_run_whatever_resolution_the_chart_draw
         return query(sql, params)
 
     monkeypatch.setattr(db, "query", read)
+    # The sample run is shorter than an annualized ratio needs.
+    monkeypatch.setattr(queries, "MIN_RATIO_DAYS", 1)
     app = _strategy_app()
     app.session_state[common.MODE_KEY] = "backtest"
     app.run()
@@ -356,7 +375,8 @@ def test_backtest_results_cover_the_whole_run_whatever_resolution_the_chart_draw
     risk = queries.annualized(queries.period_risk(daily), 365)
     assert rows["Sharpe (ann.)"] == f"{risk['sharpe']:.2f}"
     assert rows["Sortino (ann.)"] == f"{risk['sortino']:.2f}"
-    assert f"Days used: {len(daily) - 1}; small sample" in _tips(app)["Sharpe (ann.)"]
+    assert _tips(app)["Sharpe (ann.)"].endswith(f"Days used: {len(daily) - 1}")
+    assert _note(app, "Sharpe (ann.)") is None
     assert list(rows) == [
         "Total Return",
         "Net P&L (USD)",

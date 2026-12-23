@@ -73,16 +73,9 @@ def _ratio_tip(name: str, kpi: dict, *, deployment: bool) -> str:
     else:
         market = "a market open every day" if per_year == 365 else "exchange trading days"
         scale = f"Times √{per_year}: {market}, risk-free 0"
-    sample = (
-        "Days used: none"
-        if days is None or pd.isna(days)
-        else f"Days used: {int(days):,}"
-        + (
-            f"; small sample, under {queries.SMALL_SAMPLE_DAYS}"
-            if days < queries.SMALL_SAMPLE_DAYS
-            else ""
-        )
-    )
+    sample = "Days used: none" if days is None or pd.isna(days) else f"Days used: {int(days):,}"
+    if queries.too_few_days(days) is not None:
+        sample += f"; under {queries.MIN_RATIO_DAYS} the ratio is mostly noise, so not shown"
     return ui.tip(
         f"Annualized {name} ratio of {what}",
         f"Mean ÷ {spread}; {_DEPLOYMENT_DAYS if deployment else _DAILY_RETURNS}",
@@ -308,6 +301,7 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
 
     left_open = kpi.get("left_open", 0)
     count = kpi.get("trades")
+    few_days = queries.too_few_days(kpi.get("risk_days")) or ""
     unit = f" ({currency})" if currency else ""
     account_row = [
         (
@@ -333,12 +327,14 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
             _fmt(kpi["sharpe"], ".2f"),
             "",
             _ratio_tip("Sharpe", kpi, deployment=deployment),
+            few_days,
         ),
         (
             "Sortino (ann.)",
             _fmt(kpi["sortino"], ".2f"),
             "",
             _ratio_tip("Sortino", kpi, deployment=deployment),
+            few_days,
         ),
     ]
     trade_row = [

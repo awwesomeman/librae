@@ -504,8 +504,15 @@ def split_net_pnl(
     }
 
 
-# Fewer daily returns than this make an annualized ratio a small sample.
-SMALL_SAMPLE_DAYS = 60
+# With fewer daily returns than this an annualized ratio is mostly noise, so none is shown.
+MIN_RATIO_DAYS = 60
+
+
+def too_few_days(days: object) -> str | None:
+    """Why ``days`` daily returns are too few for an annualized ratio; None when they are enough."""
+    if days is None or pd.isna(days) or days >= MIN_RATIO_DAYS:
+        return None
+    return f"{int(days)} day{'' if days == 1 else 's'}, needs {MIN_RATIO_DAYS}"
 
 
 def run_calendars(info: pd.DataFrame) -> list[str]:
@@ -534,9 +541,10 @@ def annualized(result: dict, per_year: int | None) -> dict[str, float]:
     The square-root rule holds for returns independent from one period to the next, so it is
     applied to daily returns only: scaling the ratio of an intraday run's per-bar returns by
     bars per year overstates it, and daily aggregation is what makes runs of any timeframe
-    comparable. Unknown without ``per_year``.
+    comparable. Unknown without ``per_year`` or over too few days (``too_few_days``).
     """
-    scale = np.sqrt(per_year) if per_year else np.nan
+    enough = per_year and too_few_days(result.get("risk_days")) is None
+    scale = np.sqrt(per_year) if enough else np.nan
     return {
         "sharpe": float(result["period_sharpe"]) * scale,
         "sortino": float(result["period_sortino"]) * scale,

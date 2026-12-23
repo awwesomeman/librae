@@ -345,7 +345,7 @@ returns independent from one period to the next (Lo, "The Statistics of Sharpe
 Ratios", *Financial Analysts Journal* 58(4), 2002); an intraday run's per-bar
 returns are not, so scaling their ratio by bars per year misstates it. Daily
 aggregation is what makes runs of any timeframe comparable. The hover gives the
-days used and calls fewer than `queries.SMALL_SAMPLE_DAYS` a small sample. The Overview's Max Drawdown of a backtest is the stored one
+days used; under `queries.MIN_RATIO_DAYS` of them the tile says so instead of a ratio. The Overview's Max Drawdown of a backtest is the stored one
 too; a sim or live run's is its deployment's Max Drawdown, the worst drop in
 equity from its highest so far, or under **All** the run's own.
 
