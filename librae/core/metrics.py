@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 from librae.core import EPSILON
 from librae.core.market_data import CONTRACT_COLUMN
+from librae.core.rolled_series import contract_end
 
 logger = logging.getLogger(__name__)
 
@@ -1074,6 +1075,10 @@ def _bar_of(event: PositionEventRecord, bars: pd.DataFrame) -> int:
 
 
 def _in_its_bar(event: PositionEventRecord, bars: pd.DataFrame) -> bool:
+    """Whether ``event`` filled within its bar's range; an expiring contract's fill, on a bar of
+    the next one, has no range to check."""
+    if event.contract is not None and contract_end(event.contract, event.ts, event.ts):
+        return True
     position = _bar_of(event, bars)
     if position < 0:
         return False
@@ -1098,10 +1103,20 @@ def _prices_between(
     A bar wholly between them counts its low and high. Inside a bar the order of
     prices is unknown, so the bar ``after`` filled inside counts only its close and
     the bar ``until`` filled in only its open; one bar holding both adds nothing.
-    ``until`` is None for a position still open, which runs to the last bar.
+    ``until`` is None for a position still open, which runs to the last bar. Bars of
+    a rolled series count up to its switch: an exit on the switch bar trades the
+    expiring contract, and that bar's prices are the next one's.
     """
     first = _bar_of(after, bars)
     last = len(bars) if until is None else _bar_of(until, bars)
+    if after.contract is not None:
+        switch = contract_end(
+            after.contract, after.ts, bars.index[-1] if until is None else until.ts
+        )
+        if switch is not None:
+            last, until = int(bars.index.searchsorted(switch)), None
+    if last < 0:
+        return []  # both fills are older than the bars
     whole = bars.iloc[first if _filled_at_open(after, bars) else first + 1 : last]
     prices = [] if whole.empty else [float(whole["low"].min()), float(whole["high"].max())]
     if 0 <= first < last:

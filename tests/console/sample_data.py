@@ -217,13 +217,17 @@ def trade_excursions(params: tuple, bars_of) -> pd.DataFrame:
     """``TRADE_EXCURSIONS`` over the bars ``bars_of(run_id, symbol, start, end)`` returns.
 
     A bar wholly inside the trade counts its low and high, one holding the entry its close, one
-    holding the exit its open, one holding both nothing, as the SQL's CASE does.
+    holding the exit its open, one holding both nothing, as the SQL's CASE does. The switch bar
+    a contract's last trade exits on is not one of its bars.
     """
     rows = []
-    for trade, run_id, symbol, entry_at, exit_at, price, step in zip(*params, strict=True):
+    for trade, run_id, symbol, entry_at, exit_at, price, step, switched in zip(
+        *params, strict=True
+    ):
         step = pd.Timedelta(seconds=step)
         bars = bars_of(run_id, symbol, entry_at - step, exit_at)
         bars = bars[(bars["ts"] > entry_at - step) & (bars["ts"] <= exit_at)]
+        bars = bars[~(switched & (bars["ts"] == exit_at))]
         ends = bars["ts"] + step
         from_open = (bars["ts"] > entry_at) | ((bars["ts"] == entry_at) & (bars["open"] == price))
         to_close = ends <= exit_at
@@ -499,7 +503,7 @@ def _long_query(sql: str, params: tuple) -> pd.DataFrame | None:
     if sql in (queries.POSITION_EVENT_COUNT, queries.POSITION_EVENT_PAGE):
         return event_page(_long_events(end), sql, params)
     if sql == queries.TRADE_EVENTS:
-        return _long_events(end).assign(run_id=LONG_RUN)
+        return _long_events(end).assign(run_id=LONG_RUN, contract=None)
     if sql == queries.RUN_TIMEFRAMES:
         return pd.DataFrame({"run_id": [LONG_RUN], "timeframe": ["M1"]})
     if sql in (queries.FINANCING_CASH_FLOWS, queries.OPEN_POSITIONS, queries.RUN_DATA_GAPS):
@@ -1090,7 +1094,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
             [marks_of(run_id).assign(run_id=run_id) for run_id in polling], ignore_index=True
         )[["run_id", "symbol", "ts", "calendar_id", "session_mode"]]
     if sql == queries.TRADE_EVENTS:
-        return events.assign(run_id=params[0][0])
+        return events.assign(run_id=params[0][0], contract=None)
     if sql == queries.RUN_TIMEFRAMES:
         return pd.DataFrame({"run_id": params[0], "timeframe": "H1"})
     if sql == queries.TRADE_EXCURSIONS:

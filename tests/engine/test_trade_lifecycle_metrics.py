@@ -308,6 +308,15 @@ def test_an_add_inside_a_bar_splits_it_between_the_two_bases() -> None:
     assert outcome[["mfe", "mae"]].tolist() == pytest.approx([12.0, 20.0])
 
 
+def test_fills_older_than_every_bar_have_no_excursion_beyond_their_own_prices() -> None:
+    bars = trade_excursion_bars([(100, 200, 10, 100), (100, 200, 10, 100)])
+    events = _trade((-120, 100.0), (-60, 99.0))
+
+    (outcome,) = compute_trade_lifecycle_outcomes(events, {"X": bars}).to_dict("records")
+
+    assert [outcome["mfe"], outcome["mae"]] == pytest.approx([0.0, 1.0])
+
+
 def test_bars_the_run_did_not_trade_on_are_reported(caplog: pytest.LogCaptureFixture) -> None:
     rows = [(100, 101, 99, 100), (100, 103, 97, 100), (100, 102, 98, 100)]
     events, bars = _trade((0, 100.0), (120, 100.0)), trade_excursion_bars(rows)

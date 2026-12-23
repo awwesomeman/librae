@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 from librae import compute_signal_outcomes
 from librae.console import queries
+from librae.core.metrics import compute_trade_lifecycle_outcomes
 from librae.core.utils import interval_to_timedelta
 
 from tests.console.signal_samples import sample
@@ -326,6 +327,7 @@ def _exit_event(ts, symbol: str, realized_pnl: float, group_id: str | None = Non
         "group_id": group_id,
         "periods_held": 1,
         "reason": "",
+        "contract": None,
     }
 
 
@@ -431,6 +433,7 @@ def test_excursions_count_whole_bars_and_only_what_follows_a_fill_inside_a_bar()
         ],
         [100.0, 100.0, 100.0, 95.0],
         [3600] * 4,
+        [False] * 4,
     )
     rows = trade_excursions(params, lambda *_: bars).set_index("trade")
     assert rows.loc[0, ["low", "high"]].tolist() == [80, 110]
@@ -442,6 +445,7 @@ def test_excursions_count_whole_bars_and_only_what_follows_a_fill_inside_a_bar()
     assert "DISTINCT ON (ts)" in sql and "ORDER BY ts, observed_at DESC NULLS LAST" in sql
     assert "ts > t.entry_at - make_interval(secs => t.step) AND ts <= t.exit_at" in sql
     assert "ts > t.entry_at OR (ts = t.entry_at AND open = t.opening_price) AS from_open" in sql
+    assert "AND NOT (t.switched AND ts = t.exit_at)" in sql
     for branch in ("THEN b.low", "THEN b.high", "THEN b.close", "THEN b.open"):
         assert branch in sql
 
@@ -452,12 +456,34 @@ def test_excursions_are_the_librarys_for_the_same_fills(entry, exit_, rows, mfe,
 
     bars = trade_excursion_bars(rows)
     at = [bars.index[0] + pd.Timedelta(minutes=minutes) for minutes, _ in (entry, exit_)]
-    params = ([0], ["r"], ["A"], [at[0]], [at[1]], [entry[1]], [3600])
+    params = ([0], ["r"], ["A"], [at[0]], [at[1]], [entry[1]], [3600], [False])
     read = trade_excursions(params, lambda *_: bars.rename_axis("ts").reset_index())
     trades = pd.DataFrame({"side": ["long"], "entry_price": [entry[1]], "exit_price": [exit_[1]]})
 
     out = queries.with_excursions(trades, read).iloc[0]
     assert [100 * out["mfe"], 100 * out["mae"]] == pytest.approx([mfe, mae])
+
+
+def test_a_switch_bars_prices_are_not_an_expiring_contracts() -> None:
+    from tests.console.sample_data import trade_excursions
+    from tests.engine.test_futures_roll import HOLD, NOV_ROLLED, SYMBOL, _backtest
+
+    backtest, _, _ = _backtest(NOV_ROLLED, HOLD)
+    records = backtest.build_output().position_events
+    events = pd.DataFrame(records).assign(run_id="r")
+    trades = queries.pooled_trades(events, pd.DataFrame())
+    params, _ = queries.excursion_params(
+        trades, pd.DataFrame({"run_id": ["r"], "timeframe": ["D1"]})
+    )
+    bars = NOV_ROLLED.rename_axis("ts").reset_index()
+    out = queries.with_excursions(trades, trade_excursions(params, lambda *_: bars))
+
+    assert params[7] == [True, False]
+    # Held at 20,000 on bars 30 points either way; the next contract opens 150 lower.
+    assert out.loc[0, ["mae", "mfe"]].tolist() == pytest.approx([0.0015, 0.0015])
+    library = compute_trade_lifecycle_outcomes(records, {SYMBOL: NOV_ROLLED})
+    assert (100 * out["mae"]).tolist() == pytest.approx(library["mae"].tolist())
+    assert (100 * out["mfe"]).tolist() == pytest.approx(library["mfe"].tolist())
 
 
 def test_mae_and_mfe_are_moves_against_and_for_the_side_in_entry_price_terms() -> None:
