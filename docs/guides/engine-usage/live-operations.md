@@ -102,9 +102,19 @@ A simulation cycle that raises goes back to its last checkpoint before the
 next poll retries it, so a retry in the same process does what a restart
 would: a queued decision is still queued, and no fill, charge or decision
 counts twice. A cycle that failed before its decision was checkpointed calls
-`Strategy.on_bar` again for the same bar. A checkpoint the store did not take
-is written again on every poll, and no new bar is processed until it lands. A
-live cycle keeps what it did, since its orders went out.
+`Strategy.on_bar` again for the same bar. A live cycle that raises keeps what
+it did, since its orders went out: the next poll goes on with its queue. In
+both modes a checkpoint the store did not take is written again on every poll,
+and no new bar is processed until it lands.
+
+The checkpoint that queues a live decision's orders, or registers its target
+rebalance, also moves the watermark past the bar, before any order goes out. A
+restart, a poll after a failed one, or a halt reset therefore never decides
+again a bar whose orders may have gone out. An order recorded as sent is
+looked up at the venue; the rest of the queue goes out, except the entries a
+restart drops (below); and an unfinished target rebalance, which **State
+Recovered** then names, goes on at the next bar. Only a process that dies
+before that checkpoint, with nothing sent, decides the bar again.
 
 The strategy instance itself is deliberately outside this checkpoint. If
 `Strategy.on_bar` raises, the same data event can be retried in the same
