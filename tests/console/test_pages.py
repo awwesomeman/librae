@@ -2619,6 +2619,9 @@ def test_the_stylesheet_surfaces_match_the_theme_the_app_sets() -> None:
         in narrow
     )
     assert "var(--surface-page)" in css and "color: var(--text-on-accent)" in css
+    # A settings card's label gives way to a long value between words, never inside one.
+    assert "anywhere" not in re.search(r"(?m)^\.kv-key \{([^}]*)\}", css).group(1)
+    assert ".kv-key .detail-hint > button { overflow-wrap: inherit; }" in css
     assert re.search(r"(?m)^\.kpi \{[^}]*var\(--tile-pad\)", css)
     assert re.search(
         r'(?m)^\[data-testid="stMetric"\] \{[^}]*var\(--tile-pad\)',

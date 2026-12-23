@@ -1645,6 +1645,14 @@ def test_version_differences_list_only_what_differs_with_the_code_revision_first
     ]
 
 
+def test_differing_code_revisions_are_shortened_to_be_read_side_by_side() -> None:
+    this, other = (_version_run("sha256:" + digit * 64, {}) for digit in "ab")
+
+    assert queries.version_differences(this, other) == [
+        ("Code Revision", "sha256:" + "a" * 12, "sha256:" + "b" * 12)
+    ]
+
+
 def test_a_run_without_version_settings_is_compared_by_its_code_revision_only() -> None:
     old = _version_run(None, None)
     new = _version_run("sha256:aaaa", {"params": {"lookback": 20}})

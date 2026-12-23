@@ -133,7 +133,8 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .settings-card h4 { margin: 0 0 var(--space-1); padding: 0; color: var(--text-primary); font-size: var(--fs-section); font-weight: var(--fw-section); line-height: var(--lh-section); }
 .kv { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 5px 0; border-top: 1px solid var(--border); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
 .settings-card h4 + .kv { border-top: 0; }
-.kv-key { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); overflow-wrap: anywhere; }
+.kv-key { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); overflow-wrap: break-word; }
+.kv-key .detail-hint > button { overflow-wrap: inherit; }
 .kv-value { color: var(--text-primary); font-weight: var(--fw-body); text-align: right; overflow-wrap: anywhere; }
 .kv-toggle { position: absolute; width: 1px; height: 1px; margin: 0; opacity: 0; pointer-events: none; }
 .kv-more { display: none; }

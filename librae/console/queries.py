@@ -2379,7 +2379,7 @@ def version_differences(this: pd.Series, other: pd.Series) -> list[tuple[str, st
     )
 
     def rows(run: pd.Series) -> list[tuple[str, str]]:
-        revision = ("Code Revision", _text(run["code_revision"]))
+        revision = ("Code Revision", image_label(run["code_revision"]))
         return [revision, *flatten_settings(run["version_settings"] if comparable else None)]
 
     return _differences(rows(this), rows(other))
