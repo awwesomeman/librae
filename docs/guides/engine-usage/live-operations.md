@@ -18,9 +18,10 @@ When no order or grouped execution is active, the checks repeat every
 `reconciliation_interval_seconds`. Reconciliation is a no-op in sim mode:
 
 - **Orders**: restore the checkpoint first, recover placement-attempted orders
-  by deterministic client id, poll tracked orders, then compare the broker's
-  open orders on configured symbols. An untracked order is treated as an
-  orphan: do not guess ownership or invent a fill; halt for operator review.
+  by the client order id it holds, unique to each order, poll tracked orders,
+  then compare the broker's open orders on configured symbols. An untracked
+  order is treated as an orphan: do not guess ownership or invent a fill; halt
+  for operator review.
 - **Positions**: `get_position(PositionRequest)` is called only for this strategy's
   configured symbols; it is not described as a complete account snapshot. A
   restored checkpoint keeps its entry time and accumulated costs, while broker

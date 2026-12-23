@@ -26,7 +26,7 @@ from librae.core.strategy import OrderIntent, PortfolioWeights, Strategy
 from librae.core.trading_calendar import period_close, session_bounds, sessions_in_range
 from librae.live.engine import LiveTrader
 from librae.live.execution_identity import ExecutionIdentity
-from librae.live.executor import BrokerUnavailableError, PositionRequest, _build_client_order_id
+from librae.live.executor import BrokerUnavailableError, PositionRequest
 from librae.live.interfaces import BrokerSessionLostError
 from librae.live.state import (
     LiveRebalance,
@@ -1471,7 +1471,7 @@ def test_a_dated_contract_must_resolve_to_a_venue_symbol(resolved) -> None:
         executor.dated_venue_symbol(SYMBOL, "202701")
 
 
-def test_a_roll_leg_is_a_market_order_on_its_dated_contract_with_its_own_order_id() -> None:
+def test_a_roll_leg_is_a_market_order_on_its_dated_contract() -> None:
     executor = _Live(Scripted({})).trader._executor
     ts = datetime(2026, 11, 16, 7, tzinfo=UTC)
 
@@ -1491,9 +1491,6 @@ def test_a_roll_leg_is_a_market_order_on_its_dated_contract_with_its_own_order_i
         False,
     )
     assert (request.reason, request.order_type, request.group_id) == ("roll", "market", None)
-    assert request.client_order_id != _build_client_order_id(
-        executor.strategy_name, SYMBOL, "close", ts, 0
-    )
 
 
 def test_a_roll_leg_carries_no_group_so_no_group_rule_reaches_it() -> None:
