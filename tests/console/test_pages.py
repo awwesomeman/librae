@@ -2804,6 +2804,28 @@ def test_a_stopped_strategy_shows_stopped_in_its_chip_card_and_overview(monkeypa
     assert "state-stopped" in card and "is-selected" in card
 
 
+@pytest.mark.parametrize(
+    ("traded", "told"), [(True, "Last signal check not recorded"), (False, "No signal check yet")]
+)
+def test_a_missing_signal_check_is_not_yet_only_before_the_first_equity(
+    traded, told, monkeypatch
+) -> None:
+    from tests.console.sample_data import query
+
+    def unrecorded(sql, params=()):
+        frame = query(sql, params)
+        if sql == queries.RUN_STATE:
+            return frame.assign(last_decision_bar=pd.NaT)
+        return frame.iloc[:0] if sql == queries.RUN_ACCOUNTS and not traded else frame
+
+    monkeypatch.setattr(db, "query", unrecorded)
+    app = AppTest.from_string(
+        "from librae.console import common\ncommon.freshness_line('run-carry', 'live')"
+    ).run()
+    assert not app.exception
+    assert f">{told}</button>" in _html(app, 'class="strategy-head-meta"')
+
+
 def test_a_stopped_run_is_not_called_stalled_anywhere_and_keeps_a_halt_reason(monkeypatch) -> None:
     from librae.console.views import runs
 

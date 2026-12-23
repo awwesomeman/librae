@@ -674,11 +674,20 @@ def freshness_line(run_id: str, mode: str) -> None:
     latest_bar = (
         "No bars stored" if newest is None else f"Latest bar {tz.local(newest):%m-%d %H:%M}"
     )
-    last_check = (
-        "No signal check yet"
-        if pd.isna(decision)
-        else f"Signals checked on the {tz.local(decision):%m-%d %H:%M} bar"
-    )
+    if pd.notna(decision):
+        last_check = f"Signals checked on the {tz.local(decision):%m-%d %H:%M} bar"
+        check_tip = ui.tip(
+            "Latest bar the strategy evaluated",
+            f"Bar start: {tz.label(decision)}",
+            "Resulting orders: see Positions and Runtime Events",
+        )
+    elif db.query(queries.RUN_ACCOUNTS, (run_id,)).empty:
+        last_check = "No signal check yet"
+        check_tip = "The strategy has not evaluated a bar yet"
+    else:
+        # An engine writes equity for the bars it evaluates.
+        last_check = "Last signal check not recorded"
+        check_tip = "The run evaluated bars but holds no record of the last one"
     summary, bullets = _status_tip(
         row,
         "stopped"
@@ -701,16 +710,7 @@ def freshness_line(run_id: str, mode: str) -> None:
             ),
         )
         + '<span class="sep" aria-hidden="true">\u00b7</span>'
-        + ui.hint(
-            last_check,
-            "The strategy has not evaluated a bar yet"
-            if pd.isna(decision)
-            else ui.tip(
-                "Latest bar the strategy evaluated",
-                f"Bar start: {tz.label(decision)}",
-                "Resulting orders: see Positions and Runtime Events",
-            ),
-        )
+        + ui.hint(last_check, check_tip)
     )
     st.html(f'<div class="strategy-head-meta">{meta}</div>', width="content")
 
