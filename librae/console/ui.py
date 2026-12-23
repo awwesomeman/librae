@@ -271,6 +271,14 @@ def card_help(card: pd.Series, *, figures: bool = True) -> str | None:
     return help_tip(name, f"Mode: {str(card['mode']).title()}")
 
 
+def signed(value: float, spec: str) -> tuple[str, str]:
+    """``value`` as text with its sign, and its tone: up, down, or neither where it reads as zero."""
+    text = format(value, f"+{spec}")
+    if not any(digit in text for digit in "123456789"):
+        return format(0, spec), ""
+    return text, "up" if value > 0 else "down"
+
+
 def strategy_card(card: pd.Series, *, selected: bool, figures: bool = True) -> str:
     """One strategy's card: name, return and equity, then a footer.
 
@@ -285,8 +293,8 @@ def strategy_card(card: pd.Series, *, selected: bool, figures: bool = True) -> s
     state = card["status"] if card["mode"] != "backtest" else None
     state = state if state in STATE_LABELS else None
     if pd.notna(card["return"]):
-        sign = "up" if card["return"] >= 0 else "down"
-        total_return = f'<span class="card-return {sign}">{card["return"]:+.2%}</span>'
+        text, tone = signed(card["return"], ".2%")
+        total_return = f'<span class="card-return{" " + tone if tone else ""}">{text}</span>'
     else:
         total_return = '<span class="card-return none">\u2014</span>'
     amount = card["equity"] if card["mode"] == "backtest" else card.get("deployment_equity")

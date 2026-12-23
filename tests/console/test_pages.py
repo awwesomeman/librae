@@ -1475,6 +1475,23 @@ def test_a_card_with_no_equity_or_a_long_name_keeps_its_rows() -> None:
     assert html.count("card-foot") == 1 and "Backtest" in html
 
 
+@pytest.mark.parametrize(
+    ("value", "text", "tone"),
+    [
+        (0.0123, "+1.23%", "up"),
+        (-0.0123, "-1.23%", "down"),
+        (0.0, "0.00%", ""),
+        (-0.0, "0.00%", ""),
+        (-0.00001, "0.00%", ""),
+        (10.0, "+1000.00%", "up"),
+    ],
+)
+def test_a_figure_that_reads_as_zero_has_no_sign_and_no_colour(value, text, tone) -> None:
+    from librae.console import ui
+
+    assert ui.signed(value, ".2%") == (text, tone)
+
+
 def test_a_card_counts_the_strategys_runs_of_its_mode() -> None:
     from librae.console import ui
 

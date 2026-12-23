@@ -130,10 +130,6 @@ def render(selected: common.Selection) -> None:
     _trade_excursions(selected)
 
 
-def _tone(value: float) -> str:
-    return "" if pd.isna(value) else ("up" if value >= 0 else "down")
-
-
 def _stored_summary(run_id: str, account_id: str) -> dict:
     """The run's stored performance summary, after a note where its account is bankrupt."""
     stored = db.query(queries.PERFORMANCE, (run_id, account_id))
@@ -312,17 +308,19 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
     count = kpi.get("trades")
     few_days = queries.too_few_days(kpi.get("risk_days")) or ""
     unit = f" ({currency})" if currency else ""
+
+    def signed(value: float, spec: str) -> tuple[str, str]:
+        return ("–", "") if pd.isna(value) else ui.signed(value, spec)
+
     account_row = [
         (
             "Total Return",
-            _fmt(kpi["total_return"], "+.2%"),
-            _tone(kpi["total_return"]),
+            *signed(kpi["total_return"], ".2%"),
             _DEPLOYMENT_RETURN if deployment else _TOTAL_RETURN,
         ),
         (
             "Net P&L" + unit,
-            _fmt(kpi["net_pnl"], "+,.0f"),
-            _tone(kpi["net_pnl"]),
+            *signed(kpi["net_pnl"], ",.0f"),
             _DEPLOYMENT_PNL if deployment else _NET_PNL,
         ),
         (

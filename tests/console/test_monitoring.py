@@ -553,6 +553,22 @@ def test_a_few_trade_returns_draw_narrow_bars_measured_from_zero(returns, axis) 
     assert figure.layout.yaxis.dtick == (1 if len(returns) < 5 else None)
 
 
+def test_a_run_that_earned_nothing_shows_neither_gain_nor_loss(monkeypatch) -> None:
+    def flat(sql, params=()):
+        frame = query(sql, params)
+        columns = [c for c in ("equity", "first_equity", "last_equity") if c in frame]
+        return frame.assign(**dict.fromkeys(columns, 100_000.0))
+
+    monkeypatch.setattr(db, "query", flat)
+    app = _strategy_app()
+    app.session_state[common.MODE_KEY] = "backtest"
+    rows = _results(app.run())
+    assert rows["Total Return"] == "0.00%" and rows["Net P&L (USD)"] == "0"
+    html = "".join(e.proto.body for e in app.get("html"))
+    assert 'class="kpi up"' not in html and 'class="kpi down"' not in html
+    assert '<span class="card-return">0.00%</span>' in html
+
+
 def test_enough_trade_returns_keep_plotlys_own_bars() -> None:
     from librae.console import charts
 
