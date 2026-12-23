@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import random
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
@@ -972,6 +974,9 @@ class _PerpetualVenue:
 
     A bar is served once it has closed, and a settlement once it is
     published: at its settlement time unless ``published_at`` holds it back.
+    Bars open and close at 100 unless ``prices`` gives each its own pair, carry
+    a funding mark ``mark_premium`` above the close when given, and the
+    settlement history raises while ``funding_down``.
     """
 
     def __init__(
@@ -982,7 +987,12 @@ class _PerpetualVenue:
         bars: int,
         settlements: dict[str, float],
         published_at: dict[str, str] | None = None,
+        prices: list[tuple[float, float]] | None = None,
+        mark_premium: float | None = None,
     ) -> None:
+        self.funding_down = False
+        self._mark_premium = mark_premium
+        self._prices = np.array(prices or [(100.0, 100.0)] * bars)
         self._clock = clock
         self._interval = interval_to_timedelta(timeframe)
         self._starts = pd.date_range("2026-01-01", periods=bars, freq=self._interval, tz="UTC")
@@ -998,20 +1008,24 @@ class _PerpetualVenue:
         )
 
     def fetch_ohlcv(self, symbol, timeframe, limit=None, **_kwargs) -> pd.DataFrame:
-        closed = self._starts[self._starts + self._interval <= self._clock()]
         bars = pd.DataFrame(
             {
-                "ts": closed,
-                "open": 100.0,
-                "high": 100.0,
-                "low": 100.0,
-                "close": 100.0,
+                "ts": self._starts,
+                "open": self._prices[:, 0],
+                "high": self._prices.max(axis=1),
+                "low": self._prices.min(axis=1),
+                "close": self._prices[:, 1],
                 "volume": 1_000.0,
             }
         )
+        if self._mark_premium is not None:
+            bars["funding_mark_price"] = bars["close"] + self._mark_premium
+        bars = bars[self._starts + self._interval <= self._clock()]
         return bars.iloc[-limit:] if limit else bars
 
     def fetch_funding_rate_history(self, symbol, limit=None, *, since=None) -> pd.DataFrame:
+        if self.funding_down:
+            raise ConnectionError("funding history unavailable")
         shown = (self._published_at <= self._clock()) & (
             self._settlements["ts"] >= pd.Timestamp(since, unit="ms", tz="UTC")
         )
@@ -1028,9 +1042,10 @@ def _funded_sim(
     feature_fn=lambda frame: frame,
     warmup_periods: int = 1,
     warmup_fetcher=None,
+    strategy: Strategy | None = None,
 ) -> LiveTrader:
     runner = LiveTrader(
-        _OpenOnce(),
+        strategy or _OpenOnce(),
         feature_fn,
         config=make_test_cfg(
             symbols=["PERP"],
@@ -1096,7 +1111,7 @@ def test_shadow_simulation_applies_and_checkpoints_funding_once() -> None:
 
 def test_shadow_simulation_pays_a_late_published_settlement_on_the_next_bar() -> None:
     """The venue publishes the 02:59:59.997 settlement after the 02:00 bar was
-    processed; it is paid at 03:00 instead of never."""
+    processed; the next bar pays it, booked on the bar it settled in."""
     now: dict = {}
     venue = _PerpetualVenue(
         lambda: now["now"],
@@ -1114,7 +1129,7 @@ def test_shadow_simulation_pays_a_late_published_settlement_on_the_next_bar() ->
 
     assert [item.cash_flow for item in recorded] == pytest.approx([-20.0, 10.0])
     assert [pd.Timestamp(item.ts) for item in recorded] == pd.to_datetime(
-        ["2026-01-01T01:00Z", "2026-01-01T03:00Z"], utc=True
+        ["2026-01-01T01:00Z", "2026-01-01T02:00Z"], utc=True
     ).tolist()
 
 
@@ -1137,7 +1152,7 @@ def test_a_settlement_published_bars_late_is_still_paid_once() -> None:
         _poll_at(runner, now, f"2026-01-01T{hour:02d}:00Z")
 
     assert [item.cash_flow for item in recorded] == pytest.approx([-20.0])
-    assert [pd.Timestamp(item.ts) for item in recorded] == [pd.Timestamp("2026-01-01T05:00Z")]
+    assert [pd.Timestamp(item.ts) for item in recorded] == [pd.Timestamp("2026-01-01T01:00Z")]
 
 
 def test_bars_replayed_after_downtime_each_pay_their_own_settlements() -> None:
@@ -1200,7 +1215,7 @@ def test_a_late_first_settlement_is_paid_on_the_next_bar() -> None:
         _poll_at(runner, now, f"2026-01-01T{hour}:00Z")
 
     assert [item.cash_flow for item in recorded] == pytest.approx([-20.0])
-    assert [pd.Timestamp(item.ts) for item in recorded] == [pd.Timestamp("2026-01-01T02:00Z")]
+    assert [pd.Timestamp(item.ts) for item in recorded] == [pd.Timestamp("2026-01-01T01:00Z")]
 
 
 # One 4h bar holds two settlements, and the second is published only after
@@ -1244,10 +1259,12 @@ def test_a_late_second_settlement_in_one_bar_is_paid_once(restart_after: str | N
     _poll_at(runner, now, _COARSE_CLOSES[-1])
 
     # Long 2 x 100 x multiplier 10: the 05:00 settlement on its own bar, the
-    # 07:00 one alone on the next, never 05:00 again, then the 13:00 one.
+    # 07:00 one alone once published, never 05:00 again, then the 13:00 one.
+    # The 04:00 bar already has a payment, so the late one keeps its own time:
+    # a second row at 04:00 would replace the first in the database.
     assert [item.cash_flow for item in recorded] == pytest.approx([-20.0, -4.0, 10.0])
     assert [pd.Timestamp(item.ts) for item in recorded] == pd.to_datetime(
-        ["2026-01-01T04:00Z", "2026-01-01T08:00Z", "2026-01-01T12:00Z"], utc=True
+        ["2026-01-01T04:00Z", "2026-01-01T07:00Z", "2026-01-01T12:00Z"], utc=True
     ).tolist()
     assert runner._cash == pytest.approx(100_000.0 - 20.0 - 4.0 + 10.0)
 
@@ -1313,3 +1330,239 @@ def test_shadow_simulation_refuses_a_per_bar_rate_before_any_fill(caplog) -> Non
     assert runner._period_index == 0
     assert not runner._positions
     assert "has no fetch_funding_rate_history" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# A settlement charged late is charged as if on time
+# ---------------------------------------------------------------------------
+
+
+class _Targets(Strategy):
+    """Moves to a signed quantity decided on each bar, by bar start."""
+
+    def __init__(self, targets: dict[pd.Timestamp, float]) -> None:
+        self._targets = targets
+
+    def on_bar(self, ctx: Context) -> list[OrderIntent]:
+        position = ctx.positions.get("PERP")
+        held = 0.0
+        if position is not None:
+            held = position.quantity * (1 if position.side == "long" else -1)
+        target = self._targets.get(pd.Timestamp(ctx.ts), held)
+        side = "long" if target > 0 else "short"
+        if held * target > 0.0:
+            change = abs(target) - abs(held)
+            if change == 0.0:
+                return []
+            action = side if change > 0 else "close"
+            return [OrderIntent(action=action, symbol="PERP", quantity=abs(change))]
+        intents = [OrderIntent(action="close", symbol="PERP")] if held else []
+        if target:
+            intents.append(OrderIntent(action=side, symbol="PERP", quantity=abs(target)))
+        return intents
+
+
+def _hour(hour: int) -> pd.Timestamp:
+    return pd.Timestamp("2026-01-01", tz="UTC") + pd.Timedelta(hours=hour)
+
+
+def _funded_backtest(venue: _PerpetualVenue, targets, *, timeframe: str):
+    """The run of a venue whose every bar and settlement was on time."""
+    bars = venue.fetch_ohlcv("PERP", timeframe)
+    data = attach_funding_rate(
+        bars, venue.fetch_funding_rate_history("PERP", since=0), timeframe=timeframe
+    )
+    data = data.assign(symbol="PERP").set_index(["symbol", "ts"])
+    data.index = data.index.set_names(["symbol", "datetime"])
+    return Backtest(
+        data,
+        _Targets(targets),
+        initial_balance=100_000.0,
+        cost_model=_cost_model(),
+        data_source="test",
+        execution=ExecutionPolicy(max_bar_volume_participation_rate=None),
+        primary_subscriptions=primary_subscriptions_for(
+            data, timeframe, instrument_type="contract_perpetual"
+        ),
+        instrument_overrides=_instruments(data),
+    ).run()
+
+
+def _charges(flows, timeframe: str) -> pd.DataFrame:
+    """What each bar's position was charged, however many payments made it up."""
+    rows = pd.DataFrame([asdict(flow) for flow in flows])
+    rows["ts"] = pd.to_datetime(rows["ts"], utc=True).dt.floor(interval_to_timedelta(timeframe))
+    rows["entry_at"] = pd.to_datetime(rows["entry_at"], utc=True)
+    keys = ["ts", "side", "quantity", "mark_price", "entry_at"]
+    return rows.groupby(keys, as_index=False)[["rate", "cash_flow"]].sum()
+
+
+def _trades(events, flows) -> pd.DataFrame:
+    return closed_trades(
+        pd.DataFrame([asdict(event) for event in events]),
+        pd.DataFrame([asdict(flow) for flow in flows]),
+    )
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [(2.0, 0.0), (0.0, 2.0), (2.0, -2.0), (-2.0, 3.0), (1.0, 3.0), (3.0, 1.0)],
+    ids=["closed", "opened", "reversed to short", "reversed to long", "added to", "reduced"],
+)
+@pytest.mark.parametrize(("bars_late", "mark_premium"), [(1, None), (3, None), (3, 5.0)])
+def test_a_settlement_after_a_failed_poll_is_charged_on_the_position_it_settled_on(
+    before: float, after: float, bars_late: int, mark_premium: float | None
+) -> None:
+    """The poll at the end of the 02:00 bar fails, the position changes at
+    03:00, and a later bar's poll brings the 02:30 settlement."""
+    now: dict = {"now": _hour(8).to_pydatetime()}
+    venue = _PerpetualVenue(
+        lambda: now["now"],
+        timeframe="H1",
+        bars=8,
+        settlements={"2026-01-01T02:30Z": 0.01},
+        prices=[(100.0 + 7 * hour, 103.0 + 7 * hour) for hour in range(8)],
+        mark_premium=mark_premium,
+    )
+    targets = {_hour(0): before, _hour(2): after, _hour(6): 0.0}
+    expected = _funded_backtest(venue, targets, timeframe="H1")
+    recorded: list[FinancingCashFlow] = []
+    events: list = []
+    runner = _funded_sim(
+        venue,
+        lambda: now["now"],
+        MemoryLiveStateStore(),
+        recorded,
+        timeframe="H1",
+        strategy=_Targets(targets),
+    )
+    runner._on_position_event = lambda event, _sequence: events.append(event)
+    for hour in range(1, 9):
+        venue.funding_down = 3 <= hour < 3 + bars_late
+        _poll_at(runner, now, _hour(hour).isoformat())
+
+    # The bar the settlement fell in closed at 117; multiplier 10.
+    mark = 117.0 + (mark_premium or 0.0)
+    charged = [-0.01 * before * mark * 10.0] if before else []
+    assert [item.cash_flow for item in recorded] == pytest.approx(charged)
+    assert [asdict(item) for item in recorded] == [
+        asdict(item) for item in expected.financing_cash_flows
+    ]
+    assert runner._cash == pytest.approx(expected.final_equity)
+    if recorded:
+        pd.testing.assert_frame_equal(
+            _trades(events, recorded),
+            _trades(expected.position_events, expected.financing_cash_flows),
+        )
+
+
+@pytest.mark.parametrize("restarts", [False, True], ids=["one process", "restarted"])
+@pytest.mark.parametrize("seed", range(10))
+def test_sim_charges_what_a_backtest_does_whatever_polls_fail(seed: int, restarts: bool) -> None:
+    """Random targets, prices and settlements, up to three in one 4h bar; every
+    poll but the last may fail to read them. Without restarts some are also
+    published bars late; a restart comes while no bar but the last is unpaid."""
+    rng = random.Random(seed)
+    bars = 40
+    prices = []
+    price = 100.0
+    for _ in range(bars):
+        opened = price * rng.uniform(0.97, 1.03)
+        price = opened * rng.uniform(0.97, 1.03)
+        prices.append((opened, price))
+    settled = [
+        _hour(4 * bar) + pd.Timedelta(minutes=minute)
+        for bar in range(bars - 1)
+        for minute in sorted(rng.sample(range(240), rng.choice([0, 1, 1, 2, 3])))
+    ]
+    published: dict[str, str] = {}
+    latest = _hour(0)
+    for at in settled:
+        # Settlements are published in order.
+        delay = pd.Timedelta(hours=0 if restarts else rng.choice([0, 0, 0, 5, 10]))
+        latest = min(max(latest, at + delay), _hour(4 * bars))
+        published[at.isoformat()] = latest.isoformat()
+    now: dict = {"now": _hour(4 * bars).to_pydatetime()}
+    venue = _PerpetualVenue(
+        lambda: now["now"],
+        timeframe="H4",
+        bars=bars,
+        settlements={at: rng.uniform(-0.01, 0.01) for at in published},
+        published_at=published,
+        prices=prices,
+    )
+    targets = {
+        _hour(4 * bar): float(rng.choice([-3, -2, -1, 0, 0, 1, 2, 3])) for bar in range(bars - 3)
+    }
+    targets[_hour(4 * (bars - 3))] = 0.0
+    expected = _funded_backtest(venue, targets, timeframe="H4")
+    store = MemoryLiveStateStore()
+    recorded: list[FinancingCashFlow] = []
+    events: list = []
+
+    def start() -> LiveTrader:
+        runner = _funded_sim(
+            venue,
+            lambda: now["now"],
+            store,
+            recorded,
+            timeframe="H4",
+            strategy=_Targets(targets),
+        )
+        runner._on_position_event = lambda event, _sequence: events.append(event)
+        return runner
+
+    runner = start()
+    for bar in range(1, bars + 1):
+        was_down = venue.funding_down
+        venue.funding_down = bar < bars and rng.random() < 0.4
+        _poll_at(runner, now, _hour(4 * bar).isoformat())
+        if restarts and not was_down and rng.random() < 0.4:
+            runner = start()
+
+    pd.testing.assert_frame_equal(
+        _charges(recorded, "H4"), _charges(expected.financing_cash_flows, "H4")
+    )
+    pd.testing.assert_frame_equal(
+        _trades(events, recorded), _trades(expected.position_events, expected.financing_cash_flows)
+    )
+    assert runner._cash == pytest.approx(expected.final_equity)
+    # A row is keyed by its time, so a repeated one would replace another.
+    assert len({item.ts for item in recorded}) == len(recorded)
+
+
+def test_a_restart_keeps_the_position_an_unpaid_settlement_is_charged_on() -> None:
+    """Restarted after the failed poll, with the close already decided: the
+    02:30 settlement is still charged on the long the 02:00 bar left."""
+    now: dict = {}
+    venue = _PerpetualVenue(
+        lambda: now["now"],
+        timeframe="H1",
+        bars=5,
+        settlements={"2026-01-01T02:30Z": 0.01},
+        prices=[(100.0 + 7 * hour, 103.0 + 7 * hour) for hour in range(5)],
+    )
+    store = MemoryLiveStateStore()
+    recorded: list[FinancingCashFlow] = []
+
+    def start() -> LiveTrader:
+        return _funded_sim(
+            venue,
+            lambda: now["now"],
+            store,
+            recorded,
+            timeframe="H1",
+            strategy=_Targets({_hour(0): 2.0, _hour(2): 0.0}),
+        )
+
+    runner = start()
+    for hour in (1, 2, 3):
+        venue.funding_down = hour == 3
+        _poll_at(runner, now, _hour(hour).isoformat())
+    venue.funding_down = False
+    runner = start()
+    _poll_at(runner, now, _hour(4).isoformat())
+
+    assert not runner._positions
+    assert [item.cash_flow for item in recorded] == pytest.approx([-0.01 * 2.0 * 117.0 * 10.0])
+    assert [pd.Timestamp(item.ts) for item in recorded] == [_hour(2)]

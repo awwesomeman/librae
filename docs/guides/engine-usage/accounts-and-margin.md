@@ -189,9 +189,8 @@ Funding is applied after the event's confirmed simulated fills and stops, and
 before its equity snapshot and strategy decision. Every fill of the bar comes
 first, a stop, take-profit or limit reached inside it included, so the position
 left after them pays a settlement in that bar wherever inside it the
-settlement fell; backtest and sim order it the same way. A settlement published
-after sim processed its bar is paid on the next one, alone even when an earlier
-settlement in its bar was already paid. Positive rates mean longs pay shorts:
+settlement fell; backtest and sim order it the same way. Positive rates mean
+longs pay shorts:
 
 `cash_flow = -side_sign * quantity * mark_price * multiplier * funding_rate`
 
@@ -204,6 +203,20 @@ payment carries the accruing position's `group_id`/`entry_at`, so it is folded
 into that round-trip's PnL and return before trade-level metrics run — a
 strategy whose edge is carry rather than price convergence is not scored as if
 it had no edge.
+
+A settlement sim reads only after processing its bar, because it was published
+late or a fetch failed, is paid on the next bar that has it. It is still charged
+on the position and price its own bar left, whatever the account holds by then:
+a venue charges the position open at the funding time at that time's mark price
+([Binance](https://www.binance.com/en/support/faq/detail/360033525031)).
+
+- The payment's `ts` is the bar it charges, as in a backtest, so its trade
+  carries it even when already closed. One added to a bar that may already have
+  a payment has its own settlement time instead. Cash and the equity curve take
+  it when it is paid; earlier points are not rewritten.
+- A restart keeps only what the last processed bar left. A settlement still
+  unpaid from an earlier bar is charged on that instead, so it is off when the
+  position changed between the two.
 
 ### Short borrow interest
 
