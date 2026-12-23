@@ -54,8 +54,10 @@ orchestration and is not part of `RunConfig` or `config_hash`. Live mode
 requires it, persists it in the checkpoint, and rejects a missing or different
 identity before broker reconciliation or order work. The engine does not
 inspect Git, package metadata, or container images to derive it. A sim whose
-checkpoint names a different revision does not resume it: it starts a new run
-under the same state key, and that run's first checkpoint replaces the old one.
+checkpoint names a different revision starts a new run under the same state
+key that continues the old run's account: cash, positions, pending decisions
+and halt. The new run's `state_recovered` event names the run it continues, and
+its first checkpoint replaces the old one.
 
 Each run stores its strategy version: `code_revision` is the caller's
 revision (`runtime_revision` for sim and live, `backtest_revision` for a

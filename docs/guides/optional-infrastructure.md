@@ -1060,7 +1060,7 @@ The relevant identities are intentionally not interchangeable:
 | `runtime_revision` | Caller-owned code or image identity stored in a live checkpoint |
 | Image digest or image ID | Selected deployment artifact; `trade.sh` uses the actual image ID as `runtime_revision` |
 | `deployment_id` | Stable container/process slot |
-| `run_id` | Engine run restored from the checkpoint |
+| `run_id` | Engine run restored from the checkpoint; a sim on another `runtime_revision` continues it under a new one |
 
 The live runtime requires a non-empty `runtime_revision` and execution
 identity. It accepts only the current checkpoint schema (or a previous one
@@ -1068,8 +1068,24 @@ identity. It accepts only the current checkpoint schema (or a previous one
 execution-identity matches; it does not convert,
 discard, adopt, or overwrite incompatible state. The compatibility check runs
 before broker reconciliation, order lookup, or submission. A
-shadow-simulation checkpoint may be discarded and recreated; a sim started on
-a different runtime revision does so itself, as a new run.
+shadow-simulation checkpoint may be discarded and recreated.
+
+A sim started on a different runtime revision continues the checkpoint's
+account as a new run: the same cash, positions, pending decisions and halt. The
+new run's `state_recovered` event names the run it continues and the equity it
+took over, from which its `strategy_performance.net_pnl` counts. The old run
+ends at its last checkpoint: the fills, financing payments and equity points it
+wrote after that, such as those of a bar its strategy failed on, are deleted
+from it, since the new run writes them again. The event keeps where the old run
+was cut and, in `removed`, how many rows that deleted, as the log does; the old
+run's KPIs are recomputed.
+The P&L, fills and costs of the linked runs therefore add up to the account's.
+A trade held across them counts once, in the run that closes it, except an
+order group with exits in two runs, which counts as one trade in each. The
+strategy object is built anew, as on any restart. A changed setting changes
+`config_hash` and starts from the configured cash instead. A checkpoint the new
+revision cannot read is refused; the message names the cash and positions it
+holds, and `--reset-state` drops them.
 
 For live deployments, treat a runtime revision change as an operational
 migration:

@@ -186,7 +186,7 @@ Poll cycle alerts (rules in
 | Alert or cause | Meaning | Action |
 |---|---|---|
 | Poll Failing | Three cycles in a row failed, the message naming the last error: an outage (the venue or the state store gave no answer, such as an order status read that timed out), or any failure on a halted account. Each poll retries; not halted by this. While an order status read fails, the drawdown check waits with it, until Order Status Unavailable halts; in live a state store outage does not hold it, and a halt still cancels, a breach also closes, its alert saying `not recorded yet` ([Halt not persisted](#halt-not-persisted)). A simulation's waits for the store, then checks each bar it missed. Resolves with a ✅ at the next clean cycle | Restore the store or check the venue, and watch the book if it lasts; nothing to do once it recovers |
-| Persistent Poll Error | Three cycles failed with an error that is not an outage, with no clean cycle between, such as a decision preflight refuses, a strategy or feature that raises, or an order status read the venue refused. Halted, tracked orders cancelled; the message names the last error | Fix what the error names, then `reset_halt()` |
+| Persistent Poll Error | Three cycles failed with an error that is not an outage, with no clean cycle between, such as a decision preflight refuses, a strategy or feature that raises, or an order status read the venue refused. Halted, tracked orders cancelled; the message names the last error | Fix what the error names, then `reset_halt()`. A sim redeployed with the fix keeps its positions and stays halted (**Halt Carried Over**) until then |
 | Order Status Unavailable | A tracked order's status reads kept failing, with no answer between, for as long as Periodic Reconciliation Unavailable (below) lets reconciliation go unanswered; the message names the order and the last error. The book had no drawdown check all that time. Halted; the order's cancel goes by its order id, and one the venue does not confirm is sent again each cycle and alerts Order Stuck | Check the venue and the API key: a revoked key or a lost IP whitelist can read as an outage. Once the log records Halt Cancellation Completed, check the order and positions at the broker, then `reset_halt()` without delay: the drawdown check stays off until then |
 
 Order Status Unavailable halts rather than alerting on, for two reasons. An
@@ -405,6 +405,11 @@ stopping it. It sends SIGUSR1, which the engine records as a halt request
 - The halt persists across `trade.sh restart`, and across a `trade.sh
   start` that replaces the container, even before the state store records
   it ([Halt not persisted](#halt-not-persisted)); resume as below.
+- A new image does not lift a sim's halt. The new run continues the old one's
+  account and starts with a **Halted** alert caused by **Halt Carried Over**,
+  which names the run that was halted before this start and the positions kept.
+  Review that run's own halt alert, then resume as below. The new run
+  announces it once; a restart on the same image does not repeat it.
 
 To resume after the review in [Kill-switch rehearsal](#kill-switch-rehearsal),
 run `./deploy/trade.sh reset <deployment_id>`. It sends SIGUSR2, which the

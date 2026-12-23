@@ -993,7 +993,8 @@ def test_timescale_callbacks_record_a_stop_as_one_bounded_write() -> None:
 
 
 def test_timescale_callbacks_leave_the_kpi_refresh_reads_unbounded() -> None:
-    """Its reads cover the whole run, so a long run may exceed the bound."""
+    """Its reads cover the whole run, so a long run may exceed the bound. A run
+    that is not the registered one has ended."""
     import librae.db as db
 
     config = make_test_cfg(mode="sim")
@@ -1002,9 +1003,12 @@ def test_timescale_callbacks_leave_the_kpi_refresh_reads_unbounded() -> None:
 
     with patch("librae.db.timescale_writer.refresh_performance", autospec=True) as refresh:
         refresh.side_effect = lambda *args, **kwargs: bounded.append(db._bounded.get())
+        callbacks._run_id = "run-2"
         callbacks.on_performance("run-1", config.account_id)
+        callbacks.on_performance("run-2", config.account_id)
 
-    assert bounded == [False]
+    assert bounded == [False, False]
+    assert [call.kwargs["ended"] for call in refresh.call_args_list] == [True, False]
 
 
 def test_register_run_seeds_zero_baseline_strategy_performance() -> None:
@@ -1390,6 +1394,37 @@ def test_timescale_callbacks_writes_runtime_event() -> None:
         symbol=None,
         detail={},
     )
+
+
+def test_a_continuing_run_does_not_start_without_its_link() -> None:
+    """Any other runtime event is best-effort: a restart must not fail on one."""
+    from librae.core.executor import RuntimeEvent
+
+    config = make_test_cfg(mode="sim")
+    callbacks, alerts = _alerting_callbacks(config)
+    ts, link = datetime.now(UTC), {"continued_from": "run-1"}
+    refused = RuntimeError("db down")
+    with (
+        patch("librae.db.timescale_writer.write_runtime_event", autospec=True, side_effect=refused),
+        patch(
+            "librae.db.timescale_writer.save_run_continuation", autospec=True, side_effect=refused
+        ) as save,
+    ):
+        callbacks.on_runtime_event(RuntimeEvent(ts, "state_recovered"))
+        assert alerts == []
+        save.assert_not_called()
+        with pytest.raises(RuntimeError, match="trading did not start"):
+            callbacks.on_runtime_event(RuntimeEvent(ts, "state_recovered", detail=link))
+
+    save.assert_called_once_with(
+        run_id=callbacks._run_id,
+        ts=ts,
+        detail=link,
+        account_id=config.account_id,
+        currency=config.account.currency,
+        strategy_name=config.strategy_name,
+    )
+    assert [alert["kind"] for alert in alerts] == ["startup_failed"]
 
 
 def test_timescale_callbacks_store_a_signals_inputs() -> None:

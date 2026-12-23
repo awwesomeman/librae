@@ -20,7 +20,7 @@ guide](../engine-usage.md).
 | Fill truth | raw T+1 bar + `CostModel` | raw T+1 bar + `CostModel` | paper `ExecutionReport` only | broker `ExecutionReport` only |
 | Funding truth | supplied timestamped bar observations | settlements from the source's funding history | broker/exchange balance and records | broker/exchange balance and records |
 | Non-final order | one-bar intent expires | one-bar intent expires | durable cumulative order lifecycle | durable cumulative lifecycle; optional local timeout/cancel |
-| Restart | new run | restore when state is enabled | restore and reconcile | restore and reconcile |
+| Restart | new run | restore when state is enabled; on another runtime revision, as a new run of the same account | restore and reconcile | restore and reconcile |
 
 ## Use-case capability matrix
 
