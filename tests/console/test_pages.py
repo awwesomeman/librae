@@ -1048,6 +1048,27 @@ def test_the_latest_signals_say_what_became_of_each(monkeypatch) -> None:
     assert all(re.fullmatch(r"[+−][\d.]+%", row[3]) for row in done)
 
 
+def test_a_change_that_reads_as_zero_after_a_signal_is_neither_gain_nor_loss(monkeypatch) -> None:
+    bars, signals = sample("run-signal-random")
+    # Every window closes a hair above where it starts, and the newest well above.
+    flat = bars.assign(open=60_000.0, high=60_100.0, low=59_900.0, close=60_001.0)
+    last = flat["ts"].searchsorted(signals["entry"][-1]) + 1 + 24
+    flat.loc[last, "close"] = 60_090.0
+    _sampled(monkeypatch, flat, entry=signals["entry"])
+    app = _signal_page(monkeypatch, "run-signal-random")
+    newest, *older = _figure_rows(app)[-1]
+    assert newest[3] == "+0.15%" and [row[3] for row in older] == ["0.00%"] * 4
+    (table,) = [e.proto.body for e in app.get("html") if "Highest − lowest" in e.proto.body]
+    assert table.count("gain") == 1 and "loss" not in table
+
+
+def test_the_preview_opens_on_a_deployment(monkeypatch) -> None:
+    monkeypatch.setattr(db, "query", db.query)  # the preview puts its own rows there
+    app = AppTest.from_file(str(Path(__file__).with_name("preview.py")), default_timeout=60).run()
+    assert not app.exception
+    assert "Momentum Trend" in _page_text(app) and app.get("component_instance")
+
+
 def test_a_sims_signal_on_its_newest_bar_waits_for_the_next(monkeypatch) -> None:
     bars, signals = sample("run-signal-random")
     _sampled(monkeypatch, bars, entry=[*signals["entry"], bars["ts"].iloc[-1]])
