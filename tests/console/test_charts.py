@@ -296,6 +296,15 @@ def test_specs_are_strict_json_with_missing_values_left_out() -> None:
     assert spec["series"][0]["percent"]
 
 
+def test_several_lines_leave_the_latest_values_to_the_readout() -> None:
+    frame = pd.DataFrame({"ts": [NOW], "gross": [0.5], "net": [0.5]})
+    several = charts.lines(frame, {"gross": "Gross", "net": "Net"}, percent=True)["series"]
+    assert [series["latest"] for series in several] == [False, False]
+    assert charts.lines(frame, {"net": "Net"})["series"][0]["latest"]
+    script = (FRONTEND / "chart.js").read_text(encoding="utf-8")
+    assert "lastValueVisible: series.latest !== false" in script
+
+
 def test_the_chart_library_ships_pinned_with_its_license_and_no_network_load() -> None:
     page = (FRONTEND / "index.html").read_text(encoding="utf-8")
     scripts = re.findall(r'<script src="([^"]+)"', page)

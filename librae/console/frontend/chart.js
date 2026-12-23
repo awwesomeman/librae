@@ -107,7 +107,12 @@
   }
 
   function options(series) {
-    const common = { priceFormat: priceFormat(series), priceLineVisible: false, title: "" };
+    const common = {
+      priceFormat: priceFormat(series),
+      priceLineVisible: false,
+      lastValueVisible: series.latest !== false,
+      title: "",
+    };
     if (series.type === "candlestick") {
       return {
         ...common,

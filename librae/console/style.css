@@ -45,6 +45,8 @@
    starts 16px lower still (24 in all). Rules below that name a block's own gap win by order. */
 [data-testid="stVerticalBlock"] { gap: var(--space-2); }
 [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]) { gap: var(--space-3); }
+/* Two sections side by side: a heading's note, at its right edge, must not run into the next heading. */
+.st-key-librae_section_pair [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]) { gap: var(--space-6); }
 [data-testid="stMainBlockContainer"] { max-width: 1560px; padding: 2.2rem 2.25rem 3rem; }
 [data-testid="stHeader"] { background: transparent; }
 h1 { font-size: var(--fs-title) !important; font-weight: var(--fw-title) !important; line-height: var(--lh-title) !important; letter-spacing: var(--ls-title) !important; padding: 0 !important; }

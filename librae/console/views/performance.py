@@ -106,7 +106,7 @@ _DEPLOYMENT_DRAWDOWN = ui.tip(
     "Equity: starting capital + every run's P&L so far, unrealized included",
     "Over every equity point of the deployment",
 )
-_EXPOSURE_NOTE = "Notional as a share of equity; Largest is the biggest single position"
+_EXPOSURE_NOTE = "Notional ÷ equity; Largest: the biggest single position"
 
 
 def _fmt(value: object, spec: str) -> str:
@@ -615,7 +615,8 @@ def _history(selected: common.Selection) -> None:
     except ValueError as exc:
         trades, why, refused = None, "", exc
     show_returns = refused is not None or trades is None or not trades.empty
-    left, right = st.columns(2) if show_returns else (st.container(), None)
+    pair = st.container(key="librae_section_pair")
+    left, right = pair.columns(2) if show_returns else (pair, None)
     with left:
         ui.section_header("Exposure", _EXPOSURE_NOTE)
         charts.show(exposure, key=f"exposure_{run_id}_{account_id}")
