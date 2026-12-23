@@ -1412,6 +1412,9 @@ class _LateFunding:
             lambda: self.now["now"], timeframe=self.timeframe, **venue
         )
 
+    def strategy(self) -> Strategy:
+        return _Targets(self.targets)
+
     def start(self) -> None:
         self.runner = _funded_sim(
             self.venues,
@@ -1419,7 +1422,7 @@ class _LateFunding:
             self.store,
             self,
             timeframe=self.timeframe,
-            strategy=_Targets(self.targets),
+            strategy=self.strategy(),
         )
         self.runner._on_position_event = lambda event, sequence: self.events.update(
             {sequence: event}
@@ -1456,7 +1459,7 @@ class _LateFunding:
         data = data.set_index(["symbol", "datetime"])
         return Backtest(
             data,
-            _Targets(self.targets),
+            self.strategy(),
             initial_balance=100_000.0,
             cost_model=_cost_model(),
             data_source="test",

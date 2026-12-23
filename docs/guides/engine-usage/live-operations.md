@@ -97,6 +97,14 @@ migration or removal.
 Pending strategy decisions use an explicit `order_intents` or
 `portfolio_weights` type tag so simulation checkpoints preserve the public
 decision variant exactly across JSON storage and restart.
+
+A simulation cycle that raises goes back to its last checkpoint before the
+next poll retries it, so a retry in the same process does what a restart
+would: a queued decision is still queued, and nothing is filled, charged or
+decided twice. A checkpoint the store did not take is written again on every
+poll, and no new bar is processed until it lands. A live cycle keeps what it
+did, since its orders went out.
+
 The strategy instance itself is deliberately outside this checkpoint. If
 `Strategy.on_bar` raises, the same data event can be retried in the same
 process with any instance mutation from the failed call still present. A
