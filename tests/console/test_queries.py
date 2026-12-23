@@ -486,6 +486,24 @@ def test_a_switch_bars_prices_are_not_an_expiring_contracts() -> None:
     assert (100 * out["mfe"]).tolist() == pytest.approx(library["mfe"].tolist())
 
 
+def test_excursions_read_fills_that_name_a_contract_beside_fills_that_do_not() -> None:
+    """An account's earlier run traded a venue's alias, its next one a series librae rolls."""
+    at = pd.Timestamp("2026-11-10 07:00", tz="UTC")
+    switch = pd.Timestamp("2026-11-16 07:00", tz="UTC")
+    alias = _exit_event(switch, "MXFR1", 5.0) | {"run_id": "alias"}
+    rolled = _exit_event(switch, "TXR1", 5.0) | {"run_id": "rolled", "contract": "TX202611"}
+    # As the database reader builds them, so that a NULL beside text reads back as NaN.
+    rows = [event | {"entry_at": at} for event in (alias, rolled)]
+    events = pd.DataFrame([tuple(row.values()) for row in rows], columns=list(alias))
+    trades = queries.pooled_trades(events, pd.DataFrame())
+    assert trades["contract"].isna().tolist() == [True, False]
+
+    params, _ = queries.excursion_params(
+        trades, pd.DataFrame({"run_id": ["alias", "rolled"], "timeframe": ["D1", "D1"]})
+    )
+    assert params[7] == [False, True]
+
+
 def test_mae_and_mfe_are_moves_against_and_for_the_side_in_entry_price_terms() -> None:
     trades = pd.DataFrame(
         {

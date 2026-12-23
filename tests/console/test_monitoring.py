@@ -623,7 +623,7 @@ def test_a_zoomed_chart_reads_finer_bars_for_its_view_and_the_bars_control_still
 def test_a_strategy_trading_once_a_day_on_minute_bars_charts_hourly_bars(monkeypatch) -> None:
     from librae.console import charts
 
-    from tests.console.sample_data import _long_end, long_bars
+    from tests.console.sample_data import LONG_END, long_bars
 
     calls = []
 
@@ -640,12 +640,8 @@ def test_a_strategy_trading_once_a_day_on_minute_bars_charts_hourly_bars(monkeyp
     (spec,) = _specs(app)
     candles = spec["series"][0]["data"]
     assert len(candles) <= queries.MAX_POINTS
-    # The last hourly bar closes on the run's last minute bar, a weekday's, as the sample's
-    # end can fall on a weekend.
-    end = _long_end()
-    assert candles[-1][4] == pytest.approx(
-        long_bars(end - pd.Timedelta(days=4), end)["close"].iloc[-1]
-    )
+    # The last hourly bar closes on the run's last minute bar.
+    assert candles[-1][4] == pytest.approx(long_bars(LONG_END, LONG_END)["close"].iloc[-1])
     times = {row[0] for row in candles}
     # Each fill sits on the hourly bar that holds it.
     fills = [m for m in spec["markers"] if "at" in m]

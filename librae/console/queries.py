@@ -576,7 +576,7 @@ def _with_fill_prices(trades: pd.DataFrame, events: pd.DataFrame) -> pd.DataFram
 
     ``closed_trades`` keeps exits in event order, so a run's single-leg trades are its exits
     without a group, one for one. A multi-leg trade has no one price and keeps NaN. ``contract``
-    is None where the symbol is not a rolled series.
+    is missing, None or NaN, where the symbol is not a rolled series.
     """
     out = trades.assign(entry_price=np.nan, exit_price=np.nan, contract=None)
     if out.empty:
@@ -680,7 +680,7 @@ def excursion_params(trades: pd.DataFrame, timeframes: pd.DataFrame) -> tuple[tu
     exit_at = pd.to_datetime(single["exit_at"], utc=True)
     switch = pd.Series(
         [
-            contract_end(contract, start, end) if contract else None
+            contract_end(contract, start, end) if isinstance(contract, str) else None
             for contract, start, end in zip(single["contract"], entry_at, exit_at, strict=True)
         ],
         index=single.index,
