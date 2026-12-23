@@ -14,7 +14,7 @@ from librae.console import queries
 
 def signal_windows(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
     """``SIGNAL_WINDOWS``'s rows."""
-    times, _, _, lookback, *_, parts, from_open, _, _, _, horizon = params
+    times, _, _, lookback, *_, length, parts, from_open, _, _, _, horizon = params
     places = {ts: n for n, ts in enumerate(bars["ts"])}
     rows = []
     for at in sorted(pd.Timestamp(ts) for ts in times):
@@ -36,11 +36,12 @@ def signal_windows(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
                 if step or from_open:
                     highest, lowest = max(highest, bar.high), min(lowest, bar.low)
                 if step in parts or step == len(path) - 1:
-                    after = min(place + step + 2, len(bars) - 1)
+                    after = place + step + 2
+                    ended = bars["ts"].iloc[after] if after < len(bars) else bar.ts + length
                     row["steps"].append(step)
                     row["closes"].append(bar.close)
                     row["spans"].append(highest - lowest)
-                    row["ends"].append(int(bars["ts"].iloc[after].timestamp()))
+                    row["ends"].append(int(ended.timestamp()))
         rows.append(row)
     columns = ["ts", "volatility", "starts", "start_price", "steps", "closes", "spans", "ends"]
     return pd.DataFrame(rows, columns=columns)
@@ -63,7 +64,7 @@ def assert_same_windows(found: queries.Windows, expected: queries.Windows) -> No
 
 def average_bar(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
     """``AVERAGE_BAR``'s rows."""
-    from_open, _, _, since, every, _, lengths, changes, _ = params
+    bar_length, from_open, _, _, since, every, _, lengths, changes, _ = params
     if since is not None:
         bars = bars[bars["ts"] >= since].reset_index(drop=True)
     ts, price = bars["ts"].tolist(), bars["open" if from_open else "close"].to_numpy()
@@ -72,15 +73,14 @@ def average_bar(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
         moves = []
         for start in range(every - 1, len(bars) - length, every):
             last = start + length
-            end = ts[min(last + 1, len(bars) - 1)]
+            end = ts[last + 1] if last + 1 < len(bars) else ts[last] + bar_length
             if start and not any(ts[start] < change < end for change in changes):
                 moves.append(close[last] / price[start] - 1)
         if moves:
             up = sum(move > 0 for move in moves)
-            rows.append(
-                {"length": length, "change": np.mean(moves), "rises": up, "bars": len(moves)}
-            )
-    return pd.DataFrame(rows, columns=["length", "change", "rises", "bars"])
+            deviation = np.std(moves, ddof=1) if len(moves) > 1 else None
+            rows.append((length, np.mean(moves), deviation, up, len(moves)))
+    return pd.DataFrame(rows, columns=["length", "change", "deviation", "rises", "bars"])
 
 
 def signal_bars(bars: pd.DataFrame, signals: pd.DataFrame, params: tuple) -> pd.DataFrame:

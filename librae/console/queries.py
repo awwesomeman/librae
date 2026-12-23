@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
@@ -1373,7 +1373,7 @@ SIGNAL_BARS = """
 # its start that its prices are given at: the start bar, the steps asked for that the run reaches,
 # and its last bar where it ends before the window does. Each has the bar's ``closes``, how far
 # apart the highest and the lowest price from the start on are (``spans``), and when the bar
-# ``ends``, in epoch seconds: as the next one starts, which only the last bar stored cannot tell.
+# ``ends``, in epoch seconds: as the next one starts, or one bar later for the last bar stored.
 # ``volatility`` is the average bar's range up to the bar itself.
 #
 # Every window reads its own bars through the index, so memory does not grow with the run. Do not
@@ -1403,7 +1403,7 @@ SIGNAL_WINDOWS = """
         SELECT MAX(n) - 1 AS step, MIN(ts) AS starts, last(close, n) AS close,
                MAX(price) FILTER (WHERE n = 1) AS price,
                MAX(MAX(high)) OVER w - MIN(MIN(low)) OVER w AS span,
-               EXTRACT(EPOCH FROM LEAD(MIN(ts), 1, MAX(ts)) OVER w)::bigint AS ends
+               EXTRACT(EPOCH FROM LEAD(MIN(ts), 1, MAX(ts) + %s) OVER w)::bigint AS ends
         FROM (
           -- Of a start bar priced at its close, only that close counts.
           SELECT n, ts, close, width_bucket(n - 2, %s) AS part,
@@ -1438,7 +1438,7 @@ AVERAGE_BAR = """
     WITH kept AS MATERIALIZED (
       SELECT n, ts, ends, price, close
       FROM (
-        SELECT row_number() OVER w AS n, ts, COALESCE(LEAD(ts) OVER w, ts) AS ends, close,
+        SELECT row_number() OVER w AS n, ts, COALESCE(LEAD(ts) OVER w, ts + %s) AS ends, close,
                CASE WHEN %s THEN open ELSE close END AS price
         FROM (
           SELECT DISTINCT ON (ts) ts, open, close
@@ -1451,6 +1451,7 @@ AVERAGE_BAR = """
       WHERE n %% %s = ANY(%s)
     )
     SELECT length, AVG(last.close / start.price - 1) AS change,
+           STDDEV_SAMP(last.close / start.price - 1) AS deviation,
            COUNT(*) FILTER (WHERE last.close > start.price) AS rises, COUNT(*) AS bars
     FROM kept start
     CROSS JOIN unnest(%s) AS length
@@ -2287,8 +2288,8 @@ def times_like(
     A long run is not looked through for its bars at those times, so these are where one would be;
     ``SIGNAL_WINDOWS`` leaves out those with none. Where the days without a signal are more than
     ``MOST_OTHERS``, that many are drawn at random, each time of day as often as signals fired at
-    it. One drawn twice is there twice, or the times signals mostly fire at would count too little.
-    The second value says whether they are such a sample.
+    it. One drawn twice is there twice, as each draw counts. The second value says whether they are
+    such a sample.
     """
     zone = calendar_timezone(calendar_id)
     of_signals = _time_of_day(fired, calendar_id)
@@ -2301,7 +2302,7 @@ def times_like(
     if sampled:
         random = np.random.default_rng(0)
         day = random.integers(len(days), size=MOST_OTHERS)
-        clock = random.permutation(np.resize(of_signals, MOST_OTHERS))
+        clock = np.sort(of_signals)[np.arange(MOST_OTHERS) * len(fired) // MOST_OTHERS]
     else:
         day, clock = (grid.ravel() for grid in np.meshgrid(np.arange(len(days)), clocks))
     local = days[day] + pd.to_timedelta(clock, unit="s")
@@ -2360,12 +2361,18 @@ def _crosses(starts: np.ndarray, ends: np.ndarray, changes: pd.DatetimeIndex) ->
     return at.searchsorted(starts, side="right") < at.searchsorted(ends, side="left")
 
 
+def _ended(times: np.ndarray, timeframe: str) -> np.ndarray:
+    """When each bar ended: as the next one starts, or one bar later for the last."""
+    return np.append(times[1:], times[-1:] + np.timedelta64(_bar_length(timeframe), "s"))
+
+
 def measure_windows(
     bars: pd.DataFrame,
     at: pd.DatetimeIndex,
     changes: pd.DatetimeIndex,
     price_col: str,
     horizon: int,
+    timeframe: str,
 ) -> Windows:
     """The windows after the bars that start ``at`` these times, from a run's bars in memory."""
     ts = pd.DatetimeIndex(bars["ts"])
@@ -2376,7 +2383,7 @@ def measure_windows(
     times = _utc(bars["ts"])
     price, high, low, close = (bars[c].to_numpy(float) for c in (price_col, "high", "low", "close"))
     count, steps = len(bars), signal_steps(horizon)
-    ended = np.append(times[1:], times[-1:])
+    ended = _ended(times, timeframe)
     start = places + 1
     exists = start < count
     opened = np.full(len(at), np.nan)
@@ -2433,6 +2440,7 @@ def signal_window_params(
     at: pd.DatetimeIndex,
     price_col: str,
     horizon: int,
+    timeframe: str,
     *,
     with_volatility: bool = True,
 ) -> tuple:
@@ -2442,8 +2450,8 @@ def signal_window_params(
     """
     run, lookback = (run_id, symbol), volatility_bars(horizon) if with_volatility else 0
     before = (lookback, *run, lookback)
-    after = ([0, *signal_steps(horizon)], price_col == "open", *run, horizon + 2, horizon)
-    return (_times(at), *run, *before, *after)
+    path = ([0, *signal_steps(horizon)], price_col == "open", *run, horizon + 2)
+    return (_times(at), *run, *before, _bar_length(timeframe), *path, horizon)
 
 
 def read_windows(rows: pd.DataFrame, changes: pd.DatetimeIndex, horizon: int) -> Windows:
@@ -2503,20 +2511,31 @@ def average_bar_params(
     changes: pd.DatetimeIndex,
     price_col: str,
     horizon: int,
+    timeframe: str,
     every: int = 1,
 ) -> tuple:
     """``AVERAGE_BAR``'s parameters for ``signal_lengths``, from one bar in ``every``."""
     lengths = signal_lengths(horizon)
     kept = sorted({0, *(length % every for length in lengths)})
-    bars = (price_col == "open", run_id, symbol, _time(since), every, kept)
+    bars = (_bar_length(timeframe), price_col == "open", run_id, symbol, _time(since), every, kept)
     return (*bars, lengths, _times(changes), every)
 
 
-def read_average_bar(rows: pd.DataFrame, horizon: int) -> pd.DataFrame:
-    """``AVERAGE_BAR``'s rows as ``average_bar`` works them out."""
+def read_average_bar(rows: pd.DataFrame, horizon: int, every: int = 1) -> pd.DataFrame:
+    """``AVERAGE_BAR``'s rows as ``average_bar`` works them out, from one bar in ``every``.
+
+    A bar's own move is in as many of the windows as hold it. With one window in every so many,
+    that is one more for some bars than for others, and it is what the average is off by: nothing
+    where a window holds a multiple of so many bars, and as much as an average of that many
+    separate moves where it holds few.
+    """
     out = rows.set_index("length").astype(float).reindex(signal_lengths(horizon))
     out["bars"] = out["bars"].fillna(0)
     out["rises"] = out["rises"] / out["bars"].where(out["bars"] > 0)
+    held = (out.index.to_numpy() + 1) / every
+    uneven = held % 1 * (1 - held % 1) / held
+    error = 1.96 * out.pop("deviation") * np.sqrt(uneven / out["bars"])
+    out["error"] = error if every > 1 else 0.0
     return out
 
 
@@ -2526,16 +2545,18 @@ def average_bar(
     changes: pd.DatetimeIndex,
     price_col: str,
     horizon: int,
+    timeframe: str,
 ) -> pd.DataFrame:
     """What price did after every bar of a run, at each of ``signal_lengths``, from its bars.
 
-    ``change`` is the average, ``rises`` the share of ``bars`` price was higher after. Measured as
+    ``change`` is the average, ``rises`` the share of ``bars`` price was higher after, and
+    ``error`` half the 95% interval of ``change``: 0, as no bar is left out. Measured as
     ``measure_windows`` measures a signal, and on the bars since the run's first decision.
     """
     if not pd.isna(since):
         bars = bars[bars["ts"] >= since]
     times, price, close = _utc(bars["ts"]), bars[price_col].to_numpy(), bars["close"].to_numpy()
-    ended = np.append(times[1:], times[-1:])
+    ended = _ended(times, timeframe)
     rows = []
     for length in signal_lengths(horizon):
         start = np.arange(1, max(1, len(bars) - length))
@@ -2547,6 +2568,7 @@ def average_bar(
                 "change": change.mean() if some else np.nan,
                 "rises": (change > 0).mean() if some else np.nan,
                 "bars": len(change),
+                "error": 0.0,
             }
         )
     return pd.DataFrame(rows, index=signal_lengths(horizon), dtype=float)
@@ -2554,6 +2576,10 @@ def average_bar(
 
 def _time(ts: pd.Timestamp | None) -> datetime | None:
     return None if ts is None or pd.isna(ts) else pd.Timestamp(ts).to_pydatetime()
+
+
+def _bar_length(timeframe: str) -> timedelta:
+    return interval_to_timedelta(timeframe).to_pytimedelta()
 
 
 def _times(times: object) -> list[datetime]:
@@ -2567,7 +2593,8 @@ class SignalMoves:
     ``windows`` are the signals' own. ``period`` is which one each is in. ``usual`` is the average
     range at the signal's time of day in its period, over every bar there, with a signal or
     without, and ``similar`` the same over those that were as volatile before, at the last step.
-    ``usual_error`` is the standard error of ``usual``, 0 where it is not from a sample.
+    ``usual_error`` is the standard error of ``usual``, 0 where it is not from a sample, and
+    ``usual_from`` tells which signals share one average, and so its error.
     ``others`` counts the bars without a signal at those times, per step.
     """
 
@@ -2576,6 +2603,7 @@ class SignalMoves:
     period: np.ndarray
     usual: np.ndarray
     usual_error: np.ndarray
+    usual_from: np.ndarray
     similar: np.ndarray
     others: np.ndarray
     sampled: bool
@@ -2607,9 +2635,9 @@ def signal_moves(
     """Set the windows of the signals, ``fired`` on these bars, against all of ``windows``.
 
     Those are all the bars at the signals' times of day, with a signal or without. Or some are
-    ``drawn`` from them as ``times_like`` does: too few to average each time of day by itself, but
-    together as often at each as the signals are, so their one average stands for all. They are
-    also too few to tell which were as volatile before.
+    ``drawn`` from them as ``times_like`` does, and there are too few to tell which were as
+    volatile before. Either way each time of day has its own average, which counts as often as
+    signals fired at it: how many of its days have a bar does not matter.
 
     ``periods`` are the times a new period starts at: bars are compared within their own.
     """
@@ -2617,8 +2645,9 @@ def signal_moves(
     is_signal, ranges = ts.isin(fired), windows.ranges
     period = pd.DatetimeIndex(periods, tz="UTC").searchsorted(ts, side="right")
     similar = np.full(is_signal.sum(), np.nan)
+    usual_from = np.zeros(is_signal.sum(), dtype=int)
+    clocks, clock = np.unique(_time_of_day(ts, calendar_id), return_inverse=True)
     if drawn is None:
-        clocks, clock = np.unique(_time_of_day(ts, calendar_id), return_inverse=True)
         group = period * len(clocks) + clock
         usual = np.column_stack([_group_average(group, each)[is_signal] for each in ranges.T])
         usual_error = np.zeros(usual.shape)
@@ -2632,11 +2661,15 @@ def signal_moves(
     else:
         place = ts.get_indexer(drawn)
         place = place[place >= 0]
-        by_period = pd.DataFrame(ranges[place]).groupby(period[place])
-        usual, usual_error = (
-            each.reindex(period[is_signal]).to_numpy()
-            for each in (by_period.mean(), by_period.sem())
-        )
+        place = place[np.isfinite(ranges[place, -1])]
+        usual, usual_error = np.full((2, is_signal.sum(), ranges.shape[1]), np.nan)
+        for each in np.unique(period[is_signal]):
+            signals, draws = period[is_signal] == each, place[period[place] == each]
+            shared, of_draws = _times_together(clock[is_signal][signals], clock[draws])
+            by_time = pd.DataFrame(ranges[draws]).groupby(of_draws)
+            usual[signals] = by_time.mean().reindex(shared)
+            usual_error[signals] = by_time.sem().reindex(shared)
+            usual_from[signals] = usual_from.max() + 1 + shared
     return SignalMoves(
         steps=signal_steps(horizon),
         windows=Windows(
@@ -2648,10 +2681,28 @@ def signal_moves(
         period=period[is_signal],
         usual=usual,
         usual_error=usual_error,
+        usual_from=usual_from,
         similar=similar,
         others=np.isfinite(ranges[~is_signal]).sum(axis=0),
         sampled=drawn is not None,
     )
+
+
+def _times_together(signals: np.ndarray, draws: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Which average each signal, and each draw, belongs to by its time of day.
+
+    A time of day with fewer than ``FEW_SIGNALS`` draws shares one with the times next to it.
+    """
+    clocks, clock = np.unique(np.append(signals, draws), return_inverse=True)
+    counts = np.bincount(clock[len(signals) :], minlength=len(clocks))
+    average, held = np.zeros(len(clocks), dtype=int), 0
+    for n, count in enumerate(counts):
+        full = held >= FEW_SIGNALS
+        average[n] = average[max(0, n - 1)] + full
+        held = count + (0 if full else held)
+    if held < FEW_SIGNALS:  # the last few go with the ones before them
+        average = np.minimum(average, max(0, average[-1] - 1))
+    return average[clock[: len(signals)]], average[clock[len(signals) :]]
 
 
 def _group_average(group: np.ndarray, values: np.ndarray) -> np.ndarray:
@@ -2680,7 +2731,9 @@ def signal_summary(moves: SignalMoves, among: np.ndarray | None = None) -> pd.Da
         change, span = moves.windows.changes[whole, column], moves.windows.ranges[whole, column]
         windows = moves.apart(whole, column)
         usual = moves.usual[whole, column].mean() if len(span) else np.nan
-        sampling = 1.96 * moves.usual_error[whole, column].mean() if len(span) else 0.0
+        # Signals that share an average are off together, and the averages separately.
+        shared = np.bincount(moves.usual_from[whole], moves.usual_error[whole, column])
+        sampling = 1.96 * np.sqrt((shared**2).sum()) / max(1, len(span))
         rows.append(
             {
                 "signals": len(change),

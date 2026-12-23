@@ -38,12 +38,14 @@ class Case:
     decided_at: int | None = None
     periods_at: tuple[int, ...] = field(default_factory=tuple)
     every: int = 1
+    timeframe: str = "H1"
 
 
 def _clock(start: str, periods: int, freq: str) -> pd.DatetimeIndex:
     return pd.date_range(start, periods=periods, freq=freq, tz="UTC")
 
 
+_ALIAS = {"calendar_id": "XTAIFEX"}
 _NOVEMBER = _clock("2026-11-10 00:00", 1500, "10min")
 CASES = [
     Case("every bar of a short window", _clock("2026-03-01", 500, "h"), 5),
@@ -53,6 +55,9 @@ CASES = [
     Case("daily bars", _clock("2024-03-01", 400, "D"), 2, calendar_id="XNYS"),
     Case("a rolled series", _NOVEMBER, 12, calendar_id="XTAIFEX", rolled=True),
     Case("a venue alias", _NOVEMBER, 12, calendar_id="XTAIFEX"),
+    # The month last trades at 05:30, as the last bar of one starts and inside that of the other.
+    Case("ends as a contract changes", _clock("2026-11-17 05:30", 145, "10min"), 12, **_ALIAS),
+    Case("ends across a change", _clock("2026-11-16 21:00", 33, "h"), 5, fires=0.5, **_ALIAS),
     Case("buys only", _clock("2026-03-01", 500, "h"), 10, side=1, fires=0.3),
     Case("sells only", _clock("2026-03-01", 500, "h"), 10, side=-1, fires=0.3),
     Case("after a warm-up", _clock("2026-03-01", 500, "h"), 10, decided_at=200),
@@ -147,7 +152,7 @@ def check(cursor: object, case: Case, seed: int) -> int:
     since = None if case.decided_at is None else case.ts[case.decided_at]
     changes = queries.contract_changes(bars["ts"], case.calendar_id, rolled=case.rolled)
     assert len(changes) or case.calendar_id != "XTAIFEX"
-    how = (case.price_col, case.horizon)
+    how = (case.price_col, case.horizon, case.timeframe)
 
     def read(sql: str, params: tuple, key: str = "ts") -> pd.DataFrame:
         """The rows the database gives, once they are the reference's."""
@@ -186,7 +191,9 @@ def check(cursor: object, case: Case, seed: int) -> int:
     pd.testing.assert_frame_equal(one, other)
 
     params = queries.average_bar_params(RUN, SYMBOL, since, changes, *how, case.every)
-    average = queries.read_average_bar(read(queries.AVERAGE_BAR, params, "length"), case.horizon)
+    average = queries.read_average_bar(
+        read(queries.AVERAGE_BAR, params, "length"), case.horizon, case.every
+    )
     if case.every == 1:
         expected = queries.average_bar(held, since, changes, *how)
         pd.testing.assert_frame_equal(average, expected, check_names=False)

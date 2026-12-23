@@ -261,13 +261,16 @@ def _windows(
     _, changes = _spans(reading)
     bars = _bars(reading)
     if bars is not None:
-        return queries.measure_windows(bars, at, changes, reading.price_col, reading.horizon)
+        return queries.measure_windows(
+            bars, at, changes, reading.price_col, reading.horizon, reading.timeframe
+        )
     params = queries.signal_window_params(
         reading.run_id,
         reading.symbol,
         at,
         reading.price_col,
         reading.horizon,
+        reading.timeframe,
         with_volatility=with_volatility,
     )
     rows = reading.read(queries.SIGNAL_WINDOWS, params)
@@ -309,14 +312,14 @@ def _moves(reading: _Reading, periods: tuple[pd.Timestamp, ...] = ()) -> queries
 def _average_bar(reading: _Reading) -> tuple[pd.DataFrame, int]:
     """What price did after the average bar, and one in how many bars it is taken over."""
     since, changes = _spans(reading)
-    price_col, horizon, bars = reading.price_col, reading.horizon, _bars(reading)
+    horizon, bars = reading.horizon, _bars(reading)
+    how = (reading.price_col, horizon, reading.timeframe)
     if bars is not None:
-        return queries.average_bar(bars, since, changes, price_col, horizon), 1
+        return queries.average_bar(bars, since, changes, *how), 1
     every = queries.average_bar_every(_first_bar(reading), _last_bar(reading), reading.timeframe)
-    params = queries.average_bar_params(
-        reading.run_id, reading.symbol, since, changes, price_col, horizon, every
-    )
-    return queries.read_average_bar(reading.read(queries.AVERAGE_BAR, params), horizon), every
+    params = queries.average_bar_params(reading.run_id, reading.symbol, since, changes, *how, every)
+    rows = reading.read(queries.AVERAGE_BAR, params)
+    return queries.read_average_bar(rows, horizon, every), every
 
 
 def _stamp(ts: pd.Timestamp) -> str:
@@ -494,6 +497,9 @@ def _too_few(reading: _Reading, moves: queries.SignalMoves, windows: int) -> str
         return f"{total} {'signal' if total == 1 else 'signals'}{so_far}, {need}"
     ahead = _count(reading.horizon)
     if measured < queries.FEW_SIGNALS:
+        # Those left out for a contract change are counted, with the reason, in the line above.
+        if (moves.signals["crosses"] & ~moves.measured).any():
+            return f"{measured} of {total:,} signals can be measured over {ahead}, {need}"
         return f"{measured} of {total:,} signals have {ahead} after them, {need}"
     return f"only {windows} of {measured:,} signals are more than {ahead} apart, {need}"
 
@@ -551,16 +557,19 @@ def _direction(
     chosen, usual = summary.iloc[-1], average.iloc[-1]
     # With a signal on every bar, the average bar is the signals themselves.
     alone = usual["bars"] * every <= chosen["signals"]
-    error = chosen["change_error"]
+    # An average bar taken over some of the bars is off by a little too.
+    off = np.interp(summary.index, average.index, average["error"])
+    summary = summary.assign(change_error=np.hypot(summary["change_error"], off))
+    error = summary["change_error"].iloc[-1]
     difference = chosen["change"] - usual["change"]
     if few:
         answer = _FEW_ANSWER
     elif alone:
         answer = _ALONE_ANSWER
     elif abs(difference) <= error:
-        answer = "No clear direction"
+        answer = "No clear difference from the average bar"
     else:
-        answer = f"Price tends to {'rise' if difference > 0 else 'fall'}"
+        answer = f"{'Higher' if difference > 0 else 'Lower'} than after the average bar"
     decimals = _decimals(math.nan if few else error)
     ahead = _count(reading.horizon)
     _panel_head("Which way does price go?", answer)
@@ -572,7 +581,7 @@ def _direction(
             charts.signal_groups(
                 starts,
                 groups["change"] - usual["change"],
-                groups["change_error"],
+                np.hypot(groups["change_error"], usual["error"]),
                 reference=0.0,
                 reference_name="No difference",
                 percent=True,
@@ -582,8 +591,8 @@ def _direction(
             theme=None,
         )
         _panel_note(
-            f"Signals split into {len(starts)} equal groups, oldest first, {ahead} later. Mostly "
-            "on one side of the line means it held up over time."
+            f"Signals split into {len(starts)} equal groups, oldest first, {ahead} later. Above the "
+            "line, price was higher than after the average bar of the whole run."
         )
     else:
         st.plotly_chart(
@@ -629,7 +638,7 @@ def _direction_reading(
             f"{text}Every bar of this run has a signal, so there is no other bar to compare with."
         )
     found = (
-        "inside it, so there is no clear direction"
+        "inside it, so there is no clear difference"
         if inside
         else "outside it, so the difference is unlikely to be chance"
     )
@@ -658,7 +667,7 @@ def _volatility(
     elif alone:
         answer = _ALONE_ANSWER
     elif abs(chosen["times"] - 1) <= error:
-        answer = "About as much as usual"
+        answer = "No clear difference from usual"
     else:
         answer = f"{'More' if chosen['times'] > 1 else 'Less'} than usual"
     lengths = queries.signal_lengths(reading.horizon)

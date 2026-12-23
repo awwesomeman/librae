@@ -454,10 +454,13 @@ trades, or 24 bars where there are none. From the top:
   shaded and the hours the market was closed are marked. A long look-ahead is drawn in
   coarser candles, which a caption says.
 - **Which way does price go?** The average change after a signal, against the average
-  bar: every bar of the run since its first decision, with a signal or without.
+  bar: every bar of the run since its first decision, with a signal or without. The answer
+  is about the difference: price can rise after a signal and still be lower than after the
+  average bar.
 - **How much does price move?** The average distance between the highest and lowest
   price on the way, against every bar at the same time of day, with a signal or
-  without, in the time zone of the symbol's calendar. The note under the chart repeats
+  without, in the time zone of the symbol's calendar. Each time of day is averaged by
+  itself and counts as often as signals fired at it. The note under the chart repeats
   the ratio over only those bars whose average range before was in the same fifth, over
   as many bars as the look-ahead within `queries.VOLATILITY_BARS`, so a signal that
   merely follows recent volatility falls back toward 1.00×. The match is coarse and
@@ -473,8 +476,8 @@ errors either side of the signals' average; the shorter lengths in the table do 
 change it. Signals closer together than a length share most of its bars, so the standard
 error divides by the signals that do not overlap: taken in order, each window starting
 after the last one counted has ended. With fewer than `queries.FEW_SIGNALS` of them the page gives no
-answer, interval or chart. The interval leaves out the average bar's own uncertainty,
-which is small next to the signals' in a long run.
+answer, interval or chart. An interval that takes in no difference does not show there is
+none, only that these signals cannot tell.
 
 A signal's sign is the side of the position it opens or closes, as
 [the schema](../architecture/database.md#signal-inputs) says. A run that stores both
@@ -491,7 +494,7 @@ storing are not told apart and count.
 A TAIFEX index futures series jumps where it goes over to its next contract, and
 stored bars do not name theirs. A look-ahead that crosses the change is left out, for
 signals and for the bars they are compared with, and the page says how many signals
-that was. The time comes from the exchange calendar: the start of the roll session for a
+that was. The run's newest bar counts as ending one bar after it starts. The time comes from the exchange calendar: the start of the roll session for a
 series librae rolls, which its fills show by naming their contract, and the
 expiring month's last trade for a venue's alias. A rolled series that has not
 filled yet is read as an alias, and other markets' futures are not checked, nor
@@ -503,12 +506,14 @@ each window through the index, `queries.AVERAGE_BAR` passes over the bars once, 
 console works out the same figures from their rows. Two of them are then samples, which
 the page says:
 
-- The average bar counts one bar in so many, by the run's length. Neighbouring bars'
-  windows are nearly the same, so this moves the average by far less than the interval.
+- The average bar counts one bar in so many, by the run's length.
 - Signals at many times of day have too many other bars at those times to read each. Up
   to `queries.MOST_OTHERS` are drawn at random, each time of day as often as signals fired
-  at it. Their own error is added to the interval, and the comparison over bars that were
-  as volatile before is left out.
+  at it. A time with fewer than `queries.FEW_SIGNALS` draws shares an average with the ones
+  beside it. The comparison over bars that were as volatile before is left out.
+
+What each average can be off by for being a sample is added to the interval. For the average
+bar that counts where many signals look a few bars ahead, and hardly at a long look-ahead.
 
 The newest signals are measured first, so the price chart and the latest signals of a
 long run are drawn before its averages. The more signals and the longer the look-ahead,

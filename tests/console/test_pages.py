@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import importlib
 import json
 import re
@@ -585,10 +586,10 @@ def test_the_signal_page_prints_the_figures_the_queries_work_out(run_id, monkeyp
     bars, signals = sample(run_id)
     fired, none = signals["entry"], pd.DatetimeIndex([], tz="UTC")
     at = queries.bars_at_times_of(pd.DatetimeIndex(bars["ts"]), fired, "24/7", None)
-    windows = queries.measure_windows(bars, at, none, "open", 24)
+    windows = queries.measure_windows(bars, at, none, "open", 24, "H1")
     moves = queries.signal_moves(windows, fired, "24/7", 24)
     summary = queries.signal_summary(moves)
-    average = queries.average_bar(bars, None, none, "open", 24)
+    average = queries.average_bar(bars, None, none, "open", 24, "H1")
 
     direction, volatility, _ = _figure_rows(app)
     lengths = {"1 bar": 1, "6 bars": 6, "12 bars": 12, "24 bars": 24}
@@ -633,7 +634,34 @@ def test_a_long_runs_averages_say_what_they_are_taken_over(monkeypatch) -> None:
     assert "Average bar: one in every 7 bars in this run, with or without a signal." in text
     assert "The usual range is from a random sample of the bars at these times of day." in text
     assert "already this volatile" not in text
-    assert "<p>No clear direction</p>" in text and "<p>More than usual</p>" in text
+    assert "<p>No clear difference from the average bar</p>" in text
+    assert "<p>More than usual</p>" in text
+
+
+def test_an_average_over_some_bars_widens_the_interval_by_its_own_error(monkeypatch) -> None:
+    def far_off(rows: pd.DataFrame) -> pd.DataFrame:
+        return rows.assign(deviation=100 * rows["deviation"])
+
+    monkeypatch.setattr(queries, "MOST_BARS", 1_000)
+    monkeypatch.setattr(queries, "AVERAGE_BARS", 1_000)
+    app = _signal_page(monkeypatch, "run-signal-direction")
+    assert "<p>Higher than after the average bar</p>" in _page_text(app)
+    db.backtest_query.clear()
+    app = _signal_page(monkeypatch, "run-signal-direction", AVERAGE_BAR=far_off)
+    assert "<p>No clear difference from the average bar</p>" in _page_text(app)
+    assert "At 24 bars the dashed line is inside it" in _page_text(app)
+    difference, error = (float(n) for n in re.findall(r"[\d.]+", _figure_rows(app)[0][-1][3]))
+    assert error > difference
+    # And so are each group's.
+    app.number_input(key="librae_signal_ahead_run-signal-direction_BTCUSDT").set_value(3).run()
+    app.segmented_control(key="librae_signal_view").set_value("Over time").run()
+    figure = json.loads(app.get("plotly_chart")[0].proto.spec)
+    (trace,) = [each for each in figure["data"] if "error_y" in each]
+    values, errors = (
+        np.frombuffer(base64.b64decode(each["bdata"]), each["dtype"])
+        for each in (trace["y"], trace["error_y"]["array"])
+    )
+    assert len(values) == 5 and (abs(values) < errors).all()
 
 
 def test_the_signal_page_answers_from_the_interval_and_keeps_its_order(monkeypatch) -> None:
@@ -645,8 +673,8 @@ def test_the_signal_page_answers_from_the_interval_and_keeps_its_order(monkeypat
         "What usually happens next</h2>",
         "Measured on all 200 signals, 2026-01-04 to 2026-11-27.",
         "Average bar: every bar in this run, with or without a signal.",
-        "Which way does price go?</h3><p>Price tends to rise</p>",
-        "How much does price move?</h3><p>About as much as usual</p>",
+        "Which way does price go?</h3><p>Higher than after the average bar</p>",
+        "How much does price move?</h3><p>No clear difference from usual</p>",
         "Latest signals</h2>",
     ]
     assert [text.find(part) for part in parts] == sorted(text.find(part) for part in parts)
@@ -657,8 +685,25 @@ def test_the_signal_page_answers_from_the_interval_and_keeps_its_order(monkeypat
     assert "Total Return" not in text and "Equity" not in text
 
     text = unescape(_page_text(_signal_page(monkeypatch, "run-signal-volatility")))
-    assert "<p>No clear direction</p>" in text and "<p>More than usual</p>" in text
+    assert "<p>No clear difference from the average bar</p>" in text
+    assert "<p>More than usual</p>" in text
     assert "At 24 bars the dashed line is inside it" in text
+
+
+def test_a_rise_smaller_than_the_average_bars_is_not_called_a_fall(monkeypatch) -> None:
+    """Price rises after every bar, and less after a signal."""
+    bars, signals = sample("run-signal-random")
+    held = np.zeros(len(bars))
+    for place in bars.index[bars["ts"].isin(signals["entry"])]:
+        held[place + 1 : place + 13] = 1
+    rising = np.exp(np.cumsum(0.002 - 0.001 * held))
+    bars = bars.assign(**{name: bars[name] * rising for name in ("open", "high", "low", "close")})
+    _sampled(monkeypatch, bars, **signals)
+    app = _signal_page(monkeypatch, "run-signal-random")
+    (*_, (_, after, _, difference)), *_ = _figure_rows(app)
+    assert after.startswith("+") and difference.startswith("−")
+    text = _page_text(app)
+    assert "<p>Lower than after the average bar</p>" in text and "fall" not in text
 
 
 def test_only_the_chosen_length_decides_the_answer(monkeypatch) -> None:
@@ -670,7 +715,7 @@ def test_only_the_chosen_length_decides_the_answer(monkeypatch) -> None:
     assert [row[0] for row in direction] == ["1 bar", "50 bars", "100 bars", "200 bars"]
     difference, error = (float(n) for n in re.findall(r"[\d.]+", direction[0][3]))
     assert difference > error  # one bar ahead, on its own, would be called a rise
-    assert "<p>No clear direction</p>" in _page_text(app)
+    assert "<p>No clear difference from the average bar</p>" in _page_text(app)
 
 
 def test_the_signals_are_measured_as_far_as_the_run_holds(monkeypatch) -> None:
@@ -698,7 +743,7 @@ def test_over_time_splits_the_same_signals_into_equal_groups(monkeypatch) -> Non
     assert not app.exception
     text = _page_text(app)
     # Six groups of 33 would do, but for the signals that overlap; five have 30 without them.
-    assert "Signals split into 5 equal groups, oldest first, 3 bars later." in text
+    assert "Signals split into 5 equal groups, oldest first, 3 bars later. Above the line" in text
     assert "The same 5 groups, each compared with the same time of day in its own period." in text
     figures = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
     for figure in figures:
@@ -949,6 +994,22 @@ def test_a_window_across_a_futures_contract_change_is_left_out_and_said(monkeypa
     found = re.search(r"Measured on (\d+) of 200 signals", text)
     crossing = re.search(r"(\d+) left out: a futures contract change falls within their 24", text)
     assert int(found[1]) + int(crossing[1]) == 200 and int(crossing[1]) > 0
+
+
+def test_signals_left_out_for_a_contract_change_are_not_said_to_lack_bars(monkeypatch) -> None:
+    """All of them fire within 24 bars of a change, with months of bars to come."""
+    bars, _ = sample("run-signal-random")
+    changes = queries.contract_changes(bars["ts"], "XTAIFEX", rolled=False)
+    before = bars["ts"].searchsorted(changes[2:10])
+    fired = bars["ts"].iloc[np.add.outer(before, np.arange(-20, -2)).ravel()]
+    _sampled(monkeypatch, bars, entry=fired)
+
+    def futures(rows: pd.DataFrame) -> pd.DataFrame:
+        return rows.assign(calendar_id="XTAIFEX", session_mode="extended")
+
+    text = _page_text(_signal_page(monkeypatch, "run-signal-random", LATEST_MARKS=futures))
+    assert "0 of 144 signals can be measured over 24 bars, at least 30 needed." in text
+    assert "144 left out: a futures contract change falls within their 24 bars." in text
 
 
 def test_the_latest_signals_say_what_became_of_each(monkeypatch) -> None:

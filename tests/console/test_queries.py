@@ -712,7 +712,7 @@ def _every_window(
 ) -> queries.Windows:
     """The window after every bar."""
     at, changes = pd.DatetimeIndex(bars["ts"]), pd.DatetimeIndex(changes, tz="UTC")
-    return queries.measure_windows(bars, at, changes, price_col, horizon)
+    return queries.measure_windows(bars, at, changes, price_col, horizon, "H1")
 
 
 def _moves(
@@ -733,7 +733,7 @@ def _moves(
     known = queries.signal_bars(bars, signals, side, since)
     at = queries.bars_at_times_of(pd.DatetimeIndex(bars["ts"]), known, calendar_id, since)
     changes = queries.contract_changes(bars["ts"], calendar_id, rolled=rolled)
-    windows = queries.measure_windows(bars, at, changes, price_col, horizon)
+    windows = queries.measure_windows(bars, at, changes, price_col, horizon, "H1")
     return queries.signal_moves(windows, known, calendar_id, horizon, periods=periods)
 
 
@@ -747,7 +747,7 @@ def _average(
 ) -> pd.Series:
     """What followed the average bar, over the whole horizon."""
     changes = queries.contract_changes(bars["ts"], calendar_id, rolled=rolled)
-    return queries.average_bar(bars, since, changes, "open", horizon).iloc[-1]
+    return queries.average_bar(bars, since, changes, "open", horizon, "H1").iloc[-1]
 
 
 def test_the_signal_figures_match_ones_worked_out_by_hand() -> None:
@@ -956,9 +956,9 @@ def test_a_long_runs_windows_are_the_ones_measured_from_its_bars(horizon, price_
     at = pd.DatetimeIndex(bars["ts"].iloc[[0, 5, *range(130, 160), 399, 400, 650, 675, 678, 679]])
     asked = at.append(pd.DatetimeIndex([bars["ts"].iloc[-1] + pd.Timedelta(days=1)]))
 
-    params = queries.signal_window_params("run", "S", asked, price_col, horizon)
+    params = queries.signal_window_params("run", "S", asked, price_col, horizon, "H1")
     read = queries.read_windows(signal_reference.signal_windows(bars, params), changes, horizon)
-    measured = queries.measure_windows(bars, at, changes, price_col, horizon)
+    measured = queries.measure_windows(bars, at, changes, price_col, horizon, "H1")
     signal_reference.assert_same_windows(read, measured)
     assert measured.rows["crosses"].any() and not measured.rows["crosses"].all()
     assert (measured.measured.any() and not measured.measured.all()) or horizon == 400
@@ -967,7 +967,7 @@ def test_a_long_runs_windows_are_the_ones_measured_from_its_bars(horizon, price_
 def test_windows_without_a_bar_after_the_signal_are_read_as_not_there() -> None:
     bars = _days([(101, 99, 100)] * 3)
     last = pd.DatetimeIndex(bars["ts"].tail(1))
-    params = queries.signal_window_params("run", "S", last, "open", 5)
+    params = queries.signal_window_params("run", "S", last, "open", 5, "D1")
     rows = signal_reference.signal_windows(bars, params)
     for asked in (rows, rows.head(0)):
         read = queries.read_windows(asked, last[:0], 5)
@@ -1003,17 +1003,97 @@ def test_a_sample_of_the_other_bars_gives_the_usual_range_within_its_error(monke
     times, sampled = queries.times_like(fired, "24/7", ts[0], ts[-1])
     assert sampled and len(times) <= 2_000 and not times.is_unique
     at = ts[ts.isin(fired.union(times.unique()))]
-    windows = queries.measure_windows(bars, at, changes, "open", 6)
+    windows = queries.measure_windows(bars, at, changes, "open", 6, "H1")
     moves = queries.signal_moves(windows, fired, "24/7", 6, drawn=times)
     drawn = queries.signal_summary(moves).iloc[-1]
-    error = 1.96 * moves.usual_error[0, -1]
     assert drawn["range"] == exact["range"] and drawn["change"] == exact["change"]
+    # What a sample adds to the doubt is in the interval, and it cannot tell a bar's like.
+    error = np.sqrt(
+        (drawn["times_error"] * drawn["usual"]) ** 2 - (exact["times_error"] * exact["usual"]) ** 2
+    )
     assert 0 < error < 0.03 * exact["usual"]
     assert abs(drawn["usual"] - exact["usual"]) < error
-    # What a sample adds to the doubt is in the interval, and it cannot tell a bar's like.
-    of_signals = exact["times_error"] * exact["usual"]
-    assert drawn["times_error"] == pytest.approx(np.hypot(of_signals, error) / drawn["usual"])
     assert moves.sampled and np.isnan(queries.similar_times(moves))
+
+
+@pytest.fixture
+def two_halves(monkeypatch) -> tuple[pd.DataFrame, pd.DatetimeIndex]:
+    """Bars whose range is 1% through one half of the day and 3% through the other, and signals
+    that carry nothing. They fire mostly in the calm half at first and mostly in the other at last.
+
+    The calm half trades from a third of the run on. There are more signals than draws, and too
+    many times of day to average the draws at each by itself.
+    """
+    ts = pd.date_range("2026-01-01", periods=24_000, freq="10min", tz="UTC")
+    calm = ts.hour < 12
+    ts = ts[~calm | (np.arange(len(ts)) >= 8_000)]
+    calm, along = ts.hour < 12, np.arange(len(ts)) / len(ts)
+    half = np.where(calm, 0.5, 1.5)
+    bars = pd.DataFrame({"ts": ts, "open": 100.0, "close": 100.0})
+    bars = bars.assign(high=100 + half, low=100 - half)
+    fires = np.random.default_rng(3).random(len(ts)) < 0.6 * np.where(calm, 1 - along, along)
+    monkeypatch.setattr(queries, "MOST_OTHERS", 2_500)
+    assert fires.sum() > 1.5 * queries.MOST_OTHERS
+    return bars, ts[fires & (np.arange(len(ts)) < len(ts) - 2)]
+
+
+def _drawn(
+    bars: pd.DataFrame, fired: pd.DatetimeIndex, periods: tuple[pd.Timestamp, ...] = ()
+) -> queries.SignalMoves:
+    """One bar ahead, against a random draw of the bars at the signals' times of day."""
+    ts = pd.DatetimeIndex(bars["ts"])
+    times, sampled = queries.times_like(fired, "24/7", ts[0], ts[-1])
+    assert sampled
+    at = ts[ts.isin(fired.union(times.unique()))]
+    windows = queries.measure_windows(bars, at, ts[:0], "open", 1, "M10")
+    return queries.signal_moves(windows, fired, "24/7", 1, periods=periods, drawn=times)
+
+
+def test_a_sample_counts_each_time_of_day_as_often_as_signals_fired_at_it(two_halves) -> None:
+    """However few of its days have a bar, and whether they fired early in the run or late."""
+    bars, fired = two_halves
+    exact = queries.signal_summary(_moves(pd.Series(fired), bars, 1)).iloc[-1]
+    moves = _drawn(bars, fired)
+    drawn = queries.signal_summary(moves).iloc[-1]
+    assert exact["times"] == pytest.approx(1.0, abs=0.01)
+    assert drawn["times"] == pytest.approx(1.0, abs=0.02)
+    # Each average is over enough draws to have an error of its own.
+    assert np.isfinite(moves.usual_error).all() and len(np.unique(moves.usual_from)) > 10
+
+
+def test_a_sample_is_drawn_at_the_times_of_every_signal_not_of_the_oldest(two_halves) -> None:
+    bars, fired = two_halves
+    # Only the newest signals fire at this time of day, which is one in five of them.
+    late = pd.date_range(fired[-1].normalize(), periods=len(fired) // 4, freq="D", tz="UTC")
+    fired = fired.append(late + pd.Timedelta(hours=3, minutes=5))
+    times, sampled = queries.times_like(fired, "24/7", bars["ts"][0], fired[-1])
+    assert sampled
+    for ours, share in ((times.minute == 5, 0.2), (times.hour >= 12, (fired.hour >= 12).mean())):
+        assert ours.mean() == pytest.approx(share, abs=0.03)
+
+
+def test_a_sample_is_weighted_by_each_periods_own_signals(two_halves) -> None:
+    bars, fired = two_halves
+    periods = tuple(fired[len(fired) * n // 5] for n in range(1, 5))
+    exact = queries.signal_group_summary(_moves(pd.Series(fired), bars, 1, periods=periods))
+    drawn = queries.signal_group_summary(_drawn(bars, fired, periods))
+    # Signals go from the calm half of the day to the other, and what is usual goes with them.
+    assert exact["usual"].iloc[-1] > 1.3 * exact["usual"].min()
+    assert drawn["times"].tolist() == pytest.approx([1.0] * 5, abs=0.05)
+
+
+def test_times_of_day_with_few_draws_share_an_average_with_the_ones_beside_them() -> None:
+    draws = np.repeat([1, 2, 3, 4, 5, 6], [30, 10, 25, 200, 29, 3])
+    of_signals, of_draws = queries._times_together(np.array([1, 2, 3, 4, 5, 6, 7]), draws)
+    # The last times have 32 draws together; time 7 has none and goes with them.
+    assert of_signals.tolist() == [0, 1, 1, 2, 3, 3, 3]
+    assert np.bincount(of_draws).tolist() == [30, 35, 200, 32]
+    # Too few at the end to stand alone go with the ones before, and too few in all make one.
+    assert queries._times_together(np.array([1, 2]), np.repeat([1, 2], [40, 5]))[0].tolist() == [
+        0,
+        0,
+    ]
+    assert queries._times_together(np.array([1, 2]), np.array([1]))[0].tolist() == [0, 0]
 
 
 def test_a_sample_is_split_into_periods_as_the_signals_are(monkeypatch) -> None:
@@ -1024,7 +1104,7 @@ def test_a_sample_is_split_into_periods_as_the_signals_are(monkeypatch) -> None:
     monkeypatch.setattr(queries, "MOST_OTHERS", 2_000)
     times, _ = queries.times_like(signals["entry"], "24/7", ts[0], ts[-1])
     at = ts[ts.isin(signals["entry"].union(times.unique()))]
-    windows = queries.measure_windows(bars, at, ts[:0], "open", 6)
+    windows = queries.measure_windows(bars, at, ts[:0], "open", 6, "H1")
     drawn = queries.signal_group_summary(
         queries.signal_moves(windows, signals["entry"], "24/7", 6, periods=half, drawn=times)
     )
@@ -1038,18 +1118,36 @@ def test_a_long_runs_average_bar_is_the_one_measured_from_its_bars(every) -> Non
     bars, _ = sample("run-signal-direction")
     changes = pd.DatetimeIndex([bars["ts"][4000]])
     since, horizon = bars["ts"][100], 24
-    params = queries.average_bar_params("run", "S", since, changes, "open", horizon, every)
-    read = queries.read_average_bar(signal_reference.average_bar(bars, params), horizon)
-    exact = queries.average_bar(bars, since, changes, "open", horizon)
+    params = queries.average_bar_params("run", "S", since, changes, "open", horizon, "H1", every)
+    read = queries.read_average_bar(signal_reference.average_bar(bars, params), horizon, every)
+    exact = queries.average_bar(bars, since, changes, "open", horizon, "H1")
     if every == 1:
         pd.testing.assert_frame_equal(read, exact, check_names=False)
         return
     assert read["bars"].tolist() == pytest.approx((exact["bars"] / every).tolist(), abs=1)
-    # Next to the half interval of 200 signals, what skipping bars loses is small.
-    fired = pd.Series(sample("run-signal-direction")[1]["entry"])
-    error = queries.signal_summary(_moves(fired, bars, horizon))["change_error"][horizon]
-    assert abs(read["change"] - exact["change"]).max() < 0.1 * error
     assert abs(read["rises"] - exact["rises"]).max() < 0.03
+
+
+def test_an_average_over_some_bars_says_how_far_off_it_is() -> None:
+    """Beside the average over every bar, counting from another bar each time."""
+    every, horizon, off, said = 7, 24, [], []
+    for seed in range(12):
+        move = np.random.default_rng(seed).normal(0, 0.001, 2_000)
+        ts = pd.date_range("2026-01-01", periods=len(move), freq="h", tz="UTC")
+        close = 100 * np.exp(np.cumsum(move))
+        bars = pd.DataFrame({"ts": ts, "open": np.r_[100.0, close[:-1]], "close": close})
+        exact = queries.average_bar(bars, None, ts[:0], "open", horizon, "H1")
+        assert (exact["error"] == 0).all()
+        params = queries.average_bar_params("run", "S", None, [], "open", horizon, "H1", every)
+        for first in range(every):
+            rows = signal_reference.average_bar(bars[first:].reset_index(drop=True), params)
+            read = queries.read_average_bar(rows, horizon, every)
+            off.append(read["change"] - exact["change"])
+            said.append(read["error"])
+    found, told = pd.DataFrame(off).pow(2).mean() ** 0.5 * 1.96, pd.DataFrame(said).mean()
+    assert (found / told)[[1, 12, 24]].tolist() == pytest.approx([1.0] * 3, abs=0.25)
+    # Six bars ahead is seven bars held: one window in seven has every bar in as many of them.
+    assert told[6] == 0 and found[6] < 0.2 * found[1]
 
 
 def test_the_average_bar_skips_more_bars_the_longer_the_run() -> None:
@@ -1070,9 +1168,9 @@ def test_volatility_before_a_signal_is_read_over_the_window_within_bounds() -> N
 
 def test_nothing_is_averaged_over_a_run_with_no_whole_window() -> None:
     bars = _days([(101, 99, 100)] * 3)
-    params = queries.average_bar_params("run", "S", None, [], "open", 5)
+    params = queries.average_bar_params("run", "S", None, [], "open", 5, "D1")
     read = queries.read_average_bar(signal_reference.average_bar(bars, params), 5)
-    exact = queries.average_bar(bars, None, pd.DatetimeIndex([], tz="UTC"), "open", 5)
+    exact = queries.average_bar(bars, None, pd.DatetimeIndex([], tz="UTC"), "open", 5, "D1")
     pd.testing.assert_frame_equal(read, exact, check_names=False)
     assert read["bars"].tolist() == [1, 0, 0] and read["change"].isna().tolist() == [0, 1, 1]
 
@@ -1159,6 +1257,39 @@ def test_a_futures_contract_change_is_not_a_move(change, rolled) -> None:
     assert average["bars"] == 5 and average["change"] == 0.0
     # Any other market's bars are one instrument throughout.
     assert queries.contract_changes(bars["ts"], "24/7", rolled=rolled).empty
+
+
+@pytest.mark.parametrize(
+    ("last_start", "freq", "timeframe", "crosses"),
+    [
+        (_LAST_TRADE, "10min", "M10", True),  # the next contract's first bar
+        (_LAST_TRADE - pd.Timedelta(minutes=45), "h", "H1", True),  # on both contracts
+        (_LAST_TRADE - pd.Timedelta(minutes=10), "10min", "M10", False),  # ends as it changes
+    ],
+)
+def test_a_contract_change_at_the_newest_bar_is_not_a_move_either(
+    last_start, freq, timeframe, crosses
+) -> None:
+    """No later bar shows when that one ends."""
+    ts = pd.date_range(end=last_start, periods=6, freq=freq)
+    price = np.where(np.arange(6) < 5, 20_000.0, 19_850.0 if crosses else 20_000.0)
+    bars = pd.DataFrame({"ts": ts, "open": price, "high": price, "low": price, "close": price})
+    changes = queries.contract_changes(bars["ts"], "XTAIFEX", rolled=False)
+    params = queries.signal_window_params("run", "S", ts, "open", 2, timeframe)
+    for windows in (
+        queries.measure_windows(bars, ts, changes, "open", 2, timeframe),
+        queries.read_windows(signal_reference.signal_windows(bars, params), changes, 2),
+    ):
+        assert windows.measured.tolist() == [True, True, not crosses, False, False, False]
+        assert windows.rows["crosses"].tolist()[2:4] == [crosses, crosses]
+        assert np.nanmax(abs(windows.changes)) == 0.0
+    params = queries.average_bar_params("run", "S", None, changes, "open", 2, timeframe)
+    for average in (
+        queries.average_bar(bars, None, changes, "open", 2, timeframe),
+        queries.read_average_bar(signal_reference.average_bar(bars, params), 2),
+    ):
+        assert average["change"].tolist() == [0.0, 0.0]
+        assert average["bars"].tolist() == ([3, 2] if crosses else [4, 3])
 
 
 @pytest.mark.parametrize("rolled", [True, False])
