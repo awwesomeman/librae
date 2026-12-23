@@ -43,6 +43,7 @@ STRATEGY_HEAD_MODE_KEY = "librae_head_mode_strategy"
 SIGNAL_HEAD_MODE_KEY = "librae_head_mode_signal"
 SIGNAL_RUN_KEY = "librae_signal_run_id"
 _PENDING_SIGNAL_KEY = "librae_pending_signal_run_id"
+_CARD_PICKED_KEY = "librae_card_picked"
 
 
 @dataclass(frozen=True)
@@ -97,17 +98,43 @@ def _remember(name: str | None = None, mode: str | None = None) -> None:
 def _choose_strategy(name: str, run_id: str, run_key: str) -> None:
     _remember(name)
     st.session_state[run_key] = run_id
+    st.session_state[_CARD_PICKED_KEY] = True
 
 
 def _choose_mode(widget_key: str) -> None:
     _remember(mode=st.session_state[widget_key])
 
 
-def _strategy_cards(cards: pd.DataFrame, chosen: str | None, run_key: str) -> None:
+def _cards(mode: str, *, signal: bool) -> pd.DataFrame:
+    """The cards of one mode, a sim or live one with its deployment's figures."""
+    # A strategy card shows the strategy's newest run of the mode, which the _LATEST reads
+    # cover. A signal card shows its newest run with signals, which can be older.
+    runs_sql, overview, marks = (
+        (queries.SIGNAL_RUNS, queries.ACCOUNT_OVERVIEW, queries.RECENT_MARKS)
+        if signal
+        else (queries.RUNS, queries.ACCOUNT_OVERVIEW_LATEST, queries.RECENT_MARKS_LATEST)
+    )
+    cards = queries.strategy_cards(
+        db.query(runs_sql, (queries.RECENT_RUNS,)),
+        db.query(overview, (queries.RECENT_RUNS,)),
+        db.query(marks, (queries.RECENT_RUNS,)),
+        now(),
+        mode,
+    )
+    return queries.with_deployment_returns(cards, deployment_histories(cards))
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def _strategy_cards(mode: str, name_key: str, run_key: str, *, signal: bool) -> None:
     """The strategies of the chosen mode as one card each in a sideways-scrolling row.
 
-    A card opens the run it describes.
+    A card opens the run it describes. It refreshes with the Performance section's figures,
+    so the two show one equity.
     """
+    if st.session_state.pop(_CARD_PICKED_KEY, False):
+        st.rerun()  # a click reruns only this fragment; the page below shows the choice too
+    cards = _cards(mode, signal=signal)
+    chosen = st.session_state.get(name_key)
     with st.container(horizontal=True, gap="small", key="librae_strategy_cards"):
         for index, card in cards.iterrows():
             with st.container(key=f"librae_cardbox_{card['mode']}_{index}", width="content"):
@@ -192,25 +219,11 @@ def run_selectors(*, signal: bool = False) -> Header | None:
                 )
         with heading:
             ui.list_heading("Strategies", counts[mode])
-        # A strategy card shows the strategy's newest run of the mode, which the _LATEST reads
-        # cover. A signal card shows its newest run with signals, which can be older.
-        overview, marks = (
-            (queries.ACCOUNT_OVERVIEW, queries.RECENT_MARKS)
-            if signal
-            else (queries.ACCOUNT_OVERVIEW_LATEST, queries.RECENT_MARKS_LATEST)
-        )
-        cards = queries.strategy_cards(
-            runs,
-            db.query(overview, (queries.RECENT_RUNS,)),
-            db.query(marks, (queries.RECENT_RUNS,)),
-            now(),
-            mode,
-        )
-        cards = queries.with_deployment_returns(cards, deployment_histories(cards))
-        keep_valid(name_key, cards["strategy_name"].tolist())
+        newest = queries.newest_runs(runs, mode).set_index("strategy_name")["run_id"]
+        keep_valid(name_key, newest.index.tolist())
         strategy = st.session_state[name_key]
-        _strategy_cards(cards, strategy, run_key)
-    preferred = cards.set_index("strategy_name")["run_id"].get(strategy)
+        _strategy_cards(mode, name_key, run_key, signal=signal)
+    preferred = newest.get(strategy)
     shown = runs[(runs["strategy_name"] == strategy) & (runs["mode"] == mode)]
     # A run's own start, not its run time, which each restart updates.
     shown = shown.assign(start=queries.started(shown)).sort_values(
@@ -668,8 +681,8 @@ def refresh_button(page: Literal["strategy", "signal"]) -> None:
         key=f"librae_{page}_refresh",
         help=ui.help_tip(
             "Reload the whole page now",
-            f"Status and positions: refresh every {REFRESH_SECONDS} s",
-            f"Results and charts: refresh every {HISTORY_REFRESH_SECONDS // 60} min",
+            f"Status, positions and sim or live results: refresh every {REFRESH_SECONDS} s",
+            f"Backtest results and other charts: refresh every {HISTORY_REFRESH_SECONDS // 60} min",
         ),
     ):
         db.clear_query_cache()

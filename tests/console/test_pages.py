@@ -151,10 +151,10 @@ def test_strategy_sections_keep_account_data_and_charts_available(section, monke
     assert _title(app)
     assert app.dataframe or app.get("component_instance")
     if section == "Performance":
-        assert app.metric[0].value == "113,200.00"
+        assert "of run equity, 113,200 USD" in app.metric[1].help
         app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
         assert not app.exception
-        assert app.metric[0].value == "25,000.00"
+        assert "of run equity, 25,000 USD" in app.metric[1].help
 
 
 @pytest.mark.parametrize("signal", [False, True])
@@ -1246,11 +1246,14 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     assert trend[0] == "Momentum Trend" and trend[1].endswith("over 2 runs")
     assert trend[1].startswith("\u2022 Total Return: since the deployment started ")
     assert trend[2:] == [
-        "\u2022 Equity: the newest run's",
+        "\u2022 Equity: starting capital + net P&L over the same runs, unrealized included",
         "\u2022 Notes: 2 open positions \u00b7 2 runs",
     ]
     opening = next(b for b in app.button if b.label == "Opening Range").help
-    assert opening.endswith("over 1 run  \n\u2022 Equity: the newest run's")
+    assert opening.endswith(
+        "over 1 run  \n"
+        "\u2022 Equity: starting capital + net P&L over the same runs, unrealized included"
+    )
 
     app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("backtest").run()
     backtest = cards()
@@ -1283,26 +1286,33 @@ def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch)
         for kpi in fromstring(strip).iter("div")
         if (kpi.get("class") or "").split()[:1] == ["kpi"]
     ]
+    # A backtest is one run: its equity never starts over, so it has no parts to show.
+    parts = ["Equity (USD)", "Closed P&L", "Open P&L", "Left Open P&L"] * (mode != "backtest")
     assert labels == [
         "Total Return",
         "Net P&L (USD)",
         "Max Drawdown",
         "Sharpe (ann.)",
         "Sortino (ann.)",
+        *parts,
         "Trades",
         "Win Rate",
         "Profit Factor",
         "Trade Sharpe",
     ]
-    # The account's figures and its trades' each fill a row of their own.
-    assert [len(row) for row in fromstring(strip).findall("./div[@class='kpi-row']")] == [5, 4]
+    # The account's figures, its equity and the parts of its P&L, and its trades' each fill a
+    # row of their own.
+    sizes = [len(row) for row in fromstring(strip).findall("./div[@class='kpi-row']")]
+    assert sizes == ([5, 4, 4] if parts else [5, 4])
     icons = fromstring(strip).findall(".//button[@class='hint-icon']")
     assert len(icons) == len(labels)
     for icon, label in zip(icons, labels, strict=True):
         assert icon.text == "ⓘ" and icon.get("aria-label").startswith(f"Help for {label}. ")
     tips = fromstring(strip).findall(".//span[@role='tooltip']")
     assert len(tips) == len(labels) and all(tip.text for tip in tips)
-    assert len(app.metric) == 4 and all(metric.help for metric in app.metric)
+    run_tiles = ["Open Positions", "Unrealized P&L", "Initial Margin"]
+    assert [m.label for m in app.metric] == [*([] if parts else ["Equity (USD)"]), *run_tiles]
+    assert all(metric.help for metric in app.metric)
     assert len(labels) == len(set(labels))
     assert not [m for m in app.metric if m.label in labels]
 
@@ -1486,15 +1496,19 @@ def test_events_closed_trades_refuse_show_the_reason_and_leave_the_page_readable
 
     def without_entry_times(sql, params=()):
         frame = query(sql, params)
-        return frame.assign(entry_at=pd.NaT) if sql == queries.POSITION_EVENTS else frame
+        refused = sql in (queries.POSITION_EVENTS, queries.TRADE_EVENTS)
+        return frame.assign(entry_at=pd.NaT) if refused else frame
 
     monkeypatch.setattr(db, "query", without_entry_times)
     app = _strategy_app(section).run()
 
     assert not app.exception
-    [error] = app.error
-    assert queries.TRADES_UNREADABLE in error.value and "entry_at" in error.value
+    # Performance builds trades twice: for its results, and for MAE / MFE.
+    assert len(app.error) == (2 if section == "Performance" else 1)
+    for error in app.error:
+        assert queries.TRADES_UNREADABLE in error.value and "entry_at" in error.value
     if section == "Performance":
+        assert any("closed trades cannot be built" in info.value for info in app.info)
         # The equity and exposure charts still draw beside the refused trades.
         assert len(app.get("component_instance")) >= 2
         assert app.metric
@@ -1507,9 +1521,9 @@ def test_position_events_page_through_every_fill_newest_first(monkeypatch) -> No
     from librae.console import common
 
     from tests.console.sample_data import (
+        LONG_END,
         LONG_RUN,
         LONG_SYMBOL,
-        _long_end,
         _long_events,
         preview_query,
     )
@@ -1526,7 +1540,7 @@ def test_position_events_page_through_every_fill_newest_first(monkeypatch) -> No
     app.session_state[common.MODE_KEY] = "backtest"
     app.run()
     assert not app.exception
-    fills = _long_events(_long_end()).iloc[::-1].reset_index(drop=True)
+    fills = _long_events(LONG_END).iloc[::-1].reset_index(drop=True)
     assert len(fills) > queries.HISTORY_ROWS / 10
     notes = " ".join(e.proto.body for e in app.get("html") if "field-note" in e.proto.body)
     assert f"1–100 of {len(fills):,}, newest first" in notes
@@ -1651,7 +1665,8 @@ def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> No
     assert rows.loc["run-backtest", "max_drawdown_pct"] == pytest.approx(drawdown * 100)
     assert rows.loc["run-trend", "return_pct"] == pytest.approx(15.8)
     assert rows.loc["run-trend", "max_drawdown_pct"] == pytest.approx(0.0)
-    assert rows.loc["run-trend", "equity_text"] == f"{FINAL_EQUITY['run-trend']:,.0f} USD"
+    assert rows.loc["run-trend", "equity_text"] == "115,800 USD"
+    assert rows.loc["run-backtest", "equity_text"] == f"{FINAL_EQUITY['run-backtest']:,.0f} USD"
     assert rows.loc["run-trend", "positions"] == "2"
     assert rows.loc["run-backtest", "positions"] == "flat"
     assert pd.isna(rows.loc["run-signals", "equity_text"])
@@ -1659,6 +1674,41 @@ def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> No
     assert "cumulative P&L" in labels["max_drawdown_pct"]["help"]
     assert "every equity point" in labels["max_drawdown_pct"]["help"]
     assert "Run ID" in labels["strategy_name"]["help"]
+
+
+def test_each_directory_view_keeps_a_rows_results_to_one_scope(monkeypatch) -> None:
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    names = ["return_pct", "max_drawdown_pct", "equity_text"]
+    latest, every = _overview_app(), _overview_app("All")
+    assert not latest.exception and not every.exception
+    whole, own = (_directory(app).set_index("run_id") for app in (latest, every))
+    started = query(queries.RUNS).set_index("run_id")["started_at"]
+
+    # Latest: the deployment that run-trend-2 (+2,600) started and run-trend (+13,200) is in.
+    assert whole.loc["run-trend", names].tolist() == pytest.approx([15.8, 0.0, "115,800 USD"])
+    assert whole.loc["run-trend", "since"] == started["run-trend-2"]
+    # All: each run from its own first equity, 113,200 and 102,600 last.
+    overview = query(queries.ACCOUNT_OVERVIEW).set_index("run_id")
+    for run_id, equity in (("run-trend", "113,200 USD"), ("run-trend-2", "102,600 USD")):
+        row = overview.loc[run_id]
+        assert own.loc[run_id, "equity_text"] == equity
+        assert own.loc[run_id, "since"] == started[run_id]
+        assert own.loc[run_id, "return_pct"] == pytest.approx(
+            (row["equity"] / row["first_equity"] - 1) * 100
+        )
+        assert own.loc[run_id, "max_drawdown_pct"] == pytest.approx(0.0)
+    # A backtest is one run, so both views show the same.
+    columns = [*names, "since"]
+    assert whole.loc["run-backtest", columns].tolist() == own.loc["run-backtest", columns].tolist()
+
+    helps = [_labels(app.dataframe[0]) for app in (latest, every)]
+    for name in names:
+        assert "deployment" in helps[0][name]["help"].split("Backtest")[0]
+        assert helps[1][name]["help"].startswith("This run's own")
+    assert "deployment's first run" in helps[0]["since"]["help"]
+    assert helps[1]["since"]["help"] == "When this run started"
 
 
 def test_runtime_events_list_the_event_types_the_engine_writes(monkeypatch) -> None:
@@ -2057,7 +2107,7 @@ def test_a_single_account_is_plain_text_and_several_keep_their_selector(monkeypa
         '<span class="field-label">Account</span><span class="field-value">USD-main · USD</span>'
         in "".join(e.proto.body for e in app.get("html"))
     )
-    assert app.metric[0].value == "113,200.00"
+    assert "of run equity, 113,200 USD" in app.metric[1].help
 
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app().run()
@@ -2567,7 +2617,7 @@ def test_every_hover_the_pages_draw_follows_the_hover_format(monkeypatch) -> Non
     for name in ("tip", "help_tip"):
         monkeypatch.setattr(ui, name, recorder(getattr(ui, name)))
 
-    apps = [AppTest.from_string("from librae.console.views import runs\nruns.render()")]
+    apps = [_overview_app(), _overview_app("All")]
     apps += [_strategy_app(section) for section in (*SECTIONS, "Settings")]
     shown: list[str] = []
     for app in apps:
