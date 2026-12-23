@@ -417,10 +417,7 @@ def test_excursions_count_whole_bars_and_only_what_follows_a_fill_inside_a_bar()
 
     bars = _bars("2026-03-01 00:00", [100, 101, 99, 102], [110, 104, 103, 130], [90, 95, 80, 60])
     at = pd.Timestamp("2026-03-01", tz="UTC")
-    params = (
-        [0, 1, 2, 3],
-        ["r"] * 4,
-        ["A"] * 4,
+    params = _excursion_params(
         # At a bar's open, as a next-bar market order fills: bars 0 to 2 are whole.
         # Inside bar 0 and inside bar 3: bar 0 counts its close, bars 1-2 whole, bar 3 its open.
         # Inside one bar from entry to exit: nothing but the fills is known.
@@ -433,8 +430,6 @@ def test_excursions_count_whole_bars_and_only_what_follows_a_fill_inside_a_bar()
             at + pd.Timedelta(hours=1),
         ],
         [100.0, 100.0, 100.0, 95.0],
-        [3600] * 4,
-        [False] * 4,
     )
     rows = trade_excursions(params, lambda *_: bars).set_index("trade")
     assert rows.loc[0, ["low", "high"]].tolist() == [80, 110]
@@ -443,12 +438,50 @@ def test_excursions_count_whole_bars_and_only_what_follows_a_fill_inside_a_bar()
     assert rows.loc[2, "bars"] == 1 and rows.loc[2, ["low", "high"]].isna().all()
     assert rows.loc[3, ["low", "high"]].tolist() == [101, 101]
     sql = " ".join(queries.TRADE_EXCURSIONS.split())
-    assert "DISTINCT ON (ts)" in sql and "ORDER BY ts, observed_at DESC NULLS LAST" in sql
-    assert "ts > t.entry_at - make_interval(secs => t.step) AND ts <= t.exit_at" in sql
-    assert "ts > t.entry_at OR (ts = t.entry_at AND open = t.opening_price) AS from_open" in sql
-    assert "AND NOT (t.switched AND ts = t.exit_at)" in sql
-    for branch in ("THEN b.low", "THEN b.high", "THEN b.close", "THEN b.open"):
-        assert branch in sql
+    assert "to_timestamp(entry_s) - make_interval(secs => step) AS after" in sql
+    assert "interval '1 microsecond' ELSE interval '0' END AS until" in sql
+    # Each trade's bars by the index alone, and at their last version where one has several.
+    for bars in (
+        "SELECT ts, open, high, low, close FROM run_bars WHERE run_id = t.run_id "
+        "AND symbol = t.symbol AND ts > t.after AND ts <= t.until ORDER BY ts, available_at",
+        "SELECT DISTINCT ON (ts) ts, open, high, low, close FROM run_bars WHERE run_id = t.run_id "
+        "AND symbol = t.symbol AND ts > t.after AND ts <= t.until AND once.versions > once.bars "
+        "ORDER BY ts, observed_at DESC NULLS LAST, available_at DESC",
+    ):
+        assert bars in sql
+    for price, whole in (("min", "low"), ("max", "high")):
+        assert (
+            sql.count(
+                f"{price}(CASE WHEN ts > t.entry_at OR (ts = t.entry_at AND open = t.opening_price) "
+                f"THEN CASE WHEN ts <= t.whole_to THEN {whole} ELSE open END "
+                f"WHEN ts <= t.whole_to THEN close END) AS {whole}"
+            )
+            == 2
+        )
+        assert f"WHEN once.versions > once.bars THEN last.{whole} ELSE once.{whole} END" in sql
+
+
+def _excursion_params(entry_at: list, exit_at: list, prices: list[float]) -> tuple:
+    """``excursion_params`` of trades of one run and symbol with hourly bars, none at a switch."""
+    n = len(entry_at)
+    entries, exits = ([at.timestamp() for at in times] for times in (entry_at, exit_at))
+    return [*range(n)], [1] * n, entries, exits, prices, [False] * n, ["r"], ["A"], [3600]
+
+
+def test_excursion_params_name_a_run_and_symbol_once_and_keep_times_exact() -> None:
+    at = pd.Timestamp("2026-11-10 07:00:00.123457", tz="UTC")
+    exits = [("r1", "A"), ("r2", "A"), ("r1", "A"), ("r1", "B")]
+    trades = pd.DataFrame(exits, columns=["run_id", "symbol"]).assign(
+        entry_at=at, exit_at=at + pd.Timedelta(hours=2), entry_price=1.0, opening_price=1.0
+    )
+    trades["contract"] = None
+    timeframes = pd.DataFrame({"run_id": ["r1", "r2"], "timeframe": ["M1", "H1"]})
+    params, _ = queries.excursion_params(trades, timeframes)
+
+    assert params[:2] == ([0, 1, 2, 3], [1, 2, 1, 3])
+    assert params[6:] == (["r1", "r2", "r1"], ["A", "A", "B"], [60, 3600, 60])
+    # A stored time has microseconds, which to_timestamp rounds a float's seconds to.
+    assert {round(1e6 * entry) for entry in params[2]} == {at.value // 1000}
 
 
 @pytest.mark.parametrize(("entry", "exit_", "rows", "mfe", "mae"), TRADE_EXCURSION_CASES)
@@ -457,7 +490,7 @@ def test_excursions_are_the_librarys_for_the_same_fills(entry, exit_, rows, mfe,
 
     bars = trade_excursion_bars(rows)
     at = [bars.index[0] + pd.Timedelta(minutes=minutes) for minutes, _ in (entry, exit_)]
-    params = ([0], ["r"], ["A"], [at[0]], [at[1]], [entry[1]], [3600], [False])
+    params = _excursion_params([at[0]], [at[1]], [entry[1]])
     read = trade_excursions(params, lambda *_: bars.rename_axis("ts").reset_index())
     trades = pd.DataFrame({"side": ["long"], "entry_price": [entry[1]], "exit_price": [exit_[1]]})
 
@@ -479,7 +512,7 @@ def test_a_switch_bars_prices_are_not_an_expiring_contracts() -> None:
     bars = NOV_ROLLED.rename_axis("ts").reset_index()
     out = queries.with_excursions(trades, trade_excursions(params, lambda *_: bars))
 
-    assert params[7] == [True, False]
+    assert params[5] == [True, False]
     # Held at 20,000 on bars 30 points either way; the next contract opens 150 lower.
     assert out.loc[0, ["mae", "mfe"]].tolist() == pytest.approx([0.0015, 0.0015])
     library = compute_trade_lifecycle_outcomes(records, {SYMBOL: NOV_ROLLED})
@@ -504,8 +537,8 @@ def test_a_regular_session_bar_before_the_switch_counts_whole() -> None:
     params, _ = queries.excursion_params(
         trades, pd.DataFrame({"run_id": ["r"], "timeframe": ["D1"]})
     )
-    assert params[7] == [True, False]
-    assert last < params[4][0] < last + pd.Timedelta(days=1)
+    assert params[5] == [True, False]
+    assert last < pd.Timestamp(params[3][0], unit="s", tz="UTC") < last + pd.Timedelta(days=1)
 
     bars = rolled.rename_axis("ts").reset_index()
     out = queries.with_excursions(trades, trade_excursions(params, lambda *_: bars))
@@ -514,7 +547,10 @@ def test_a_regular_session_bar_before_the_switch_counts_whole() -> None:
     assert (100 * out["mae"]).tolist() == pytest.approx(library["mae"].tolist())
     assert (100 * out["mfe"]).tolist() == pytest.approx(library["mfe"].tolist())
     sql = " ".join(queries.TRADE_EXCURSIONS.split())
-    assert "t.switched OR ts + make_interval(secs => t.step) <= t.exit_at AS to_close" in sql
+    assert (
+        "to_timestamp(exit_s) - CASE WHEN switched THEN interval '1 microsecond' "
+        "ELSE make_interval(secs => step) END AS whole_to" in sql
+    )
 
 
 def test_excursions_read_fills_that_name_a_contract_beside_fills_that_do_not() -> None:
@@ -532,7 +568,7 @@ def test_excursions_read_fills_that_name_a_contract_beside_fills_that_do_not() -
     params, _ = queries.excursion_params(
         trades, pd.DataFrame({"run_id": ["alias", "rolled"], "timeframe": ["D1", "D1"]})
     )
-    assert params[7] == [False, True]
+    assert params[5] == [False, True]
 
 
 def test_mae_and_mfe_are_moves_against_and_for_the_side_in_entry_price_terms() -> None:
@@ -588,7 +624,7 @@ def test_pooled_trades_carry_the_price_of_the_fill_that_opened_them() -> None:
     params, _ = queries.excursion_params(
         trades.loc[["A"]].reset_index(), pd.DataFrame({"run_id": ["r2"], "timeframe": ["M5"]})
     )
-    assert params[5] == [9.0]
+    assert params[4] == [9.0]
 
 
 def test_excursions_read_single_leg_trades_and_stop_at_the_bar_bound(monkeypatch) -> None:
@@ -608,7 +644,7 @@ def test_excursions_read_single_leg_trades_and_stop_at_the_bar_bound(monkeypatch
         trades, pd.DataFrame({"run_id": ["r"], "timeframe": ["M5"]})
     )
     held = (NOW - pd.Timestamp(exit_row["entry_at"])) / pd.Timedelta(minutes=5)
-    assert params[0] == [0] and params[1:3] == (["r"], ["A"]) and params[6] == [300]
+    assert params[:2] == ([0], [1]) and params[6:] == (["r"], ["A"], [300])
     assert bars == int(held + 2)
     assert (
         queries.excursion_params(trades, pd.DataFrame(columns=["run_id", "timeframe"]))[0] is None

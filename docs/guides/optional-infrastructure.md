@@ -317,7 +317,8 @@ single-leg closed trade's maximum adverse and favourable excursion: MAE is the
 worst move against the trade while held and MFE the best move for it, as
 fractions of its average entry price, from the run's stored bars at their last
 version and the two fills (`queries.TRADE_EXCURSIONS`, one index range read per
-trade). Inside a bar the order of prices is unknown, so a bar holding the entry
+trade, and a second from the table only where a bar was stored in several
+versions). Inside a bar the order of prices is unknown, so a bar holding the entry
 fill counts only its close, one holding the exit fill only its open, and one
 holding both nothing but the fills; an entry at a bar's open, as a market order
 on the next bar is, leaves that bar whole. Backtest and sim stamp a limit or stop

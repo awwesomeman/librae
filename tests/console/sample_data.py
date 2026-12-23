@@ -236,10 +236,11 @@ def trade_excursions(params: tuple, bars_of) -> pd.DataFrame:
     a contract's last trade exits on is not one of its bars.
     """
     rows = []
-    for trade, run_id, symbol, entry_at, exit_at, price, step, switched in zip(
-        *params, strict=True
-    ):
-        step = pd.Timedelta(seconds=step)
+    named = list(zip(*params[6:], strict=True))
+    for trade, series, entry_s, exit_s, price, switched in zip(*params[:6], strict=True):
+        run_id, symbol, seconds = named[series - 1]
+        entry_at, exit_at = (pd.Timestamp(at, unit="s", tz="UTC") for at in (entry_s, exit_s))
+        step = pd.Timedelta(seconds=seconds)
         bars = bars_of(run_id, symbol, entry_at - step, exit_at)
         bars = bars[(bars["ts"] > entry_at - step) & (bars["ts"] <= exit_at)]
         bars = bars[~(switched & (bars["ts"] == exit_at))]
@@ -447,7 +448,7 @@ def _long_query(sql: str, params: tuple) -> pd.DataFrame | None:
         return pd.DataFrame(
             [{"run_id": LONG_RUN, "account_id": LONG_ACCOUNT, "max_drawdown": -0.2261}]
         )
-    if sql == queries.TRADE_EXCURSIONS and LONG_RUN in params[1]:
+    if sql == queries.TRADE_EXCURSIONS and LONG_RUN in params[6]:
         return _long_excursions(tuple(tuple(column) for column in params))
     run_id = params[2] if sql == queries.RUN_BARS_BUCKETS else (params[0] if params else None)
     if isinstance(run_id, list):

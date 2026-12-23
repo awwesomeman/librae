@@ -675,42 +675,69 @@ def trade_stats(trades: pd.DataFrame) -> dict[str, float]:
     }
 
 
+# What a trade's bars say of it: how many there are, how many stored versions they have, and the
+# lowest and highest price that counts. Inside a bar the order of prices is unknown, so a bar
+# holding the entry fill counts only its close, the one price known to follow the fill, and a bar
+# holding the exit fill only its open; one holding both adds nothing to the fills.
+_HELD_PRICES = """count(DISTINCT ts) AS bars, count(*) AS versions,
+        min(CASE WHEN ts > t.entry_at OR (ts = t.entry_at AND open = t.opening_price)
+                 THEN CASE WHEN ts <= t.whole_to THEN low ELSE open END
+                 WHEN ts <= t.whole_to THEN close END) AS low,
+        max(CASE WHEN ts > t.entry_at OR (ts = t.entry_at AND open = t.opening_price)
+                 THEN CASE WHEN ts <= t.whole_to THEN high ELSE open END
+                 WHEN ts <= t.whole_to THEN close END) AS high"""
+_HELD_BARS = """FROM run_bars
+        WHERE run_id = t.run_id AND symbol = t.symbol AND ts > t.after AND ts <= t.until"""
+
 # Each closed trade's lowest and highest price while held, from its run's stored bars at their
-# last version, as RUN_BARS reads them. A bar wholly between the entry and the exit fill counts
-# its low and high. Inside a bar the order of prices is unknown, so a bar holding the entry fill
-# counts only its close, the one price known to follow the fill, and a bar holding the exit fill
-# only its open; one holding both adds nothing to the fills. A fill at a bar's open, as a market
-# order on the next bar is, leaves that bar whole. Backtest and sim stamp every fill with its bar's
-# start, a limit or stop reached inside the bar included: an opening fill's price tells the two
-# apart, and an exit's bar counts only its open either way. Bars of a rolled series count whole up
-# to its switch, as an exit there trades the expiring contract and the bar is the next one's. This is
-# the library's ``compute_trade_lifecycle_outcomes`` for one exit. ``bars`` counts the stored
-# bars the trade's span touched: none means the run stored no bars there, not a quiet market. The
-# parameters are parallel arrays, one entry per trade: its index, run, symbol, entry and exit
-# time, the price of the fill that opened it, the run's bar length in seconds and whether the
-# exit time is the switch. Each trade is one range seek on the (run_id, symbol, ts) index.
-TRADE_EXCURSIONS = """
-    SELECT t.trade, count(b.ts) AS bars,
-      min(CASE WHEN b.from_open AND b.to_close THEN b.low
-               WHEN b.to_close THEN b.close
-               WHEN b.from_open THEN b.open END) AS low,
-      max(CASE WHEN b.from_open AND b.to_close THEN b.high
-               WHEN b.to_close THEN b.close
-               WHEN b.from_open THEN b.open END) AS high
-    FROM unnest(%s::int[], %s::text[], %s::text[], %s::timestamptz[], %s::timestamptz[],
-                %s::float8[], %s::int[], %s::bool[])
-      AS t(trade, run_id, symbol, entry_at, exit_at, opening_price, step, switched)
+# last version, as RUN_BARS reads them. A fill at a bar's open, as a market order on the next bar
+# is, leaves that bar whole. Backtest and sim stamp every fill with its bar's start, a limit or
+# stop reached inside the bar included: an opening fill's price tells the two apart, and an exit's
+# bar counts only its open either way. Bars of a rolled series count whole up to its switch, as an
+# exit there trades the expiring contract and the bar is the next one's. This is the library's
+# ``compute_trade_lifecycle_outcomes`` for one exit. ``bars`` counts the stored bars the trade's
+# span touched: none means the run stored no bars there, not a quiet market. The parameters are
+# ``excursion_params``'s.
+#
+# A long run's trades hold millions of bars, so each bar must cost little. ``once`` reads a trade's
+# bars from the (run_id, symbol, ts, available_at, prices) index alone, in its order: no table
+# page, no sort. That index lacks ``observed_at``, which says what version is the last, so only a
+# trade with a bar of several versions reads its bars again, from the table, in ``last``. The
+# bounds are worked out in ``held``, once per trade and not per bar; ``whole_to`` is the last start
+# of a bar that ends by the exit.
+TRADE_EXCURSIONS = f"""
+    WITH held AS MATERIALIZED (
+      SELECT trade, run_id, symbol, opening_price, to_timestamp(entry_s) AS entry_at,
+        to_timestamp(entry_s) - make_interval(secs => step) AS after,
+        to_timestamp(exit_s) - CASE WHEN switched THEN interval '1 microsecond'
+                                    ELSE interval '0' END AS until,
+        to_timestamp(exit_s) - CASE WHEN switched THEN interval '1 microsecond'
+                                    ELSE make_interval(secs => step) END AS whole_to
+      FROM unnest(%s::int[], %s::int[], %s::float8[], %s::float8[], %s::float8[], %s::bool[])
+        AS t(trade, series, entry_s, exit_s, opening_price, switched)
+      JOIN unnest(%s::text[], %s::text[], %s::int[]) WITH ORDINALITY
+        AS s(run_id, symbol, step, series) USING (series)
+    )
+    SELECT t.trade, once.bars,
+      CASE WHEN once.versions > once.bars THEN last.low ELSE once.low END AS low,
+      CASE WHEN once.versions > once.bars THEN last.high ELSE once.high END AS high
+    FROM held t
+    CROSS JOIN LATERAL (
+      SELECT {_HELD_PRICES}
+      FROM (
+        SELECT ts, open, high, low, close
+        {_HELD_BARS}
+        ORDER BY ts, available_at
+      ) stored
+    ) once
     LEFT JOIN LATERAL (
-      SELECT DISTINCT ON (ts) ts, open, high, low, close,
-        ts > t.entry_at OR (ts = t.entry_at AND open = t.opening_price) AS from_open,
-        t.switched OR ts + make_interval(secs => t.step) <= t.exit_at AS to_close
-      FROM run_bars
-      WHERE run_id = t.run_id AND symbol = t.symbol
-        AND ts > t.entry_at - make_interval(secs => t.step) AND ts <= t.exit_at
-        AND NOT (t.switched AND ts = t.exit_at)
-      ORDER BY ts, observed_at DESC NULLS LAST, available_at DESC
-    ) b ON true
-    GROUP BY t.trade
+      SELECT {_HELD_PRICES}
+      FROM (
+        SELECT DISTINCT ON (ts) ts, open, high, low, close
+        {_HELD_BARS} AND once.versions > once.bars
+        ORDER BY ts, observed_at DESC NULLS LAST, available_at DESC
+      ) stored
+    ) last ON once.versions > once.bars
 """
 
 RUN_TIMEFRAMES = """
@@ -720,13 +747,19 @@ RUN_TIMEFRAMES = """
 """
 
 # Bar lengths of wall-clock time an excursion read may span, summed over its trades. A market
-# with closures stores fewer bars than that; a 24/7 market at the bound would take most of the
-# statement timeout.
+# with closures stores fewer bars than that; a 24/7 market at the bound takes several seconds to
+# read, more when the server has to fetch the bars from disk.
 MAX_EXCURSION_BARS = 6_000_000
 
 
 def excursion_params(trades: pd.DataFrame, timeframes: pd.DataFrame) -> tuple[tuple | None, int]:
     """``TRADE_EXCURSIONS``'s parameters for ``pooled_trades`` rows with a single symbol.
+
+    Parallel arrays, first one entry per trade: its index, its series, its entry and exit time in
+    epoch seconds, the price of the fill that opened it and whether the exit time is a switch of
+    contract. Then one entry per series, counted from one: a run, a symbol and the run's bar
+    length in seconds. Thousands of trades share a few series and are sent to the server on every
+    first read, so each names its own by number.
 
     ``timeframes`` is ``RUN_TIMEFRAMES``. Also returns how many bar lengths the trades are held
     for, to hold against ``MAX_EXCURSION_BARS``; the parameters are None with no trade to read.
@@ -750,15 +783,18 @@ def excursion_params(trades: pd.DataFrame, timeframes: pd.DataFrame) -> tuple[tu
     )
     exit_at = switch.fillna(exit_at)
     bars = int(((exit_at - entry_at).dt.total_seconds() / step + 2).sum())
+    names = pd.MultiIndex.from_arrays([single["run_id"].astype(str), single["symbol"].astype(str)])
+    series, distinct = names.factorize()
     return (
         [int(i) for i in single.index],
-        single["run_id"].astype(str).tolist(),
-        single["symbol"].astype(str).tolist(),
-        entry_at.tolist(),
-        exit_at.tolist(),
+        (series + 1).tolist(),
+        [at.timestamp() for at in entry_at],
+        [at.timestamp() for at in exit_at],
         single["opening_price"].tolist(),
-        step.tolist(),
         switch.notna().tolist(),
+        distinct.get_level_values(0).tolist(),
+        distinct.get_level_values(1).tolist(),
+        [steps[run_id] for run_id in distinct.get_level_values(0)],
     ), bars
 
 
