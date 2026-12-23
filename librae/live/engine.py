@@ -1095,6 +1095,10 @@ class LiveTrader:
         self._execution_bar_filled_quantities: dict[str, float] = {}
         self._last_feature_as_of: datetime | None = None
         self._last_bar_ts: dict[str, datetime] = {}
+        # Each symbol's newest bar whose decision window was offered to the
+        # audit sink. Behind ``_last_bar_ts`` after a cycle that failed once
+        # its bar was decided; the next one's window then reaches back.
+        self._window_offered_to: dict[str, datetime] = {}
         self._last_financing_ts: dict[str, datetime] = {}
         self._last_funding_settled_at: dict[str, datetime] = {}
         self._stale_alerted: dict[MarketDataSubscription, bool] = {}
@@ -1800,6 +1804,7 @@ class LiveTrader:
         self._alerts.fire(
             "state_recovered",
             f"run {self._run_id}: {len(self._active_orders)} orders tracked"
+            + (", target rebalance unfinished" if self._live_rebalance is not None else "")
             + (", halted" if self._halted else "")
             + (", entries paused" if self._entries_paused else ""),
         )
@@ -1920,6 +1925,7 @@ class LiveTrader:
         self._execution_bar_filled_quantities = state.execution_bar_filled_quantities
         self._last_feature_as_of = state.last_feature_as_of
         self._last_bar_ts = state.last_bar_ts
+        self._window_offered_to = dict(state.last_bar_ts)
         self._last_financing_ts = state.last_financing_ts
         self._last_funding_settled_at = state.last_funding_settled_at
         for symbol in self._funding_bars:
@@ -4805,9 +4811,9 @@ class LiveTrader:
                 # A halt requested while the reset applied still wins this cycle.
                 cancelled = self._run_requested_halt() or cancelled
         # Order work that hit a store outage may have left ledger rows and
-        # fills behind, with no later order work to carry them. A simulation's
-        # checkpoint has only the next bar to carry it.
-        if self._unpersisted_orders or (self._executor.simulation and self._checkpoint_failing):
+        # fills behind, with no later order work to carry them, and a decided
+        # bar's checkpoint has only the next bar to carry it.
+        if self._unpersisted_orders or self._checkpoint_failing:
             try:
                 self._persist_state()
             except Exception as exc:
@@ -5033,7 +5039,8 @@ class LiveTrader:
                 if committed_feature_as_of is None:
                     continue
 
-            # Only after the full feature/strategy/execution cycle succeeded.
+            # A decided bar's cycle moved them already, to the same place. A
+            # bar that ended undecided is passed over here.
             self._advance_watermarks(
                 cycle_ts,
                 {
@@ -6256,34 +6263,18 @@ class LiveTrader:
         )
         return self._utc_now()
 
-    def _commit_cycle_bars(
-        self,
-        audit_bars: Mapping[str, dict[str, object]],
-        audit_histories: Mapping[str, pd.DataFrame],
-        bar_ts: Mapping[str, datetime],
-        event: datetime,
-        feature_as_of: datetime | None,
+    def _queue_cycle_bars(
+        self, audit_bars: Mapping[str, dict[str, object]], bar_ts: Mapping[str, datetime]
     ) -> None:
-        """Checkpoint the cycle with its decided bars queued, then record them.
+        """Queue the event's bars for the audit sink, for the next checkpoint to hold.
 
-        Every return after a decision comes through here, a halt included: the
-        caller advances the watermark past these bars, and nothing records a
-        bar behind the watermark again. The window behind them is collected
-        only now, after any order went out, so audit work never delays one.
-        ``bar_ts`` gives each decided bar's start.
-
-        A simulation's checkpoint holds the watermarks too: with the decision
-        and not them, a retry or a restart would decide the bar twice.
+        ``bar_ts`` gives each bar's start. The checkpoint that holds a bar's
+        watermark holds its row too: nothing records a bar behind the
+        watermark again.
         """
-        decided_before = dict(self._last_bar_ts)
-        if self._executor.simulation:
-            self._advance_watermarks(event, bar_ts, feature_as_of)
-        by_start: dict[datetime, dict[str, dict[str, object]]] = {}
-        for symbol, bar in audit_bars.items():
-            by_start.setdefault(bar_ts[symbol], {})[symbol] = bar
         try:
-            for start, bars in by_start.items():
-                self._queue_ohlcv(bars, start)
+            for symbol, bar in audit_bars.items():
+                self._queue_ohlcv({symbol: bar}, bar_ts[symbol])
         except Exception:
             # A full queue reports each dropped row through the runtime-event
             # callback, which may raise; audit work must never stand between
@@ -6292,15 +6283,32 @@ class LiveTrader:
                 "Queueing this cycle's bars failed; the checkpoint goes ahead without them",
                 exc_info=True,
             )
+
+    def _commit_cycle_bars(
+        self,
+        audit_bars: Mapping[str, dict[str, object]],
+        audit_histories: Mapping[str, pd.DataFrame],
+        bar_ts: Mapping[str, datetime],
+    ) -> None:
+        """Checkpoint the cycle with its bars queued, then record them.
+
+        Every return after a decision comes through here, a halt included. The
+        window behind the bars is collected only now, after any order went
+        out, so audit work never delays one.
+        """
         self._persist_state()
         try:
+            by_start: dict[datetime, dict[str, dict[str, object]]] = {}
+            for symbol, bar in audit_bars.items():
+                by_start.setdefault(bar_ts[symbol], {})[symbol] = bar
             for start, bars in by_start.items():
                 self._deliver_ohlcv(bars, start)
             window_rows: list[tuple[str, datetime, dict[str, object]]] = []
             for symbol, history in audit_histories.items():
                 window_rows.extend(
-                    self._unrecorded_window(symbol, history, decided_before.get(symbol))
+                    self._unrecorded_window(symbol, history, self._window_offered_to.get(symbol))
                 )
+                self._window_offered_to[symbol] = bar_ts[symbol]
             self._offer_decision_window(window_rows)
         except Exception:
             # The checkpoint above holds the decided bars; a failure past it
@@ -6311,13 +6319,14 @@ class LiveTrader:
     def _unrecorded_window(
         self, symbol: str, history: pd.DataFrame, previous: datetime | None
     ) -> list[tuple[str, datetime, dict[str, object]]]:
-        """Bars this decision reads that no earlier decision of the symbol did.
+        """Bars this decision reads that no earlier decision of the symbol recorded.
 
         ``history`` is the decision's window, indexed by ts and ending at the
-        decided bar, which records itself, and ``previous`` the bar the symbol
-        last decided. In steady state this is empty; it holds the window at a
-        start, bars that arrived while warmup was short, and catch-up bars a
-        live run stepped over.
+        decided bar, which records itself, and ``previous`` the bar of the
+        symbol's last recorded decision. In steady state this is empty; it
+        holds the window at a start, bars that arrived while warmup was short,
+        catch-up bars a live run stepped over, and the bar of a cycle that
+        failed after its decision.
         """
         read = history.iloc[:-1]
         if previous is not None:
@@ -7516,8 +7525,15 @@ class LiveTrader:
         apply_volume_limit: bool = True,
         lagged_adv_by_symbol: dict[str, float] | None = None,
         switches: Mapping[str, _LiveSwitch] | None = None,
+        on_queued: Callable[[], None] | None = None,
     ) -> bool:
         """Persist a deterministic order queue, then advance it serially.
+
+        ``on_queued`` runs right before the checkpoint that first holds the
+        queue, or the target rebalance, so that checkpoint also holds what it
+        sets, before any of it goes out. Intents refused, or that leave nothing
+        to send, return without it; a target always runs it, though its legs
+        are planned after and there may be none.
 
         With ``switches`` (``_live_switches``) the queue follows the switch
         bar: an intent for a switched symbol that carries a price is skipped
@@ -7552,6 +7568,8 @@ class LiveTrader:
                 lagged_adv_by_symbol=dict(lagged_adv_by_symbol or {}),
                 decided_at=ts,
             )
+            if on_queued is not None:
+                on_queued()
             self._persist_state()
             if switches:
                 # The roll goes first (_queue_due_rolls); the next bar replans.
@@ -7620,6 +7638,8 @@ class LiveTrader:
             tracked.request.group_id for tracked in queued if tracked.request.group_id is not None
         }
         self._entered_groups = set()
+        if on_queued is not None:
+            on_queued()
         self._persist_state(*queued)
         self._advance_live_orders()
         return not self._active_orders and not self._halted
@@ -9761,6 +9781,7 @@ class LiveTrader:
             execution_symbols.add(symbol)
         execution_already_committed = not execution_symbols
         feature_batch: FeatureBatch | None = None
+        feature_as_of: datetime | None = None
         histories: dict[str, pd.DataFrame] = {}
         raw_bars: dict[str, dict[str, float]] = {}
         audit_bars: dict[str, dict[str, object]] = {}
@@ -9846,6 +9867,29 @@ class LiveTrader:
                 decided_at = max(
                     at for at in (decided_at, self._last_feature_as_of) if at is not None
                 )
+
+        closed = False
+
+        def close_bars() -> None:
+            """Mark the event's bars decided: age the positions, move the watermarks, queue the rows.
+
+            In one checkpoint with what the decision queued, before any of it
+            goes out: with the orders and not the watermarks, a restart or the
+            poll after a failed one would decide the bar, and send it, again.
+            """
+            nonlocal closed
+            if not closed:
+                closed = True
+                self._age_positions(steps)
+                self._advance_watermarks(ts, bar_ts, feature_as_of)
+                self._queue_cycle_bars(audit_bars, bar_ts)
+
+        def commit_bars(*, decided: bool = True) -> None:
+            if decided:
+                close_bars()
+            elif not closed:
+                self._queue_cycle_bars(audit_bars, bar_ts)
+            self._commit_cycle_bars(audit_bars, audit_histories, bar_ts)
 
         def observe_sessions(start: datetime, bars: Mapping[str, Mapping[str, float]]) -> None:
             if self._adv_lookback_sessions is not None:
@@ -9982,7 +10026,7 @@ class LiveTrader:
                     lagged_adv_by_symbol=lagged_adv_by_symbol,
                     switches=live_switches,
                 ):
-                    self._commit_cycle_bars(audit_bars, audit_histories, bar_ts, ts, None)
+                    commit_bars(decided=False)
                     return None
         if not execution_already_committed:
             for symbol in resolved_active_symbols:
@@ -9993,7 +10037,6 @@ class LiveTrader:
             self._persist_state()
 
         evaluated_bars: dict[str, tuple[dict[str, float], float]] = {}
-        feature_as_of: datetime | None = None
         if self._batch_feature_fn is not None:
             feature_batch, evaluated_bars = self._evaluate_batch_features(
                 raw_frames,
@@ -10023,17 +10066,15 @@ class LiveTrader:
                 latest_bar_starts=latest_bar_starts,
             )
         if self._halted:
-            self._age_positions(steps)
             # The book was valued on this bar, so the bar is recorded too.
-            self._commit_cycle_bars(audit_bars, audit_histories, bar_ts, ts, feature_as_of)
+            commit_bars()
             return feature_as_of
 
         # A rebalance stopped on this bar is replanned on the next one: the
         # same bar and book would size the same leg and send it again. Kept on
         # the trader, since a cycle that fails after the stop retries the bar.
         if live_rebalance_blocks_decisions or self._rebalance_stopped_at == ts:
-            self._age_positions(steps)
-            self._commit_cycle_bars(audit_bars, audit_histories, bar_ts, ts, feature_as_of)
+            commit_bars()
             return feature_as_of
 
         # A declared auxiliary input is read through ctx.market_data, which
@@ -10092,8 +10133,7 @@ class LiveTrader:
         if self._decide_at is not None:
             # The strategy is called only at the decision times, between
             # events (_fire_decision_times).
-            self._age_positions(steps)
-            self._commit_cycle_bars(audit_bars, audit_histories, bar_ts, ts, feature_as_of)
+            commit_bars()
             return feature_as_of
 
         # PortfolioWeights and grouped OrderIntents must be immediately
@@ -10146,14 +10186,16 @@ class LiveTrader:
                     ts,
                     lagged_adv_by_symbol=lagged_adv_by_symbol,
                     switches=live_switches,
+                    on_queued=close_bars,
                 )
                 if not execution_complete and self._halted:
-                    self._commit_cycle_bars(audit_bars, audit_histories, bar_ts, ts, feature_as_of)
+                    # Halted after it queued, the bar is decided (``close_bars``
+                    # ran); refused before that, it stays undecided.
+                    commit_bars(decided=False)
                     return None
 
-        self._age_positions(steps)
         # Record OHLCV after processing (equity already recorded in Step 1.5)
-        self._commit_cycle_bars(audit_bars, audit_histories, bar_ts, ts, feature_as_of)
+        commit_bars()
         return feature_as_of
 
     def _execute_simulated_step(

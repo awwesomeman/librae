@@ -3254,6 +3254,31 @@ class TestLiveTrader:
         # Bar 1: held=0 (just entered). Bar 2: held=1. Bar 3: held=2.
         assert periods_held_values == [0, 1, 2]
 
+    def test_a_bar_passed_while_halted_counts_as_held(self):
+        """A strategy that exits after so many bars would else exit late after a reset."""
+        held: list[int] = []
+
+        class Hold(Strategy):
+            def on_bar(self, ctx: Context) -> list[OrderIntent]:
+                if (position := ctx.positions.get(ctx.symbol)) is None:
+                    return [OrderIntent(action="long", symbol=ctx.symbol, quantity=1.0)]
+                held.append(position.periods_held)
+                return []
+
+        hours = iter(range(1, 5))
+        runner = make_live_runner(
+            strategy=Hold(),
+            fetcher=lambda *_args, **_kwargs: _make_ohlcv_df(n=5, start_hour=next(hours)),
+        )
+        runner._poll_cycle()
+        runner._poll_cycle()
+        runner.halt()
+        runner._poll_cycle()
+        runner.reset_halt()
+        runner._poll_cycle()
+
+        assert held == [0, 2]
+
     def test_entry_and_exit_are_announced_to_the_strategy_channel(self):
         call_num = 0
 

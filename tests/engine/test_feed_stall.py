@@ -734,7 +734,8 @@ def test_no_periodic_reconciliation_runs_on_a_lost_session():
     adapter.get_position.side_effect = RuntimeError("session gone")
     trader._last_reconciliation_at = None  # due
 
-    trader._poll_cycle()
+    with pytest.raises(StateStoreUnavailableError):  # the store is still down
+        trader._poll_cycle()
 
     adapter.get_position.assert_not_called()
     assert trader._halted is False
@@ -747,7 +748,8 @@ def test_a_flatten_requested_while_locked_and_flat_places_nothing():
     trader._positions = {"BTCUSDT": SimpleNamespace(quantity=1.0, side="long")}
 
     trader.request_flatten("desk asked to close")
-    trader._poll_cycle()
+    with pytest.raises(StateStoreUnavailableError):  # the store is still down
+        trader._poll_cycle()
 
     adapter.place_order.assert_not_called()
     assert trader._flatten_request is not None  # left for the gate to turn into a halt

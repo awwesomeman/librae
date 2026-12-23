@@ -222,8 +222,10 @@ OHLCV caches are sorted and deduplicated. Of two versions of a bar the later
 since a source can revise a closed bar in place; a new version of a bar
 already decided is recorded beside the old one (`run_bars` in
 [timestamp naming rules](../../architecture/database.md#timestamp-naming-rules)). Mode-specific backlog handling is
-defined under [data readiness and staleness](live-operations.md#data-readiness-and-staleness-live-and-sim). Both modes advance a durable per-symbol
-watermark only after successful processing. A late symbol at the same
+defined under [data readiness and staleness](live-operations.md#data-readiness-and-staleness-live-and-sim). Both modes save a per-symbol
+watermark in one checkpoint with the decision on its bar, so a cycle that fails
+or dies decides the bar again only if it had not saved its decision
+([checkpoints](live-operations.md#reconciliation-live-only)). A late symbol at the same
 timestamp is processed with any same-timestamp bars already present in cache,
 so a waiting target basket can become executable; in sim that decision
 replaces what the earlier one on those bars left pending, since a backtest
