@@ -8,13 +8,18 @@ counted or decided twice.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import timedelta
 
+import pandas as pd
 import pytest
 from librae.core.strategy import Context, OrderIntent, Strategy
 from librae.live import engine
-from librae.live.state import MemoryLiveStateStore, StateStoreUnavailableError
+from librae.live.state import (
+    LiveRuntimeState,
+    MemoryLiveStateStore,
+    StateStoreUnavailableError,
+)
 
 from tests.engine.live_factories import capture_alerts
 from tests.engine.test_bar_grid_alignment import (
@@ -386,6 +391,128 @@ def test_a_later_start_that_fails_leaves_the_earlier_ones_of_its_event_filled(mo
     assert sim.entries() == _entries(result)
     assert len(executed) == len(set(executed)), "a start was filled twice"
     assert sim.trader._cash == pytest.approx(100_000.0 - 200.0)
+
+
+def test_every_checkpoint_field_comes_back_from_the_last_checkpoint() -> None:
+    """Each field is given a value the run does not have, so one that
+    ``_snapshot_state`` or ``_load_state`` leaves out, now or when it is added,
+    does not come back."""
+    runner = _Pair(grouped=False).runner
+    own = runner._snapshot_state()
+    # What the process is, rather than what a cycle changes.
+    identity = {
+        "state_key",
+        "run_id",
+        "config_hash",
+        "mode",
+        "account_id",
+        "execution_identity",
+        "runtime_revision",
+    }
+    values = {
+        # Those whose contents are read or checked on the way.
+        "pending_decision": [OrderIntent(symbol="PERP", action="close")],
+        "funding_bars": {symbol: {_hour(1): None} for symbol in _SYMBOLS},
+        "prev_equity_base": 0.5,
+    }
+    for number, field in enumerate(fields(LiveRuntimeState), start=1):
+        had = getattr(own, field.name)
+        if field.name in identity or field.name in values:
+            continue
+        if isinstance(had, bool):
+            values[field.name] = not had
+        elif isinstance(had, int | float):
+            values[field.name] = had + number
+        elif isinstance(had, dict):
+            values[field.name] = {field.name: number}
+        elif isinstance(had, list):
+            values[field.name] = [field.name]
+        else:
+            values[field.name] = _hour(number).to_pydatetime()
+
+    runner._load_state(replace(own, **values))
+
+    back = runner._snapshot_state()
+    assert {name: getattr(back, name) for name in values} == values
+    assert {name: getattr(back, name) for name in identity} == {
+        "state_key": runner._state_key,
+        "run_id": runner._run_id,
+        "config_hash": runner._config.config_hash,
+        "mode": "sim",
+        "account_id": runner._account_id,
+        "execution_identity": None,
+        "runtime_revision": runner._runtime_revision,
+    }
+
+
+class _LimitOnA(Strategy):
+    """Bids for A below the market once B's Jan 7 bar closes, with a stop just under."""
+
+    def on_bar(self, ctx: Context) -> list[OrderIntent]:
+        if ctx.ts != _utc("2026-01-07 21:00"):
+            return []
+        return [
+            OrderIntent(symbol="A", action="long", quantity=1.0, limit_price=99.5, stop_price=99.2)
+        ]
+
+
+def test_a_late_bar_does_not_take_another_symbol_back_to_bars_it_has_filled() -> None:
+    """A's Jan 6, 7 and 8 bars fill as one event, whose decision then fails.
+    Tried again it also has C's Jan 7 bar, late, and the checkpoint after that
+    bar fails too. A stays past Jan 8, on which its limit filled inside the
+    bar: the stop it touches may have come first, so it is not checked there."""
+    published = ["2026-01-06", "2026-01-09", "2026-01-08", "2026-01-09", "2026-01-10"]
+    data = _mixed_data(published)
+    data.loc[("A", _utc("2026-01-08")), "close"] = 142.0
+    late = data.xs("A", level="symbol", drop_level=False).rename(index={"A": "C"})
+    failures = [_utc("2026-01-08")]
+
+    def features(frame):
+        if failures and frame.index[-1] == failures[0]:
+            failures.pop()
+            raise RuntimeError("feature source down")
+        return frame
+
+    store, saved = _Store(), []
+    save = store.save
+
+    def noting(state, orders=()) -> None:
+        saved.append(state)
+        save(state, orders)
+
+    store.save = noting
+    sim = _Runtime(
+        _LimitOnA(),
+        pd.concat([data, late]),
+        [_utc("2026-01-06 00:01")],
+        feature_fn=features,
+        state_store=store,
+    )
+    sim.withheld["C"] = _utc("2026-01-07")
+    with pytest.raises(RuntimeError, match="feature source down"):
+        sim.poll(_utc("2026-01-09 00:01"))
+    assert sim.entries() == {"A": _utc("2026-01-08")}
+
+    sim.withheld["C"] = _utc("2026-01-08")
+    store._fail_at = store.saves + 1
+    with pytest.raises(StateStoreUnavailableError):
+        sim.poll(_utc("2026-01-09 00:02"))
+    sim.poll(_utc("2026-01-09 00:03"))
+    assert sim.trader._last_bar_ts == {
+        "A": _utc("2026-01-08"),
+        "B": _utc("2026-01-08 14:30"),
+        "C": _utc("2026-01-07"),
+    }
+    assert sim.exits() == {}
+    for symbol in ("A", "B", "C"):
+        starts = [state.last_execution_bar_ts.get(symbol, _utc("2026-01-01")) for state in saved]
+        assert starts == sorted(starts), symbol
+    # Its mark and the volume it took from the bar stay the later bar's too.
+    assert {
+        (state.last_prices["A"], state.execution_bar_filled_quantities["A"])
+        for state in saved
+        if state.last_execution_bar_ts.get("A") == _utc("2026-01-08")
+    } == {(142.0, 1.0)}
 
 
 def test_a_failed_cycle_keeps_the_halt_it_made(monkeypatch) -> None:

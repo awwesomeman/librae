@@ -9800,13 +9800,18 @@ class LiveTrader:
                 ),
             )
         if self._executor.simulation:
-            for start, bars in steps:
-                if all(
-                    symbol in self._last_execution_bar_ts
-                    and start <= self._last_execution_bar_ts[symbol]
-                    for symbol in bars
-                ):
-                    # Committed before a later part of the event failed.
+            executed = self._last_execution_bar_ts
+            for start, event_bars in steps:
+                # Bars up to its watermark were committed before a later part
+                # of the event failed. A symbol past this start is not taken
+                # back to it by one whose bar came late: its position, mark
+                # and used volume are the later bar's.
+                bars = {
+                    symbol: bar
+                    for symbol, bar in event_bars.items()
+                    if start >= executed.get(symbol, start)
+                }
+                if all(start == executed.get(symbol) for symbol in bars):
                     continue
                 observe_sessions(start, bars)
                 # A bar off its schedule, or of a contract other than the one a

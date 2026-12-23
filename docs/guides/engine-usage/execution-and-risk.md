@@ -385,8 +385,10 @@ adapter at submission.
   after its risk checks: the poll still reads and books each order's answer
   but places no queued order, and the post-fill risk check and the drawdown
   breaker run on that book; no decision runs. An audit-queue checkpoint
-  that fails so is held the same way. What a halt does then is under halt
-  durability below. Any
+  that fails so is held the same way. A simulation has no order to read: it
+  processes no bar until its checkpoint is written, so its drawdown breaker
+  waits too, then checks each bar it missed. What a halt does then is under
+  halt durability below. Any
   other error may be a defect every cycle repeats, such as a decision that
   preflight refuses or a strategy that raises, so that many of them with no
   clean cycle between halt the account with **Persistent Poll Error**,

@@ -100,10 +100,11 @@ decision variant exactly across JSON storage and restart.
 
 A simulation cycle that raises goes back to its last checkpoint before the
 next poll retries it, so a retry in the same process does what a restart
-would: a queued decision is still queued, and nothing is filled, charged or
-decided twice. A checkpoint the store did not take is written again on every
-poll, and no new bar is processed until it lands. A live cycle keeps what it
-did, since its orders went out.
+would: a queued decision is still queued, and no fill, charge or decision
+counts twice. A cycle that failed before its decision was checkpointed calls
+`Strategy.on_bar` again for the same bar. A checkpoint the store did not take
+is written again on every poll, and no new bar is processed until it lands. A
+live cycle keeps what it did, since its orders went out.
 
 The strategy instance itself is deliberately outside this checkpoint. If
 `Strategy.on_bar` raises, the same data event can be retried in the same
