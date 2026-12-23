@@ -1521,9 +1521,9 @@ def test_position_events_page_through_every_fill_newest_first(monkeypatch) -> No
     from librae.console import common
 
     from tests.console.sample_data import (
+        LONG_END,
         LONG_RUN,
         LONG_SYMBOL,
-        _long_end,
         _long_events,
         preview_query,
     )
@@ -1540,7 +1540,7 @@ def test_position_events_page_through_every_fill_newest_first(monkeypatch) -> No
     app.session_state[common.MODE_KEY] = "backtest"
     app.run()
     assert not app.exception
-    fills = _long_events(_long_end()).iloc[::-1].reset_index(drop=True)
+    fills = _long_events(LONG_END).iloc[::-1].reset_index(drop=True)
     assert len(fills) > queries.HISTORY_ROWS / 10
     notes = " ".join(e.proto.body for e in app.get("html") if "field-note" in e.proto.body)
     assert f"1–100 of {len(fills):,}, newest first" in notes
