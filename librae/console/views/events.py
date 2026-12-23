@@ -25,7 +25,9 @@ def _events(run_id: str) -> None:
     st.dataframe(
         shown,
         column_config={
-            "ts": st.column_config.DatetimeColumn("Time", format=tz.TABLE_FORMAT, timezone=tz.NAME),
+            "ts": st.column_config.DatetimeColumn(
+                "Time", width=tz.TABLE_WIDTH, format=tz.TABLE_FORMAT, timezone=tz.NAME
+            ),
             "event_type": st.column_config.TextColumn(
                 "Event",
                 help=ui.help_tip(
@@ -41,4 +43,5 @@ def _events(run_id: str) -> None:
         },
         column_order=["ts", "event_type", "symbol", "reason", "detail"],
         hide_index=True,
+        placeholder="",
     )

@@ -2059,6 +2059,40 @@ def test_runtime_events_list_the_event_types_the_engine_writes(monkeypatch) -> N
         assert kind in help_
 
 
+def _tables(monkeypatch) -> list:
+    """Every table of the Overview page and of the Strategy page's Positions and Runtime Events."""
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    apps = [_overview_app(), _strategy_app("Runtime Events").run()]
+    assert not any(app.exception for app in apps)
+    return [t for app in (*apps, _positions_page(monkeypatch)) for t in app.dataframe]
+
+
+def test_tables_draw_their_times_whole(monkeypatch) -> None:
+    """A table sizes a column by proportional digits and draws tabular ones, which are wider."""
+    widths = {
+        (column["label"], column["type_config"]["format"]): column.get("width")
+        for table in _tables(monkeypatch)
+        for column in _labels(table).values()
+        if column.get("type_config", {}).get("type") == "datetime"
+    }
+
+    assert set(widths) >= {
+        (label, tz.TABLE_FORMAT) for label in ("Updated", "Entered", "Exit", "Entry", "Time")
+    }
+    for (_, fmt), width in widths.items():
+        assert width == (tz.TABLE_WIDTH if fmt == tz.TABLE_FORMAT else tz.DATE_WIDTH)
+
+
+def test_tables_leave_a_missing_value_blank_as_their_help_says(monkeypatch) -> None:
+    tables = _tables(monkeypatch)
+
+    assert len(tables) == 5
+    assert [table.proto.placeholder for table in tables] == [""] * 5
+    assert all(table.proto.HasField("placeholder") for table in tables)
+
+
 def _price_chart(monkeypatch, reshape=lambda sql, frame: frame):
     """Run the Positions page; the bar ranges asked for and the chart specs drawn."""
     from librae.console import charts

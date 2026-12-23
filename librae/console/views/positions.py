@@ -47,7 +47,7 @@ _SNAPSHOT_COLUMNS = {
         ),
     ),
     "entry_at": st.column_config.DatetimeColumn(
-        "Entered", format=tz.TABLE_FORMAT, timezone=tz.NAME
+        "Entered", width=tz.TABLE_WIDTH, format=tz.TABLE_FORMAT, timezone=tz.NAME
     ),
 }
 
@@ -55,8 +55,12 @@ _SNAPSHOT_COLUMNS = {
 _MARGIN_COLUMNS = ("initial_margin", "leverage")
 
 _TRADE_COLUMNS = {
-    "exit_at": st.column_config.DatetimeColumn("Exit", format=tz.TABLE_FORMAT, timezone=tz.NAME),
-    "entry_at": st.column_config.DatetimeColumn("Entry", format=tz.TABLE_FORMAT, timezone=tz.NAME),
+    "exit_at": st.column_config.DatetimeColumn(
+        "Exit", width=tz.TABLE_WIDTH, format=tz.TABLE_FORMAT, timezone=tz.NAME
+    ),
+    "entry_at": st.column_config.DatetimeColumn(
+        "Entry", width=tz.TABLE_WIDTH, format=tz.TABLE_FORMAT, timezone=tz.NAME
+    ),
     "symbol": st.column_config.TextColumn("Symbol"),
     "side": st.column_config.TextColumn("Side"),
     "net_pnl": st.column_config.NumberColumn(
@@ -96,7 +100,9 @@ _TRADE_COLUMNS = {
 
 # The fill, its price and what it realized lead; bookkeeping columns follow.
 _EVENT_COLUMNS = {
-    "ts": st.column_config.DatetimeColumn("Time", format=tz.TABLE_FORMAT, timezone=tz.NAME),
+    "ts": st.column_config.DatetimeColumn(
+        "Time", width=tz.TABLE_WIDTH, format=tz.TABLE_FORMAT, timezone=tz.NAME
+    ),
     "symbol": st.column_config.TextColumn("Symbol"),
     "event_type": st.column_config.TextColumn("Event"),
     "side": st.column_config.TextColumn("Side"),
@@ -209,7 +215,7 @@ def _open_positions(run_id: str, account_id: str, mode: str) -> None:
         st.info("Flat: no open position.")
     else:
         shown = _without_empty(snapshot, _MARGIN_COLUMNS)
-        st.dataframe(shown, column_config=_SNAPSHOT_COLUMNS, hide_index=True)
+        st.dataframe(shown, column_config=_SNAPSHOT_COLUMNS, hide_index=True, placeholder="")
         if snapshot["market_price"].isna().any():
             st.caption(f"A position without a mark has no stored bar. {common.missing_bars(mode)}")
 
@@ -371,6 +377,7 @@ def _fills(selected: common.Selection) -> None:
             table,
             column_config=_TRADE_COLUMNS,
             hide_index=True,
+            placeholder="",
             key=table_key,
             on_select="rerun",
             selection_mode="single-row",
@@ -423,4 +430,4 @@ def _event_page(run_id: str, account_id: str, symbol: str) -> None:
         first = (page - 1) * size
         ui.control_note(f"{first + 1:,}–{min(first + size, total):,} of {total:,}, newest first")
     rows = db.query(queries.POSITION_EVENT_PAGE, (*params, size, first))
-    st.dataframe(_events_table(rows), column_config=_EVENT_COLUMNS, hide_index=True)
+    st.dataframe(_events_table(rows), column_config=_EVENT_COLUMNS, hide_index=True, placeholder="")

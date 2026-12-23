@@ -45,7 +45,8 @@ _COLUMNS = {
     ),
     "since": st.column_config.DatetimeColumn(
         "Since",
-        format="YYYY-MM-DD",
+        width=tz.DATE_WIDTH,
+        format=tz.DATE_FORMAT,
         timezone=tz.NAME,
         help=ui.help_tip(
             "Start of what Return, Max Drawdown and Equity cover",
@@ -88,6 +89,7 @@ _COLUMNS = {
     ),
     "last_heartbeat_at": st.column_config.DatetimeColumn(
         "Updated",
+        width=tz.TABLE_WIDTH,
         format=tz.TABLE_FORMAT,
         timezone=tz.NAME,
         help=ui.help_tip(
@@ -128,7 +130,11 @@ _RUN_COLUMNS = _COLUMNS | {
         ),
     ),
     "since": st.column_config.DatetimeColumn(
-        "Since", format="YYYY-MM-DD", timezone=tz.NAME, help=ui.help_tip("When this run started")
+        "Since",
+        width=tz.DATE_WIDTH,
+        format=tz.DATE_FORMAT,
+        timezone=tz.NAME,
+        help=ui.help_tip("When this run started"),
     ),
     "equity_text": st.column_config.TextColumn(
         "Equity",
@@ -261,6 +267,7 @@ def _overview() -> None:
             ),
         },
         hide_index=True,
+        placeholder="",
         key="librae_run_directory",
     )
     if common.run_requested():
