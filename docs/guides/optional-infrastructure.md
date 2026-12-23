@@ -458,9 +458,10 @@ trades, or 24 bars where there are none. From the top:
 - **How much does price move?** The average distance between the highest and lowest
   price on the way, against every bar at the same time of day, with a signal or
   without, in the time zone of the symbol's calendar. The note under the chart repeats
-  the ratio over only those bars whose average range over as many bars before was in the
-  same fifth, so a signal that merely follows recent volatility falls back toward
-  1.00×. The match is coarse and leaves some of it.
+  the ratio over only those bars whose average range before was in the same fifth, over
+  as many bars as the look-ahead within `queries.VOLATILITY_BARS`, so a signal that
+  merely follows recent volatility falls back toward 1.00×. The match is coarse and
+  leaves some of it.
 - **Latest signals**: the last five and what became of each. In a sim or live run, one
   whose look-ahead has not passed shows the price so far.
 
@@ -470,8 +471,8 @@ difference from the average bar and its ratio to the same time of day in its own
 A heading answers from the 95% interval at the chosen look-ahead alone, 1.96 standard
 errors either side of the signals' average; the shorter lengths in the table do not
 change it. Signals closer together than a length share most of its bars, so the standard
-error divides by the signals that do not overlap: taken in order, each at least that
-length after the last. With fewer than `queries.FEW_SIGNALS` of them the page gives no
+error divides by the signals that do not overlap: taken in order, each window starting
+after the last one counted has ended. With fewer than `queries.FEW_SIGNALS` of them the page gives no
 answer, interval or chart. The interval leaves out the average bar's own uncertainty,
 which is small next to the signals' in a long run.
 
@@ -496,14 +497,27 @@ expiring month's last trade for a venue's alias. A rolled series that has not
 filled yet is read as an alias, and other markets' futures are not checked, nor
 are bars from before the calendar starts in 2000.
 
-Both measurements run in the database, `queries.SIGNAL_WINDOWS` and
-`queries.AVERAGE_BAR`, so only averages and one row per signal reach the console. They
-read a run's bars once in time order and each window through the index. Do not collect a
-run's bars into an array there: the planner can copy it for every signal, and a long run
-then exhausts the server's memory. `tests/console/signal_sql_check.py` holds both to a
-plain pandas version on a TimescaleDB. A signal that fires at many times of day with a
-long look-ahead reads the most windows and is the first to reach the statement timeout;
-a shorter look-ahead reads fewer bars.
+The console holds a run of up to `queries.MOST_BARS` bars whole and measures it in
+memory. A longer one stays in the database: `queries.SIGNAL_WINDOWS` reads the prices of
+each window through the index, `queries.AVERAGE_BAR` passes over the bars once, and the
+console works out the same figures from their rows. Two of them are then samples, which
+the page says:
+
+- The average bar counts one bar in so many, by the run's length. Neighbouring bars'
+  windows are nearly the same, so this moves the average by far less than the interval.
+- Signals at many times of day have too many other bars at those times to read each. Up
+  to `queries.MOST_OTHERS` are drawn at random, each time of day as often as signals fired
+  at it. Their own error is added to the interval, and the comparison over bars that were
+  as volatile before is left out.
+
+The newest signals are measured first, so the price chart and the latest signals of a
+long run are drawn before its averages. The more signals and the longer the look-ahead,
+the longer those take; at the statement timeout the page says that they are missing.
+
+Do not collect a run's bars into an array in the database: the planner can copy it for
+every signal, and a long run then exhausts the server's memory.
+`tests/console/signal_sql_check.py` holds the queries to a plain loop on a TimescaleDB, and
+the two ways of measuring a run to each other.
 
 - `LIBRAE_CONSOLE_DSN` must name a role that can only `SELECT`: the reference
   schema's `console_reader` (password `POSTGRES_CONSOLE_PASSWORD`). The
@@ -513,8 +527,8 @@ a shorter look-ahead reads fewer bars.
   Streamlit fragments. The cards and the sim or live Performance fragment read
   the same query on the same interval, so their figures are of one moment.
   Backtest results, the other performance charts, fills and signal analysis
-  refresh every five minutes; a backtest's signal measurements, whose rows no longer
-  change, are kept for an hour. The header's whole-page Refresh button reloads every
+  refresh every five minutes; what the signal measurements read of a backtest, whose rows
+  no longer change, is read once. The header's whole-page Refresh button reloads every
   section; the data's age and check time are in the header's hover text.
   Queries are cached for a few seconds so open tabs share database reads.
 - A run's state (Running, Market closed, Stalled, Stopped, Halted, Bankrupt) comes from one

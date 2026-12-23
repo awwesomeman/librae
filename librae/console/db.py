@@ -81,6 +81,14 @@ def settled_query(sql: str, params: tuple[Any, ...] = ()) -> pd.DataFrame:
     return query(sql, params)
 
 
+# Bounded, as one long read can hold megabytes.
+@st.cache_data(max_entries=32, show_spinner=False)
+def backtest_query(sql: str, params: tuple[Any, ...] = ()) -> pd.DataFrame:
+    """``query`` for the rows of a backtest, which never change once it has been stored."""
+    return query(sql, params)
+
+
 def clear_query_cache() -> None:
     query.clear()
     settled_query.clear()
+    backtest_query.clear()

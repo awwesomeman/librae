@@ -17,6 +17,8 @@ from librae.core.trading_calendar import ALWAYS_OPEN_CALENDAR
 _START_PRICES = {"open": "Next bar’s open", "close": "Next bar’s close"}
 _BY_BAR, _OVER_TIME = "Bar by bar", "Over time"
 _LATEST_ROWS = 5
+# How many of the newest signals are measured first, for the parts of the page that show one.
+_NEWEST = 50
 _NONE = "–"
 
 
@@ -107,7 +109,7 @@ class _Reading:
 
     @property
     def read(self) -> Callable[[str, tuple], pd.DataFrame]:
-        return db.settled_query if self.mode == "backtest" else db.query
+        return db.backtest_query if self.mode == "backtest" else db.query
 
 
 def render(selected: common.Selection, areas: Areas) -> None:
@@ -198,51 +200,123 @@ def _controls(run: pd.Series, recorded: pd.DataFrame) -> _Reading | None:
 @common.says_when_unread("The signal measurements")
 def _results(reading: _Reading) -> None:
     # Read once here: the parts below share it, and a read that takes too long says so once.
-    with st.spinner("Measuring the signals…"):
-        moves = _moves(reading)
-    if moves.signals.empty:
-        st.info("None of these signals falls on a bar this run stored and decided on.")
-        return
+    with st.spinner("Reading the signals…"):
+        if _fired(reading).empty:
+            st.info("None of these signals falls on a bar this run stored and decided on.")
+            return
+        _newest(reading)
     _price(reading)
-    _outcomes(reading)
+    # Every signal of a long run takes much longer to measure than its newest, so what shows
+    # only those is drawn before the averages above it.
+    outcomes = st.container()
     _latest(reading)
+    with outcomes:
+        _outcomes(reading)
+
+
+def _first_bar(reading: _Reading) -> pd.Timestamp:
+    return db.query(queries.FIRST_BAR, (reading.run_id, reading.symbol))["ts"].iloc[0]
+
+
+def _last_bar(reading: _Reading) -> pd.Timestamp:
+    marks = db.query(queries.LATEST_MARKS, (reading.run_id,))
+    return marks.loc[marks["symbol"] == reading.symbol, "ts"].iloc[0]
 
 
 def _spans(reading: _Reading) -> tuple[pd.Timestamp | None, pd.DatetimeIndex]:
     """The first bar the run decided on, and the contract changes among its bars."""
     since = db.query(queries.FIRST_DECISION, (reading.run_id,))["ts"].iloc[0]
-    first = db.query(queries.FIRST_BAR, (reading.run_id, reading.symbol))["ts"].iloc[0]
-    marks = db.query(queries.LATEST_MARKS, (reading.run_id,))
-    last = marks.loc[marks["symbol"] == reading.symbol, "ts"].iloc[0]
     changes = queries.contract_changes(
-        pd.Series([first, last]), reading.calendar_id, rolled=reading.rolled
+        pd.Series([_first_bar(reading), _last_bar(reading)]),
+        reading.calendar_id,
+        rolled=reading.rolled,
     )
     return since, changes
 
 
-def _moves(reading: _Reading, periods: tuple[pd.Timestamp, ...] = ()) -> queries.SignalMoves:
-    since, changes = _spans(reading)
+def _bars(reading: _Reading) -> pd.DataFrame | None:
+    """Every bar the run stored, or None where they are too many to hold."""
+    where, most = (reading.run_id, reading.symbol), queries.MOST_BARS
+    if reading.read(queries.RUN_SIZE, (*where, most + 1))["bars"].iloc[0] > most:
+        return None
+    return reading.read(queries.RUN_BARS, where)
+
+
+def _fired(reading: _Reading) -> pd.DatetimeIndex:
+    """The bars the signals were known on, oldest first."""
+    since, _ = _spans(reading)
+    bars, choice = _bars(reading), reading.choice
+    which = (reading.run_id, reading.symbol, choice.signal_type)
+    if bars is not None:
+        signals = reading.read(queries.RUN_SIGNALS, which)
+        return queries.signal_bars(bars, signals, choice.side, since)
+    side = (choice.side, choice.side)
+    return pd.DatetimeIndex(reading.read(queries.SIGNAL_BARS, (*which, *side, since))["ts"])
+
+
+def _windows(
+    reading: _Reading, at: pd.DatetimeIndex, *, with_volatility: bool = True
+) -> queries.Windows:
+    """What price did after the bars that start ``at`` these times."""
+    _, changes = _spans(reading)
+    bars = _bars(reading)
+    if bars is not None:
+        return queries.measure_windows(bars, at, changes, reading.price_col, reading.horizon)
     params = queries.signal_window_params(
         reading.run_id,
         reading.symbol,
-        reading.choice.signal_type,
-        reading.choice.side,
-        since,
-        reading.calendar_id,
-        changes,
+        at,
         reading.price_col,
         reading.horizon,
-        periods,
+        with_volatility=with_volatility,
     )
-    return queries.signal_moves(reading.read(queries.SIGNAL_WINDOWS, params), reading.horizon)
+    rows = reading.read(queries.SIGNAL_WINDOWS, params)
+    return queries.read_windows(rows, changes, reading.horizon)
 
 
-def _average_bar(reading: _Reading) -> pd.DataFrame:
+def _newest(reading: _Reading) -> queries.Windows:
+    """The windows of the newest signals, back to at least the last one that has a whole window."""
+    fired, count = _fired(reading), _NEWEST
+    while True:
+        windows = _windows(reading, fired[-count:], with_volatility=False)
+        if windows.measured.any() or count >= len(fired):
+            return windows
+        count *= 4
+
+
+def _moves(reading: _Reading, periods: tuple[pd.Timestamp, ...] = ()) -> queries.SignalMoves:
+    """What followed every signal, against the other bars at their times of day."""
+    since, _ = _spans(reading)
+    fired, bars, drawn = _fired(reading), _bars(reading), None
+    if bars is not None:
+        at = queries.bars_at_times_of(
+            pd.DatetimeIndex(bars["ts"]), fired, reading.calendar_id, since
+        )
+    else:
+        first = _first_bar(reading) if pd.isna(since) else since
+        times, sampled = queries.times_like(fired, reading.calendar_id, first, _last_bar(reading))
+        at, drawn = fired.union(times.unique()), times if sampled else None
+    return queries.signal_moves(
+        _windows(reading, at, with_volatility=drawn is None),
+        fired,
+        reading.calendar_id,
+        reading.horizon,
+        periods=periods,
+        drawn=drawn,
+    )
+
+
+def _average_bar(reading: _Reading) -> tuple[pd.DataFrame, int]:
+    """What price did after the average bar, and one in how many bars it is taken over."""
     since, changes = _spans(reading)
+    price_col, horizon, bars = reading.price_col, reading.horizon, _bars(reading)
+    if bars is not None:
+        return queries.average_bar(bars, since, changes, price_col, horizon), 1
+    every = queries.average_bar_every(_first_bar(reading), _last_bar(reading), reading.timeframe)
     params = queries.average_bar_params(
-        reading.run_id, reading.symbol, since, changes, reading.price_col, reading.horizon
+        reading.run_id, reading.symbol, since, changes, price_col, horizon, every
     )
-    return queries.average_bar(reading.read(queries.AVERAGE_BAR, params), reading.horizon)
+    return queries.read_average_bar(reading.read(queries.AVERAGE_BAR, params), horizon), every
 
 
 def _stamp(ts: pd.Timestamp) -> str:
@@ -271,11 +345,10 @@ def _choose_signal(key: str, ts: pd.Timestamp) -> None:
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
 @common.says_when_unread("The prices around the signal")
 def _price(reading: _Reading) -> None:
-    moves = _moves(reading)
-    times = moves.signals["ts"]
+    times, newest = _fired(reading), _newest(reading)
     key = f"librae_signal_at_{reading.key}"
-    measured = np.flatnonzero(moves.measured)
-    at = int(measured[-1]) if len(measured) else len(times) - 1
+    measured = np.flatnonzero(newest.measured)
+    at = len(times) - (len(newest.rows) - int(measured[-1]) if len(measured) else 1)
     if key in st.session_state:
         at = max(0, int(times.searchsorted(st.session_state[key], side="right")) - 1)
     with st.container(horizontal=True, vertical_alignment="center", key="librae_signal_price_head"):
@@ -294,9 +367,13 @@ def _price(reading: _Reading) -> None:
                 on_click=_choose_signal,
                 args=(key, times[beside] if exists else None),
             )
-    signal, before_after = times[at], queries.bars_around(reading.horizon)
-    where = (reading.run_id, reading.symbol, signal)
-    bars = reading.read(queries.BARS_AROUND, (*where, before_after[0], *where, before_after[1]))
+    signal, (before, later) = times[at], queries.bars_around(reading.horizon)
+    bars = _bars(reading)
+    if bars is not None:
+        bars = queries.around(bars, signal, before, later)
+    else:
+        where = (reading.run_id, reading.symbol, signal)
+        bars = reading.read(queries.BARS_AROUND, (*where, before, *where, later))
     after = bars.loc[bars["ts"] > signal, "ts"].reset_index(drop=True)
     window = None
     if len(after):
@@ -335,10 +412,11 @@ def _closure(closed: pd.Timestamp, opened: pd.Timestamp) -> str:
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
 @common.says_when_unread("The averages after a signal")
 def _outcomes(reading: _Reading) -> None:
-    moves = _moves(reading)
-    summary = queries.signal_summary(moves)
+    with st.spinner("Measuring the signals…"):
+        moves = _moves(reading)
     with st.spinner("Measuring the average bar…"):
-        average = _average_bar(reading)
+        average, every = _average_bar(reading)
+    summary = queries.signal_summary(moves)
     chosen = summary.iloc[-1]
     few = chosen["windows"] < queries.FEW_SIGNALS
     starts = [] if few else queries.signal_groups(moves)
@@ -356,22 +434,21 @@ def _outcomes(reading: _Reading) -> None:
                 )
                 or _BY_BAR
             )
-    st.html(f'<p class="signal-note">{_coverage(reading, moves)}</p>')
+    st.html(f'<p class="signal-note">{_coverage(reading, moves, every)}</p>')
     if few:
         ui.few_note("Too few to judge:", _too_few(reading, moves, int(chosen["windows"])))
     groups = None
     if starts and view == _OVER_TIME:
-        with st.spinner("Measuring each period…"):
-            groups = queries.signal_group_summary(_moves(reading, tuple(starts[1:])))
+        groups = queries.signal_group_summary(_moves(reading, tuple(starts[1:])))
     key = f"signal_{reading.key}_{reading.price_col}_{reading.horizon}"
     direction, volatility = st.container(key="librae_signal_answers").columns(2)
     with direction:
-        _direction(reading, summary, average, few, starts, groups, key)
+        _direction(reading, summary, average, every, few, starts, groups, key)
     with volatility:
         _volatility(reading, moves, summary, few, starts, groups, key)
 
 
-def _coverage(reading: _Reading, moves: queries.SignalMoves) -> str:
+def _coverage(reading: _Reading, moves: queries.SignalMoves, every: int) -> str:
     """What the averages cover: how many of the signals, from when to when, against what."""
     recorded = db.query(queries.SIGNAL_SYMBOLS, (reading.run_id,))
     row = recorded[
@@ -389,18 +466,23 @@ def _coverage(reading: _Reading, moves: queries.SignalMoves) -> str:
         count = f"all {total:,}" if len(times) == total else f"{len(times):,} of {total:,}"
         first, last = (f"{tz.local(ts):%Y-%m-%d}" for ts in (times.iloc[0], times.iloc[-1]))
         parts.append(f"Measured on {count} signals, {first} to {last}.")
-    crossing = int((moves.signals["crosses"].fillna(False).astype(bool) & ~moves.measured).sum())
+    crossing = int((moves.signals["crosses"] & ~moves.measured).sum())
     if crossing:
         parts.append(
             f"{crossing:,} left out: a futures contract change falls within their "
             f"{_count(reading.horizon)}."
         )
-    parts.append("Average bar: every bar in this run, with or without a signal.")
+    parts.append(f"{_averaged(every)}, with or without a signal.")
     if reading.choice.mixed:
         parts.append("Long and short signals are mixed here.")
     if reading.choice.sells:
         parts.append("For a sell signal, a fall afterwards is what you want.")
     return " ".join(parts)
+
+
+def _averaged(every: int) -> str:
+    counted = "every bar" if every == 1 else f"one in every {every} bars"
+    return f"Average bar: {counted} in this run"
 
 
 def _too_few(reading: _Reading, moves: queries.SignalMoves, windows: int) -> str:
@@ -413,7 +495,7 @@ def _too_few(reading: _Reading, moves: queries.SignalMoves, windows: int) -> str
     ahead = _count(reading.horizon)
     if measured < queries.FEW_SIGNALS:
         return f"{measured} of {total:,} signals have {ahead} after them, {need}"
-    return f"only {windows} of {measured:,} signals are {ahead} or more apart, {need}"
+    return f"only {windows} of {measured:,} signals are more than {ahead} apart, {need}"
 
 
 def _decimals(error: float) -> int:
@@ -460,6 +542,7 @@ def _direction(
     reading: _Reading,
     summary: pd.DataFrame,
     average: pd.DataFrame,
+    every: int,
     few: bool,
     starts: list[pd.Timestamp],
     groups: pd.DataFrame | None,
@@ -467,7 +550,7 @@ def _direction(
 ) -> None:
     chosen, usual = summary.iloc[-1], average.iloc[-1]
     # With a signal on every bar, the average bar is the signals themselves.
-    alone = usual["bars"] <= chosen["signals"]
+    alone = usual["bars"] * every <= chosen["signals"]
     error = chosen["change_error"]
     difference = chosen["change"] - usual["change"]
     if few:
@@ -483,7 +566,7 @@ def _direction(
     _panel_head("Which way does price go?", answer)
     if few:
         _no_chart()
-        _panel_note("Average change from the start price. Average bar: every bar in this run.")
+        _panel_note(f"Average change from the start price. {_averaged(every)}.")
     elif groups is not None:
         st.plotly_chart(
             charts.signal_groups(
@@ -628,6 +711,8 @@ def _volatility(
                 " Compared only with times that were already this volatile: "
                 f"{_times(similar, error)}."
             )
+        elif moves.sampled:
+            about += " The usual range is from a random sample of the bars at these times of day."
         _panel_note(about)
     ui.figure_table(
         ["Bars later", "With signal", "Same time, any day", "Times usual"],
@@ -653,15 +738,14 @@ def _volatility(
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
 @common.says_when_unread("The latest signals")
 def _latest(reading: _Reading) -> None:
-    moves = _moves(reading)
+    windows = _newest(reading)
     running = reading.mode != "backtest"
     rows = []
-    newest = moves.signals.iloc[: -_LATEST_ROWS - 1 : -1]
-    prices = [*newest["start_price"].astype(float), *newest["end_price"].astype(float)]
+    newest = windows.rows.iloc[: -_LATEST_ROWS - 1 : -1]
+    prices = [*newest["start_price"], *newest["end_price"]]
     texts = _price_texts(prices)
     for row, (at, signal) in enumerate(newest.iterrows()):
-        whole = bool(moves.measured[at])
-        crosses = pd.notna(signal["crosses"]) and bool(signal["crosses"])
+        whole, crosses = bool(windows.measured[at]), signal["crosses"]
         shown = whole or (running and not crosses and pd.notna(signal["start_price"]))
         if shown:
             change = signal["end_price"] / signal["start_price"] - 1

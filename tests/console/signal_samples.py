@@ -105,7 +105,7 @@ def with_signal_runs(query: Callable[..., pd.DataFrame]) -> Callable[..., pd.Dat
                 .tail(1)
                 .assign(symbol=SYMBOL, calendar_id="24/7", session_mode="regular")
             )
-        fired = signals.get(params[2]) if sql == queries.SIGNAL_WINDOWS else ()
+        fired = signals[params[2]] if sql in (queries.RUN_SIGNALS, queries.SIGNAL_BARS) else ()
         read = signal_reference.answers(
             sql, params, bars, pd.DataFrame({"ts": fired, "signal_value": 1.0})
         )

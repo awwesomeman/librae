@@ -52,7 +52,7 @@ pattern.
   at each horizon instead of assuming a constant denominator.
 - An average return says little on its own, as the market itself drifts, and signals
   closer together than the horizon share most of their bars. Compare it with the
-  average bar's, and count only signals at least a horizon apart as observations.
+  average bar's, and count only signals whose windows share no bar as observations.
   The console's Signal page does both.
 
 Use these functions to study the signal itself. Use `Backtest` when you need

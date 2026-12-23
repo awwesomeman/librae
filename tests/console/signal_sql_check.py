@@ -1,4 +1,5 @@
-"""Hold the Signal page's SQL to its pandas reference on a real TimescaleDB.
+"""Hold the Signal page's SQL to its plain reference on a real TimescaleDB, and what the page makes
+of a run too long to hold to what it makes of the same run in memory.
 
 Run with ``TIMESCALE_DSN`` set to a database holding the librae schema::
 
@@ -36,6 +37,7 @@ class Case:
     side: int = 0
     decided_at: int | None = None
     periods_at: tuple[int, ...] = field(default_factory=tuple)
+    every: int = 1
 
 
 def _clock(start: str, periods: int, freq: str) -> pd.DatetimeIndex:
@@ -58,6 +60,8 @@ CASES = [
     Case("a signal on every bar", _clock("2026-03-01", 200, "h"), 10, fires=1.0),
     Case("fewer bars than the window", _clock("2026-03-01", 20, "h"), 40, fires=0.5),
     Case("a daylight saving change", _clock("2026-03-05", 400, "h"), 6, calendar_id="XNYS"),
+    Case("an average over some bars", _NOVEMBER, 24, calendar_id="XTAIFEX", rolled=True, every=7),
+    Case("an average from the close", _NOVEMBER, 5, decided_at=100, every=11, price_col="close"),
 ]
 
 
@@ -70,7 +74,10 @@ def _bars(case: Case, rng: np.random.Generator) -> pd.DataFrame:
 
 
 def _signals(case: Case, rng: np.random.Generator) -> pd.DataFrame:
-    ts = case.ts[rng.random(len(case.ts)) < case.fires]
+    fires = rng.random(len(case.ts)) < case.fires
+    if case.decided_at is not None:
+        fires[case.decided_at] = True
+    ts = case.ts[fires]
     # Some fall between two bars, and one comes before the first.
     ts = ts + pd.to_timedelta(rng.choice([0, 0, 7], len(ts)), unit="s")
     ts = ts.insert(0, case.ts[0] - pd.Timedelta(days=1))
@@ -97,7 +104,7 @@ def _store(cursor: object, case: Case, bars: pd.DataFrame, signals: pd.DataFrame
         seen = known + pd.Timedelta(hours=1)
         rows.append((RUN, SYMBOL, bar.ts, known, seen, *prices, case.calendar_id))
         if n % 5 == 0:  # earlier versions, one of them never observed
-            stale = tuple(1.5 * price for price in prices)
+            stale = (1.5 * bar.open, 1.7 * bar.high, 1.5 * bar.low, 1.5 * bar.close)
             rows.append((RUN, SYMBOL, bar.ts, known, known, *stale, case.calendar_id))
             rows.append((RUN, SYMBOL, bar.ts, known, None, *prices[:3], 0.1, case.calendar_id))
     cursor.executemany(insert, rows)
@@ -116,30 +123,21 @@ def _read(cursor: object, sql: str, params: tuple) -> pd.DataFrame:
     return pd.DataFrame(cursor.fetchall(), columns=[column.name for column in cursor.description])
 
 
-def _numbers(frame: pd.DataFrame, column: str) -> np.ndarray:
-    """A column of numbers or of lists of them as one flat array, NaN for a missing one."""
-    cells = [cell if isinstance(cell, list) else [cell] for cell in frame[column]]
-    return np.array([np.nan if v is None else float(v) for cell in cells for v in cell])
-
-
-def compare(found: pd.DataFrame, expected: pd.DataFrame, keys: list[str], what: str) -> None:
-    """Fail unless both hold the same rows with the same figures, in any order of the averages."""
-    assert len(found) == len(expected), f"{what}: {len(found)} rows, not {len(expected)}"
-    if keys:
-        found, expected = (
-            frame.assign(**{key: frame[key].astype(str) for key in ("ts", "clock")})
-            .assign(fifth=pd.to_numeric(frame["fifth"]).fillna(0))
-            .sort_values(keys)
-            .reset_index(drop=True)
-            for frame in (found, expected)
-        )
+def compare(found: pd.DataFrame, expected: pd.DataFrame, key: str, what: str) -> None:
+    """Fail unless both hold the same rows with the same figures."""
+    found = found.sort_values(key).reset_index(drop=True)
+    assert list(found.columns) == list(expected.columns), f"{what}: columns"
     for column in expected.columns:
-        if column in ("ts", "clock"):
-            assert found[column].tolist() == expected[column].tolist(), f"{what}: {column}"
+        ours, theirs = found[column], expected[column]
+        assert ours.isna().tolist() == theirs.isna().tolist(), f"{what}: {column} missing"
+        known = theirs.notna()
+        if column in ("ts", "starts"):
+            assert ours[known].tolist() == theirs[known].tolist(), f"{what}: {column}"
             continue
-        ours, theirs = _numbers(found, column), _numbers(expected, column)
-        assert ours.shape == theirs.shape, f"{what}: {column} lengths"
-        np.testing.assert_allclose(ours, theirs, rtol=1e-9, atol=1e-9, err_msg=f"{what}: {column}")
+        for n, (one, other) in enumerate(zip(ours[known], theirs[known], strict=True)):
+            np.testing.assert_allclose(
+                np.asarray(one, float), np.asarray(other, float), err_msg=f"{what}: {column} {n}"
+            )
 
 
 def check(cursor: object, case: Case, seed: int) -> int:
@@ -149,38 +147,53 @@ def check(cursor: object, case: Case, seed: int) -> int:
     since = None if case.decided_at is None else case.ts[case.decided_at]
     changes = queries.contract_changes(bars["ts"], case.calendar_id, rolled=case.rolled)
     assert len(changes) or case.calendar_id != "XTAIFEX"
+    how = (case.price_col, case.horizon)
 
-    params = queries.average_bar_params(RUN, SYMBOL, since, changes, case.price_col, case.horizon)
-    compare(
-        _read(cursor, queries.AVERAGE_BAR, params),
-        signal_reference.average_bar(bars, params),
-        [],
-        f"{case.name}, average bar",
+    def read(sql: str, params: tuple, key: str = "ts") -> pd.DataFrame:
+        """The rows the database gives, once they are the reference's."""
+        found = _read(cursor, sql, params)
+        expected = signal_reference.answers(sql, params, bars, signals)
+        compare(found, expected.reset_index(drop=True), key, f"{case.name}, {sql.split()[1]}")
+        return found
+
+    # As the page reads a run it can hold.
+    stored = len(bars) + 2 * len(bars[::5])  # with the earlier versions
+    for most in (stored - 1, stored + 1):
+        size = _read(cursor, queries.RUN_SIZE, (RUN, SYMBOL, most))["bars"][0]
+        assert size == min(most, stored)
+    held = read(queries.RUN_BARS, (RUN, SYMBOL))
+    known = read(queries.RUN_SIGNALS, (RUN, SYMBOL, "entry"))
+    fired = queries.signal_bars(held, known, case.side, since)
+    at = queries.bars_at_times_of(pd.DatetimeIndex(held["ts"]), fired, case.calendar_id, since)
+    short = queries.measure_windows(held, at, changes, *how)
+
+    # And as it reads a longer one.
+    rows = read(queries.SIGNAL_BARS, (RUN, SYMBOL, "entry", case.side, case.side, since))
+    assert rows["ts"].tolist() == fired.tolist()
+    first, last = bars["ts"].iloc[0] if since is None else since, bars["ts"].iloc[-1]
+    times, sampled = queries.times_like(fired, case.calendar_id, first, last)
+    assert not sampled
+    params = queries.signal_window_params(RUN, SYMBOL, fired.union(times), *how)
+    windows = queries.read_windows(read(queries.SIGNAL_WINDOWS, params), changes, case.horizon)
+    signal_reference.assert_same_windows(windows, short)
+    periods = tuple(case.ts[at] for at in case.periods_at)
+    one, other = (
+        queries.signal_group_summary(
+            queries.signal_moves(each, fired, case.calendar_id, case.horizon, periods=periods)
+        )
+        for each in (windows, short)
     )
-    params = queries.signal_window_params(
-        RUN,
-        SYMBOL,
-        "entry",
-        case.side,
-        since,
-        case.calendar_id,
-        changes,
-        case.price_col,
-        case.horizon,
-        tuple(case.ts[at] for at in case.periods_at),
-    )
-    expected = signal_reference.signal_windows(bars, signals, params)
-    found = _read(cursor, queries.SIGNAL_WINDOWS, params)
-    compare(found, expected, ["ts", "clock", "period", "fifth"], f"{case.name}, signal windows")
+    pd.testing.assert_frame_equal(one, other)
+
+    params = queries.average_bar_params(RUN, SYMBOL, since, changes, *how, case.every)
+    average = queries.read_average_bar(read(queries.AVERAGE_BAR, params, "length"), case.horizon)
+    if case.every == 1:
+        expected = queries.average_bar(held, since, changes, *how)
+        pd.testing.assert_frame_equal(average, expected, check_names=False)
     middle = case.ts[len(case.ts) // 2]
-    params = (RUN, SYMBOL, middle, 7, RUN, SYMBOL, middle, 9)
-    around, shown = (
-        _read(cursor, queries.BARS_AROUND, params),
-        signal_reference.bars_around(bars, params),
-    )
-    assert around["ts"].tolist() == shown["ts"].tolist()
-    np.testing.assert_allclose(around.iloc[:, 1:].astype(float), shown.iloc[:, 1:])
-    return int(expected["ts"].notna().sum())
+    around = read(queries.BARS_AROUND, (RUN, SYMBOL, middle, 7, RUN, SYMBOL, middle, 9))
+    compare(around, queries.around(held, middle, 7, 9), "ts", f"{case.name}, around")
+    return len(fired)
 
 
 def check_choices(cursor: object) -> None:
