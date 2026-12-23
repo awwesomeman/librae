@@ -13,6 +13,8 @@ import numpy as np
 import pandas as pd
 from librae.console import queries
 
+from tests.console import signal_reference
+
 SYMBOL = "BTCUSDT"
 BARS = 8_000
 # The strategy name of each run, and what its signals truly carry.
@@ -79,29 +81,36 @@ def with_signal_runs(query: Callable[..., pd.DataFrame]) -> Callable[..., pd.Dat
             own = rows[rows["run_id"] == "run-signals"]
             added = [own.assign(run_id=run_id, strategy_name=name) for run_id, name in RUNS.items()]
             return pd.concat([*added, rows], ignore_index=True)
-        if not params or params[0] not in RUNS:
+        run_id = next((each for each in params if isinstance(each, str) and each in RUNS), None)
+        if run_id is None:
             return query(sql, params)
-        bars, signals = sample(params[0])
+        bars, signals = sample(run_id)
         if sql == queries.SIGNAL_SYMBOLS:
-            return pd.DataFrame({"signal_type": sorted(signals), "symbol": SYMBOL, "rolled": False})
-        if sql == queries.RUN_BARS:
-            return bars.iloc[::-1].reset_index(drop=True)
-        if sql == queries.SIGNALS:
-            newest = signals[params[1]][::-1]
-            return pd.DataFrame({"ts": newest, "signal_value": 1.0})
-        if sql == queries.SIGNAL_SUMMARY:
-            fired = signals[params[1]]
-            return pd.DataFrame({"signal_count": [len(fired)], "last_ts": [fired[-1]]})
-        if sql == queries.FIRST_DECISION:
+            return pd.DataFrame(
+                {
+                    "signal_type": sorted(signals),
+                    "symbol": SYMBOL,
+                    "positive": [len(signals[name]) for name in sorted(signals)],
+                    "negative": 0,
+                    "rolled": False,
+                }
+            )
+        if sql == queries.SIGNAL_TRADES:
+            return pd.DataFrame({"median_held": [None], "long": False, "short": False})
+        if sql in (queries.FIRST_DECISION, queries.FIRST_BAR):
             return bars[["ts"]].head(1).reset_index(drop=True)
-        if sql == queries.SIGNAL_REFERENCE:
-            return bars[bars["ts"] > params[2]].head(1)
         if sql == queries.LATEST_MARKS:
             return (
                 bars[["ts", "close"]]
                 .tail(1)
                 .assign(symbol=SYMBOL, calendar_id="24/7", session_mode="regular")
             )
+        fired = signals.get(params[2]) if sql == queries.SIGNAL_WINDOWS else ()
+        read = signal_reference.answers(
+            sql, params, bars, pd.DataFrame({"ts": fired, "signal_value": 1.0})
+        )
+        if read is not None:
+            return read
         return query(sql, ("run-signals", *params[1:]))
 
     return wrapped

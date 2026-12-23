@@ -511,41 +511,6 @@ def test_trade_excursions_chart_each_trades_mae_against_its_return_after_the_pag
     assert any("MAE and the edge ratio are not shown" in c.value for c in app.caption)
 
 
-def test_signal_snapshot_reads_new_prices_without_loading_history(monkeypatch) -> None:
-    price = 100.0
-    calls = []
-    reference_ts = pd.Timestamp("2026-01-02", tz="UTC")
-
-    def read(sql, params=()):
-        calls.append(sql)
-        if sql == queries.SIGNAL_SUMMARY:
-            return pd.DataFrame(
-                {
-                    "signal_count": [2],
-                    "last_ts": [reference_ts - pd.Timedelta(hours=1)],
-                }
-            )
-        if sql == queries.SIGNAL_REFERENCE:
-            return pd.DataFrame({"ts": [reference_ts], "close": [100.0]})
-        if sql == queries.LATEST_MARKS:
-            mark = {"symbol": "BTCUSDT", "ts": reference_ts, "close": price, "calendar_id": "24/7"}
-            return pd.DataFrame([mark])
-        raise AssertionError("Snapshot must not load history or account data")
-
-    monkeypatch.setattr(db, "query", read)
-    app = AppTest.from_string(
-        "from librae.console.views.signals import _snapshot\n"
-        "_snapshot('run-signals', 'sim', 'entry', 'BTCUSDT', 'close', False)",
-    ).run()
-    assert not app.exception
-    assert app.metric[-1].value == "0.00%"
-    price = 110
-    app.run()
-    assert not app.exception
-    assert app.metric[-1].value == "10.00%"
-    assert [m.label for m in app.metric] == ["Signals", "Last Signal", "Since Last Signal"]
-
-
 def test_manual_history_refresh_keeps_selection_and_clears_query_cache(monkeypatch) -> None:
     cleared = []
     calls = []

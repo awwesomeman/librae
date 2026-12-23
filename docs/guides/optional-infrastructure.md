@@ -445,61 +445,76 @@ they can label a standalone analysis without a portfolio backtest.
 `store_bars=True` for charts and forward outcomes. Ad-hoc signals saved
 without a run ID are not selectable in the console.
 
-The page says what time its figures cover, which for a long run is its latest
-`queries.HISTORY_ROWS` bars, then opens with what the chosen horizon found and
-whether there are enough signals to judge it. Below are two answers, each with a
-table by horizon and a chart over time:
+The page measures every signal of the chosen kind and says how many of them it could and
+over which dates. **Look ahead** starts at the median holding time of the run's closed
+trades, or 24 bars where there are none. From the top:
 
-- **Direction**, for entries and exits: the average return after a signal, after
-  bars without one, and the difference. Up is positive and there is no
-  long or short setting, as a short earns the opposite.
-- **Volatility**, for position size and filters: how far price ranges after a
-  signal as a multiple of its range after bars without one. *vs usual* compares
-  with all of them. *vs similar* compares only with those whose average range
-  over the last `queries.RANGE_LOOKBACK` bars was in the same fifth, so a signal
-  that merely follows recent volatility falls back toward 1.00×. The match is
-  coarse and leaves some of it: a synthetic signal that carries nothing else
-  still reads about 1.1×. Its table and chart appear only where there are bars
-  without a signal to compare with.
+- **Price around a signal**: the candles around one signal, the latest whose whole
+  look-ahead is known, with buttons to the ones before and after it. The look-ahead is
+  shaded and the hours the market was closed are marked. A long look-ahead is drawn in
+  coarser candles, which a caption says.
+- **Which way does price go?** The average change after a signal, against the average
+  bar: every bar of the run since its first decision, with a signal or without.
+- **How much does price move?** The average distance between the highest and lowest
+  price on the way, against every bar at the same time of day, with a signal or
+  without, in the time zone of the symbol's calendar. The note under the chart repeats
+  the ratio over only those bars whose average range over as many bars before was in the
+  same fifth, so a signal that merely follows recent volatility falls back toward
+  1.00×. The match is coarse and leaves some of it.
+- **Latest signals**: the last five and what became of each. In a sim or live run, one
+  whose look-ahead has not passed shows the price so far.
 
-Bars without a signal count only at the signals' time of day, in the time zone
-of the symbol's calendar, weighted by how many signals each time has. Only a
-signal's own bar is kept out of them: a bar just before or after one still counts,
-so signals that come at short, regular intervals understate the difference. Bars
-from before the run's first decision, `queries.FIRST_DECISION`, are left out: a
-sim or live run stores the history it warms up on, where no signal was looked
-for. That history still says how volatile it was before a signal. Bars a halted
-run went on storing are not told apart and count as bars without one.
+**Over time** splits the signals into equal groups, oldest first, and shows each group's
+difference from the average bar and its ratio to the same time of day in its own period.
 
-Every figure shows how many signals it covers, but signals closer together than
-the horizon measure mostly the same move, so whether there are enough is judged by
-non-overlapping windows: signals taken in order, each at least a horizon after the
-last, and the same for the bars without one. Below `queries.FEW_WINDOWS` of either
-the page says they are too few to judge. It gives no significance test. The chart of
-the difference is its average so far, which ends at the figure in the table and
-starts once it covers that many windows. A run that recorded one signal
-type calls it Signal; the choice between Entry and Exit appears only when a run
-has both.
+A heading answers from the 95% interval at the chosen look-ahead alone, 1.96 standard
+errors either side of the signals' average; the shorter lengths in the table do not
+change it. Signals closer together than a length share most of its bars, so the standard
+error divides by the signals that do not overlap: taken in order, each at least that
+length after the last. With fewer than `queries.FEW_SIGNALS` of them the page gives no
+answer, interval or chart. The interval leaves out the average bar's own uncertainty,
+which is small next to the signals' in a long run.
+
+A signal's sign is the side of the position it opens or closes, as
+[the schema](../architecture/database.md#signal-inputs) says. A run that stores both
+signs has a button for each, such as **Entry (buy)** and **Entry (sell)**. One that
+stores only 1.0 is named after the side it traded, and one that traded both sides that
+way says that its long and short signals are mixed. Charts and tables always show the
+change in price: for a sell signal, a fall is what it wants.
+
+Bars from before the run's first decision, `queries.FIRST_DECISION`, are left out: a
+sim or live run stores the history it warms up on, where no signal was looked for.
+That history still says how volatile it was before a signal. Bars a halted run went on
+storing are not told apart and count.
 
 A TAIFEX index futures series jumps where it goes over to its next contract, and
-stored bars do not name theirs. A horizon that crosses the change is left out, for
-signals and for the bars they are compared with, and Since Last Signal, which a
-sim or live run shows, goes blank.
-The time comes from the exchange calendar: the start of the roll session for a
+stored bars do not name theirs. A look-ahead that crosses the change is left out, for
+signals and for the bars they are compared with, and the page says how many signals
+that was. The time comes from the exchange calendar: the start of the roll session for a
 series librae rolls, which its fills show by naming their contract, and the
 expiring month's last trade for a venue's alias. A rolled series that has not
 filled yet is read as an alias, and other markets' futures are not checked, nor
 are bars from before the calendar starts in 2000.
 
+Both measurements run in the database, `queries.SIGNAL_WINDOWS` and
+`queries.AVERAGE_BAR`, so only averages and one row per signal reach the console. They
+read a run's bars once in time order and each window through the index. Do not collect a
+run's bars into an array there: the planner can copy it for every signal, and a long run
+then exhausts the server's memory. `tests/console/signal_sql_check.py` holds both to a
+plain pandas version on a TimescaleDB. A signal that fires at many times of day with a
+long look-ahead reads the most windows and is the first to reach the statement timeout;
+a shorter look-ahead reads fewer bars.
+
 - `LIBRAE_CONSOLE_DSN` must name a role that can only `SELECT`: the reference
   schema's `console_reader` (password `POSTGRES_CONSOLE_PASSWORD`). The
   console also opens its session read-only, and it never writes.
 - Status panels (run status, strategy cards, sim and live results and exposure,
-  open positions, runtime events and latest signals) rerun every `LIBRAE_CONSOLE_REFRESH_SECONDS` (default 30) as
+  open positions and runtime events) rerun every `LIBRAE_CONSOLE_REFRESH_SECONDS` (default 30) as
   Streamlit fragments. The cards and the sim or live Performance fragment read
   the same query on the same interval, so their figures are of one moment.
   Backtest results, the other performance charts, fills and signal analysis
-  refresh every five minutes. The header's whole-page Refresh button reloads every
+  refresh every five minutes; a backtest's signal measurements, whose rows no longer
+  change, are kept for an hour. The header's whole-page Refresh button reloads every
   section; the data's age and check time are in the header's hover text.
   Queries are cached for a few seconds so open tabs share database reads.
 - A run's state (Running, Market closed, Stalled, Stopped, Halted, Bankrupt) comes from one

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import functools
 import re
+from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 
@@ -66,13 +67,9 @@ def page_title(title: str, description: str = "") -> None:
         st.html(f'<p class="page-description">{escape(description)}</p>')
 
 
-def page_description(text: str) -> None:
-    st.html(f'<p class="page-description">{escape(text)}</p>')
-
-
-def verdict(finding: str, basis: str) -> None:
-    """What a page found, in a sentence, and below it how much the finding rests on."""
-    st.html(f'<div class="verdict"><p>{escape(finding)}</p><p>{escape(basis)}</p></div>')
+def few_note(finding: str, detail: str) -> None:
+    """A caution over the figures it applies to: what is wrong, then why."""
+    st.html(f'<p class="few-note"><strong>{escape(finding)}</strong> {escape(detail)}</p>')
 
 
 def section_header(title: str, note: str = "", *, inline: bool = False) -> None:
@@ -336,29 +333,48 @@ def run_summary(rows: list[list[tuple[str, str, str, str]]]) -> None:
     )
 
 
+@dataclass(frozen=True)
+class Figure:
+    """A table figure with a muted note after it, coloured by ``tone`` (``gain`` or ``loss``)."""
+
+    value: str
+    note: str = ""
+    tone: str = ""
+
+
 def figure_table(
-    columns: list[tuple[str, str]], rows: list[list[str]], *, answers: set[int], chosen: int
+    columns: list[str],
+    rows: list[list[str | Figure]],
+    *,
+    answer: int,
+    chosen: int | None = None,
 ) -> None:
     """A small table of figures read as text: a row label, then one figure per column.
 
-    ``columns`` are headings with their hover text. ``answers`` are the columns the table is
-    read for, set heavier than the ones that support them; ``chosen`` is the row the charts
-    beside the table follow. It fits a phone, where a data grid would hide columns behind a
-    scroll of its own.
+    ``answer`` is the column the table is read for, set heavier than the ones that support it;
+    ``chosen`` is the row the charts beside the table follow. A data grid would hide columns
+    behind a scroll of its own.
     """
-    head = "".join(f'<th scope="col">{hint(label, text)}</th>' for label, text in columns)
+    head = "".join(f'<th scope="col">{escape(label)}</th>' for label in columns)
     body = "".join(
-        f'<tr{" class=chosen" if index == chosen else ""}><th scope="row">{escape(row[0])}</th>'
-        + "".join(
-            f"<td{' class=answer' if column in answers else ''}>{escape(value)}</td>"
-            for column, value in enumerate(row[1:], start=1)
-        )
+        f"<tr{' class=chosen' if index == chosen else ''}>"
+        + "".join(_figure(cell, column, answer) for column, cell in enumerate(row))
         + "</tr>"
         for index, row in enumerate(rows)
     )
     st.html(
         f'<div class="figures"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
     )
+
+
+def _figure(cell: str | Figure, column: int, answer: int) -> str:
+    figure = cell if isinstance(cell, Figure) else Figure(cell)
+    note = f'<span class="note"> {escape(figure.note)}</span>' if figure.note else ""
+    text = f"{escape(figure.value)}{note}"
+    if column == 0:
+        return f'<th scope="row">{text}</th>'
+    classes = " ".join(filter(None, ("answer" if column == answer else "", figure.tone)))
+    return f"<td{f' class={chr(34)}{classes}{chr(34)}' if classes else ''}>{text}</td>"
 
 
 # A line's leading label: up to 24 characters ending in a colon that is followed by a space,

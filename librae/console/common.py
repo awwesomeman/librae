@@ -21,7 +21,7 @@ import streamlit as st
 from psycopg2.errors import QueryCanceled
 from streamlit.delta_generator import DeltaGenerator
 
-from librae.console import charts, db, queries, tz, ui
+from librae.console import db, queries, tz, ui
 from librae.core.run_config import HEARTBEAT_STALE_AFTER_POLLS
 
 REFRESH_ENV = "LIBRAE_CONSOLE_REFRESH_SECONDS"
@@ -780,22 +780,3 @@ def history(sql: str, params: tuple) -> pd.DataFrame:
     if len(frame) == queries.HISTORY_ROWS:
         st.caption(f"Showing the latest {queries.HISTORY_ROWS:,} rows of this run.")
     return frame
-
-
-def recent(bars: pd.DataFrame) -> pd.DataFrame:
-    """The last bars, as many as the reader asks for; a full run can be too many to send."""
-    if len(bars) <= 50:
-        return bars
-    count = st.number_input(
-        "Bars Loaded",
-        min_value=50,
-        max_value=len(bars),
-        value=min(1000, len(bars)),
-        step=50,
-        help=ui.help_tip(
-            "How many recent bars to load into the chart",
-            f"Shown first: the latest {charts.RECENT_POINTS}; drag for older",
-        ),
-        width=200,
-    )
-    return bars.tail(int(count))
