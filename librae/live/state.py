@@ -87,6 +87,30 @@ def normalize_runtime_revision(
     return normalized
 
 
+def describe_checkpoint_book(raw: Mapping[str, object]) -> str:
+    """What a checkpoint document holds, for a refusal to say what giving it up would drop.
+
+    It reads only what every document version has, so it also describes one
+    this build cannot load.
+    """
+    positions = raw.get("positions")
+    held = (
+        ", ".join(
+            f"{symbol} {item.get('side')} {item.get('quantity')}"
+            for symbol, item in positions.items()
+            if isinstance(item, Mapping)
+        )
+        if isinstance(positions, Mapping)
+        else ""
+    )
+    text = f"The checkpoint of run {raw.get('run_id')} holds cash {raw.get('cash')} and " + (
+        f"positions {held}" if held else "no positions"
+    )
+    if raw.get("mode") == "sim":
+        text += "; --reset-state drops them and starts a new run from the configured cash"
+    return text + "."
+
+
 def _is_positive_number(value: object) -> bool:
     return (
         not isinstance(value, bool)
@@ -676,6 +700,14 @@ class LiveRuntimeState:
 
     @classmethod
     def from_dict(cls, raw: dict) -> LiveRuntimeState:
+        try:
+            return cls._parse(raw)
+        except ValueError as exc:
+            reason = str(exc).rstrip(".")
+            raise ValueError(f"{reason}. {describe_checkpoint_book(raw)}") from exc
+
+    @classmethod
+    def _parse(cls, raw: dict) -> LiveRuntimeState:
         schema_version = raw.get("schema_version")
         if (
             schema_version != _STATE_SCHEMA_VERSION

@@ -388,7 +388,7 @@ class _Runtime:
         batch_feature_fn = kwargs.pop("batch_feature_fn", None)
         feature_fn = kwargs.pop("feature_fn", lambda frame: frame)
         state_store = kwargs.pop("state_store", None)
-        live: dict = {}
+        live: dict = kwargs.pop("trader", {})
         if (order_adapter := kwargs.pop("order_adapter", None)) is not None:
             state_store = MemoryLiveStateStore(restart_durable_for_tests=True)
             live = {
@@ -407,7 +407,7 @@ class _Runtime:
             state_store=state_store,
             **live,
             config=make_test_cfg(
-                mode="live" if live else "sim",
+                mode="live" if "order_adapter" in live else "sim",
                 symbols=symbols,
                 timeframe="D1",
                 session_mode="regular",

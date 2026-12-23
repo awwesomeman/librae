@@ -146,7 +146,7 @@ document scoped to layering, boundaries, and naming conventions.
 ## Design decisions
 
 - **Primitive signature**: `compute_all()` accepts `Sequence[float]` / `Sequence[datetime]` rather than depending on `BacktestResult`, so the live engine can call it directly too.
-- **One closed-trade list**: the backtest summary, `refresh_performance()` and the console all count trades through `closed_trades()`, built from stored position events and financing payments, so the in-memory and refreshed `strategy_performance` cannot drift apart. It is derived on demand; no trade table is kept.
+- **One closed-trade list**: the backtest summary, `refresh_performance()` and the console all count trades through `closed_trades()`, built from stored position events and financing payments, so the in-memory and refreshed `strategy_performance` cannot drift apart. It is derived on demand; no trade table is kept. A trade held across sim runs that continue one another counts in the run that closes it, with the costs and financing it had accrued before; an order group with exits in two runs counts as one trade in each (`timescale_reader.derive_closed_trades()`).
 - **Optional integrations, caller-owned reporting**: core metrics use NumPy;
   exchange calendars, CLI YAML, DB, broker, and notification dependencies are
   loaded only by their opt-in features. `librae/core/metrics.py` computes
