@@ -561,6 +561,15 @@ def test_enough_trade_returns_keep_plotlys_own_bars() -> None:
     assert figure.layout.xaxis.range is None
 
 
+def test_the_trade_count_separates_thousands(monkeypatch) -> None:
+    stats = queries.trade_stats
+    monkeypatch.setattr(queries, "trade_stats", lambda trades: stats(trades) | {"trades": 2807})
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app()
+    app.session_state[common.MODE_KEY] = "backtest"
+    assert _results(app.run())["Trades"] == "2,807"
+
+
 def test_trade_excursions_chart_each_trades_mae_against_its_return_after_the_page(
     monkeypatch,
 ) -> None:

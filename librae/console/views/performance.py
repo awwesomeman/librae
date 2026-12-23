@@ -349,7 +349,7 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
     trade_row = [
         (
             "Trades",
-            _fmt(count, "d"),
+            _fmt(count, ",d"),
             "",
             trade_tip(_TRADES),
             f"excludes {left_open:,} left open" if left_open else "",

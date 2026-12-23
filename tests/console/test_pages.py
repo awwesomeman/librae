@@ -1835,6 +1835,34 @@ def test_open_positions_hide_a_margin_column_that_no_position_fills(monkeypatch)
     assert {"entry_at", "mtm_pnl"} <= set(shown.columns)
 
 
+def test_amounts_in_the_positions_tables_separate_thousands(monkeypatch) -> None:
+    app = _positions_page(monkeypatch)
+    amounts = (
+        ("mtm_pnl", "initial_margin"),
+        ("net_pnl", "cumulative_pnl", "costs"),
+        ("realized_pnl", "cash_flow", "cost"),
+    )
+    for table, columns in zip(app.dataframe, amounts, strict=True):
+        for column in columns:
+            assert ",.2f" in _labels(table)[column]["type_config"]["format"], column
+
+
+def test_returns_in_the_positions_tables_have_two_decimals(monkeypatch) -> None:
+    held, trades, events = _positions_page(monkeypatch).dataframe
+    for table, column in ((held, "mtm_return"), (trades, "net_return"), (events, "net_return")):
+        assert _labels(table)[column]["type_config"]["format"] == "%+.2f%%"
+    assert _labels(held)["weight"]["type_config"]["format"] == "%.2f%%"
+    # Both tables show an exit's return in percent points, before financing in the events.
+    exits = events.value[events.value["event_type"] == "close"]
+    assert trades.value["net_return"].abs().max() > 0.05
+    assert trades.value["net_return"].tolist() == pytest.approx(
+        exits["net_return"].tolist()[: len(trades.value)], abs=0.05
+    )
+    price = held.value.iloc[0]
+    move = (price["market_price"] / price["entry_price"] - 1) * 100
+    assert abs(price["mtm_return"]) == pytest.approx(abs(move))
+
+
 def test_position_events_show_returns_as_percent(monkeypatch) -> None:
     table = _positions_page(monkeypatch).dataframe[2]
     events = table.value
@@ -1842,10 +1870,9 @@ def test_position_events_show_returns_as_percent(monkeypatch) -> None:
 
     assert not {"margin_mode", "margin_roi"} & set(events.columns)
     assert labels["net_return"]["label"] == "Return"
-    assert labels["net_return"]["type_config"]["format"] == "percent"
-    # The engine writes it in percent; the table shows a fraction.
+    # The engine writes it in percent, and the table shows it so.
     closes = events[events["event_type"] == "close"]
-    assert (closes["net_return"].abs() < 0.05).all() and closes["net_return"].gt(0).any()
+    assert (closes["net_return"].abs() < 5).all() and closes["net_return"].gt(0.05).any()
     assert labels["cash_flow"]["help"]
 
 
@@ -1958,7 +1985,7 @@ def test_bars_held_is_blank_on_add_rows_and_a_missing_one_stays_blank() -> None:
         False,
         True,
     ]
-    assert table["net_return"].dropna().sort_values().tolist() == pytest.approx([-0.02, 0.0, 0.015])
+    assert table["net_return"].dropna().sort_values().tolist() == [-2.0, 0.0, 1.5]
     assert "group_id" not in table.columns
 
 
