@@ -21,6 +21,15 @@ _RUN_ALONE = "Sim and live: starts over at each redeployment, unlike the Strateg
 _COLUMNS = {
     "strategy_name": st.column_config.TextColumn("Strategy"),
     "mode": st.column_config.TextColumn("Mode"),
+    "status": st.column_config.TextColumn(
+        "Status",
+        help=ui.help_tip(
+            "Run state, the same as in the strategy header",
+            "Stalled: no report for 3 check intervals, or data late",
+            "Market closed: running, waiting for the open",
+            "Not Polling: a backtest, which does not run live",
+        ),
+    ),
     # Percent figures are stored in percent points so the KPIs' signed format applies.
     "return_pct": st.column_config.NumberColumn(
         "Return",
@@ -67,15 +76,6 @@ _COLUMNS = {
     "positions": st.column_config.TextColumn(
         "Positions",
         help=ui.help_tip("Open positions at the latest equity point", "flat: none open"),
-    ),
-    "status": st.column_config.TextColumn(
-        "Status",
-        help=ui.help_tip(
-            "Run state, the same as in the strategy header",
-            "Stalled: no report for 3 check intervals, or data late",
-            "Market closed: running, waiting for the open",
-            "Not Polling: a backtest, which does not run live",
-        ),
     ),
     "freshness": st.column_config.TextColumn(
         "Data",
@@ -256,7 +256,7 @@ def _overview() -> None:
                 "Strategy",
                 type="tertiary",
                 alignment="left",
-                width="medium",
+                width=216,
                 pinned=True,
                 help=ui.help_tip(
                     "Opens the run and account on the Strategy page",

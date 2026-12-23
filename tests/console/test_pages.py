@@ -1974,7 +1974,7 @@ def test_the_event_group_column_shows_only_when_a_fill_has_a_group(monkeypatch) 
     assert "together" in _labels(table)["group_id"]["help"]
 
 
-def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> None:
+def test_the_run_directory_puts_status_before_the_results(monkeypatch) -> None:
     from librae.console.views import runs
 
     from tests.console.sample_data import FINAL_EQUITY, query
@@ -1986,12 +1986,12 @@ def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> No
     assert table.columns.tolist() == [
         "strategy_name",
         "mode",
+        "status",
         "return_pct",
         "max_drawdown_pct",
         "since",
         "equity_text",
         "positions",
-        "status",
         "freshness",
         "last_heartbeat_at",
         "version",
@@ -2001,12 +2001,12 @@ def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> No
     assert [labels[c]["label"] for c in runs._COLUMNS] == [
         "Strategy",
         "Mode",
+        "Status",
         "Return",
         "Max Drawdown",
         "Since",
         "Equity",
         "Positions",
-        "Status",
         "Data",
         "Updated",
         "Version",
