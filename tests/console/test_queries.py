@@ -841,6 +841,17 @@ def test_a_futures_contract_change_is_not_a_move(change, rolled) -> None:
     assert queries.contract_changes(bars["ts"], "24/7", rolled=rolled).empty
 
 
+@pytest.mark.parametrize("rolled", [True, False])
+def test_futures_bars_older_than_the_calendar_are_measured_without_its_changes(rolled) -> None:
+    clock = pd.date_range("1999-11-01", "2000-01-31", freq="D", tz="UTC")
+    bars = pd.DataFrame({"ts": clock, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0})
+
+    (change,) = queries.contract_changes(bars["ts"], "XTAIFEX", rolled=rolled)
+    assert f"{change:%Y-%m}" == "2000-01"
+    moves = queries.signal_moves(bars["ts"].head(3), bars, 1, "open", "XTAIFEX", rolled=rolled)
+    assert moves["forward_return"].tolist() == [0.0] * 3
+
+
 @pytest.mark.parametrize("horizon", [1, 2, 3])
 def test_a_rolled_series_moves_are_the_librarys_where_bars_name_their_contract(horizon) -> None:
     from tests.engine.test_futures_roll import NOV_ROLLED

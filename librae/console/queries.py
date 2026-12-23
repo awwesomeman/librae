@@ -2016,19 +2016,23 @@ def contract_changes(ts: pd.Series, calendar_id: str | None, *, rolled: bool) ->
 
     Prices on either side are two contracts', and the stored bars do not name theirs. A series
     librae rolls (``rolled``, as SIGNAL_SYMBOLS tells) changes as the roll session starts, a
-    venue's alias as the expiring month stops trading, a session later. Empty for other calendars.
+    venue's alias as the expiring month stops trading, a session later. Empty for other calendars,
+    and without the months the exchange calendar does not reach.
     """
     if calendar_id != TAIFEX_INDEX_CALENDAR or ts.empty:
         return pd.DatetimeIndex([], tz="UTC")
     months = pd.date_range(ts.min().normalize().replace(day=1), ts.max(), freq="MS")
-    return pd.DatetimeIndex(
-        [
-            session_bounds(taifex_roll_session(month), calendar_id)[0]
-            if rolled
-            else taifex_last_trading_close(month)
-            for month in months.strftime("%Y%m")
-        ]
-    )
+    changes = []
+    for month in months.strftime("%Y%m"):
+        try:
+            changes.append(
+                session_bounds(taifex_roll_session(month), calendar_id)[0]
+                if rolled
+                else taifex_last_trading_close(month)
+            )
+        except ValueError:  # DateOutOfBounds: the calendar starts in 2000
+            continue
+    return pd.DatetimeIndex(changes, tz="UTC")
 
 
 def forward_moves(

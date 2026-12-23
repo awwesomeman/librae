@@ -468,7 +468,8 @@ signals and for the bars they are compared with, and Since Last Signal goes blan
 The time comes from the exchange calendar: the start of the roll session for a
 series librae rolls, which its fills show by naming their contract, and the
 expiring month's last trade for a venue's alias. A rolled series that has not
-filled yet is read as an alias, and other markets' futures are not checked.
+filled yet is read as an alias, and other markets' futures are not checked, nor
+are bars from before the calendar starts in 2000.
 
 - `LIBRAE_CONSOLE_DSN` must name a role that can only `SELECT`: the reference
   schema's `console_reader` (password `POSTGRES_CONSOLE_PASSWORD`). The
