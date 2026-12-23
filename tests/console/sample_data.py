@@ -262,10 +262,8 @@ LONG_RUN = "run-night-long"
 LONG_ACCOUNT = "TWD-night"
 LONG_SYMBOL = "MXFR1"
 LONG_START = pd.Timestamp("2014-03-21 00:45", tz="UTC")
-
-
-def _long_end() -> pd.Timestamp:
-    return pd.Timestamp.now(tz="UTC").normalize() - pd.Timedelta(days=3) + pd.Timedelta("10:39:00")
+# Its newest bar, so a weekday's: the run has no bars on a weekend.
+LONG_END = pd.Timestamp("2026-12-18 10:39", tz="UTC")
 
 
 def _weekday_minute(ts: pd.DatetimeIndex) -> pd.DatetimeIndex:
@@ -279,7 +277,7 @@ def _weekday_minute(ts: pd.DatetimeIndex) -> pd.DatetimeIndex:
 def long_equity(ts: pd.DatetimeIndex) -> np.ndarray:
     """The long run's equity: a 126% gain with slow swings and a dip inside each day."""
     days = (ts - LONG_START) / pd.Timedelta(days=1)
-    total = (_long_end() - LONG_START) / pd.Timedelta(days=1)
+    total = (LONG_END - LONG_START) / pd.Timedelta(days=1)
     minute = ts.hour * 60 + ts.minute
     return np.asarray(
         1_000_000 * (1 + 1.26 * days / total)
@@ -297,7 +295,7 @@ def long_price(ts: pd.DatetimeIndex) -> np.ndarray:
 def long_bars(start: object, end: object) -> pd.DataFrame:
     """The long run's minute bars from ``start`` to ``end``, weekdays only."""
     first = max(pd.Timestamp(start), LONG_START).ceil("min")
-    times = pd.date_range(first, min(pd.Timestamp(end), _long_end()), freq="min")
+    times = pd.date_range(first, min(pd.Timestamp(end), LONG_END), freq="min")
     times = times[times.weekday < 5]
     opens = long_price(times)
     closes = long_price(times + pd.Timedelta(minutes=1))
@@ -377,7 +375,7 @@ def _long_excursions(params: tuple) -> pd.DataFrame:
 
 def _long_query(sql: str, params: tuple) -> pd.DataFrame | None:
     """The long run's rows for ``sql``, or None when the run is not what ``sql`` asks about."""
-    end = _long_end()
+    end = LONG_END
     if sql in (queries.RUNS, queries.SIGNAL_RUNS):
         return pd.DataFrame(
             [
