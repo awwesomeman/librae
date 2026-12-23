@@ -88,7 +88,8 @@ During a run, `ExecutionReport` is the only source that changes the local
 position ledger. `execution_runtime_state` atomically checkpoints the cycle
 timestamp, per-symbol bar watermarks, pending intent, cash, positions, last
 prices, equity peak, halt and entry-pause flags, risk counters,
-target-rebalance lifecycle, funding watermarks, and active order queue. The
+target-rebalance lifecycle, funding watermarks and the bars unread funding is
+charged on, and active order queue. The
 current runtime-state schema persists scalar account state, the caller-owned `runtime_revision`, and exact/rolling contract
 identity nested in active `OrderRequest` values. Only the current
 checkpoint is accepted; every older schema requires an explicit external
@@ -96,6 +97,15 @@ migration or removal.
 Pending strategy decisions use an explicit `order_intents` or
 `portfolio_weights` type tag so simulation checkpoints preserve the public
 decision variant exactly across JSON storage and restart.
+
+A simulation cycle that raises goes back to its last checkpoint before the
+next poll retries it, so a retry in the same process does what a restart
+would: a queued decision is still queued, and no fill, charge or decision
+counts twice. A cycle that failed before its decision was checkpointed calls
+`Strategy.on_bar` again for the same bar. A checkpoint the store did not take
+is written again on every poll, and no new bar is processed until it lands. A
+live cycle keeps what it did, since its orders went out.
+
 The strategy instance itself is deliberately outside this checkpoint. If
 `Strategy.on_bar` raises, the same data event can be retried in the same
 process with any instance mutation from the failed call still present. A

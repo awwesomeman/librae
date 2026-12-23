@@ -68,10 +68,12 @@ from librae.core.executor import (
 from librae.core.financing import (
     FUNDING_RATE_FIELD,
     FUNDING_SETTLED_AT_FIELD,
+    FinancingCashFlow,
     attach_borrow_rate,
     attach_funding_rate,
     calculate_borrow_cash_flows,
     calculate_funding_cash_flows,
+    funding_mark_price,
 )
 from librae.core.liquidity import calculate_lagged_adv
 from librae.core.margin import (
@@ -179,7 +181,9 @@ from .interfaces import (
     WarmupFetcher,
 )
 from .state import (
+    MAX_FUNDING_BARS,
     MAX_PENDING_OHLCV,
+    FundingBar,
     HaltResetReadiness,
     LiveRebalance,
     LiveRuntimeState,
@@ -941,6 +945,10 @@ class LiveTrader:
             symbol: {} for symbol in self._funding_histories
         }
         self._funding_history_failing: set[str] = set()
+        # What a settlement in each bar since the last paid one is charged on.
+        self._funding_bars: dict[str, dict[datetime, FundingBar | None]] = {
+            symbol: {} for symbol in self._funding_histories
+        }
         self._fetchers = {
             symbol: _bind_market_data_source(
                 sources[symbol],
@@ -1167,6 +1175,9 @@ class LiveTrader:
         # group failures recorded since, held until a checkpoint lands: their
         # sink usually writes to the same database.
         self._checkpoint_failing = False
+        # Sim: the last checkpoint, written or not, which a cycle that raises
+        # returns to (_poll_cycle).
+        self._last_checkpoint: LiveRuntimeState | None = None
         self._held_runtime_events: list[RuntimeEvent] = []
         # Inside ``_acting_through_store_outage``, the store outages its writes
         # met; None outside it.
@@ -1621,6 +1632,7 @@ class LiveTrader:
             last_bar_ts=dict(self._last_bar_ts),
             last_financing_ts=dict(self._last_financing_ts),
             last_funding_settled_at=dict(self._last_funding_settled_at),
+            funding_bars={symbol: dict(bars) for symbol, bars in self._funding_bars.items()},
             pending_decision=deepcopy(self._pending_decision),
             pending_resting_since=dict(self._pending_resting_since),
             pending_decided_at=dict(self._pending_decided_at),
@@ -1691,7 +1703,6 @@ class LiveTrader:
                     "which sells owned inventory); perform an explicit checkpoint migration "
                     "that removes it before resuming"
                 )
-        self._cash = state.cash
         # A checkpoint holds no instrument spec: each position takes its step
         # from this run's instrument, and one with none to take it from is
         # refused, as is one whose quantities are off that step's grid.
@@ -1729,61 +1740,16 @@ class LiveTrader:
                     f"runtime checkpoint owes {symbol!r} a roll's open below its step of {step!r}"
                 )
             owed_roll_opens[symbol] = replace(owed, quantity=quantity)
-        self._positions = state.positions
-        self._last_prices = state.last_prices
-        self._last_cycle_ts = state.last_cycle_ts
-        self._last_execution_bar_ts = state.last_execution_bar_ts
-        self._execution_bar_filled_quantities = state.execution_bar_filled_quantities
-        self._last_feature_as_of = state.last_feature_as_of
-        self._last_bar_ts = state.last_bar_ts
-        self._last_financing_ts = state.last_financing_ts
-        self._last_funding_settled_at = state.last_funding_settled_at
-        self._pending_decision = state.pending_decision
-        self._pending_resting_since = dict(state.pending_resting_since)
-        self._pending_decided_at = dict(state.pending_decided_at)
-        self._pending_decided_on = dict(state.pending_decided_on)
-        self._market_exit_decided_at = dict(state.market_exit_decided_at)
-        self._pending_trigger_at = dict(state.pending_trigger_at)
-        self._last_trigger_at = state.last_trigger_at
-        self._pending_ohlcv = list(state.pending_ohlcv)
-        self._active_orders = state.active_orders
-        self._unstarted_groups = set(state.unstarted_groups)
-        self._entered_groups = set(state.entered_groups)
-        self._live_rebalance = state.live_rebalance
-        self._equity_peak = state.equity_peak
-        self._prev_equity = state.prev_equity
-        self._prev_equity_ts = state.prev_equity_ts
-        self._prev_equity_base = state.prev_equity_base
-        self._prev_equity_traded_notional = state.prev_equity_traded_notional
-        self._pending_traded_notional = state.pending_traded_notional
-        self._status_window_equity = state.status_window_equity
-        self._trade_count = state.trade_count
-        self._event_sequence = state.event_sequence
-        self._period_index = state.period_index
-        self._status_period_count = state.status_period_count
-        self._halted = state.halted
-        # Only a Contract Bars Ended halt leaves pending intents, its closes.
-        if (
-            self._executor.simulation
-            and self._halted
-            and not isinstance(state.pending_decision, PortfolioWeights)
-        ):
-            self._halt_kept_closes = frozenset(
-                intent.symbol or self._symbols[0]
-                for intent in state.pending_decision
-                if intent.action == "close"
-            )
-        self._margin_call_active = state.margin_call_active
-        self._pending_flatten = state.pending_flatten
-        self._rebalance_stopped_at = state.rebalance_stopped_at
-        self._failed_rebalance_symbols = set(state.failed_rebalance_symbols)
-        self._entries_paused = state.entries_paused
-        self._adv_session_labels = state.adv_session_labels
-        self._adv_filled_quantities = state.adv_filled_quantities
-        self._owed_roll_opens = owed_roll_opens
-        # The flag is not checkpointed, so a stop between a close and its
-        # refresh would leave the stored KPIs behind the stored trades.
-        self._performance_dirty = True
+        state.owed_roll_opens = owed_roll_opens
+        self._load_state(state)
+        for symbol, bars in self._funding_bars.items():
+            if symbol in state.last_execution_bar_ts and not bars:
+                # Only a checkpoint from before they were kept has none.
+                logger.warning(
+                    "%s has no record of what its bars before the restart held; a funding "
+                    "settlement unpaid from them is charged on the first bar after it",
+                    symbol,
+                )
         self._restored_state = True
         logger.info(
             "Restored runtime state: key=%s run_id=%s cycle=%s orders=%d halted=%s "
@@ -1827,6 +1793,67 @@ class LiveTrader:
                 )
             )
 
+    def _load_state(self, state: LiveRuntimeState) -> None:
+        """Take over every field ``_snapshot_state`` records."""
+        self._cash = state.cash
+        self._positions = state.positions
+        self._last_prices = state.last_prices
+        self._last_cycle_ts = state.last_cycle_ts
+        self._last_execution_bar_ts = state.last_execution_bar_ts
+        self._execution_bar_filled_quantities = state.execution_bar_filled_quantities
+        self._last_feature_as_of = state.last_feature_as_of
+        self._last_bar_ts = state.last_bar_ts
+        self._last_financing_ts = state.last_financing_ts
+        self._last_funding_settled_at = state.last_funding_settled_at
+        for symbol in self._funding_bars:
+            self._funding_bars[symbol] = state.funding_bars.get(symbol, {})
+        self._pending_decision = state.pending_decision
+        self._pending_resting_since = dict(state.pending_resting_since)
+        self._pending_decided_at = dict(state.pending_decided_at)
+        self._pending_decided_on = dict(state.pending_decided_on)
+        self._market_exit_decided_at = dict(state.market_exit_decided_at)
+        self._pending_trigger_at = dict(state.pending_trigger_at)
+        self._last_trigger_at = state.last_trigger_at
+        self._pending_ohlcv = list(state.pending_ohlcv)
+        self._active_orders = state.active_orders
+        self._unstarted_groups = set(state.unstarted_groups)
+        self._entered_groups = set(state.entered_groups)
+        self._live_rebalance = state.live_rebalance
+        self._equity_peak = state.equity_peak
+        self._prev_equity = state.prev_equity
+        self._prev_equity_ts = state.prev_equity_ts
+        self._prev_equity_base = state.prev_equity_base
+        self._prev_equity_traded_notional = state.prev_equity_traded_notional
+        self._pending_traded_notional = state.pending_traded_notional
+        self._status_window_equity = state.status_window_equity
+        self._trade_count = state.trade_count
+        self._event_sequence = state.event_sequence
+        self._period_index = state.period_index
+        self._status_period_count = state.status_period_count
+        self._halted = state.halted
+        # Only a Contract Bars Ended halt leaves pending intents, its closes.
+        if (
+            self._executor.simulation
+            and self._halted
+            and not isinstance(state.pending_decision, PortfolioWeights)
+        ):
+            self._halt_kept_closes = frozenset(
+                intent.symbol or self._symbols[0]
+                for intent in state.pending_decision
+                if intent.action == "close"
+            )
+        self._margin_call_active = state.margin_call_active
+        self._pending_flatten = state.pending_flatten
+        self._rebalance_stopped_at = state.rebalance_stopped_at
+        self._failed_rebalance_symbols = set(state.failed_rebalance_symbols)
+        self._entries_paused = state.entries_paused
+        self._adv_session_labels = state.adv_session_labels
+        self._adv_filled_quantities = state.adv_filled_quantities
+        self._owed_roll_opens = state.owed_roll_opens
+        # The flag is not checkpointed, so a stop between a close and its
+        # refresh would leave the stored KPIs behind the stored trades.
+        self._performance_dirty = True
+
     def _persist_state(self, *orders: TrackedOrder) -> None:
         """Critical checkpoint write; failures propagate and stop the cycle.
 
@@ -1848,13 +1875,15 @@ class LiveTrader:
         without trying the store: each would wait out the outage's timeout
         again before the next cancel or exit goes out.
         """
+        if self._executor.simulation:
+            self._last_checkpoint = self._snapshot_state()
         if self._state_store is None:
             return
         for tracked in orders:
             self._unpersisted_orders[tracked.request.client_order_id] = tracked
         if self._unrecorded:
             return
-        snapshot = self._snapshot_state()
+        snapshot = self._last_checkpoint or self._snapshot_state()
         self._checkpoint_failing = True
         try:
             try:
@@ -4595,9 +4624,20 @@ class LiveTrader:
         not the risk checks on what that work read and booked: an order can
         rest through the whole outage. So the cycle holds the outage until
         those checks have run and then fails, before any decision.
+
+        A simulation whose cycle raises returns to its last checkpoint, one
+        the store failed included, so the next cycle retries what a restart
+        would. Live must not: its orders went out.
         """
         self._held_store_outage = None
-        self._run_poll_cycle()
+        if self._executor.simulation:
+            self._last_checkpoint = self._snapshot_state()
+        try:
+            self._run_poll_cycle()
+        except Exception:
+            if self._last_checkpoint is not None:
+                self._load_state(self._last_checkpoint)
+            raise
         if self._held_store_outage is not None:
             raise self._held_store_outage
 
@@ -4648,8 +4688,9 @@ class LiveTrader:
                 # A halt requested while the reset applied still wins this cycle.
                 cancelled = self._run_requested_halt() or cancelled
         # Order work that hit a store outage may have left ledger rows and
-        # fills behind, with no later order work to carry them.
-        if self._unpersisted_orders:
+        # fills behind, with no later order work to carry them. A simulation's
+        # checkpoint has only the next bar to carry it.
+        if self._unpersisted_orders or (self._executor.simulation and self._checkpoint_failing):
             try:
                 self._persist_state()
             except Exception as exc:
@@ -4759,8 +4800,14 @@ class LiveTrader:
             and (self._active_orders or self._halted or self._resume_unverified)
         ):
             # The drawdown breaker is not held with them. A requested flatten
-            # owns the working orders and closes the book itself.
-            if not (self._halted or self._resume_unverified or self._flatten_cancels_this_cycle()):
+            # owns the working orders and closes the book itself. A simulation
+            # checks each bar once the store is back, as a backtest does.
+            if not (
+                self._executor.simulation
+                or self._halted
+                or self._resume_unverified
+                or self._flatten_cancels_this_cycle()
+            ):
                 self._check_drawdown_while_orders_work(frames)
             return
 
@@ -4869,23 +4916,15 @@ class LiveTrader:
                 if committed_feature_as_of is None:
                     continue
 
-            # Commit the event and feature frontiers together, only after the
-            # full feature/strategy/execution cycle succeeded.
-            for symbol in advanced_symbols:
-                self._last_bar_ts[symbol] = (
-                    cycle_ts if bar_starts is None else bar_starts[symbol][-1]
-                )
-            # Each symbol's watermark orders its own bars. A bar can still be
-            # decided after a later event when its source delivered past the
-            # hold; it is decided, not refused.
-            self._last_cycle_ts = max(cycle_ts, self._last_cycle_ts or cycle_ts)
-            if committed_feature_as_of is not None:
-                self._last_feature_as_of = max(
-                    committed_feature_as_of, self._last_feature_as_of or committed_feature_as_of
-                )
-            if self._decide_at is not None and self._last_trigger_at is None:
-                # A new run fires no decision time before its first event.
-                self._last_trigger_at = cycle_ts
+            # Only after the full feature/strategy/execution cycle succeeded.
+            self._advance_watermarks(
+                cycle_ts,
+                {
+                    symbol: cycle_ts if bar_starts is None else bar_starts[symbol][-1]
+                    for symbol in advanced_symbols
+                },
+                committed_feature_as_of,
+            )
             self._persist_state()
             # A contract whose final bar this event processed halts before the
             # next event trades on, in a catch-up as on any poll.
@@ -4893,6 +4932,24 @@ class LiveTrader:
         if self._decide_at is not None:
             self._fire_decision_times()
         self._trim_runtime_caches()
+
+    def _advance_watermarks(
+        self, event: datetime, bar_ts: Mapping[str, datetime], feature_as_of: datetime | None
+    ) -> None:
+        """Move the event and feature frontiers together past a decided event.
+
+        Each symbol's watermark orders its own bars. A bar can still be
+        decided after a later event when its source delivered past the hold;
+        it is decided, not refused.
+        """
+        for symbol, start in bar_ts.items():
+            self._last_bar_ts[symbol] = max(start, self._last_bar_ts.get(symbol, start))
+        self._last_cycle_ts = max(event, self._last_cycle_ts or event)
+        if feature_as_of is not None:
+            self._last_feature_as_of = max(feature_as_of, self._last_feature_as_of or feature_as_of)
+        if self._decide_at is not None and self._last_trigger_at is None:
+            # A new run fires no decision time before its first event.
+            self._last_trigger_at = event
 
     def _availability_events(
         self,
@@ -6087,6 +6144,8 @@ class LiveTrader:
         audit_bars: Mapping[str, dict[str, object]],
         audit_histories: Mapping[str, pd.DataFrame],
         bar_ts: Mapping[str, datetime],
+        event: datetime,
+        feature_as_of: datetime | None,
     ) -> None:
         """Checkpoint the cycle with its decided bars queued, then record them.
 
@@ -6095,7 +6154,13 @@ class LiveTrader:
         bar behind the watermark again. The window behind them is collected
         only now, after any order went out, so audit work never delays one.
         ``bar_ts`` gives each decided bar's start.
+
+        A simulation's checkpoint holds the watermarks too: with the decision
+        and not them, a retry or a restart would decide the bar twice.
         """
+        decided_before = dict(self._last_bar_ts)
+        if self._executor.simulation:
+            self._advance_watermarks(event, bar_ts, feature_as_of)
         by_start: dict[datetime, dict[str, dict[str, object]]] = {}
         for symbol, bar in audit_bars.items():
             by_start.setdefault(bar_ts[symbol], {})[symbol] = bar
@@ -6116,7 +6181,9 @@ class LiveTrader:
                 self._deliver_ohlcv(bars, start)
             window_rows: list[tuple[str, datetime, dict[str, object]]] = []
             for symbol, history in audit_histories.items():
-                window_rows.extend(self._unrecorded_window(symbol, history))
+                window_rows.extend(
+                    self._unrecorded_window(symbol, history, decided_before.get(symbol))
+                )
             self._offer_decision_window(window_rows)
         except Exception:
             # The checkpoint above holds the decided bars; a failure past it
@@ -6125,16 +6192,16 @@ class LiveTrader:
             logger.warning("Recording this cycle's bars failed after its checkpoint", exc_info=True)
 
     def _unrecorded_window(
-        self, symbol: str, history: pd.DataFrame
+        self, symbol: str, history: pd.DataFrame, previous: datetime | None
     ) -> list[tuple[str, datetime, dict[str, object]]]:
         """Bars this decision reads that no earlier decision of the symbol did.
 
         ``history`` is the decision's window, indexed by ts and ending at the
-        decided bar, which records itself. In steady state this is empty; it
-        holds the window at a start, bars that arrived while warmup was short,
-        and catch-up bars a live run stepped over.
+        decided bar, which records itself, and ``previous`` the bar the symbol
+        last decided. In steady state this is empty; it holds the window at a
+        start, bars that arrived while warmup was short, and catch-up bars a
+        live run stepped over.
         """
-        previous = self._last_bar_ts.get(symbol)
         read = history.iloc[:-1]
         if previous is not None:
             read = read.loc[read.index > pd.Timestamp(previous)]
@@ -6613,19 +6680,6 @@ class LiveTrader:
             self._position_event_delivery_degraded = False
             logger.info("Position event delivery recovered")
             self._alerts.resolve("store_write_failing", subject="position_events")
-
-    def _commit_simulated_results(
-        self,
-        *,
-        cash: float,
-        positions: dict[str, PositionState],
-        result: ExecutionResult,
-    ) -> None:
-        """Commit a deterministic simulated fill batch."""
-        self._cash = cash
-        self._positions = positions
-        self._trade_count += len(result.trades)
-        self._publish_action_results(result)
 
     def _prepare_live_order(
         self,
@@ -9611,6 +9665,10 @@ class LiveTrader:
                     continue
                 history = audit_history.drop(columns=[AVAILABLE_AT_COLUMN], errors="ignore")
                 raw_bar = self._raw_bar(symbol, history, start)
+                if symbol in self._funding_bars:
+                    # Refused here: once a bar of the event has filled, a bad
+                    # mark would leave its fills booked and the bar retried.
+                    funding_mark_price(symbol, raw_bar)
                 step_bars.setdefault(start, {})[symbol] = raw_bar
                 if symbol in self._rolled:
                     try:
@@ -9742,7 +9800,19 @@ class LiveTrader:
                 ),
             )
         if self._executor.simulation:
-            for start, bars in steps:
+            executed = self._last_execution_bar_ts
+            for start, event_bars in steps:
+                # Bars up to its watermark were committed before a later part
+                # of the event failed. A symbol past this start is not taken
+                # back to it by one whose bar came late: its position, mark
+                # and used volume are the later bar's.
+                bars = {
+                    symbol: bar
+                    for symbol, bar in event_bars.items()
+                    if start >= executed.get(symbol, start)
+                }
+                if all(start == executed.get(symbol) for symbol in bars):
+                    continue
                 observe_sessions(start, bars)
                 # A bar off its schedule, or of a contract other than the one a
                 # rolled position holds, neither fills nor values it.
@@ -9751,20 +9821,17 @@ class LiveTrader:
                     for symbol, bar in bars.items()
                     if (symbol, start) not in off_schedule
                 }
-                if not execution_already_committed:
-                    stranded = self._rolled_off_their_contract(
-                        start, checked, switches.get(start, {})
-                    )
-                    self._execute_simulated_step(
-                        start,
-                        {symbol: bar for symbol, bar in checked.items() if symbol not in stranded},
-                        switches=switches.get(start, {}),
-                        execution_symbols=execution_symbols,
-                        previous_volumes=previous_volumes.get(start, {}),
-                        lagged_adv=lagged_adv.get(start, {}),
-                        used_quantity=newest_used_quantity,
-                        primary_symbol=primary_symbol,
-                    )
+                stranded = self._rolled_off_their_contract(start, checked, switches.get(start, {}))
+                self._execute_simulated_step(
+                    start,
+                    {symbol: bar for symbol, bar in checked.items() if symbol not in stranded},
+                    switches=switches.get(start, {}),
+                    execution_symbols=execution_symbols,
+                    previous_volumes=previous_volumes.get(start, {}),
+                    lagged_adv=lagged_adv.get(start, {}),
+                    used_quantity=newest_used_quantity,
+                    primary_symbol=primary_symbol,
+                )
                 observe_prices(
                     {
                         symbol: bar
@@ -9772,6 +9839,14 @@ class LiveTrader:
                         if self._prices_held_contract(symbol, bar)
                     }
                 )
+                if start != steps[-1][0]:
+                    # Its fills are published, so a later start that fails must not undo them.
+                    for symbol in bars:
+                        self._last_execution_bar_ts[symbol] = start
+                        self._execution_bar_filled_quantities[symbol] = newest_used_quantity.get(
+                            symbol, 0.0
+                        )
+                    self._persist_state()
         elif not execution_already_committed:
             self._pending_decision = self._without_halted_account(self._pending_decision)
             # Live sends now, so the send time, not the bar's start, must be
@@ -9790,7 +9865,7 @@ class LiveTrader:
                     lagged_adv_by_symbol=lagged_adv_by_symbol,
                     switches=live_switches,
                 ):
-                    self._commit_cycle_bars(audit_bars, audit_histories, bar_ts)
+                    self._commit_cycle_bars(audit_bars, audit_histories, bar_ts, ts, None)
                     return None
         if not execution_already_committed:
             for symbol in resolved_active_symbols:
@@ -9801,6 +9876,7 @@ class LiveTrader:
             self._persist_state()
 
         evaluated_bars: dict[str, tuple[dict[str, float], float]] = {}
+        feature_as_of: datetime | None = None
         if self._batch_feature_fn is not None:
             feature_batch, evaluated_bars = self._evaluate_batch_features(
                 raw_frames,
@@ -9809,7 +9885,7 @@ class LiveTrader:
                 bar_ts=bar_ts,
                 as_of=decided_at if self._events_by_availability else None,
             )
-            decided_at = feature_batch.as_of
+            decided_at = feature_as_of = feature_batch.as_of
 
         # ── Step 1.5: equity/drawdown check — right after this bar's fills
         # and stops are applied, before the strategy sees the bar. Mirrors
@@ -9832,16 +9908,16 @@ class LiveTrader:
         if self._halted:
             self._age_positions(steps)
             # The book was valued on this bar, so the bar is recorded too.
-            self._commit_cycle_bars(audit_bars, audit_histories, bar_ts)
-            return feature_batch.as_of if feature_batch is not None else None
+            self._commit_cycle_bars(audit_bars, audit_histories, bar_ts, ts, feature_as_of)
+            return feature_as_of
 
         # A rebalance stopped on this bar is replanned on the next one: the
         # same bar and book would size the same leg and send it again. Kept on
         # the trader, since a cycle that fails after the stop retries the bar.
         if live_rebalance_blocks_decisions or self._rebalance_stopped_at == ts:
             self._age_positions(steps)
-            self._commit_cycle_bars(audit_bars, audit_histories, bar_ts)
-            return feature_batch.as_of if feature_batch is not None else None
+            self._commit_cycle_bars(audit_bars, audit_histories, bar_ts, ts, feature_as_of)
+            return feature_as_of
 
         # A declared auxiliary input is read through ctx.market_data, which
         # only the batch-feature path built before. Assemble the same view for
@@ -9900,8 +9976,8 @@ class LiveTrader:
             # The strategy is called only at the decision times, between
             # events (_fire_decision_times).
             self._age_positions(steps)
-            self._commit_cycle_bars(audit_bars, audit_histories, bar_ts)
-            return feature_batch.as_of if feature_batch is not None else None
+            self._commit_cycle_bars(audit_bars, audit_histories, bar_ts, ts, feature_as_of)
+            return feature_as_of
 
         # PortfolioWeights and grouped OrderIntents must be immediately
         # executable when returned (validate_strategy_decision enforces
@@ -9955,13 +10031,13 @@ class LiveTrader:
                     switches=live_switches,
                 )
                 if not execution_complete and self._halted:
-                    self._commit_cycle_bars(audit_bars, audit_histories, bar_ts)
+                    self._commit_cycle_bars(audit_bars, audit_histories, bar_ts, ts, feature_as_of)
                     return None
 
         self._age_positions(steps)
         # Record OHLCV after processing (equity already recorded in Step 1.5)
-        self._commit_cycle_bars(audit_bars, audit_histories, bar_ts)
-        return feature_batch.as_of if feature_batch is not None else None
+        self._commit_cycle_bars(audit_bars, audit_histories, bar_ts, ts, feature_as_of)
+        return feature_as_of
 
     def _execute_simulated_step(
         self,
@@ -10138,11 +10214,8 @@ class LiveTrader:
                 pending_rebalance=step_result.pending_rebalance,
                 resting_intents=step_result.resting_intents,
             )
-        self._commit_simulated_results(
-            cash=staged_cash,
-            positions=self._positions,
-            result=step_result,
-        )
+        self._cash = staged_cash
+        self._trade_count += len(step_result.trades)
         if step_result.resting_intents:
             resting = list(step_result.resting_intents)
             self._pending_decision = merge_pending_decisions(
@@ -10152,9 +10225,14 @@ class LiveTrader:
             )
             self._record_resting_since(resting, ts, primary_symbol=primary_symbol)
         self._prune_pending_submissions(primary_symbol=primary_symbol)
-        self._apply_financing_cash_flows(ts, bars)
+        cash_flows = self._apply_financing_cash_flows(ts, bars)
         for symbol in bars.keys() | used_bar_quantity.keys():
             used_quantity[symbol] = used_bar_quantity.get(symbol, 0.0)
+        # Last, since an error above takes the whole step back.
+        self._publish_action_results(step_result)
+        if self._on_financing_cash_flow:
+            for cash_flow in cash_flows:
+                self._on_financing_cash_flow(cash_flow)
 
     def _contract_switch(
         self, symbol: str, raw_df: pd.DataFrame, start: datetime
@@ -10414,19 +10492,15 @@ class LiveTrader:
         self,
         ts: datetime,
         bars: Mapping[str, Mapping[str, object]],
-    ) -> None:
-        """Apply each simulation financing observation at most once.
+    ) -> list[FinancingCashFlow]:
+        """Book each simulation financing observation at most once, and return what it booked.
 
         Funding and borrow accrue off the same bar event and share one
         per-symbol gate: both are consumed together or not at all.
         """
         bar_start = pd.Timestamp(ts).to_pydatetime()
-        for symbol in bars.keys() & self._funding_settlements.keys():
-            # Settlements before the first bar this run charges are not its
-            # own, so none of them is ever due.
-            self._last_funding_settled_at.setdefault(symbol, bar_start - timedelta(microseconds=1))
         eligible_bars = {
-            symbol: self._unpaid_funding(symbol, bar_start, bar)
+            symbol: bar
             for symbol, bar in bars.items()
             if ts
             > self._last_financing_ts.get(
@@ -10434,12 +10508,19 @@ class LiveTrader:
                 datetime.min.replace(tzinfo=UTC),
             )
         }
-        observed_symbols, cash_flows = calculate_funding_cash_flows(
-            ts,
-            eligible_bars,
-            self._positions,
-            get_cost_model=self._get_cost_model,
-        )
+        due_funding: dict[str, dict[datetime, list[datetime]]] = {}
+        for symbol in sorted(bars.keys() & self._funding_bars.keys()):
+            # Settlements before the first bar this run charges are not its
+            # own, so none of them is ever due.
+            self._last_funding_settled_at.setdefault(symbol, bar_start - timedelta(microseconds=1))
+            self._record_funding_bar(symbol, bar_start, bars[symbol])
+            if symbol in eligible_bars and (due := self._due_funding(symbol, bar_start)):
+                due_funding[symbol] = due
+        cash_flows = [
+            cash_flow
+            for symbol, due in due_funding.items()
+            for cash_flow in self._charge_funding(symbol, due)
+        ]
         borrow_symbols, borrow_cash_flows = calculate_borrow_cash_flows(
             ts,
             eligible_bars,
@@ -10447,21 +10528,127 @@ class LiveTrader:
             get_cost_model=self._get_cost_model,
         )
         cash_flows.extend(borrow_cash_flows)
-        for symbol in (*observed_symbols, *borrow_symbols):
+        for symbol in (*due_funding, *borrow_symbols):
             self._last_financing_ts[symbol] = ts
-        for symbol in observed_symbols:
-            self._last_funding_settled_at[symbol] = eligible_bars[symbol][FUNDING_SETTLED_AT_FIELD]
-        for symbol in bars.keys() & self._funding_settlements.keys():
-            paid_through = self._last_funding_settled_at[symbol]
-            settlements = self._funding_settlements[symbol]
-            for settled_at in [at for at in settlements if at <= paid_through]:
-                del settlements[settled_at]
+        for symbol, due in due_funding.items():
+            self._mark_funding_paid(symbol, due)
+        for symbol in bars.keys() & self._funding_bars.keys():
+            self._bound_funding_bars(symbol)
         for cash_flow in cash_flows:
             self._cash += cash_flow.cash_flow
-            if self._on_financing_cash_flow:
-                self._on_financing_cash_flow(cash_flow)
         if cash_flows:
             self._performance_dirty = True
+        return cash_flows
+
+    def _record_funding_bar(
+        self, symbol: str, bar_start: datetime, bar: Mapping[str, object]
+    ) -> None:
+        """Keep what a settlement in this bar is charged on, however late it is read."""
+        recorded = self._funding_bars[symbol]
+        position = self._positions.get(symbol)
+        again = recorded.get(bar_start)
+        recorded[bar_start] = (
+            FundingBar(
+                side=position.side,
+                quantity=float(position.quantity),
+                mark_price=funding_mark_price(symbol, bar),
+                entry_at=position.entry_at,
+                group_id=position.group_id,
+                payments=again.payments if again is not None else 0,
+            )
+            if position is not None
+            else None
+        )
+
+    def _due_funding(self, symbol: str, bar_start: datetime) -> dict[datetime, list[datetime]]:
+        """Every settlement due through this bar and not yet paid, by the bar it charges.
+
+        A settlement charges the first bar ending after it, the bar
+        ``attach_funding_rate`` puts it on, and stays due until paid, so one
+        read only after its bar was processed is paid on a later bar instead
+        of never. Each is paid once: a later settlement inside a bar already
+        paid for is due alone.
+        """
+        paid_through = self._last_funding_settled_at[symbol]
+        bar_end = bar_start + self._interval_delta
+        due: dict[datetime, list[datetime]] = {}
+        for settled_at in sorted(self._funding_settlements[symbol]):
+            if paid_through < settled_at < bar_end:
+                charged = min(
+                    start
+                    for start in self._funding_bars[symbol]
+                    if settled_at < start + self._interval_delta
+                )
+                due.setdefault(charged, []).append(settled_at)
+        return due
+
+    def _charge_funding(
+        self, symbol: str, due: Mapping[datetime, Sequence[datetime]]
+    ) -> list[FinancingCashFlow]:
+        """Each bar's due settlements, charged on the position and price the bar left.
+
+        However late they are read, as a backtest charges them; the position
+        held by then may be another one. A payment is stamped with the bar it
+        charges, so it is attributed to the quantity then open, and each
+        further one to the same bar a microsecond later, since the time tells
+        a symbol's payments apart. The settlement's own time would not do: in
+        a gap it comes before the fills of the bar it charges. Everything the
+        stamp depends on is checkpointed, so a payment made again after a
+        crash replaces its first copy.
+        """
+        cash_flows: list[FinancingCashFlow] = []
+        for start, settled in due.items():
+            bar = self._funding_bars[symbol][start]
+            if bar is None:
+                continue
+            rate = sum(self._funding_settlements[symbol][at] for at in settled)
+            _, payments = calculate_funding_cash_flows(
+                start + timedelta(microseconds=bar.payments),
+                {symbol: {"close": bar.mark_price, FUNDING_RATE_FIELD: rate}},
+                {symbol: bar},
+                get_cost_model=self._get_cost_model,
+            )
+            cash_flows.extend(payments)
+        return cash_flows
+
+    def _mark_funding_paid(self, symbol: str, due: Mapping[datetime, Sequence[datetime]]) -> None:
+        """Move the paid watermark past ``due`` and forget what it leaves behind."""
+        paid_through = max(at for settled in due.values() for at in settled)
+        self._last_funding_settled_at[symbol] = paid_through
+        self._funding_settlements[symbol] = {
+            at: rate for at, rate in self._funding_settlements[symbol].items() if at > paid_through
+        }
+        self._funding_bars[symbol] = {
+            start: replace(bar, payments=bar.payments + 1) if bar and start in due else bar
+            for start, bar in self._funding_bars[symbol].items()
+            if start + self._interval_delta > paid_through
+        }
+
+    def _bound_funding_bars(self, symbol: str) -> None:
+        """Keep at most ``MAX_FUNDING_BARS``, dropping the oldest.
+
+        No settlement in a dropped bar is due any more: what it would be
+        charged on is gone, which the operator is told once until a
+        settlement is paid. A flat bar gives up nothing.
+        """
+        recorded = self._funding_bars[symbol]
+        if len(recorded) <= MAX_FUNDING_BARS:
+            self._alerts.resolve("funding_uncharged", symbol=symbol)
+            return
+        dropped = min(recorded)
+        held = recorded.pop(dropped) is not None
+        self._last_funding_settled_at[symbol] = (
+            dropped + self._interval_delta - timedelta(microseconds=1)
+        )
+        if held:
+            self._alerts.fire(
+                "funding_uncharged",
+                f"no funding settlement read for {MAX_FUNDING_BARS} bars; until one is, any in "
+                f"the bars from {self._alerts.format_time(dropped)} on is given up, so cash and "
+                "P&L leave it out",
+                symbol=symbol,
+                key=f"{symbol} funding given up",
+            )
 
     def _refresh_funding_settlements(self, symbol: str, frame: pd.DataFrame | None) -> None:
         """Fetch every settlement after the paid watermark into the ledger.
@@ -10516,36 +10703,6 @@ class LiveTrader:
         ledger = self._funding_settlements[symbol]
         for settled_at, rate in zip(times, settlements[FUNDING_RATE_FIELD], strict=True):
             ledger[settled_at.floor("us").to_pydatetime()] = float(rate)
-
-    def _unpaid_funding(
-        self,
-        symbol: str,
-        bar_start: datetime,
-        bar: Mapping[str, object],
-    ) -> Mapping[str, object]:
-        """The bar, carrying every settlement due through it and not yet paid.
-
-        A settlement is due on the bar whose end is after it, the bar
-        ``attach_funding_rate`` puts it on, and stays due until paid: one
-        published after its bar was processed is paid on the next bar instead
-        of never, as a backtest pays one that fell in a gap. Each settlement
-        is paid once, so a later settlement inside a bar already paid for is
-        paid alone. The bar's own ``funding_rate`` is the display sum and is
-        never paid.
-        """
-        settlements = self._funding_settlements.get(symbol)
-        if settlements is None:
-            return bar
-        paid_through = self._last_funding_settled_at[symbol]
-        bar_end = bar_start + self._interval_delta
-        due = sorted(at for at in settlements if paid_through < at < bar_end)
-        if not due:
-            return {**bar, FUNDING_RATE_FIELD: float("nan"), FUNDING_SETTLED_AT_FIELD: pd.NaT}
-        return {
-            **bar,
-            FUNDING_RATE_FIELD: sum(settlements[at] for at in due),
-            FUNDING_SETTLED_AT_FIELD: due[-1],
-        }
 
     def _book_past(self, ts: datetime) -> bool:
         """Whether a later event is committed, bar executed or equity point written.

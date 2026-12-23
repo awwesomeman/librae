@@ -145,6 +145,19 @@ account is in margin call, a group's entry legs are refused and each of its
 [the grouped-decisions ADR](../../decisions/2026-08-05-grouped-decisions-no-engine-side-waiting.md)
 and [its follow-up on close legs](../../decisions/2026-09-07-grouped-close-legs-and-loud-preflight.md).
 
+A simulation keeps a decision queued while it retries the poll that raised
+filling it. Three such failures in a row drop the decision and halt the
+account with **Persistent Poll Error**, until `reset_halt()`. So a group whose
+leg's bar is late fills whole only if the bar arrives before then: the event
+first [waits `LiveTrader.COHORT_HOLD`](../../architecture/data-ownership.md#data-acquisition-and-ownership-boundary)
+for it, and every poll after that fails until it does. Some errors every retry
+repeats, for a decision on one symbol as well as a group:
+
+- a group, or target weights, with a leg that has no bar to fill on
+- an entry of a set quantity whose opening price takes it past
+  `max_order_notional`, `max_gross_exposure` or `max_net_exposure`
+- a limit that adds to a position on the bar that triggers its stop or target
+
 A position carries the group that opened it through every add, close, trade,
 and financing record, so it can only be scaled by an intent of that same
 identity. That is checked when the order is planned, over the whole batch and
