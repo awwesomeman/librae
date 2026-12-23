@@ -121,6 +121,18 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
     assert "Days used: 2; small sample, under 60" in tip
 
 
+def _note(app: AppTest, label: str) -> str | None:
+    """The note beside a results tile's value, None where it has none."""
+    for item in app.get("html"):
+        if 'class="kpis"' not in item.proto.body:
+            continue
+        for kpi in fromstring(item.proto.body).iter("div"):
+            name = kpi.find("./div/span[@class='detail-hint help-icon']/span")
+            if name is not None and name.text == label:
+                return getattr(kpi.find(".//span[@class='kpi-note']"), "text", None)
+    raise AssertionError(f"no tile {label}")
+
+
 def _tips(app: AppTest) -> dict[str, str]:
     """Each results tile's hover text, by its label."""
     strips = [item.proto.body for item in app.get("html") if 'class="kpis"' in item.proto.body]

@@ -276,7 +276,8 @@ every equity point of the runs (`queries.EQUITY_DRAWDOWNS`); the chart, at daily
 closes, can miss it. Sharpe and Sortino
 use the daily changes of that cumulative P&L, daily P&L on a fixed capital (zero
 risk-free rate and target); trades, win rate, profit factor and Trade Sharpe pool every
-run's closed trades, never an open or left-open position, and are left out above `queries.TRADE_ROWS` event or
+run's closed trades, never an open or left-open position (Trades notes how many
+redeploys left open), and are left out above `queries.TRADE_ROWS` event or
 financing rows, because a cut could split a trade. Dark lines on the chart mark settings changes and faint lines mark
 version updates; hover for the old and new config hashes, image revisions and
 versions, plus the new run's period and return. A deployment that follows a

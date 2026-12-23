@@ -301,9 +301,12 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
 
     def trade_tip(text: str) -> str:
         return (
-            text + "\n• All runs' closed trades; open positions not counted" if deployment else text
+            text + "\n• All runs' closed trades; not positions open now or left open at redeploys"
+            if deployment
+            else text
         )
 
+    left_open = kpi.get("left_open", 0)
     count = kpi.get("trades")
     unit = f" ({currency})" if currency else ""
     account_row = [
@@ -339,7 +342,13 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
         ),
     ]
     trade_row = [
-        ("Trades", _fmt(count, "d"), "", trade_tip(_TRADES)),
+        (
+            "Trades",
+            _fmt(count, "d"),
+            "",
+            trade_tip(_TRADES),
+            f"excludes {left_open:,} left open" if left_open else "",
+        ),
         ("Win Rate", _fmt(kpi.get("win_rate"), ".1%"), "", trade_tip(_WIN_RATE)),
         (
             "Profit Factor",

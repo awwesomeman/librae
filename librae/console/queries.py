@@ -477,7 +477,8 @@ def split_net_pnl(
     average entry, minus the entry costs of that quantity, plus the financing accrued on it. An
     exit takes its share of both (``closed_trades``). For the newest run this is ``open_pnl``;
     for a run that a later one replaced, ``left_open_pnl``: valued at the run's last price and
-    never closed. The three add up to the net P&L.
+    never closed. The three add up to the net P&L. ``left_open`` counts the positions behind the
+    last of them, the legs of one order as one, as the closed trades count.
 
     A run that held nothing must be explained by its closed trades alone. Raises ``ValueError``
     where it is not, such as when a fill was not stored: the parts would be a guess.
@@ -485,17 +486,21 @@ def split_net_pnl(
     closed = trades.groupby("run_id")["net_pnl"].sum().reindex(runs.index).fillna(0.0)
     rest = runs["net_pnl"].astype(float) - closed.astype(float)
     last = events.drop_duplicates(["run_id", "symbol"], keep="last")
-    holding = runs.index.isin(last.loc[last["remaining_quantity"].astype(float) > 0, "run_id"])
+    last = last[last["remaining_quantity"].astype(float) > 0]
+    holding = runs.index.isin(last["run_id"])
     unexplained = ~holding & (rest.abs() > _UNEXPLAINED * runs["equity"].abs()).to_numpy()
     if unexplained.any():
         raise ValueError("a run without a position has P&L that its closed trades do not explain")
     held = rest.where(holding, 0.0)
     now = 0.0 if replaced else float(held.iloc[-1])
     left = float(held.sum()) - now
+    dropped = last if replaced else last[last["run_id"] != runs.index[-1]]
+    orders = dropped["group_id"].where(dropped["group_id"].notna(), dropped["symbol"])
     return {
         "closed_pnl": float(runs["net_pnl"].sum()) - now - left,
         "open_pnl": now,
         "left_open_pnl": left,
+        "left_open": int(orders.groupby(dropped["run_id"]).nunique().sum()),
     }
 
 
