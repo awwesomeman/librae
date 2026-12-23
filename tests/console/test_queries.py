@@ -912,7 +912,42 @@ def test_only_windows_that_share_no_bar_count() -> None:
     row = queries.signal_summary(two).iloc[-1]
     assert row["windows"] == 2
     changes = two.windows.changes[:, -1]
-    assert row["change_error"] == pytest.approx(1.96 * changes.std(ddof=1) / 2**0.5)
+    # One stands for three signals and the other for one: as sure as 4² / (3² + 1²) that count alike.
+    assert row["change_error"] == pytest.approx(1.96 * changes.std(ddof=1) / 1.6**0.5)
+
+
+def test_a_streak_of_signals_does_not_make_the_average_look_surer_than_it_is() -> None:
+    """Forty signals on their own and a hundred bars in a row, on prices they say nothing of."""
+    rng, called = np.random.default_rng(0), 0
+    ts = pd.date_range("2026-01-01", periods=4_000, freq="h", tz="UTC")
+    for _ in range(100):
+        close = 100 * np.exp(np.cumsum(rng.normal(0, 0.002, len(ts))))
+        opens = np.r_[100.0, close[:-1]]
+        bars = pd.DataFrame({"ts": ts, "open": opens, "close": close})
+        bars = bars.assign(high=np.maximum(opens, close), low=np.minimum(opens, close))
+        streak = rng.integers(3_800) + np.arange(100)
+        fired = ts[np.union1d(rng.choice(3_900, 40, replace=False), streak)]
+        moves = _moves(pd.Series(fired), bars, 24)
+        row = queries.signal_summary(moves).iloc[-1]
+        called += abs(row["change"] - _average(bars, 24)["change"]) > row["change_error"]
+    assert called <= 10  # 5 are expected
+    # Both answers take the signals to be worth as many.
+    change, span = (
+        each[moves.measured, -1].std(ddof=1)
+        for each in (moves.windows.changes, moves.windows.ranges)
+    )
+    assert row["times_error"] * row["usual"] / span == pytest.approx(row["change_error"] / change)
+
+
+def test_signals_that_stand_for_as_many_each_all_count() -> None:
+    bars = _days([(101, 99, 100 + day % 3) for day in range(400)])
+    for places in (np.arange(0, 300, 7), np.arange(300)):  # apart, and on every bar
+        moves = _moves(bars["ts"].iloc[places], bars, 5)
+        row, changes = queries.signal_summary(moves).iloc[-1], moves.windows.changes[:, -1]
+        assert row["windows"] == len(places) / (1 if places[1] > 5 else 6)
+        assert row["change_error"] == pytest.approx(
+            1.96 * changes.std(ddof=1) / np.sqrt(row["windows"])
+        )
 
 
 def test_a_period_is_compared_with_its_own_bars() -> None:

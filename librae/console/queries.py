@@ -2617,10 +2617,12 @@ class SignalMoves:
         """Which signals have their whole window."""
         return self.windows.measured
 
-    def apart(self, among: np.ndarray, column: int) -> int:
-        """How many of the signals ``among`` have windows of that step that do not overlap."""
-        starts, ends = self.signals["starts"].to_numpy(), self.windows.ends[:, column]
-        return int(non_overlapping(starts[among], ends[among]).sum())
+    def apart(self, among: np.ndarray, column: int) -> np.ndarray:
+        """The signals ``among`` whose windows of that step do not overlap, one entry for each: how
+        many signals it stands for, itself and those up to the next one."""
+        starts = self.signals["starts"].to_numpy()[among]
+        first = np.flatnonzero(non_overlapping(starts, self.windows.ends[among, column]))
+        return np.diff(first, append=len(starts))
 
 
 def signal_moves(
@@ -2721,15 +2723,17 @@ def signal_summary(moves: SignalMoves, among: np.ndarray | None = None) -> pd.Da
     higher after, ``usual`` the average range at the signals' times of day, and ``times`` the one
     over the other. The two errors are half the 95% interval of the average change and of
     ``times``, 1.96 standard errors: signals closer than a window share most of its bars, so
-    only the non-overlapping ones count as observations. NaN below two of them. A ``usual`` taken
-    from a sample adds its own error.
+    only the non-overlapping ones count as observations. NaN below two of them. Where some stand
+    for more signals than others the average is mostly theirs, and is as uncertain as one over
+    fewer signals that count alike. A ``usual`` taken from a sample adds its own error.
     """
     keep = np.ones(len(moves.signals), dtype=bool) if among is None else among
     rows = []
     for column in range(len(moves.steps)):
         whole = keep & np.isfinite(moves.windows.changes[:, column])
         change, span = moves.windows.changes[whole, column], moves.windows.ranges[whole, column]
-        windows = moves.apart(whole, column)
+        stands_for = moves.apart(whole, column)
+        alike = len(change) ** 2 / max(1, (stands_for**2).sum())
         usual = moves.usual[whole, column].mean() if len(span) else np.nan
         # Signals that share an average are off together, and the averages separately.
         shared = np.bincount(moves.usual_from[whole], moves.usual_error[whole, column])
@@ -2737,21 +2741,21 @@ def signal_summary(moves: SignalMoves, among: np.ndarray | None = None) -> pd.Da
         rows.append(
             {
                 "signals": len(change),
-                "windows": windows,
+                "windows": len(stands_for),
                 "change": change.mean() if len(change) else np.nan,
-                "change_error": _error(change, windows),
+                "change_error": _error(change, alike),
                 "rises": (change > 0).mean() if len(change) else np.nan,
                 "range": span.mean() if len(span) else np.nan,
                 "usual": usual,
                 "times": _ratio(span.mean() if len(span) else np.nan, usual),
-                "times_error": _ratio(np.hypot(_error(span, windows), sampling), usual),
+                "times_error": _ratio(np.hypot(_error(span, alike), sampling), usual),
             }
         )
     return pd.DataFrame(rows, index=moves.steps)
 
 
-def _error(values: np.ndarray, windows: int) -> float:
-    return 1.96 * values.std(ddof=1) / np.sqrt(windows) if windows > 1 else np.nan
+def _error(values: np.ndarray, observations: float) -> float:
+    return 1.96 * values.std(ddof=1) / np.sqrt(observations) if observations > 1 else np.nan
 
 
 def _ratio(value: float, base: float) -> float:
@@ -2775,7 +2779,7 @@ def signal_groups(moves: SignalMoves) -> list[pd.Timestamp]:
     at = np.flatnonzero(moves.measured)
     for count in range(SIGNAL_GROUPS, 1, -1):
         groups = np.array_split(at, count)
-        if all(moves.apart(group, -1) >= FEW_SIGNALS for group in groups):
+        if all(len(moves.apart(group, -1)) >= FEW_SIGNALS for group in groups):
             return [moves.signals["ts"].iloc[group[0]] for group in groups]
     return []
 
