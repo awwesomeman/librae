@@ -185,7 +185,7 @@ Poll cycle alerts (rules in
 
 | Alert or cause | Meaning | Action |
 |---|---|---|
-| Poll Failing | Three cycles in a row failed, the message naming the last error: an outage (the venue or the state store gave no answer, such as an order status read that timed out), or any failure on a halted account. Each poll retries; not halted by this. While an order status read fails, the drawdown check waits with it, until Order Status Unavailable halts; a state store outage does not hold it, and a halt still cancels, a breach also closes, its alert saying `not recorded yet` ([Halt not persisted](#halt-not-persisted)). Resolves with a ✅ at the next clean cycle | Restore the store or check the venue, and watch the book if it lasts; nothing to do once it recovers |
+| Poll Failing | Three cycles in a row failed, the message naming the last error: an outage (the venue or the state store gave no answer, such as an order status read that timed out), or any failure on a halted account. Each poll retries; not halted by this. While an order status read fails, the drawdown check waits with it, until Order Status Unavailable halts; in live a state store outage does not hold it, and a halt still cancels, a breach also closes, its alert saying `not recorded yet` ([Halt not persisted](#halt-not-persisted)). A simulation's waits for the store, then checks each bar it missed. Resolves with a ✅ at the next clean cycle | Restore the store or check the venue, and watch the book if it lasts; nothing to do once it recovers |
 | Persistent Poll Error | Three cycles failed with an error that is not an outage, with no clean cycle between, such as a decision preflight refuses, a strategy or feature that raises, or an order status read the venue refused. Halted, tracked orders cancelled; the message names the last error | Fix what the error names, then `reset_halt()` |
 | Order Status Unavailable | A tracked order's status reads kept failing, with no answer between, for as long as Periodic Reconciliation Unavailable (below) lets reconciliation go unanswered; the message names the order and the last error. The book had no drawdown check all that time. Halted; the order's cancel goes by its order id, and one the venue does not confirm is sent again each cycle and alerts Order Stuck | Check the venue and the API key: a revoked key or a lost IP whitelist can read as an outage. Once the log records Halt Cancellation Completed, check the order and positions at the broker, then `reset_halt()` without delay: the drawdown check stays off until then |
 
@@ -512,8 +512,9 @@ close its risk at the broker before restarting.
 ### Long store outage
 
 A process cannot start while the state store is down, and while it runs it
-decides nothing, though its drawdown breaker still acts. To close the book
-yourself instead, or to stop the process before the store returns:
+decides nothing. In live its drawdown breaker still acts; a simulation's waits
+for the store, then checks each bar it missed. To close the book yourself
+instead, or to stop the process before the store returns:
 
 1. `./deploy/trade.sh stop <deployment_id>`. The container runs with
    `--restart unless-stopped`, so a manual stop stays stopped. Stopping

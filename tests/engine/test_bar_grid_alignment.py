@@ -376,8 +376,8 @@ class _Runtime:
     bars published by then, as a feed serves them."""
 
     def __init__(self, strategy: Strategy, data: pd.DataFrame, polls=None, **kwargs) -> None:
-        symbols = ["A", "B"]
-        calendars = {"A": "24/7", "B": "XNYS"}
+        symbols = sorted(data.index.unique("symbol"))
+        calendars = {"A": "24/7", "B": "XNYS", "C": "24/7"}
         frames = {
             symbol: data.xs(symbol, level="symbol")
             .reset_index()
