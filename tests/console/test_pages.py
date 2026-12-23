@@ -1064,9 +1064,7 @@ def test_run_options_list_one_mode_newest_first_and_each_mode_has_its_default(mo
     )
     assert len(app.selectbox(key=common.RUN_KEY).options) == 3
     # Several runs are a labelled control and say how many there are.
-    assert '<span class="field-note">3 runs</span>' in "".join(
-        e.proto.body for e in app.get("html")
-    )
+    assert ">3 runs</button>" in "".join(e.proto.body for e in app.get("html"))
     head = app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY)
     assert head.options == ["Live", "Sim", "Backtest"]
     head.set_value("live").run()

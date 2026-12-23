@@ -200,6 +200,14 @@ class Header:
     facts: DeltaGenerator
 
 
+# A sim or live strategy's cards and Deployment group count its deployment's runs instead.
+_RUN_COUNT = ui.tip(
+    "Every run of this strategy in this mode that you can choose",
+    "Its deployment can count fewer: only the runs its results chain together",
+    "Not chained: runs before a change in starting capital, or without equity",
+)
+
+
 def run_selectors(*, signal: bool = False) -> Header | None:
     """The strategies of one mode as a list of cards, then the chosen strategy's surface.
 
@@ -321,7 +329,10 @@ def run_selectors(*, signal: bool = False) -> Header | None:
                         label_visibility="collapsed",
                         width=340,
                     )
-                    ui.control_note(f"{len(run_ids)} runs")
+                    ui.control_note(
+                        f"{len(run_ids)} runs",
+                        _RUN_COUNT if mode in ("sim", "live") and not signal else None,
+                    )
     return Header(panel, title, controls, facts)
 
 

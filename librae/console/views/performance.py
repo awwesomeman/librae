@@ -552,6 +552,11 @@ def _deployment_results(selected: common.Selection, rows: pd.DataFrame) -> None:
         f"{tz.local(runs['started_at'].iloc[0]):%Y-%m-%d} · "
         f"{_fmt(kpi['capital'], ',.0f')} → {_fmt(kpi['equity'], ',.0f')}{unit}",
     )
+    if selected.run["run_id"] != runs.index[-1]:
+        st.caption(
+            f"The deployment's results cover all {count} of its runs and stay the same whichever "
+            "you choose under Run. Exposure and the other tabs show the run you chose."
+        )
     if segment.later:
         st.caption(
             "Starting capital changed after this deployment, which began a new one. "

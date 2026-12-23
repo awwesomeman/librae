@@ -230,7 +230,9 @@ changed. A run whose configured initial cash (`strategy_performance.initial_cash
 differs from the previous run's starts a new deployment, as a track record
 starts over after a change in capital; the values come from the configuration,
 not from equity, so they are compared exactly. The newest run shows the latest
-deployment, and choosing an earlier run under Run shows the one it belongs to.
+deployment, and choosing an earlier run under Run shows the one it belongs to,
+with a line saying that its results are the same for each of its runs. The Run list
+can count more runs than the deployment does; its hover says why.
 A run without a performance row, or whose deployment goes back beyond those
 runs, has no deployment figures: its card, its
 Overview row and the group leave them blank and say why, rather than show

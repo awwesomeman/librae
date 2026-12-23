@@ -249,6 +249,35 @@ def test_an_earlier_capital_is_its_own_deployment_chosen_from_the_run_list(monke
     assert spec["boundaries"] == []
 
 
+def test_an_older_run_says_the_deployment_does_not_change_with_it(monkeypatch) -> None:
+    def told(app: AppTest) -> bool:
+        return any("stay the same whichever you choose under Run" in c.value for c in app.caption)
+
+    # Both sim runs of the sample strategy are one deployment.
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app().run()
+    newest = _results(app)
+    assert not told(app)
+    app.selectbox(key=common.RUN_KEY).set_value("run-trend-2").run()
+    assert not app.exception
+    assert told(app)
+    assert any("cover all 2 of its runs" in caption.value for caption in app.caption)
+    assert _results(app) == newest
+
+
+def test_the_run_list_says_why_a_deployment_can_count_fewer_runs(monkeypatch) -> None:
+    monkeypatch.setattr(db, "query", preview_query)
+    app = _strategy_app().run()
+    html = "".join(item.proto.body for item in app.get("html"))
+    note = html[html.index('<span class="field-note">') :]
+    assert ">2 runs</button>" in note
+    assert "runs before a change in starting capital, or without equity" in note
+    # A backtest is not chained to others.
+    app.session_state[common.MODE_KEY] = "backtest"
+    app.run()
+    assert "Not chained" not in "".join(item.proto.body for item in app.get("html"))
+
+
 def test_a_run_outside_the_deployment_history_shows_no_deployment_figures(monkeypatch) -> None:
     from tests.console.test_pages import _directory, _overview_app
 

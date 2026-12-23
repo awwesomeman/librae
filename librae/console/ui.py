@@ -200,9 +200,13 @@ def control_label(text: str, explanation: str | None = None) -> None:
     st.html(f'<span class="field-label">{label}</span>', width="content")
 
 
-def control_note(text: str) -> None:
-    """A muted note after a control, such as how many runs its list holds."""
-    st.html(f'<span class="field-note">{escape(text)}</span>', width="content")
+def control_note(text: str, explanation: str | None = None) -> None:
+    """A muted note after a control, such as how many runs its list holds.
+
+    ``explanation`` adds the help on hover, as ``control_label``'s does.
+    """
+    note = escape(text) if explanation is None else hint(text, explanation)
+    st.html(f'<span class="field-note">{note}</span>', width="content")
 
 
 def list_heading(title: str, count: int) -> None:
