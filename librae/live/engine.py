@@ -949,7 +949,6 @@ class LiveTrader:
         self._funding_bars: dict[str, dict[datetime, FundingBar | None]] = {
             symbol: {} for symbol in self._funding_histories
         }
-        self._funding_bars_dropped: set[str] = set()
         self._fetchers = {
             symbol: _bind_market_data_source(
                 sources[symbol],
@@ -9630,6 +9629,10 @@ class LiveTrader:
                     continue
                 history = audit_history.drop(columns=[AVAILABLE_AT_COLUMN], errors="ignore")
                 raw_bar = self._raw_bar(symbol, history, start)
+                if symbol in self._funding_bars:
+                    # Refused here: once a bar of the event has filled, a bad
+                    # mark would leave its fills booked and the bar retried.
+                    funding_mark_price(symbol, raw_bar)
                 step_bars.setdefault(start, {})[symbol] = raw_bar
                 if symbol in self._rolled:
                     try:
@@ -10570,24 +10573,26 @@ class LiveTrader:
         """Keep at most ``MAX_FUNDING_BARS``, dropping the oldest.
 
         No settlement in a dropped bar is due any more: what it would be
-        charged on is gone. While the venue's history answers, none was.
+        charged on is gone, which the operator is told once until a
+        settlement is paid. A flat bar gives up nothing.
         """
         recorded = self._funding_bars[symbol]
         if len(recorded) <= MAX_FUNDING_BARS:
+            self._alerts.resolve("funding_uncharged", symbol=symbol)
             return
         dropped = min(recorded)
-        del recorded[dropped]
+        held = recorded.pop(dropped) is not None
         self._last_funding_settled_at[symbol] = (
             dropped + self._interval_delta - timedelta(microseconds=1)
         )
-        if symbol in self._funding_history_failing and symbol not in self._funding_bars_dropped:
-            self._funding_bars_dropped.add(symbol)
-            logger.warning(
-                "%s has read no funding settlement for %d bars and its history still fails; "
-                "until a fetch succeeds, any in the bars from %s on is given up uncharged",
-                symbol,
-                MAX_FUNDING_BARS,
-                dropped,
+        if held:
+            self._alerts.fire(
+                "funding_uncharged",
+                f"no funding settlement read for {MAX_FUNDING_BARS} bars; until one is, any in "
+                f"the bars from {self._alerts.format_time(dropped)} on is given up, so cash and "
+                "P&L leave it out",
+                symbol=symbol,
+                key=f"{symbol} funding given up",
             )
 
     def _refresh_funding_settlements(self, symbol: str, frame: pd.DataFrame | None) -> None:
@@ -10632,7 +10637,6 @@ class LiveTrader:
                 )
             return
         self._funding_history_failing.discard(symbol)
-        self._funding_bars_dropped.discard(symbol)
         if settlements.empty:
             return
         times = pd.to_datetime(settlements["ts"], utc=True)

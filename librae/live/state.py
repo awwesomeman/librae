@@ -87,13 +87,17 @@ def normalize_runtime_revision(
     return normalized
 
 
-def _is_positive_quantity(value: object) -> bool:
+def _is_positive_number(value: object) -> bool:
     return (
         not isinstance(value, bool)
         and isinstance(value, (int, float))
         and isfinite(value)
-        and value > EPSILON
+        and value > 0
     )
+
+
+def _is_positive_quantity(value: object) -> bool:
+    return _is_positive_number(value) and value > EPSILON  # type: ignore[operator]
 
 
 def _validate_quantities(symbol: str, raw: Mapping[str, object]) -> None:
@@ -416,11 +420,13 @@ class FundingBar:
     def __post_init__(self) -> None:
         if self.side not in ("long", "short"):
             raise ValueError(f"a funding bar is long or short, not {self.side!r}")
-        if not _is_positive_quantity(self.quantity) or not _is_positive_quantity(self.mark_price):
+        if not _is_positive_quantity(self.quantity) or not _is_positive_number(self.mark_price):
             raise ValueError(
                 f"a funding bar of {self.quantity!r} at {self.mark_price!r} is not a "
                 "positive quantity at a positive price"
             )
+        if type(self.payments) is not int or self.payments < 0:
+            raise ValueError(f"a funding bar cannot have been charged {self.payments!r} times")
 
     def to_dict(self) -> dict:
         return {**asdict(self), "entry_at": self.entry_at.isoformat()}
@@ -436,7 +442,7 @@ class FundingBar:
             mark_price=raw["mark_price"],
             entry_at=entry_at,
             group_id=str(raw["group_id"]) if raw["group_id"] is not None else None,
-            payments=int(raw["payments"]),
+            payments=raw["payments"],
         )
 
 

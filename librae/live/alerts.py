@@ -203,6 +203,7 @@ EVENTS: Mapping[str, EventKind] = {
     ),
     "entries_paused": EventKind("Entries Paused", Level.NOTICE, condition=True),
     "store_write_failing": EventKind("Store Write Failing", Level.NOTICE, condition=True),
+    "funding_uncharged": EventKind("Funding Not Charged", Level.NOTICE, condition=True),
     "group_failed": EventKind("Order Group Failed", Level.NOTICE),
     "entry_unfunded": EventKind("Entry Not Funded", Level.NOTICE, broker=True),
     "halt_reset_refused": EventKind("Halt Reset Refused", Level.NOTICE),

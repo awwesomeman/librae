@@ -156,8 +156,9 @@ intents for asynchronous cross-market execution.
 
 Backtest bars may contain a `funding_rate` observation, expressed as a decimal
 rate for that payment. `funding_mark_price` is optional; the same event's raw
-`close` is used when it is absent. Missing rates mean no payment: the engine
-never forward-fills them.
+`close` is used when it is absent. One that is not positive and finite is an
+error: sim refuses the perpetual's bar before it fills anything, held or not.
+Missing rates mean no payment: the engine never forward-fills them.
 
 `attach_funding_rate(bars, settlements, timeframe=...)` builds the columns, and
 the live market-data binding uses it too, so both modes charge a settlement on
@@ -216,9 +217,10 @@ a venue charges the position open at the funding time at that time's mark price
 - Cash and the equity curve take it when it is paid; earlier points are not
   rewritten.
 - Sim keeps what each bar left since the last settlement paid, up to
-  `MAX_FUNDING_BARS` (`librae/live/state.py`). When the history fails for longer
-  than that, settlements in the bars dropped are never charged, and sim logs one
-  warning.
+  `MAX_FUNDING_BARS` (`librae/live/state.py`). When no settlement is read for
+  longer than that, those in the bars dropped are never charged, and one
+  Funding Not Charged [notice](../operational-runbook.md#alert-delivery) per
+  outage says so.
 
 ### Short borrow interest
 

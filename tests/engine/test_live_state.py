@@ -666,7 +666,27 @@ def test_funding_bars_survive_a_checkpoint_round_trip():
     assert LiveRuntimeState.from_dict(raw).funding_bars == _FUNDING_BARS
 
 
-@pytest.mark.parametrize("wrong", [{"side": "flat"}, {"quantity": 0.0}, {"mark_price": 0.0}])
+def test_a_funding_bar_takes_any_price_an_accrual_does():
+    raw = _checkpoint_with_decision_times_and_entered_groups()
+    [bars] = raw["funding_bars"].values()
+    next(iter(bars.values()))["mark_price"] = 1e-10
+
+    [restored] = LiveRuntimeState.from_dict(raw).funding_bars.values()
+
+    assert next(iter(restored.values())).mark_price == 1e-10
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"side": "flat"},
+        {"quantity": 0.0},
+        {"mark_price": 0.0},
+        {"mark_price": float("inf")},
+        {"payments": -1},
+        {"payments": True},
+    ],
+)
 def test_a_checkpoint_refuses_a_funding_bar_no_engine_writes(wrong):
     raw = _checkpoint_with_decision_times_and_entered_groups()
     [bars] = raw["funding_bars"].values()

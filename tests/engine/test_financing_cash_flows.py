@@ -31,6 +31,7 @@ from librae.live.engine import LiveTrader
 from librae.live.state import MemoryLiveStateStore
 
 from tests.conftest import declare_instruments, make_test_cfg, primary_subscriptions_for
+from tests.engine.live_factories import capture_alerts
 
 # A 10x perpetual, and the terms a spot short is held on: a spot long is fully paid.
 _MARGIN = {"basis": "rate", "initial": 0.1, "maintenance": 0.0}
@@ -977,9 +978,10 @@ class _PerpetualVenue:
     A bar is served once it has closed, and a settlement once it is
     published: at its settlement time unless ``published_at`` holds it back.
     Bars open and close at 100 unless ``prices`` gives each its own pair, carry
-    a funding mark ``mark_premium`` above the close when given, and leave out
-    the ``missing`` ones and, while set, those from ``withheld_from`` on. The
-    settlement history raises while ``funding_down``.
+    a funding mark ``mark_premium`` above the close when given, replaced by
+    ``bad_marks``' own while that is set, and leave out the ``missing`` ones
+    and, while set, those from ``withheld_from`` on. The settlement history
+    raises while ``funding_down``.
     """
 
     def __init__(
@@ -996,6 +998,7 @@ class _PerpetualVenue:
     ) -> None:
         self.funding_down = False
         self.withheld_from: pd.Timestamp | None = None
+        self.bad_marks: dict[int, float] = {}
         self._mark_premium = mark_premium
         self._missing = list(missing)
         self._prices = np.array(prices or [(100.0, 100.0)] * bars)
@@ -1026,6 +1029,8 @@ class _PerpetualVenue:
         )
         if self._mark_premium is not None:
             bars["funding_mark_price"] = bars["close"] + self._mark_premium
+        for bar, mark in self.bad_marks.items():
+            bars.loc[bar, "funding_mark_price"] = mark
         bars = bars[self._starts + self._interval <= self._clock()]
         bars = bars.drop(index=self._missing, errors="ignore").reset_index(drop=True)
         if self.withheld_from is not None:
@@ -1682,9 +1687,46 @@ def test_a_late_payment_made_again_after_a_crash_replaces_its_first_copy(after: 
     sim.assert_books_match(expected)
 
 
-def test_a_sim_that_cannot_read_funding_keeps_a_bounded_number_of_bars(monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("mark", [0.0, -1.0, float("inf")])
+def test_a_bar_without_a_usable_funding_mark_is_refused_before_it_fills(mark: float) -> None:
+    """The 02:00 bar reverses the position and a settlement falls in it. Tried
+    twice with a bad mark, it leaves the book as it was; corrected, it fills once."""
+    sim = _LateFunding("H1", {"PERP": {_hour(0): 2.0, _hour(1): -1.0, _hour(5): 0.0}})
+    sim.add(
+        "PERP",
+        bars=8,
+        settlements={"2026-01-01T01:30Z": 0.01, "2026-01-01T02:30Z": 0.02},
+        prices=_RISING[:8],
+        mark_premium=1.0,
+    )
+    expected = sim.backtest(until=_hour(8))
+    sim.start()
+    for hour in (1, 2):
+        sim.poll(_hour(hour))
+
+    def book():
+        runner = sim.runner
+        return deepcopy(
+            (runner._cash, runner._positions, runner._pending_decision, sim.events, sim.payments)
+        )
+
+    before = book()
+    sim.venues["PERP"].bad_marks = {2: mark}
+    for _ in range(2):
+        with pytest.raises(ValueError, match=r"PERP.*finite"):
+            sim.poll(_hour(3))
+        assert book() == before
+    sim.venues["PERP"].bad_marks = {}
+    sim.start()
+    for hour in range(3, 9):
+        sim.poll(_hour(hour))
+
+    sim.assert_books_match(expected)
+
+
+def test_a_sim_that_cannot_read_funding_keeps_a_bounded_number_of_bars(monkeypatch) -> None:
     """Three bars are kept, so of the settlements missed over six, the ones in
-    the last three are charged once the history answers. One warning."""
+    the last three are charged once the history answers."""
     monkeypatch.setattr("librae.live.engine.MAX_FUNDING_BARS", 3)
     sim = _LateFunding("H1", {"PERP": {_hour(0): 2.0}})
     sim.add(
@@ -1707,7 +1749,34 @@ def test_a_sim_that_cannot_read_funding_keeps_a_bounded_number_of_bars(monkeypat
         _hour(5),
         _hour(6),
     ]
-    assert caplog.text.count("is given up uncharged") == 1
+
+
+def test_giving_up_unread_funding_alerts_once_per_outage(monkeypatch) -> None:
+    """Three outages, each longer than the three bars kept. The account is flat
+    through the first, which gives up nothing, and long through the others."""
+    monkeypatch.setattr("librae.live.engine.MAX_FUNDING_BARS", 3)
+    sim = _LateFunding("H1", {"PERP": {_hour(7): 2.0}})
+    sim.add(
+        "PERP",
+        bars=24,
+        settlements={
+            (_hour(hour) + pd.Timedelta(minutes=30)).isoformat(): 0.01 for hour in range(24)
+        },
+    )
+    sim.now["now"] = _hour(0).to_pydatetime()
+    sim.start()
+    alerts = capture_alerts(sim.runner)
+    answers = (1, 8, 9, 16, 23, 24)
+    for hour in range(1, 25):
+        sim.poll(_hour(hour), funding_down=() if hour in answers else ("PERP",))
+
+    assert [(item["kind"], item["symbol"], item["resolved"]) for item in alerts] == [
+        ("funding_uncharged", "PERP", False),
+        ("funding_uncharged", "PERP", True),
+    ] * 2
+    # Each of the two gave up the settlements of three held bars.
+    charged = {pd.Timestamp(item.ts) for item in sim.payments.values()}
+    assert {hour for hour in range(8, 24) if _hour(hour) not in charged} == {9, 10, 11, 16, 17, 18}
 
 
 def test_a_checkpoint_without_funding_bars_warns_and_goes_on(caplog) -> None:

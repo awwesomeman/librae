@@ -159,6 +159,11 @@ SAMPLES: dict[str, tuple[str, str | None]] = {
         "refused); trading continues.",
         None,
     ),
+    "funding_uncharged": (
+        "no funding settlement read for 2000 bars; until one is, any in the bars from "
+        "2026-01-05 09:00 on is given up, so cash and P&L leave it out",
+        "BTCUSDT",
+    ),
     "group_failed": (
         "Order Rejected: TXFR1 order_id=9c1 filled=0/1; venue: insufficient margin; "
         "group 'spread-12' cancelled, other groups unaffected.",
@@ -217,6 +222,7 @@ KEYS: dict[str, str] = {
     "reconciliation_skipped": "4/48 checks unanswered",
     "entries_paused": "operator paused entries",
     "store_write_failing": "equity curve point",
+    "funding_uncharged": "BTCUSDT funding given up",
     "group_failed": "TXFR1 order rejected",
     "entry_unfunded": "TXFR1 insufficient free balance",
     "halt_reset_refused": "unresolved broker orders",
