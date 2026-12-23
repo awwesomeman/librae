@@ -230,7 +230,7 @@ def trade_excursions(params: tuple, bars_of) -> pd.DataFrame:
         bars = bars[~(switched & (bars["ts"] == exit_at))]
         ends = bars["ts"] + step
         from_open = (bars["ts"] > entry_at) | ((bars["ts"] == entry_at) & (bars["open"] == price))
-        to_close = ends <= exit_at
+        to_close = switched | (ends <= exit_at)
         whole, first, last = from_open & to_close, ~from_open & to_close, from_open & ~to_close
         lows = pd.concat([bars["low"][whole], bars["close"][first], bars["open"][last]])
         highs = pd.concat([bars["high"][whole], bars["close"][first], bars["open"][last]])

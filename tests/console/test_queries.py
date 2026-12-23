@@ -486,6 +486,36 @@ def test_a_switch_bars_prices_are_not_an_expiring_contracts() -> None:
     assert (100 * out["mfe"]).tolist() == pytest.approx(library["mfe"].tolist())
 
 
+def test_a_regular_session_bar_before_the_switch_counts_whole() -> None:
+    """The switch is the after-hours open: later than the bar's end, sooner than a day after its
+    start."""
+    from tests.console.sample_data import trade_excursions
+    from tests.engine.test_futures_roll import SYMBOL, _backtest, _long, _spliced
+
+    sessions = pd.bdate_range("2026-11-10", "2026-11-20", tz="UTC")
+    opens = sessions + pd.Timedelta(minutes=45)
+    rolled = _spliced(opens, {"TX202611": 20_000.0, "TX202612": 19_850.0})
+    last = rolled.index[rolled["contract"] == "TX202611"][-1]
+    rolled.loc[last, ["low", "high"]] = [19_900.0, 20_200.0]
+    backtest, _, _ = _backtest(rolled, {opens[0]: [_long()]}, session_mode="regular")
+    records = backtest.build_output().position_events
+    trades = queries.pooled_trades(pd.DataFrame(records).assign(run_id="r"), pd.DataFrame())
+    params, _ = queries.excursion_params(
+        trades, pd.DataFrame({"run_id": ["r"], "timeframe": ["D1"]})
+    )
+    assert params[7] == [True, False]
+    assert last < params[4][0] < last + pd.Timedelta(days=1)
+
+    bars = rolled.rename_axis("ts").reset_index()
+    out = queries.with_excursions(trades, trade_excursions(params, lambda *_: bars))
+    assert out.loc[0, ["mae", "mfe"]].tolist() == pytest.approx([0.005, 0.01])
+    library = compute_trade_lifecycle_outcomes(records, {SYMBOL: rolled})
+    assert (100 * out["mae"]).tolist() == pytest.approx(library["mae"].tolist())
+    assert (100 * out["mfe"]).tolist() == pytest.approx(library["mfe"].tolist())
+    sql = " ".join(queries.TRADE_EXCURSIONS.split())
+    assert "t.switched OR ts + make_interval(secs => t.step) <= t.exit_at AS to_close" in sql
+
+
 def test_excursions_read_fills_that_name_a_contract_beside_fills_that_do_not() -> None:
     """An account's earlier run traded a venue's alias, its next one a series librae rolls."""
     at = pd.Timestamp("2026-11-10 07:00", tz="UTC")

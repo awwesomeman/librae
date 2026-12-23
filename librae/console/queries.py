@@ -620,8 +620,8 @@ def trade_stats(trades: pd.DataFrame) -> dict[str, float]:
 # only its open; one holding both adds nothing to the fills. A fill at a bar's open, as a market
 # order on the next bar is, leaves that bar whole. Backtest and sim stamp every fill with its bar's
 # start, a limit or stop reached inside the bar included: an opening fill's price tells the two
-# apart, and an exit's bar counts only its open either way. Bars of a rolled series count up to
-# its switch, as an exit there trades the expiring contract and the bar is the next one's. This is
+# apart, and an exit's bar counts only its open either way. Bars of a rolled series count whole up
+# to its switch, as an exit there trades the expiring contract and the bar is the next one's. This is
 # the library's ``compute_trade_lifecycle_outcomes`` for one exit. ``bars`` counts the stored
 # bars the trade's span touched: none means the run stored no bars there, not a quiet market. The
 # parameters are parallel arrays, one entry per trade: its index, run, symbol, entry and exit
@@ -641,7 +641,7 @@ TRADE_EXCURSIONS = """
     LEFT JOIN LATERAL (
       SELECT DISTINCT ON (ts) ts, open, high, low, close,
         ts > t.entry_at OR (ts = t.entry_at AND open = t.opening_price) AS from_open,
-        ts + make_interval(secs => t.step) <= t.exit_at AS to_close
+        t.switched OR ts + make_interval(secs => t.step) <= t.exit_at AS to_close
       FROM run_bars
       WHERE run_id = t.run_id AND symbol = t.symbol
         AND ts > t.entry_at - make_interval(secs => t.step) AND ts <= t.exit_at
