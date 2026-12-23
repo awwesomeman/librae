@@ -325,7 +325,8 @@ when its fill price is the bar's open. A trade of a rolled series ends at its
 contract's last bar: an exit on the switch bar trades the expiring contract, and
 that bar's prices are the next one's. `compute_trade_lifecycle_outcomes()`
 follows the same rule. A multi-leg trade, or one with no stored bars, has
-none. Its tiles are Avg MAE, Worst MAE and Edge Ratio, average MFE over average
+none: the section is left out where every trade has several legs, and gives the reason
+where no bar is stored. Its tiles are Avg MAE, Worst MAE and Edge Ratio, average MFE over average
 MAE with both in its hover; unlike Faith's e-ratio it is not normalized by
 volatility (ATR) and runs to the exit, not over a fixed number of bars. Its
 chart plots each trade's MAE against its net return, winners and losers apart,

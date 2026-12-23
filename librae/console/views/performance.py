@@ -221,7 +221,9 @@ def _excursions(trades: pd.DataFrame) -> tuple[pd.DataFrame, str]:
     try:
         rows = db.settled_query(queries.TRADE_EXCURSIONS, params)
     except QueryCanceled:
-        return queries.with_excursions(trades, _NO_EXCURSIONS), "reading them took too long"
+        return queries.with_excursions(
+            trades, _NO_EXCURSIONS
+        ), "reading the trades' bars took too long"
     return queries.with_excursions(trades, rows), ""
 
 
@@ -579,9 +581,6 @@ def _deployment_results(selected: common.Selection, rows: pd.DataFrame) -> None:
 def _excursion_chart(trades: pd.DataFrame, key: str) -> None:
     """Each closed trade's worst move against it while held, against its net return."""
     measured = trades.dropna(subset=["mae"])
-    if measured.empty:
-        st.info("No closed trade with stored bars to measure.")
-        return
     # The figure's own colours, not the Streamlit theme's: a dark theme's light text would
     # vanish on the console's white charts.
     st.plotly_chart(charts.excursions(measured), key=key, theme=None)
@@ -669,7 +668,8 @@ def _trade_excursions(selected: common.Selection) -> None:
         ui.section_header("MAE / MFE", note)
         st.error(queries.trades_refused(exc))
         return
-    if trades is not None and trades.empty:
+    # A multi-leg trade has no one entry price to measure a move from (``pooled_trades``).
+    if trades is not None and trades["entry_price"].isna().all():
         return
     ui.section_header("MAE / MFE", note)
     if trades is None:
@@ -678,6 +678,14 @@ def _trade_excursions(selected: common.Selection) -> None:
     with st.spinner("Reading each closed trade's bars…"):
         trades, why = _excursions(trades)
     kpi = queries.excursion_stats(trades)
+    if not kpi["excursion_trades"]:
+        st.info(
+            f"Not shown: {why}."
+            if why
+            else "Not shown: no bars are stored for these trades. "
+            + common.missing_bars(selected.run["mode"])
+        )
+        return
     measured = f"N: {int(kpi['excursion_trades']):,} trades with stored bars"
     ui.run_summary(
         [
@@ -708,8 +716,6 @@ def _trade_excursions(selected: common.Selection) -> None:
             ]
         ]
     )
-    if why:
-        st.caption(f"MAE and the edge ratio are not shown: {why}.")
     _excursion_chart(trades, f"excursions_{'_'.join(run_ids[:1])}_{what}_{account_id}")
 
 

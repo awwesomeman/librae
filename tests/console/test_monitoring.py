@@ -587,12 +587,49 @@ def test_trade_excursions_chart_each_trades_mae_against_its_return_after_the_pag
     assert "; 21 trades with stored bars" in edge and "Faith's e-ratio uses ATR" in edge
     assert "reliably above zero (t ≥ 2)" in _tips(app)["Trade Sharpe"]
 
-    # Trades held for more bars than an excursion read may span leave MAE blank and say so.
+    # Trades held for more bars than an excursion read may span leave MAE out and say so.
     monkeypatch.setattr(queries, "MAX_EXCURSION_BARS", 1)
     app.run()
     rows = _results(app)
-    assert rows["Avg MAE"] == rows["Edge Ratio"] == "–" and rows["Trade Sharpe"] != "–"
-    assert any("MAE and the edge ratio are not shown" in c.value for c in app.caption)
+    assert "Avg MAE" not in rows and rows["Trade Sharpe"] != "–"
+    assert any(i.value == "Not shown: the trades are held for more than 1 bars." for i in app.info)
+
+
+def _excursion_section(monkeypatch, mode: str, read) -> tuple[bool, list[str]]:
+    """Whether Performance draws MAE / MFE, and the notes it gives in place of figures."""
+    monkeypatch.setattr(db, "query", read)
+    app = _strategy_app()
+    app.session_state[common.MODE_KEY] = mode
+    app.run()
+    assert not app.exception and "Avg MAE" not in _results(app)
+    html = "".join(e.proto.body for e in app.get("html"))
+    return ">MAE / MFE<" in html, [i.value for i in app.info if i.value.startswith("Not shown")]
+
+
+@pytest.mark.parametrize(
+    ("mode", "reason"),
+    [
+        ("backtest", "saved with store_bars=True"),
+        ("sim", "A sim or live run stores the bars behind its decisions; none are recorded here"),
+    ],
+)
+def test_excursions_without_stored_bars_say_why(mode, reason, monkeypatch) -> None:
+    def read(sql, params=()):
+        frame = query(sql, params)
+        return frame.iloc[:0] if sql == queries.TRADE_EXCURSIONS else frame
+
+    drawn, (note,) = _excursion_section(monkeypatch, mode, read)
+    assert drawn and "no bars are stored for these trades" in note and reason in note
+
+
+def test_a_multi_leg_strategy_has_no_excursion_section(monkeypatch) -> None:
+    def read(sql, params=()):
+        frame = query(sql, params)
+        if sql == queries.TRADE_EVENTS:
+            return frame.assign(group_id=[f"g{i}" for i in range(len(frame))])
+        return frame
+
+    assert _excursion_section(monkeypatch, "backtest", read) == (False, [])
 
 
 def test_signal_snapshot_reads_new_prices_without_loading_history(monkeypatch) -> None:
