@@ -639,7 +639,52 @@ def test_a_run_with_few_signals_says_they_are_too_few_to_judge(monkeypatch) -> N
     text = _page_text(app)
     assert text.count("Only 6 signals: too few to judge.") == 2
     assert "The chart needs 50 signals" in text
+    assert "The chart starts at 30 non-overlapping windows" in text
     assert "too few" not in _page_text(_signal_app(monkeypatch, "Random Signal"))
+
+
+@pytest.mark.parametrize("every_bar", [False, True])
+def test_a_burst_of_signals_is_too_few_however_many_there_are(every_bar, monkeypatch) -> None:
+    from tests.console import signal_samples
+
+    bars, _ = sample("run-signal-random")
+    if every_bar:  # nothing to compare with, and still too few
+        bars = bars.tail(100)
+    burst = pd.DatetimeIndex(bars["ts"] if every_bar else bars["ts"].iloc[500:540])
+    monkeypatch.setattr(signal_samples, "sample", lambda _: (bars, {"entry": burst}))
+    text = _page_text(_signal_app(monkeypatch, "Random Signal"))
+    assert ("there is nothing to compare with" in text) == every_bar
+    windows, signals = (4, 75) if every_bar else (2, 40)
+    assert (
+        f"Only {windows} non-overlapping windows among {signals} signals: too few to judge." in text
+    )
+
+
+def test_a_sims_warmup_is_not_what_its_signals_are_compared_with(monkeypatch) -> None:
+    """A sim whose signal fired on every bar it decided has nothing to compare it with."""
+    from tests.console import signal_samples
+    from tests.console.sample_data import query
+
+    bars, _ = sample("run-signal-random")
+    decided = bars["ts"].iloc[-1000:]
+    everywhere = (bars, {"entry": pd.DatetimeIndex(decided)})
+    monkeypatch.setattr(signal_samples, "sample", lambda _: everywhere)
+
+    def read(sql, params=()):
+        if sql == queries.FIRST_DECISION:
+            return pd.DataFrame({"ts": [decided.iloc[0]]})
+        return with_signal_runs(query)(sql, params)
+
+    monkeypatch.setattr(db, "query", read)
+    app = AppTest.from_string(
+        "from librae.console import common\n"
+        "from librae.console.views import signal\n"
+        "common.request_signal('run-signal-random')\n"
+        "common.sidebar()\nsignal.render()",
+    ).run()
+    assert not app.exception
+    assert all(row[2:4] == ["–", "–"] for row in _figure_rows(app)[0])
+    assert "there is nothing to compare with" in _page_text(app)
 
 
 def test_signals_on_every_bar_leave_nothing_to_compare_with(monkeypatch) -> None:

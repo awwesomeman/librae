@@ -1137,6 +1137,8 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
                 "last_value": [1.0],
             }
         )
+    if sql == queries.FIRST_DECISION:
+        return pd.DataFrame({"ts": [pd.NaT if params[0] == "run-signals" else times[0]]})
     if sql == queries.SIGNAL_REFERENCE:
         return bars.loc[bars["ts"] > params[2]].head(1)
     if sql == queries.RUNTIME_EVENTS:

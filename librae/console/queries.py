@@ -1336,6 +1336,16 @@ SIGNAL_SUMMARY = """
     FROM recent
 """
 
+# The first bar a run decided on. An engine values the account on every bar it decides and on
+# none it only warms up on, whatever its mode, so the first equity point is that bar. Its start
+# time cannot tell: a source that lags at the start leaves the first decision on an older bar.
+# NULL for signals saved without an account, which were worked out over all of their bars.
+FIRST_DECISION = """
+    SELECT MIN(ts) AS ts
+    FROM equity_curve
+    WHERE run_id = %s
+"""
+
 SIGNAL_REFERENCE = """
     SELECT ts, open, high, low, close
     FROM run_bars
@@ -2002,8 +2012,8 @@ def signal_markers(signals: pd.DataFrame, bars: pd.DataFrame, label: str) -> pd.
 
 # Horizons the Signal page always lists, in bars after the reference bar.
 SIGNAL_HORIZONS = (1, 4, 12, 24)
-# Below this many signals an average says little, and the page says so.
-FEW_SIGNALS = 30
+# Below this many non-overlapping windows an average says little, and the page says so.
+FEW_WINDOWS = 30
 # Bars averaged for how volatile it was before a signal. One or two bars are too noisy to tell a
 # volatile stretch from a calm one, so this does not shrink with the horizon.
 RANGE_LOOKBACK = 12
@@ -2079,6 +2089,20 @@ def forward_moves(
     return moves
 
 
+def non_overlapping(bars: np.ndarray, horizon: int) -> np.ndarray:
+    """Which of the ascending bar positions ``bars`` to keep so that no two are nearer than ``horizon``.
+
+    Moves measured from bars nearer than that share most of their bars, so they are close to one
+    observation counted twice.
+    """
+    keep = np.zeros(len(bars), dtype=bool)
+    at = 0
+    while at < len(bars):
+        keep[at] = True
+        at = int(np.searchsorted(bars, bars[at] + horizon))
+    return keep
+
+
 def signal_moves(
     signal_ts: pd.Series,
     bars: pd.DataFrame,
@@ -2087,6 +2111,7 @@ def signal_moves(
     calendar_id: str | None = None,
     *,
     rolled: bool = False,
+    since: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     """Each measured signal's ``forward_moves``, beside those of bars without a signal.
 
@@ -2095,11 +2120,19 @@ def signal_moves(
     those whose ``range_before`` was in the same fifth: what volatility that was already high
     explains is in it too. Each is NaN for a signal with no such bar. Signals older than the first
     bar, or without ``horizon`` bars after their reference bar on one contract, are left out.
+
+    ``since`` is the run's ``FIRST_DECISION``: no signal was looked for on the bars before it, so
+    they are not bars without one and only serve ``range_before``. ``window`` marks the
+    ``non_overlapping`` signals among those with bars to compare with (among all where none has
+    any), and ``usual_windows`` counts the non-overlapping bars they are compared with.
     """
     moves = forward_moves(bars, horizon, price_col, calendar_id, rolled=rolled)
     known_on = pd.DatetimeIndex(bars["ts"]).searchsorted(pd.DatetimeIndex(signal_ts), "right") - 1
     moves["signal"] = np.isin(np.arange(len(moves)), known_on)
     moves["clock"] = pd.DatetimeIndex(bars["ts"]).tz_convert(calendar_timezone(calendar_id)).time
+    moves["bar"] = np.arange(len(moves))
+    if since is not None and pd.notna(since):
+        moves = moves[moves["ts"] >= since]
     moves = moves.dropna(subset=["forward_return"])
     moves["fifth"] = np.ceil(moves.groupby("clock")["range_before"].rank(pct=True) * 5)
     quiet = moves[~moves["signal"]]
@@ -2108,7 +2141,13 @@ def signal_moves(
     )
     similar = quiet.groupby(["clock", "fifth"]).agg(similar_range=("range", "mean"))
     out = moves[moves["signal"]].join(usual, on="clock").join(similar, on=["clock", "fifth"])
-    return out.drop(columns=["signal", "clock", "fifth"]).reset_index(drop=True)
+    compared = out["usual_return"].notna()
+    counted = compared if compared.any() else ~compared
+    out["window"] = False
+    out.loc[counted, "window"] = non_overlapping(out.loc[counted, "bar"].to_numpy(), horizon)
+    beside = quiet.loc[quiet["clock"].isin(out["clock"]), "bar"].to_numpy()
+    out["usual_windows"] = int(non_overlapping(beside, horizon).sum())
+    return out.drop(columns=["signal", "clock", "fifth", "bar"]).reset_index(drop=True)
 
 
 def signal_summary(moves: pd.DataFrame) -> dict[str, float]:
@@ -2116,7 +2155,8 @@ def signal_summary(moves: pd.DataFrame) -> dict[str, float]:
 
     Averages cover the signals with bars to compare with, so a difference is between like and
     like; ``signals`` and ``similar_signals`` count them. With nothing to compare with, the
-    signals' own average return stands alone.
+    signals' own average return stands alone. ``windows`` and ``usual_windows`` count the
+    non-overlapping ones among the signals and among the bars without one.
     """
     compared = moves.dropna(subset=["usual_return"])
     similar = moves.dropna(subset=["similar_range"])
@@ -2124,6 +2164,8 @@ def signal_summary(moves: pd.DataFrame) -> dict[str, float]:
     own, usual = shown["forward_return"].mean(), compared["usual_return"].mean()
     return {
         "signals": len(shown),
+        "windows": int(shown["window"].sum()),
+        "usual_windows": int(shown["usual_windows"].iloc[0]) if len(shown) else 0,
         "signal_return": own,
         "usual_return": usual,
         "difference": own - usual,
@@ -2138,10 +2180,13 @@ def _ratio(value: float, base: float) -> float:
 
 
 def signal_trends(moves: pd.DataFrame, window: int) -> pd.DataFrame:
-    """``signal_summary``'s figures over time: the difference summed signal by signal, and each
-    range multiple over the latest ``window`` signals it covers."""
+    """``signal_summary``'s figures over time: the difference averaged over the signals up to each
+    one, so the last point is the summary's, and each range multiple over the latest ``window``
+    signals it covers. The average starts once it covers ``FEW_WINDOWS`` non-overlapping signals:
+    the first few swing far wider than anything after them and would set the chart's scale."""
     out = moves[["ts"]].copy()
-    out["difference"] = (moves["forward_return"] - moves["usual_return"]).cumsum()
+    average = (moves["forward_return"] - moves["usual_return"]).expanding().mean()
+    out["difference"] = average.where(moves["window"].cumsum() >= FEW_WINDOWS)
     for column in ("usual", "similar"):
         seen = moves.dropna(subset=[f"{column}_range"])
         base = seen[f"{column}_range"].rolling(window).sum()

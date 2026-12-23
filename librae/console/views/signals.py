@@ -108,6 +108,7 @@ _DIRECTION_COLUMNS = [
         ui.tip(
             "Average return after bars without a signal",
             "Only bars at the same time of day as the signals",
+            "Not the history a sim or live run loads before its first decision",
         ),
     ),
     (
@@ -182,11 +183,14 @@ def _analysis(
             f"against. {common.missing_bars(selected.run['mode'])}"
         )
         return
+    since = db.query(queries.FIRST_DECISION, (run_id,))["ts"].iloc[0]
     marks = db.query(queries.LATEST_MARKS, (run_id,))
     calendars = marks.loc[marks["symbol"] == symbol, "calendar_id"]
     calendar_id = calendars.iloc[0] if len(calendars) else None
     horizons = sorted({*queries.SIGNAL_HORIZONS, horizon})
-    moves = {n: _moves(signals["ts"], bars, n, price_col, calendar_id, rolled) for n in horizons}
+    moves = {
+        n: _moves(signals["ts"], bars, n, price_col, calendar_id, rolled, since) for n in horizons
+    }
     if moves[horizon].empty:
         futures = len(queries.contract_changes(bars["ts"], calendar_id, rolled=rolled)) > 0
         st.info(
@@ -218,13 +222,17 @@ def _analysis(
             answers={3},
             chosen=horizons.index(horizon),
         )
-        if compared:
+        so_far = trends.dropna(subset=["difference"])
+        if compared and so_far.empty:
+            st.caption(f"The chart starts at {queries.FEW_WINDOWS} non-overlapping windows.")
+        elif compared:
             st.caption(
-                f"Difference over {_bars(horizon)}, added up signal by signal. A steady slope "
-                "means it keeps working; wandering around zero is noise."
+                f"Average Difference over {_bars(horizon)} so far, signal by signal; it ends at the "
+                "table's. Holding one level means it keeps working; drifting to zero, that it "
+                "faded or was noise."
             )
             charts.show(
-                charts.lines(trends, {"difference": "Cumulative difference"}, percent=True),
+                charts.lines(so_far, {"difference": "Average difference so far"}, percent=True),
                 key=f"{key}_difference",
             )
     with volatility:
@@ -260,28 +268,45 @@ def _analysis(
 
 def _direction_reading(row: dict[str, float], horizon: int) -> str:
     if math.isnan(row["difference"]):
-        return "Every bar at this time of day has a signal, so there is nothing to compare with."
+        return (
+            "Every bar the run decided on at this time of day has a signal, so there is nothing "
+            f"to compare with.{_few(row)}"
+        )
     size = f"{abs(row['difference']):.2%}"
     if size == "0.00%":
         finding = "about the same as without one"
     else:
         finding = f"{size} {'higher' if row['difference'] > 0 else 'lower'} than without one"
-    return f"{_bars(horizon)} after a signal, price averages {finding}.{_few(row['signals'])}"
+    return f"{_bars(horizon)} after a signal, price averages {finding}.{_few(row)}"
 
 
 def _volatility_reading(row: dict[str, float], horizon: int) -> str:
     if math.isnan(row["usual_multiple"]):
-        return "No bars without a signal to compare the range with."
+        return f"No bars without a signal to compare the range with.{_few(row)}"
     text = f"Range over {_bars(horizon)}: {row['usual_multiple']:.2f}× usual"
     if not math.isnan(row["similar_multiple"]):
         text += f", {row['similar_multiple']:.2f}× that of similar bars"
-    return f"{text}.{_few(row['signals'])}"
+    return f"{text}.{_few(row)}"
 
 
-def _few(signals: int) -> str:
-    if signals >= queries.FEW_SIGNALS:
+def _windows(count: int) -> str:
+    return f"{count:,} non-overlapping window{'' if count == 1 else 's'}"
+
+
+def _few(row: dict[str, float]) -> str:
+    """Why the averages say little, where they do: too few moves that share no bars, on either side."""
+    signals, windows, beside = row["signals"], row["windows"], row["usual_windows"]
+    if windows < queries.FEW_WINDOWS:
+        counted = (
+            f"{signals:,} signal{'' if signals == 1 else 's'}"
+            if windows == signals
+            else f"{_windows(windows)} among {signals:,} signals"
+        )
+    elif beside < queries.FEW_WINDOWS and not math.isnan(row["difference"]):
+        counted = f"{_windows(beside)} without a signal"
+    else:
         return ""
-    return f" Only {signals} signal{'' if signals == 1 else 's'}: too few to judge."
+    return f" Only {counted}: too few to judge."
 
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
@@ -358,5 +383,8 @@ def _moves(
     price_col: str,
     calendar_id: str | None,
     rolled: bool,
+    since: pd.Timestamp | None,
 ) -> pd.DataFrame:
-    return queries.signal_moves(signal_ts, bars, horizon, price_col, calendar_id, rolled=rolled)
+    return queries.signal_moves(
+        signal_ts, bars, horizon, price_col, calendar_id, rolled=rolled, since=since
+    )

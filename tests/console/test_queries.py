@@ -805,6 +805,45 @@ def test_signal_moves_leave_out_signals_the_bars_cannot_measure() -> None:
     assert queries.signal_moves(bars["ts"].head(1), bars, 5, "open").empty
 
 
+def test_bars_from_before_the_run_decided_are_not_bars_without_a_signal() -> None:
+    """A sim stores the history it warms up on; no signal was looked for there."""
+    calm, moved = (100.5, 99.5, 100.0), (110.0, 100.0, 110.0)
+    bars = _days([calm] * 6 + [moved] * 2 + [calm] * 6)
+    fired, since = bars["ts"].iloc[[9]], bars["ts"][8]
+
+    warmed_up = queries.signal_moves(fired, bars, 1, "open")
+    decided = queries.signal_moves(fired, bars, 1, "open", since=since)
+    # The two rises follow bars from before the run decided on any.
+    assert warmed_up["usual_return"].iloc[0] > 0.01
+    assert decided["usual_return"].iloc[0] == 0.0
+    # What it was like before a signal still reads the bars from before.
+    monthly = queries.forward_moves(bars, 1, "open")["range_before"]
+    assert decided["range_before"].equals(monthly.iloc[[9]].reset_index(drop=True))
+    # The bar the run first decided on counts: here it is the only one.
+    first = queries.signal_moves(fired, bars.head(12), 1, "open", since=since)
+    assert first["usual_windows"].tolist() == [1]
+    # A signal on every bar since leaves nothing to compare with, whatever came before.
+    every = queries.signal_moves(bars["ts"].iloc[8:], bars, 1, "open", since=since)
+    assert len(every) == 4 and every["usual_return"].isna().all()
+    assert queries.signal_moves(fired, bars, 1, "open", since=None).equals(warmed_up)
+
+
+def test_windows_count_only_signals_a_horizon_apart() -> None:
+    kept = queries.non_overlapping(np.array([0, 1, 2, 5, 9, 10, 11]), 5)
+    assert kept.tolist() == [True, False, False, True, False, True, False]
+
+    bars = _days([(101, 99, 100)] * 60)
+    burst = queries.signal_summary(queries.signal_moves(bars["ts"].iloc[10:20], bars, 24, "open"))
+    assert burst["signals"] == 10 and burst["windows"] == 1
+    # Without a signal: bars 0 to 9 and 20 to 34, the last with 24 bars after its reference bar.
+    assert burst["usual_windows"] == 2
+    apart = queries.signal_summary(queries.signal_moves(bars["ts"].iloc[10:20], bars, 1, "open"))
+    assert apart["windows"] == 10 and apart["usual_windows"] == 48
+    # The signals stand alone where every bar has one, and still overlap.
+    alone = queries.signal_summary(queries.signal_moves(bars["ts"], bars, 24, "open"))
+    assert alone["signals"] == 35 and alone["windows"] == 2 and alone["usual_windows"] == 0
+
+
 # November's month last trades at 13:30 Taipei on the 18th; librae's rolled series leaves it as
 # the 17th's session starts, at 15:00 on the 16th.
 _ROLL = pd.Timestamp("2026-11-16 15:00", tz="Asia/Taipei").tz_convert("UTC")
@@ -871,7 +910,18 @@ def test_a_rolled_series_moves_are_the_librarys_where_bars_name_their_contract(h
     )
 
 
-def test_signal_trends_add_up_and_roll() -> None:
+@pytest.mark.parametrize("horizon", [1, 24, 200])
+def test_the_difference_over_time_ends_at_the_difference_in_the_table(horizon) -> None:
+    bars, signals = sample("run-signal-direction")
+    moves = queries.signal_moves(pd.Series(signals["entry"]), bars, horizon, "open")
+    trends = queries.signal_trends(moves, window=50)
+    assert trends["difference"].iloc[-1] == pytest.approx(
+        queries.signal_summary(moves)["difference"]
+    )
+
+
+def test_signal_trends_average_and_roll(monkeypatch) -> None:
+    monkeypatch.setattr(queries, "FEW_WINDOWS", 2)
     moves = pd.DataFrame(
         {
             "ts": pd.date_range("2026-03-01", periods=3, freq="h", tz="UTC"),
@@ -880,11 +930,14 @@ def test_signal_trends_add_up_and_roll() -> None:
             "range": [0.02, 0.04, 0.03],
             "usual_range": [0.02, 0.02, 0.03],
             "similar_range": [0.02, np.nan, 0.03],
+            "window": [True, True, False],
         }
     )
     trends = queries.signal_trends(moves, window=2)
 
-    assert trends["difference"].tolist() == pytest.approx([0.01, -0.02, 0.0])
+    # The average of the first signal alone is not drawn.
+    assert trends["difference"].isna().tolist() == [True, False, False]
+    assert trends["difference"].tolist()[1:] == pytest.approx([-0.01, 0.0])
     assert trends["usual"].tolist()[1:] == pytest.approx([1.5, 1.4])
     # The signal with no similar bar is skipped, not counted as a zero.
     assert trends["similar"].isna().tolist() == [True, True, False]

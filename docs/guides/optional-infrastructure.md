@@ -462,9 +462,19 @@ chart over time:
 Bars without a signal count only at the signals' time of day, in the time zone
 of the symbol's calendar, weighted by how many signals each time has. Only a
 signal's own bar is kept out of them: a bar just before or after one still counts,
-so signals that come at short, regular intervals understate the difference. Every
-figure shows how many signals it covers. Horizons overlap and so do nearby
-signals, so the page gives no significance test. A run that recorded one signal
+so signals that come at short, regular intervals understate the difference. Bars
+from before the run's first decision, `queries.FIRST_DECISION`, are left out: a
+sim or live run stores the history it warms up on, where no signal was looked
+for. That history still says how volatile it was before a signal. Bars a halted
+run went on storing are not told apart and count as bars without one.
+
+Every figure shows how many signals it covers, but signals closer together than
+the horizon measure mostly the same move, so whether there are enough is judged by
+non-overlapping windows: signals taken in order, each at least a horizon after the
+last, and the same for the bars without one. Below `queries.FEW_WINDOWS` of either
+the page says they are too few to judge. It gives no significance test. The chart of
+the difference is its average so far, which ends at the figure in the table and
+starts once it covers that many windows. A run that recorded one signal
 type calls it Signal; the choice between Entry and Exit appears only when a run
 has both.
 
