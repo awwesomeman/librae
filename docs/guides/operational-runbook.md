@@ -348,10 +348,10 @@ revalue and can reset immediately.
   inventory with no known entry price cannot seed cash or PnL. That is why
   the script rehearses `ETHUSDT` on an account that may hold dust, and why
   `--seed-reviewed-state` exists.
-- **Binance limits `newClientOrderId` to 36 characters.** The readable
-  `strategy-symbol-event-timestamp-sequence` id overflows for ordinary
-  symbols, so the engine falls back to a shortened, hash-suffixed id when
-  the readable form would not fit.
+- **Binance limits `newClientOrderId` to 36 characters.** An engine id fits:
+  `BTCUSDT-o0-` and 16 random characters, where the letter is the effect
+  (`o`pen, `a`dd, `r`educe, `c`lose) and the number the order's place in its
+  plan.
 - **A deep limit must stay inside the venue's price filter.** Binance's
   `PERCENT_PRICE_BY_SIDE` rejects a bid below `0.5x` the recent average
   price, so the script bids at `0.6x`. A definite refusal like this one

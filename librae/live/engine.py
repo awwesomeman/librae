@@ -1010,9 +1010,8 @@ class LiveTrader:
             self._execution_identity = None
 
         # --- Build run_id ---
-        strategy_name = config.strategy_name
         self._run_id = generate_run_id(
-            f"{strategy_name}_{config.market}",
+            f"{config.strategy_name}_{config.market}",
             config.symbol,
             config.timeframe,
         )
@@ -1021,7 +1020,6 @@ class LiveTrader:
         self._executor = LiveExecutor(
             resolved_cost_models,
             simulation=not is_live,
-            strategy_name=strategy_name,
             order_adapter=order_adapters if is_live else None,
             instruments=self._instruments,
         )

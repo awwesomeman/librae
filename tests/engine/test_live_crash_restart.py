@@ -14,7 +14,7 @@ orders of the failed one already out.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from datetime import UTC, datetime
 
 import pandas as pd
@@ -79,10 +79,10 @@ class _World:
 
     The process dies at the ``dies_at``-th point it reaches, or gets an outage
     at ``fails_for`` points from the ``fails_at``-th on. With ``slow`` an order
-    fills 1 one poll after it is placed and whole one poll later; else at once.
-    ``polls`` gives the bars closed by each poll, ``late`` those that have
-    arrived for BBB, and ``between`` what an operator does before the poll it
-    is keyed by.
+    fills 1 one poll after it is placed and whole one poll later, as do those
+    placed on the polls in ``rests``; else at once. ``polls`` gives the bars
+    closed by each poll, ``late`` those that have arrived for BBB, and
+    ``between`` what an operator does before the poll it is keyed by.
     """
 
     def __init__(
@@ -90,6 +90,7 @@ class _World:
         script: dict[int, object],
         *,
         slow: bool = False,
+        rests: Collection[int] = (),
         batch: bool = False,
         durable_audit: bool = True,
         polls: list[int] | None = None,
@@ -101,7 +102,7 @@ class _World:
         fill_price: float = _PRICE,
         between: dict[int, Callable[[_World], object]] | None = None,
     ) -> None:
-        self._script, self._slow, self._batch = script, slow, batch
+        self._script, self._slow, self._rests, self._batch = script, slow, rests, batch
         self._durable_audit = durable_audit
         self._polls = polls or _POLLS[slow]
         self._arrived = {"AAA": self._polls, "BBB": late or self._polls}
@@ -115,6 +116,8 @@ class _World:
         self.positions: Counter[str] = Counter()
         # Every order the broker took, by the bar it was sent on.
         self.sent: list[tuple[int, str, str, float]] = []
+        # The ids of orders that came without a saved record of their sending.
+        self.unsaved: list[str] = []
         self.calls: list[int] = []
         self.held: dict[int, dict[str, int]] = {}
         # The newest bar of each symbol that the features of each bar read.
@@ -169,6 +172,11 @@ class _World:
         return dict(signal)
 
     def place_order(self, signal: dict) -> dict:
+        if not any(
+            order.placement_attempted and order.request.client_order_id == signal["client_order_id"]
+            for order in self.store.saved.active_orders
+        ):
+            self.unsaved.append(signal["client_order_id"])
         self.reach("place", ConnectionError)
         order = {
             "id": f"order-{len(self.orders) + 1}",
@@ -189,7 +197,7 @@ class _World:
 
     def _report(self, order: dict) -> dict:
         waited = self.poll - order["placed"]
-        whole = not self._slow or waited >= 2
+        whole = waited >= 2 or not (self._slow or order["placed"] in self._rests)
         filled = order["amount"] if whole else 1.0 if waited else 0.0
         if filled > order["filled"]:
             signed = filled - order["filled"]
@@ -205,10 +213,12 @@ class _World:
 
     def find_order(self, client_order_id: str, symbol: str) -> dict | None:
         self.reach("find", BrokerUnavailableError)
-        for order in self.orders.values():
-            if order["clientOrderId"] == client_order_id:
-                return self._report(order)
-        return None
+        found = [
+            order for order in self.orders.values() if order["clientOrderId"] == client_order_id
+        ]
+        if len(found) > 1:
+            raise ValueError(f"duplicate broker clientOrderId: {client_order_id}")
+        return self._report(found[0]) if found else None
 
     def get_order(self, order_id: str, symbol: str) -> dict:
         self.reach("read", BrokerUnavailableError)
@@ -320,6 +330,9 @@ class _World:
                 )
                 self.unfinished = saved is not None and saved.live_rebalance is not None
                 continue
+            ids = Counter(order["clientOrderId"] for order in self.orders.values())
+            assert max(ids.values(), default=1) == 1, ids
+            assert not self.unsaved
             return self
 
     # ── what came of it ──
@@ -356,13 +369,13 @@ class _World:
         return any(times > 1 for times in per_decision.values())
 
     def off_the_book(self) -> bool:
-        """Whether a run still trading holds other positions than its broker."""
+        """Whether the run holds other positions than its broker."""
         ledger = {
             symbol: held.quantity if held.side == "long" else -held.quantity
             for symbol, held in self.trader._positions.items()
         }
         broker = {symbol: size for symbol, size in self.positions.items() if abs(size) > 1e-9}
-        return not self.halts() and ledger != pytest.approx(broker)
+        return ledger != pytest.approx(broker)
 
 
 def _long(symbol: str, quantity: float, group_id: str | None = None) -> OrderIntent:
@@ -512,6 +525,42 @@ def test_a_target_is_reached_once_wherever_the_process_dies(kind, slow) -> None:
             [told] = [alert for alert in world.alerts if alert["kind"] == "state_recovered"]
             if "target rebalance unfinished" not in told["text"]:
                 wrong[point] = ("not told", told["text"])
+
+    assert wrong == {}
+
+
+@pytest.mark.parametrize("kind", ["dies_at", "fails_at"])
+@pytest.mark.parametrize(
+    ("script", "run"),
+    [
+        pytest.param(
+            {
+                _SETUP: PortfolioWeights({"AAA": 0.05, "BBB": 0.05}),
+                _DECISION: PortfolioWeights({"AAA": 0.1, "BBB": 0.1}),
+                _NEXT: PortfolioWeights({"AAA": 0.15, "BBB": 0.15}),
+            },
+            {"polls": [5, 6, 6, 6, 7, 7, 7, 8], "rests": {1}},
+            id="a target that took two bars",
+        ),
+        pytest.param(
+            {bar: [_long("BBB", 6.0)] for bar in (_SETUP, _DECISION, _NEXT)},
+            {"polls": [5, 6, 7, 7, 7, 8], "late": [5, 5, 7, 7, 7, 8]},
+            id="an order that waited for its bar",
+        ),
+    ],
+)
+def test_an_order_is_not_taken_for_an_equal_one_planned_on_the_same_bar(kind, script, run) -> None:
+    """What was left of the bar before goes out, then the bar's own decision adds as much again."""
+    clean = _clean(script, **run)
+    assert ("BBB", "entry") in clean.sent_on(_NEXT) and clean.sent_twice()
+    wrong: dict[str, object] = {}
+
+    for point, world in _sweep(kind, script, on=_NEXT, **run):
+        # Only one the broker never got halts: it may have been sent.
+        if bool(world.halts()) != (world.unknown or point.endswith(" place")):
+            wrong[point] = ("halted", world.halts())
+        elif world.off_the_book():
+            wrong[point] = ("off the book", world.sent, world.trader._positions)
 
     assert wrong == {}
 
