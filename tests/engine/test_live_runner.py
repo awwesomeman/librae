@@ -4534,9 +4534,9 @@ class TestLiveExecutionLifecycle:
         assert rollback._snapshot_state().runtime_revision == "revision-a"
         assert store.load(first._state_key) == checkpoint_before
 
-    def test_a_sim_on_another_runtime_revision_starts_a_new_run(self):
+    def test_a_sim_on_another_runtime_revision_continues_as_a_new_run(self):
         """One run is one strategy version: the old run's record stays as it
-        was, and the new run starts from the config's cash."""
+        was, and the new run goes on with its account."""
         store = MemoryLiveStateStore()
         config = _test_cfg(mode="sim")
         first = make_live_trader(
@@ -4583,7 +4583,7 @@ class TestLiveExecutionLifecycle:
         assert upgraded.run_id != first.run_id
         assert calls[:2] == [("register", upgraded.run_id), ("save", upgraded.run_id)]
         assert [call for call in calls if call[0] == "register"] == [("register", upgraded.run_id)]
-        assert upgraded._cash == config.account.initial_cash
+        assert upgraded._cash == first._cash != config.account.initial_cash
         checkpoint = store.load(first._state_key)
         assert checkpoint is not None
         assert checkpoint.run_id == upgraded.run_id

@@ -385,6 +385,8 @@ def _financing_by_exit(events: pd.DataFrame, financing_cash_flows: pd.DataFrame)
 def closed_trades(
     position_events: pd.DataFrame,
     financing_cash_flows: pd.DataFrame,
+    *,
+    carried_events: int = 0,
 ) -> pd.DataFrame:
     """The closed trades ``StrategyMetrics`` counts, one row per trade, in exit order.
 
@@ -404,6 +406,10 @@ def closed_trades(
             ``position_events`` table.
         financing_cash_flows: The same account's financing payments, with
             ``FinancingCashFlowRecord`` field names as columns; may be empty.
+        carried_events: How many of the first events belong to an earlier run
+            that the account's run continues. They tell what the later exits
+            closed and the financing it had accrued; their own exits are the
+            earlier run's trades, not returned here.
 
     Returns:
         DataFrame with columns ``symbol``, ``side``, ``group_id``,
@@ -421,6 +427,7 @@ def closed_trades(
     )
     events = position_events.reset_index(drop=True)
     exits = events[events["event_type"].isin(_EXIT_EVENT_TYPES)]
+    exits = exits[exits.index >= carried_events]
     _require_values(exits, "closed trade event", _EXIT_FIELDS)
     # Only the exit's notional carries the contract multiplier, so the entry
     # notional is recovered through the exit price. The executor rejects a
@@ -430,7 +437,8 @@ def closed_trades(
     if financing_cash_flows.empty:
         financing = [0.0] * len(exits)
     else:
-        financing = _financing_by_exit(events, financing_cash_flows)
+        by_exit = _financing_by_exit(events, financing_cash_flows)
+        financing = by_exit[len(by_exit) - len(exits) :]
 
     legs = pd.DataFrame(
         {

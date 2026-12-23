@@ -1392,6 +1392,27 @@ def test_timescale_callbacks_writes_runtime_event() -> None:
     )
 
 
+def test_a_continuing_run_does_not_start_without_its_link() -> None:
+    """Any other runtime event is best-effort: a restart must not fail on one."""
+    from librae.core.executor import RuntimeEvent
+
+    callbacks, alerts = _alerting_callbacks(make_test_cfg(mode="sim"))
+    link = {"continued_from": "run-1", "event_sequence": 3}
+    with patch(
+        "librae.db.timescale_writer.write_runtime_event",
+        autospec=True,
+        side_effect=RuntimeError("db down"),
+    ):
+        callbacks.on_runtime_event(RuntimeEvent(datetime.now(UTC), "state_recovered"))
+        assert alerts == []
+        with pytest.raises(RuntimeError, match="trading did not start"):
+            callbacks.on_runtime_event(
+                RuntimeEvent(datetime.now(UTC), "state_recovered", detail=link)
+            )
+
+    assert [alert["kind"] for alert in alerts] == ["startup_failed"]
+
+
 def test_timescale_callbacks_store_a_signals_inputs() -> None:
     config = make_test_cfg(mode="sim")
     callbacks = _TimescaleCallbacks(config, {"BTCUSDT": resolve_symbol(config, "BTCUSDT")}, None)

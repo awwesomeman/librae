@@ -1340,28 +1340,29 @@ def refresh_performance(
 ) -> None:
     """Recompute KPI metrics from DB equity_curve + position_events and upsert.
 
+    A run that continues another (``get_continued_run``) reports its own
+    period: ``net_pnl`` counts from the equity it took over, its first point,
+    while ``initial_cash`` stays the account's configured cash. Any other
+    run's ``net_pnl`` counts from that cash.
+
     The live engine calls it after a close, reduce or financing cash flow, and
     on the first equity point after a restore, to keep the KPIs current.
     Only the upsert is bounded (``_bounded_statements``): the reads cover the
     whole run, so a long run may legitimately take longer than the bound.
     """
-    from librae.core.metrics import closed_trades, compute_all
+    from librae.core.metrics import compute_all
     from librae.db.timescale_reader import (
+        derive_closed_trades,
+        get_continued_run,
         load_equity_curve,
-        load_financing_cash_flows,
-        load_position_events,
     )
 
     eq_df = load_equity_curve(run_id, account_id=account_id)
     if eq_df.empty or len(eq_df) < 2:
         return
 
-    # The readers name the timestamp column ``_time``; closed_trades takes the
-    # tables' own column names.
-    trades = closed_trades(
-        load_position_events(run_id, account_id=account_id).rename(columns={"_time": "ts"}),
-        load_financing_cash_flows(run_id, account_id=account_id).rename(columns={"_time": "ts"}),
-    )
+    continued = get_continued_run(run_id)
+    trades = derive_closed_trades(run_id, account_id, continued=continued)
     eq_records = eq_df.to_dict("records")
     equity_values = [float(r["equity"]) for r in eq_records]
     timestamps = [r["_time"] for r in eq_records]
@@ -1396,6 +1397,7 @@ def refresh_performance(
         raise ValueError(f"unknown account_id: {account_id!r}")
     account = config.account
     final_equity = equity_values[-1]
+    opening_equity = account.initial_cash if continued is None else equity_values[0]
     with _bounded_statements():
         write_strategy_performance(
             run_id,
@@ -1403,7 +1405,7 @@ def refresh_performance(
             account.currency,
             account.initial_cash,
             final_equity,
-            final_equity - account.initial_cash,
+            final_equity - opening_equity,
             metrics,
             dsn=dsn,
         )

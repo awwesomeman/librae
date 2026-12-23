@@ -14,6 +14,13 @@ from librae.db.timescale_writer import refresh_performance
 from tests.conftest import declare_instruments
 
 
+@pytest.fixture(autouse=True)
+def _a_run_of_its_own():
+    """No run here continues another; ``test_continued_runs`` has those that do."""
+    with patch("librae.db.timescale_reader.get_continued_run", return_value=None):
+        yield
+
+
 def _config(
     *,
     account_id: str = "alpha",
