@@ -145,7 +145,7 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .kpi { min-width: 0; box-sizing: border-box; min-height: var(--tile-height); padding: var(--tile-pad); border-radius: var(--radius-card); background: var(--fill); }
 .kpi-label { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 .kpi-label .help-icon { overflow-wrap: anywhere; }
-.kpi-label .help-icon > span { white-space: nowrap; }
+.kpi-label .help-icon > span:not(.detail-tooltip) { white-space: nowrap; }
 /* Each row of tiles is one line where its labels and figures fit; the strip's own width
    decides, not the window's, as the sidebar takes its share. Narrower, a row of five folds
    into three and two, each line filling the width, and a row of four stays one line; on a

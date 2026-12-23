@@ -2698,6 +2698,10 @@ def test_the_version_hover_is_a_summary_and_bullets_and_the_image_is_cut_to_twel
         in ui.version_tag(None, None)
     )
     assert "white-space: pre-line" in ui._stylesheet()
+    # A tile's label stays on one line, its hover text does not.
+    assert ".kpi-label .help-icon > span:not(.detail-tooltip) { white-space: nowrap; }" in (
+        ui._stylesheet()
+    )
 
 
 @pytest.mark.parametrize(
