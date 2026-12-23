@@ -342,6 +342,11 @@ def test_chart_times_read_as_wall_clock_in_the_configured_zone(monkeypatch) -> N
     assert spec["timezone"] == "Asia/Taipei"
 
 
+def test_a_curve_at_zero_is_labelled_with_two_decimals() -> None:
+    script = (FRONTEND / "chart.js").read_text(encoding="utf-8")
+    assert "if (last >= 10 || last === 0) return 2;" in script
+
+
 def test_a_repeated_clock_hour_is_drawn_once(monkeypatch) -> None:
     from librae.console import tz
 

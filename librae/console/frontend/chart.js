@@ -71,7 +71,8 @@
 
   function precisionFor(rows, column) {
     const last = rows.length ? Math.abs(rows[rows.length - 1][column]) : 1;
-    if (last >= 10) return 2;
+    // Zero says nothing of the scale, and eight decimals would draw a flat curve's axis at 1e-8.
+    if (last >= 10 || last === 0) return 2;
     if (last >= 0.1) return 4;
     return 8;
   }
