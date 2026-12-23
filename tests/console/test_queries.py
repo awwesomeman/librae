@@ -828,6 +828,29 @@ def test_bars_from_before_the_run_decided_are_not_bars_without_a_signal() -> Non
     assert queries.signal_moves(fired, bars, 1, "open", since=None).equals(warmed_up)
 
 
+@pytest.mark.parametrize(
+    ("bars", "timeframe", "calendar_id", "text"),
+    [
+        (24, "H8", "24/7", "8 days"),
+        (24, "M5", "24/7", "2 h"),
+        (1, "M5", "24/7", "5 min"),
+        (24, "H1", "24/7", "1 day"),
+        (300, "M5", "24/7", "25 h"),
+        # A market that closes: bars are trading time, never calendar days.
+        (24, "M1", "XTAIFEX", "24 min of trading"),
+        (300, "M1", "XTAIFEX", "5 h of trading"),
+        (24, "H1", "XNYS", "about 24 h of trading"),
+        (24, "D1", "XNYS", "24 trading days"),
+        (1, "D1", "XNYS", "1 trading day"),
+        (4, "W1", "XNYS", "4 weeks"),
+    ],
+)
+def test_a_horizon_in_time_is_trading_time_where_the_market_closes(
+    bars, timeframe, calendar_id, text
+) -> None:
+    assert queries.horizon_time(bars, timeframe, calendar_id) == text
+
+
 def test_windows_count_only_signals_a_horizon_apart() -> None:
     kept = queries.non_overlapping(np.array([0, 1, 2, 5, 9, 10, 11]), 5)
     assert kept.tolist() == [True, False, False, True, False, True, False]

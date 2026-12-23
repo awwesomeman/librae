@@ -438,15 +438,17 @@ header and a widget label keep Streamlit's native help marker and tooltip, which
 cannot be restyled.
 
 **Signal** uses the same list and header over runs with recorded signals,
-without the account control, and shares the chosen strategy and mode with Strategy. **View Signals** in Strategy opens
+without the account control or the cards' return and equity, and shares the chosen strategy and mode with Strategy. **View Signals** in Strategy opens
 the same run in Signal. Analysis names come from the saved `strategy_name`;
 they can label a standalone analysis without a portfolio backtest.
 `save_signal_results()` needs a `run_id` to appear in the console and
 `store_bars=True` for charts and forward outcomes. Ad-hoc signals saved
 without a run ID are not selectable in the console.
 
-The page answers two questions, each with a sentence, a table by horizon and a
-chart over time:
+The page says what time its figures cover, which for a long run is its latest
+`queries.HISTORY_ROWS` bars, then opens with what the chosen horizon found and
+whether there are enough signals to judge it. Below are two answers, each with a
+table by horizon and a chart over time:
 
 - **Direction**, for entries and exits: the average return after a signal, after
   bars without one, and the difference. Up is positive and there is no
@@ -457,7 +459,8 @@ chart over time:
   over the last `queries.RANGE_LOOKBACK` bars was in the same fifth, so a signal
   that merely follows recent volatility falls back toward 1.00×. The match is
   coarse and leaves some of it: a synthetic signal that carries nothing else
-  still reads about 1.1×.
+  still reads about 1.1×. Its table and chart appear only where there are bars
+  without a signal to compare with.
 
 Bars without a signal count only at the signals' time of day, in the time zone
 of the symbol's calendar, weighted by how many signals each time has. Only a
@@ -480,7 +483,8 @@ has both.
 
 A TAIFEX index futures series jumps where it goes over to its next contract, and
 stored bars do not name theirs. A horizon that crosses the change is left out, for
-signals and for the bars they are compared with, and Since Last Signal goes blank.
+signals and for the bars they are compared with, and Since Last Signal, which a
+sim or live run shows, goes blank.
 The time comes from the exchange calendar: the start of the roll session for a
 series librae rolls, which its fills show by naming their contract, and the
 expiring month's last trade for a venue's alias. A rolled series that has not

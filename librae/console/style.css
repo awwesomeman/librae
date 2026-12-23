@@ -56,6 +56,9 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .page-topline { display: flex; justify-content: space-between; gap: 1rem; color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 .breadcrumb-slash { margin: 0 .65rem; color: var(--text-muted); }
 .page-description { color: var(--text-secondary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); margin: var(--space-4) 0 var(--space-2); }
+.verdict { margin: var(--space-2) 0 0; }
+.verdict p { margin: 0; color: var(--text-secondary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
+.verdict p:first-child { color: var(--text-primary); font-size: var(--fs-section); font-weight: var(--fw-section); line-height: var(--lh-section); }
 .section-heading { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-4); margin: var(--space-4) 0 0; }
 [data-testid="stHeading"] { margin-top: var(--space-4); }
 .section-heading.inline { margin: 0; }
@@ -185,6 +188,8 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .figures tbody tr.chosen { background: var(--accent-wash); }
 .figures .detail-hint { position: static; }
 .figures .detail-tooltip { top: 36px; text-align: left; }
+/* The horizon in time stands on the line of the control it follows. */
+.st-key-librae_signal_controls .field-note { display: inline-flex; align-items: center; min-height: var(--control-height); }
 /* The two answers sit side by side while each has room for its table. */
 .st-key-librae_signal_answers [data-testid="stHorizontalBlock"] { flex-wrap: wrap; gap: var(--space-4) var(--space-6); }
 .st-key-librae_signal_answers [data-testid="stColumn"] { flex: 1 1 340px; min-width: min(100%, 340px); }

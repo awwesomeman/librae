@@ -91,9 +91,7 @@ def with_signal_runs(query: Callable[..., pd.DataFrame]) -> Callable[..., pd.Dat
             return pd.DataFrame({"ts": newest, "signal_value": 1.0})
         if sql == queries.SIGNAL_SUMMARY:
             fired = signals[params[1]]
-            return pd.DataFrame(
-                {"signal_count": [len(fired)], "last_ts": [fired[-1]], "last_value": [1.0]}
-            )
+            return pd.DataFrame({"signal_count": [len(fired)], "last_ts": [fired[-1]]})
         if sql == queries.FIRST_DECISION:
             return bars[["ts"]].head(1).reset_index(drop=True)
         if sql == queries.SIGNAL_REFERENCE:

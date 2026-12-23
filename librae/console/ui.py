@@ -70,6 +70,11 @@ def page_description(text: str) -> None:
     st.html(f'<p class="page-description">{escape(text)}</p>')
 
 
+def verdict(finding: str, basis: str) -> None:
+    """What a page found, in a sentence, and below it how much the finding rests on."""
+    st.html(f'<div class="verdict"><p>{escape(finding)}</p><p>{escape(basis)}</p></div>')
+
+
 def section_header(title: str, note: str = "", *, inline: bool = False) -> None:
     """A section's heading and, muted beside it, what it covers.
 
@@ -241,17 +246,17 @@ LONG_NAME = 28
 LONG_NOTES = 16
 
 
-def card_help(card: pd.Series) -> str | None:
+def card_help(card: pd.Series, *, figures: bool = True) -> str | None:
     """The card's hover text, on the button over it.
 
-    A sim or live card always says what its figures cover. Otherwise there is hover
+    A sim or live card with ``figures`` always says what they cover. Otherwise there is hover
     text only where the name or notes may be cut, and it carries them in full.
     """
     name = str(card["strategy_name"])
     notes = card_notes(card)
     cut = len(name) > LONG_NAME or len(" \u00b7 ".join(notes)) > LONG_NOTES
     note = [f"Notes: {' \u00b7 '.join(notes)}"] if cut and notes else []
-    if card["mode"] in ("sim", "live"):
+    if figures and card["mode"] in ("sim", "live"):
         start = card.get("deployment_start")
         since = f" {tz.local(start):%Y-%m-%d}" if start is not None and pd.notna(start) else ""
         runs = _card_runs(card)
@@ -270,14 +275,14 @@ def card_help(card: pd.Series) -> str | None:
     return help_tip(name, f"Mode: {str(card['mode']).title()}", *note)
 
 
-def strategy_card(card: pd.Series, *, selected: bool) -> str:
+def strategy_card(card: pd.Series, *, selected: bool, figures: bool = True) -> str:
     """One strategy's card: name, return and equity, then a footer.
 
     ``card`` is one row of ``queries.strategy_cards``, with a sim or live card's return and
     equity over its deployment (``queries.with_deployment_returns``). The name takes the card's width
     and wraps to a second line, even inside one long word (``card_help`` carries what
     still does not fit). Total Return, the only coloured figure, and Equity are labelled
-    rows, a dash where there is no equity yet. The footer holds the run state tag, shown
+    rows, a dash where there is no equity yet; ``figures`` False leaves both out. The footer holds the run state tag, shown
     only for a polling run (a backtest's mode already says it has none), then the mode
     tag and, muted, ``card_notes``.
     """
@@ -294,9 +299,10 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
         equity = f'<span class="card-equity">{amount:,.0f}{currency}</span>'
     else:
         equity = '<span class="card-equity none">\u2014</span>'
-    figures = (
+    rows = (
+        '<div class="card-figures">'
         f'<div class="card-row"><span class="card-label">Total Return</span>{total_return}</div>'
-        f'<div class="card-row"><span class="card-label">Equity</span>{equity}</div>'
+        f'<div class="card-row"><span class="card-label">Equity</span>{equity}</div></div>'
     )
     notes = card_notes(card)
     footer = f"<span>{escape(' · '.join(notes))}</span>" if notes else ""
@@ -305,7 +311,7 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
     return (
         f'<div class="strategy-card{" is-selected" if selected else ""}">'
         f'<div class="card-name">{name}</div>'
-        f'<div class="card-figures">{figures}</div>'
+        f"{rows if figures else ''}"
         f'<div class="card-foot">{chip}<span class="mode-badge">'
         f"{escape(str(card['mode']).title())}</span>{footer}</div></div>"
     )

@@ -523,7 +523,6 @@ def test_signal_snapshot_reads_new_prices_without_loading_history(monkeypatch) -
                 {
                     "signal_count": [2],
                     "last_ts": [reference_ts - pd.Timedelta(hours=1)],
-                    "last_value": [1.0],
                 }
             )
         if sql == queries.SIGNAL_REFERENCE:
@@ -536,7 +535,7 @@ def test_signal_snapshot_reads_new_prices_without_loading_history(monkeypatch) -
     monkeypatch.setattr(db, "query", read)
     app = AppTest.from_string(
         "from librae.console.views.signals import _snapshot\n"
-        "_snapshot('run-signals', 'entry', 'BTCUSDT', 'close', False)",
+        "_snapshot('run-signals', 'sim', 'entry', 'BTCUSDT', 'close', False)",
     ).run()
     assert not app.exception
     assert app.metric[-1].value == "0.00%"
@@ -544,7 +543,7 @@ def test_signal_snapshot_reads_new_prices_without_loading_history(monkeypatch) -
     app.run()
     assert not app.exception
     assert app.metric[-1].value == "10.00%"
-    assert len(app.metric) == 4
+    assert [m.label for m in app.metric] == ["Signals", "Last Signal", "Since Last Signal"]
 
 
 def test_manual_history_refresh_keeps_selection_and_clears_query_cache(monkeypatch) -> None:

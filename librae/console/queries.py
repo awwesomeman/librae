@@ -1325,14 +1325,13 @@ SIGNALS = """
 
 SIGNAL_SUMMARY = """
     WITH recent AS (
-      SELECT ts, signal_value
+      SELECT ts
       FROM signal_events
       WHERE run_id = %s AND signal_type = %s AND symbol = %s
       ORDER BY ts DESC
       LIMIT %s
     )
-    SELECT COUNT(*) AS signal_count, MAX(ts) AS last_ts,
-           (ARRAY_AGG(signal_value ORDER BY ts DESC))[1] AS last_value
+    SELECT COUNT(*) AS signal_count, MAX(ts) AS last_ts
     FROM recent
 """
 
@@ -1347,7 +1346,7 @@ FIRST_DECISION = """
 """
 
 SIGNAL_REFERENCE = """
-    SELECT ts, open, high, low, close
+    SELECT ts, open, close
     FROM run_bars
     WHERE run_id = %s AND symbol = %s AND ts > %s
     ORDER BY ts ASC, observed_at DESC NULLS LAST, available_at DESC
@@ -2017,6 +2016,36 @@ FEW_WINDOWS = 30
 # Bars averaged for how volatile it was before a signal. One or two bars are too noisy to tell a
 # volatile stretch from a calm one, so this does not shrink with the horizon.
 RANGE_LOOKBACK = 12
+
+
+def horizon_time(bars: int, timeframe: str, calendar_id: str | None) -> str:
+    """How long ``bars`` bars last: clock time where the market never closes, else trading time.
+
+    A market that closes does not trade through 24 hourly bars in a day, so its bars are not
+    turned into days unless they are daily. Bars longer than half an hour need not fill a session
+    evenly, and the last one of it is then shorter.
+    """
+    step = bucket_seconds(timeframe)
+    seconds = bars * step
+    if step % (7 * 86400) == 0:
+        return _counted(seconds // (7 * 86400), "week")
+    if calendar_id != ALWAYS_OPEN_CALENDAR:
+        if step >= 86400:
+            return _counted(seconds // 86400, "trading day")
+        about = "about " if step > 1800 else ""
+        return f"{about}{_clock(seconds)} of trading"
+    # Hours up to two days, so 25 h does not round to a day.
+    if seconds < 2 * 86400 and seconds != 86400:
+        return _clock(seconds)
+    return _counted(seconds / 86400, "day")
+
+
+def _clock(seconds: float) -> str:
+    return f"{seconds / 60:g} min" if seconds < 3600 else f"{round(seconds / 3600, 1):g} h"
+
+
+def _counted(count: float, unit: str) -> str:
+    return f"{round(count, 1):g} {unit}{'' if count == 1 else 's'}"
 
 
 def contract_changes(ts: pd.Series, calendar_id: str | None, *, rolled: bool) -> pd.DatetimeIndex:

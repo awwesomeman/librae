@@ -1134,7 +1134,6 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
             {
                 "signal_count": [len(times[10::3])],
                 "last_ts": [times[10::3][-1]],
-                "last_value": [1.0],
             }
         )
     if sql == queries.FIRST_DECISION:

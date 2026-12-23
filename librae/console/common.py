@@ -130,7 +130,10 @@ def _choose_mode(widget_key: str) -> None:
 
 
 def _cards(mode: str, *, signal: bool) -> pd.DataFrame:
-    """The cards of one mode, a sim or live one with its deployment's figures."""
+    """The cards of one mode, a sim or live one with its deployment's figures.
+
+    The signal page's cards show no figures, so it does not read the deployments.
+    """
     # A strategy card shows the strategy's newest run of the mode, which the _LATEST reads
     # cover. A signal card shows its newest run with signals, which can be older: _SIGNALS.
     runs_sql, overview, marks = (
@@ -145,6 +148,8 @@ def _cards(mode: str, *, signal: bool) -> pd.DataFrame:
         now(),
         mode,
     )
+    if signal:
+        return cards
     return queries.with_deployment_returns(cards, deployment_histories(cards))
 
 
@@ -163,14 +168,18 @@ def _strategy_cards(mode: str, name_key: str, run_key: str, *, signal: bool) -> 
     with st.container(horizontal=True, gap="small", key="librae_strategy_cards"):
         for index, card in cards.iterrows():
             with st.container(key=f"librae_cardbox_{card['mode']}_{index}", width="content"):
-                st.html(ui.strategy_card(card, selected=card["strategy_name"] == chosen))
+                st.html(
+                    ui.strategy_card(
+                        card, selected=card["strategy_name"] == chosen, figures=not signal
+                    )
+                )
                 st.button(
                     str(card["strategy_name"]),
                     key=f"librae_cardpick_{card['mode']}_{index}",
                     on_click=_choose_strategy,
                     args=(card["strategy_name"], card["run_id"], run_key),
                     # The button covers the card, so a name the card may cut is its hover text.
-                    help=ui.card_help(card),
+                    help=ui.card_help(card, figures=not signal),
                 )
 
 
