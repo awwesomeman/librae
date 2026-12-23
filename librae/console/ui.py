@@ -234,9 +234,7 @@ def card_notes(card: pd.Series) -> list[str]:
     notes = []
     if card["mode"] != "backtest" and pd.notna(card["open_positions"]):
         count = int(card["open_positions"])
-        notes.append(
-            f"{count} open position{'s' if count != 1 else ''}" if count else "No position"
-        )
+        notes.append(f"{count} position{'s' if count != 1 else ''}" if count else "No position")
     if card["accounts"] > 1:
         notes.append(f"{int(card['accounts'])} accounts")
     if _card_runs(card) > 1:
@@ -244,39 +242,33 @@ def card_notes(card: pd.Series) -> list[str]:
     return notes
 
 
-# A name this long can run past the card's two lines, and footer notes this long past its
-# one, so the card's button carries them in full.
+# A name this long can run past the card's two lines, so the card's button carries it in full.
 LONG_NAME = 28
-LONG_NOTES = 16
 
 
 def card_help(card: pd.Series, *, figures: bool = True) -> str | None:
     """The card's hover text, on the button over it.
 
     A sim or live card with ``figures`` always says what they cover. Otherwise there is hover
-    text only where the name or notes may be cut, and it carries them in full.
+    text only where the name may be cut, and it carries the name in full.
     """
     name = str(card["strategy_name"])
-    notes = card_notes(card)
-    cut = len(name) > LONG_NAME or len(" \u00b7 ".join(notes)) > LONG_NOTES
-    note = [f"Notes: {' \u00b7 '.join(notes)}"] if cut and notes else []
     if figures and card["mode"] in ("sim", "live"):
         start = card.get("deployment_start")
         since = f" {tz.local(start):%Y-%m-%d}" if start is not None and pd.notna(start) else ""
         runs = _card_runs(card)
         blank = card.get("deployment_note")
         if isinstance(blank, str):
-            return help_tip(name, f"Total Return and Equity: blank, as {blank}", *note)
+            return help_tip(name, f"Total Return and Equity: blank, as {blank}")
         return help_tip(
             name,
             f"Total Return: since the deployment started{since}, "
             f"over {runs} run{'s' if runs != 1 else ''}",
             "Equity: starting capital + net P&L over the same runs, unrealized included",
-            *note,
         )
-    if not cut:
+    if len(name) <= LONG_NAME:
         return None
-    return help_tip(name, f"Mode: {str(card['mode']).title()}", *note)
+    return help_tip(name, f"Mode: {str(card['mode']).title()}")
 
 
 def strategy_card(card: pd.Series, *, selected: bool, figures: bool = True) -> str:
@@ -286,9 +278,9 @@ def strategy_card(card: pd.Series, *, selected: bool, figures: bool = True) -> s
     equity over its deployment (``queries.with_deployment_returns``). The name takes the card's width
     and wraps to a second line, even inside one long word (``card_help`` carries what
     still does not fit). Total Return, the only coloured figure, and Equity are labelled
-    rows, a dash where there is no equity yet; ``figures`` False leaves both out. The footer holds the run state tag, shown
-    only for a polling run (a backtest's mode already says it has none), then the mode
-    tag and, muted, ``card_notes``.
+    rows, a dash where there is no equity yet; ``figures`` False leaves both out. The footer
+    holds one tag, a polling run's state or else the mode, which the list's filter names for
+    every card, then, muted, ``card_notes``, which wrap between notes.
     """
     state = card["status"] if card["mode"] != "backtest" else None
     state = state if state in STATE_LABELS else None
@@ -309,15 +301,20 @@ def strategy_card(card: pd.Series, *, selected: bool, figures: bool = True) -> s
         f'<div class="card-row"><span class="card-label">Equity</span>{equity}</div></div>'
     )
     notes = card_notes(card)
-    footer = f"<span>{escape(' · '.join(notes))}</span>" if notes else ""
+    # A no-break space inside a note leaves only the gaps between notes to wrap at.
+    whole = " · ".join(note.replace(" ", "\u00a0") for note in notes)
+    footer = f'<span class="card-notes">{escape(whole)}</span>' if notes else ""
     name = escape(str(card["strategy_name"]))
-    chip = f'<span class="run-state state-{state}">{STATE_LABELS[state]}</span>' if state else ""
+    tag = (
+        f'<span class="run-state state-{state}">{STATE_LABELS[state]}</span>'
+        if state
+        else f'<span class="mode-badge">{escape(str(card["mode"]).title())}</span>'
+    )
     return (
         f'<div class="strategy-card{" is-selected" if selected else ""}">'
         f'<div class="card-name">{name}</div>'
         f"{rows if figures else ''}"
-        f'<div class="card-foot">{chip}<span class="mode-badge">'
-        f"{escape(str(card['mode']).title())}</span>{footer}</div></div>"
+        f'<div class="card-foot">{tag}{footer}</div></div>'
     )
 
 

@@ -363,15 +363,16 @@ times of the calendar's time zone.
 The list's mode filter (Live, Sim, Backtest, each with its strategy count)
 limits one sideways-scrolled row of strategy cards to that mode, newest start
 first, and the heading counts the cards. A card shows the strategy's name in
-full (it wraps to a second line; a name or footer that still does not fit is the
-card's hover text), the run
-state of a polling run, its equity and return, and the mode and open positions;
+full (it wraps to a second line; a name that still does not fit is the
+card's hover text), its equity and return, then the run state of a polling run, or
+Backtest, and the open positions;
 in sim and live both are the Deployment group's for the card's
 run, and the hover says when that deployment started and how many runs it
 covers, which the footer also counts;
 it stands for the strategy's newest run of the chosen mode, so a strategy with
 live and sim runs has a card under each, and choosing it opens that run. The
-chosen card is marked with the accent and its panel's top edge shares it. The
+chosen card is marked with the accent and its panel's top edge shares it, and the
+row opens scrolled to it. The
 header's Mode control (the strategy's own modes) and Run list narrow to any
 other run of the strategy; a run is named by when it started, not by its last
 restart. A control with a single choice (the mode, the account, the symbol, the

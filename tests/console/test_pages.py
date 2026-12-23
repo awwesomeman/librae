@@ -1496,7 +1496,7 @@ def test_a_card_counts_the_strategys_runs_of_its_mode() -> None:
     assert backtest.loc["Momentum Trend", "runs"] == 1  # a sim run is not a backtest run
 
     def footer(frame: pd.DataFrame, name: str, **override: int) -> str:
-        """The footer's tag and note text, tags stripped: state, mode, notes."""
+        """The footer's tag and note text, tags stripped: state or mode, then notes."""
         card = frame.loc[name].copy()
         card["strategy_name"] = name
         for key, value in override.items():
@@ -1504,13 +1504,14 @@ def test_a_card_counts_the_strategys_runs_of_its_mode() -> None:
         html = ui.strategy_card(card, selected=False).split('<div class="card-foot">')[1]
         return re.sub(r"<[^>]+>", "|", html).strip("|").replace("||", "|").strip("|")
 
-    assert footer(sim, "Momentum Trend") == "Running|Sim|2 open positions · 3 runs"
-    assert footer(sim, "Opening Range") == "Market closed|Sim|No position"
+    # The notes wrap only between one and the next.
+    assert footer(sim, "Momentum Trend") == "Running|2\u00a0positions · 3\u00a0runs"
+    assert footer(sim, "Opening Range") == "Market closed|No\u00a0position"
     assert footer(sim, "Momentum Trend", accounts=2, runs=3) == (
-        "Running|Sim|2 open positions · 2 accounts · 3 runs"
+        "Running|2\u00a0positions · 2\u00a0accounts · 3\u00a0runs"
     )
     assert footer(backtest, "Pairs Rotation") == "Backtest"
-    assert footer(backtest, "Mean Reversion") == "Backtest|3 runs"
+    assert footer(backtest, "Mean Reversion") == "Backtest|3\u00a0runs"
 
 
 def test_a_strategy_with_live_and_sim_runs_has_a_card_under_each_mode() -> None:
@@ -1551,8 +1552,8 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
 
     live = cards()
     assert list(live) == ["Funding Carry", "Volatility Breakout"]
-    # The name takes the card's width and the state, a dot-and-word unit, sits under it; the
-    # mode tag sits in the footer, below the figures.
+    # The name takes the card's width; the state, a dot-and-word unit, sits in the footer,
+    # below the figures.
     halted = live["Funding Carry"]
     # The button over the card owns the hover, so a name that may be cut is its help, not a title.
     assert 'card-name">Funding Carry</div>' in halted
@@ -1562,18 +1563,19 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
         "since the deployment started"
         in next(b for b in app.button if b.label == "Funding Carry").help
     )
-    # Two labelled rows, only the return coloured; the footer holds the state and mode tags.
+    # Two labelled rows, only the return coloured; the footer holds the state tag.
     figures = halted.split('<div class="card-figures">')[1].split('<div class="card-foot">')[0]
     assert figures.index("Total Return") < figures.index('class="card-return up">+')
     assert figures.index("Equity") < figures.index("105,400 USD")
     assert figures.count('class="card-row"') == 2
     top = halted.split('<div class="card-figures">')[0]
     assert "card-name" in top and "run-state" not in top and "mode-badge" not in top
-    # The footer reads state tag, mode tag, then the notes.
+    # The footer reads state tag, then the notes; the list's filter names the mode.
     foot = halted.split('<div class="card-foot">')[1]
     assert foot.startswith(
-        '<span class="run-state state-halted">Halted</span><span class="mode-badge">'
+        '<span class="run-state state-halted">Halted</span><span class="card-notes">'
     )
+    assert "mode-badge" not in foot
     assert '"run-state state-stalled">Stalled<' in live["Volatility Breakout"]
     assert not re.search(r"run-state[^>]*></span>", halted)
     assert "is-selected" in live["Funding Carry"] and "Halted" in live["Funding Carry"]
@@ -1593,14 +1595,12 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     long_name = "funding_rate_arb_binance_btcusdt_perp"
     assert long_name in sim and f'card-name">{long_name}</div>' in sim[long_name]
     assert next(b for b in app.button if b.label == long_name).help.startswith(long_name)
-    # A polling card's hover says what its return covers, and carries footer notes that may
-    # be cut; a footer that fits adds none.
+    # A polling card's hover says what its return covers.
     trend = next(b for b in app.button if b.label == "Momentum Trend").help.split("  \n")
     assert trend[0] == "Momentum Trend" and trend[1].endswith("over 2 runs")
     assert trend[1].startswith("\u2022 Total Return: since the deployment started ")
     assert trend[2:] == [
         "\u2022 Equity: starting capital + net P&L over the same runs, unrealized included",
-        "\u2022 Notes: 2 open positions \u00b7 2 runs",
     ]
     opening = next(b for b in app.button if b.label == "Opening Range").help
     assert opening.endswith(
@@ -2313,13 +2313,24 @@ def test_cards_note_positions_only_where_they_are_monitored(monkeypatch) -> None
 
     def card(name: str) -> str:
         bodies = [e.proto.body for e in app.get("html") if 'class="strategy-card' in e.proto.body]
-        return next(c for c in bodies if f'card-name">{name}</div>' in c)
+        found = next(c for c in bodies if f'card-name">{name}</div>' in c)
+        return found.replace("\u00a0", " ")
 
-    assert "No position" in card("Opening Range") and "2 open positions" in card("Momentum Trend")
-    assert "1 open position<" in card("Basis Spread")
+    assert "No position" in card("Opening Range") and "2 positions" in card("Momentum Trend")
+    assert "1 position<" in card("Basis Spread")
     assert "· 2 runs" in card("Momentum Trend") and "runs" not in card("Opening Range")
     app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("backtest").run()
-    assert "Flat" not in card("Mean Reversion") and " open" not in card("Mean Reversion")
+    assert "Flat" not in card("Mean Reversion") and " position" not in card("Mean Reversion")
+
+
+def test_card_notes_wrap_and_the_row_opens_on_the_chosen_card() -> None:
+    from librae.console import ui
+
+    css = (Path(ui.__file__).parent / "style.css").read_text()
+    notes = re.search(r"(?m)^\.card-notes \{([^}]*)\}", css).group(1)
+    assert "white-space: normal" in notes and "ellipsis" not in notes
+    chosen = re.search(r"(?m)^[^\n]*cardbox_\"\]:has\(\.is-selected\) \{([^}]*)\}", css).group(1)
+    assert "scroll-initial-target: nearest" in chosen
 
 
 def test_each_mode_shows_one_card_per_strategy_that_has_a_run_of_it(monkeypatch) -> None:

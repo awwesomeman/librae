@@ -101,13 +101,15 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 [class*="st-key-librae_cardbox_"]:hover .strategy-card { border-color: var(--border-strong); }
 /* The chosen strategy: accent border and a faint accent wash, on the card alone. */
 .strategy-card.is-selected, [class*="st-key-librae_cardbox_"]:hover .strategy-card.is-selected { border-color: var(--accent); background: var(--accent-wash); }
+/* The row opens on the chosen card, clear of the 56px edge fades. */
+[class*="st-key-librae_cardbox_"]:has(.is-selected) { scroll-initial-target: nearest; scroll-margin-inline: 56px; }
 .card-name { min-width: 0; color: var(--text-primary); font-size: var(--fs-section); font-weight: var(--fw-section); line-height: var(--lh-section); overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
 .card-figures { display: grid; gap: 2px; margin-top: var(--space-1); }
 .card-row { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-2); min-width: 0; white-space: nowrap; }
 .card-label { color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 .card-foot { margin-top: auto; box-sizing: content-box; min-height: calc(var(--fs-label) * var(--lh-label) + 4px); display: flex; align-items: center; gap: var(--space-2); min-width: 0; padding-top: var(--space-2); border-top: 1px solid var(--border); color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); white-space: nowrap; }
 .card-foot :is(.mode-badge, .run-state) { flex: none; }
-.card-foot > span:last-child:not(.mode-badge, .run-state) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.card-notes { min-width: 0; white-space: normal; }
 .card-equity { color: var(--text-primary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
 .card-equity.none { color: var(--text-muted); }
 /* One tag for a mode, a timeframe and a run state: the same shape, size, weight and padding; only the hue (three custom properties) changes. */
