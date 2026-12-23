@@ -21,7 +21,7 @@ def _settings(selected: common.Selection) -> None:
         st.info("No settings are recorded for this run.")
         return
     ui.settings(queries.settings_groups(row), queries.RUN_INFO_HINTS)
-    _comparison(selected.run)
+    _comparison(selected.run, selected.account_id)
 
 
 def _compared_label(run: pd.Series) -> str:
@@ -33,12 +33,12 @@ def _compared_label(run: pd.Series) -> str:
     )
 
 
-def _comparison(run: pd.Series) -> None:
-    """What differs between this run and another run of its strategy, by default the one
-    that ran the same version as a backtest, else the strategy's latest run."""
+def _comparison(run: pd.Series, account_id: str | None) -> None:
+    """This run's results and settings beside those of another run of its strategy, by default
+    the one that ran the same version as a backtest, else the strategy's latest run."""
     ui.section_header(
         "Compare With Another Run",
-        "Same version = same code and settings; only differences are shown",
+        "Same version = same code and settings; only settings that differ are shown",
     )
     runs = db.query(queries.STRATEGY_RUNS, (run["strategy_name"], queries.COMPARE_RUNS))
     others = runs[runs["run_id"] != run["run_id"]].set_index("run_id")
@@ -57,6 +57,10 @@ def _comparison(run: pd.Series) -> None:
         format_func=lambda run_id: _compared_label(others.loc[run_id]),
         width=420,
     )
+    mine = _own_results(run["run_id"], run["mode"], account_id)
+    theirs = _own_results(other_id, others.loc[other_id, "mode"], account_id)
+    ui.control_label("Results", _OWN_RESULTS)
+    _table("Result", [(name, value, theirs[name]) for name, value in mine.items()], other_id)
     this = _run_version(run["run_id"])
     other = _run_version(other_id)
     if this is None or other is None:
@@ -83,6 +87,43 @@ def _comparison(run: pd.Series) -> None:
     )
 
 
+_OWN_RESULTS = ui.tip(
+    "Each run's own results, from its first equity point to its latest",
+    "Sim and live: the run alone, as All on Overview, not its whole deployment",
+    "Return and Max Drawdown: over every equity point, unrealized P&L included",
+    "The runs can cover different periods: see Start and End below",
+)
+
+
+def _own_results(run_id: str, mode: str, account_id: str | None) -> dict[str, str]:
+    """A run's results as text, in its account of the same name or else its first."""
+    accounts = db.query(queries.RUN_ACCOUNTS, (run_id,))["account_id"].tolist()
+    result, trades, few_days = {}, None, None
+    if accounts:
+        account = account_id if account_id in accounts else accounts[0]
+        stored = db.query(queries.PERFORMANCE, (run_id, account))
+        summary = {} if stored.empty else stored.iloc[0].to_dict()
+        trades, drawdown = summary.get("trades"), summary.get("max_drawdown")
+        if mode != "backtest":
+            row = pd.DataFrame({"run_id": [run_id], "account_id": [account], "mode": [mode]})
+            worst = common.equity_drawdowns(
+                row, common.deployment_histories(row), by_deployment=False
+            )
+            drawdown = None if worst.empty else worst["max_drawdown"].iloc[0]
+        result = performance.run_results(run_id, account, drawdown)
+        few_days = queries.too_few_days(result["risk_days"])
+
+    def text(value: object, spec: str) -> str:
+        return queries.EMPTY if value is None or pd.isna(value) else format(value, spec)
+
+    return {
+        "Total Return": text(result.get("total_return"), "+.2%"),
+        "Max Drawdown": text(result.get("max_drawdown"), ".2%"),
+        "Sharpe (ann.)": few_days or text(result.get("sharpe"), ".2f"),
+        "Trades": text(trades, ",.0f"),
+    }
+
+
 def _run_version(run_id: str) -> pd.Series | None:
     version = db.query(queries.RUN_VERSION, (run_id,))
     return None if version.empty else version.iloc[0]
@@ -93,8 +134,12 @@ def _differences(title: str, rows: list[tuple[str, str, str]], other_id: str) ->
     if not rows:
         st.caption("No differences.")
         return
+    _table("Setting", rows, other_id)
+
+
+def _table(kind: str, rows: list[tuple[str, str, str]], other_id: str) -> None:
     st.dataframe(
-        pd.DataFrame(rows, columns=["Setting", "This Run", "Compared Run"]),
+        pd.DataFrame(rows, columns=[kind, "This Run", "Compared Run"]),
         hide_index=True,
         column_config={
             "Compared Run": st.column_config.TextColumn("Compared Run", help=f"Run ID: {other_id}")

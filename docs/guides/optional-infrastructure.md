@@ -185,8 +185,9 @@ its signals against the bars it stored, and its runtime events. Nothing in
 `deploy/` starts it: run it on any machine that can reach the database.
 
 Each run shows its strategy version as a short code, or *Unversioned* when no
-code revision was recorded. The Settings section lists only what differs
-between a run and another run of the strategy; see
+code revision was recorded. The Settings section puts a run's own return, max
+drawdown, Sharpe and trade count beside those of another run of the strategy, then
+lists only the settings that differ; see
 [the decision record](../decisions/2026-12-10-strategy-version.md).
 
 ```bash

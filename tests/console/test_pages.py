@@ -2849,11 +2849,42 @@ def test_settings_compare_with_the_same_versions_backtest_and_show_only_differen
     # Another run of the strategy, whose image and lookback differ.
     app.selectbox(key="librae_compare_run-trend").set_value("run-trend-2").run()
     assert not app.exception
-    version = app.dataframe[0].value.set_index("Setting")
+    version = app.dataframe[1].value.set_index("Setting")
     assert list(version.index) == ["Code Revision", "params.lookback"]
     assert version.loc["params.lookback", "This Run"] == "20"
     assert version.loc["params.lookback", "Compared Run"] == "30"
     assert common.SECTION_KEY in app.session_state
+
+
+def test_the_comparison_puts_both_runs_own_results_side_by_side(monkeypatch) -> None:
+    from tests.console.sample_data import preview_query as query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app("Settings").run()
+    assert not app.exception
+    results = app.dataframe[0].value.set_index("Result")
+    assert list(results.columns) == ["This Run", "Compared Run"]
+    assert list(results.index) == ["Total Return", "Max Drawdown", "Sharpe (ann.)", "Trades"]
+    # The sim as All on Overview has it, and the backtest as its own Performance does.
+    own = _directory(_overview_app("All")).set_index("run_id")
+    stored = {
+        run_id: query(queries.PERFORMANCE, (run_id, "USD-main")).iloc[0]
+        for run_id in ("run-trend", "run-trend-backtest")
+    }
+    drawdowns = {
+        "run-trend": own.loc["run-trend", "max_drawdown_pct"] / 100,
+        "run-trend-backtest": stored["run-trend-backtest"]["max_drawdown"],
+    }
+    for column, run_id in (("This Run", "run-trend"), ("Compared Run", "run-trend-backtest")):
+        assert results.loc["Total Return", column] == f"{own.loc[run_id, 'return_pct']:+.2f}%"
+        assert results.loc["Max Drawdown", column] == f"{drawdowns[run_id]:.2%}"
+        assert results.loc["Sharpe (ann.)", column].endswith("needs 60")
+        assert results.loc["Trades", column] == str(stored[run_id]["trades"])
+    # Another choice changes only the other column.
+    app.selectbox(key="librae_compare_run-trend").set_value("run-trend-2").run()
+    other = app.dataframe[0].value.set_index("Result")
+    assert other["This Run"].tolist() == results["This Run"].tolist()
+    assert other["Compared Run"].tolist() != results["Compared Run"].tolist()
 
 
 def test_a_strategy_with_one_run_has_nothing_to_compare_in_settings(monkeypatch) -> None:

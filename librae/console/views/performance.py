@@ -152,7 +152,19 @@ def _summary(selected: common.Selection) -> None:
     """A backtest's results over the whole run."""
     run_id, account_id = selected.run["run_id"], selected.account_id
     kpi = _stored_summary(run_id, account_id)
-    # The whole run's daily closes, whatever resolution the chart below draws. This read
+    kpi.update(run_results(run_id, account_id, kpi.get("max_drawdown")))
+    # Every trade figure from one list of the run's trades, which the stored summary's
+    # count, win rate and profit factor come from too; they stay where it cannot be read.
+    _trade_figures(kpi, [run_id], account_id, "run")
+    _results(kpi, selected.currency, deployment=False)
+
+
+def run_results(run_id: str, account_id: str, drawdown: object) -> dict[str, float]:
+    """One run's own results over the whole run (``queries.backtest_result``), its ratios annualized.
+
+    ``drawdown`` is its max drawdown over every equity point.
+    """
+    # The whole run's daily closes, whatever resolution a chart draws. This read
     # is not cut at MAX_POINTS: a cut would leave the ratios over part of the run. It is
     # one index seek per day of the run.
     span = common.run_span(run_id, account_id)
@@ -162,19 +174,14 @@ def _summary(selected: common.Selection) -> None:
         else pd.DataFrame(columns=["ts", "equity"])
     )
     latest = db.query(queries.LATEST_EQUITY, (run_id, account_id))
-    kpi.update(
-        queries.backtest_result(
-            daily,
-            common.first_equity(run_id, account_id),
-            None if latest.empty else float(latest["equity"].iloc[0]),
-            kpi.get("max_drawdown"),
-        )
+    result = queries.backtest_result(
+        daily,
+        common.first_equity(run_id, account_id),
+        None if latest.empty else float(latest["equity"].iloc[0]),
+        drawdown,
     )
-    _annualize(kpi, run_id)
-    # Every trade figure from one list of the run's trades, which the stored summary's
-    # count, win rate and profit factor come from too; they stay where it cannot be read.
-    _trade_figures(kpi, [run_id], account_id, "run")
-    _results(kpi, selected.currency, deployment=False)
+    _annualize(result, run_id)
+    return result
 
 
 def _trade_rows(
