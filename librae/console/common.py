@@ -141,11 +141,12 @@ def _cards(mode: str, *, signal: bool) -> pd.DataFrame:
         if signal
         else (queries.RUNS, queries.ACCOUNT_OVERVIEW_LATEST, queries.RECENT_MARKS_LATEST)
     )
+    states = db.query(overview, (queries.RECENT_RUNS,))
     cards = queries.strategy_cards(
         db.query(runs_sql, (queries.RECENT_RUNS,)),
-        db.query(overview, (queries.RECENT_RUNS,)),
+        states,
         db.query(marks, (queries.RECENT_RUNS,)),
-        now(),
+        read_at(states),
         mode,
     )
     if signal:
@@ -469,6 +470,15 @@ def now() -> pd.Timestamp:
     return pd.Timestamp.now(tz="UTC")
 
 
+def read_at(states: pd.DataFrame) -> pd.Timestamp:
+    """The database's time when it read ``states``, the rows with each run's last report.
+
+    A report's age is judged at this time, not the page's: the rows may be a cached read, and
+    the page may have waited for its other queries since, which is no silence of the run's.
+    """
+    return now() if states.empty else pd.Timestamp(states["read_at"].iloc[0])
+
+
 def as_of(ts: object) -> None:
     """Caption a page with the time of its newest data; only the overview, which has no header."""
     if ts is None or pd.isna(ts):
@@ -613,7 +623,7 @@ def title_line(
     if state is not None and not state.empty:
         row = state.iloc[0]
         marks = db.query(queries.LATEST_MARKS, (run_id,))
-        current = now()
+        current = read_at(state)
         health = queries.run_health(row, marks, current)
         halted = pd.notna(row["halted"]) and bool(row["halted"])
         halt = (
@@ -641,7 +651,7 @@ def freshness_line(run_id: str, mode: str) -> None:
         return
     row = state.iloc[0]
     marks = db.query(queries.LATEST_MARKS, (run_id,))
-    current = now()
+    current = read_at(state)
     heartbeat = row["last_heartbeat_at"]
     decision = row["last_decision_bar"]
     newest = marks["ts"].max() if not marks.empty else None

@@ -842,6 +842,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
             halted=params[0] == "run-carry",
             bankrupt=params[0] == BANKRUPT_RUN,
             last_decision_bar=times[-1],
+            read_at=pd.Timestamp.now(tz="UTC"),
         )
         return pd.DataFrame([row])
     if sql == queries.LATEST_HALT:
@@ -1023,6 +1024,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
             halted=runs["run_id"] == "run-carry",
             bankrupt=runs["run_id"] == BANKRUPT_RUN,
             last_decision_bar=times[-1],
+            read_at=pd.Timestamp.now(tz="UTC"),
         )
         overview.loc[overview["run_id"] == "run-signals", ["account_id", "currency"]] = None
         overview.loc[overview["run_id"] == "run-signals", "last_equity_at"] = pd.NaT

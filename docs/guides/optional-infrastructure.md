@@ -377,7 +377,8 @@ The chip is Running, Market closed (with the next open), Stalled, Stopped, Halte
 Bankrupt, and its hover text says why. Stopped means the run's `stopped_at`, which a
 sim or live engine writes when it ends on a stop request, is set and no heartbeat
 followed it; silence alone is never Stopped, because a hung or
-crashed engine is silent too. A closed market comes from the trading
+crashed engine is silent too. How long a run has been silent is taken at the
+database's time when it was read, not when the page drew it. A closed market comes from the trading
 calendar of the symbols' stored bars, so a weekend or holiday is neither a stall nor a
 delayed bar; an
 engine that stopped reporting is Stalled whether the market is open or not. Positions

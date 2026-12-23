@@ -176,7 +176,7 @@ def _overview() -> None:
         st.info("No runs recorded yet. Saved strategy runs and signal analyses appear here.")
         return
     counted = _LATEST_SET if latest else _ALL_SET
-    table = queries.with_health(overview, marks, common.now())
+    table = queries.with_health(overview, marks, common.read_at(overview))
     cols = st.columns(4)
     cols[0].metric(
         "Runs",

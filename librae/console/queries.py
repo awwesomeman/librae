@@ -95,7 +95,7 @@ SIGNAL_RUNS = """
 # engine last recorded a clean stop; a backtest never has one.
 RUN_STATE = """
     SELECT br.mode, br.timeframe, br.poll_seconds, br.last_heartbeat_at, br.stopped_at,
-           rs.halted, rs.last_decision_bar, sp.bankrupt
+           rs.halted, rs.last_decision_bar, sp.bankrupt, now() AS read_at
     FROM backtest_runs br
     LEFT JOIN LATERAL (
       SELECT bool_or((state->>'halted')::boolean) AS halted,
@@ -869,7 +869,7 @@ ACCOUNT_OVERVIEW = """
            le.ts AS last_equity_at, le.equity, le.first_equity, le.gross_exposure,
            le.net_exposure, le.concentration, pc.open_positions, r.poll_seconds, r.last_heartbeat_at,
            r.run_at, r.started_at, r.stopped_at, r.strategy_version, r.code_revision,
-           rs.halted, rs.last_decision_bar, sp.bankrupt
+           rs.halted, rs.last_decision_bar, sp.bankrupt, now() AS read_at
     FROM recent_runs r
     LEFT JOIN latest_equity le ON le.run_id = r.run_id
     LEFT JOIN position_counts pc ON pc.run_id = le.run_id AND pc.account_id = le.account_id

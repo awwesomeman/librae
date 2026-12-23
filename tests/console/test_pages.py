@@ -1183,9 +1183,34 @@ def test_the_status_chip_names_the_state_of_the_run(run_id, state, label, monkey
     assert chip.group(2).startswith(label)
 
 
-def test_a_closed_market_is_not_reported_as_stalled_until_it_reopens(monkeypatch) -> None:
+def test_a_page_slow_to_draw_does_not_call_a_reporting_run_stalled(monkeypatch) -> None:
     from librae.console import common
 
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    # The page reaches the state two minutes after the database read it.
+    late = pd.Timestamp.now(tz="UTC") + pd.Timedelta(minutes=2)
+    monkeypatch.setattr(common, "now", lambda: late)
+    app = _strategy_app().run()
+    assert not app.exception
+    states = re.findall(r"state-(\w+)\"", "".join(e.proto.body for e in app.get("html")))
+    assert "running" in states and "stalled" not in states
+    updated = re.search(r"Updated (\d+) s ago", _html(app, "strategy-head-meta"))
+    assert int(updated.group(1)) < 120
+    directory = _directory(_overview_app()).set_index("run_id")
+    assert directory.loc["run-trend", "status"] == "Running"
+    # Every form of the state read carries the database's time.
+    for sql in (
+        queries.RUN_STATE,
+        queries.ACCOUNT_OVERVIEW,
+        queries.ACCOUNT_OVERVIEW_LATEST,
+        queries.ACCOUNT_OVERVIEW_SIGNALS,
+    ):
+        assert "now() AS read_at" in sql
+
+
+def test_a_closed_market_is_not_reported_as_stalled_until_it_reopens(monkeypatch) -> None:
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
@@ -1196,7 +1221,10 @@ def test_a_closed_market_is_not_reported_as_stalled_until_it_reopens(monkeypatch
         if sql == queries.LATEST_MARKS:
             return frame.assign(ts=friday_night, calendar_id="XTAIFEX", session_mode="extended")
         if sql == queries.RUN_STATE:
-            return frame.assign(last_heartbeat_at=pd.Timestamp("2026-12-05 06:00", tz="UTC"))
+            return frame.assign(
+                last_heartbeat_at=pd.Timestamp("2026-12-05 06:00", tz="UTC"),
+                read_at=pd.Timestamp("2026-12-05 06:00:30", tz="UTC"),
+            )
         return frame
 
     monkeypatch.setattr(db, "query", read)
@@ -1205,18 +1233,16 @@ def test_a_closed_market_is_not_reported_as_stalled_until_it_reopens(monkeypatch
         "common.title_line('run-trend', 'Momentum Trend', 'sim', 'H1')"
     )
     # Saturday morning in Taipei: the weekend, not a stall.
-    monkeypatch.setattr(common, "now", lambda: pd.Timestamp("2026-12-05 06:00:30", tz="UTC"))
     head = _html(AppTest.from_string(script).run(), 'class="strategy-head"')
     assert "state-closed" in head
     assert "Market closed \u00b7 next open Mon 12-07 00:45" in head  # the display zone is UTC
 
     # Monday, hours into the session with no new bar: now it is stalled.
-    monkeypatch.setattr(common, "now", lambda: pd.Timestamp("2026-12-07 03:10", tz="UTC"))
-
     def reporting(sql, params=()):
         frame = read(sql, params)
         if sql == queries.RUN_STATE:
             frame["last_heartbeat_at"] = pd.Timestamp("2026-12-07 03:09:50", tz="UTC")
+            frame["read_at"] = pd.Timestamp("2026-12-07 03:10", tz="UTC")
         return frame
 
     monkeypatch.setattr(db, "query", reporting)
