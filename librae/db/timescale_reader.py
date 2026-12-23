@@ -147,6 +147,13 @@ def load_equity_curve(
     return df
 
 
+def _utc_times(df: pd.DataFrame) -> pd.DataFrame:
+    for column in ("_time", "entry_at"):
+        if not df.empty and column in df.columns:
+            df[column] = pd.to_datetime(df[column], utc=True)
+    return df
+
+
 def load_position_events(
     run_id: str,
     *,
@@ -182,12 +189,7 @@ def load_position_events(
     sql += " ORDER BY ts, length(event_id), event_id"
     with get_conn(dsn) as conn:
         df = pd.read_sql(sql, conn, params=params)
-    if not df.empty:
-        if "_time" in df.columns:
-            df["_time"] = pd.to_datetime(df["_time"], utc=True)
-        if "entry_at" in df.columns:
-            df["entry_at"] = pd.to_datetime(df["entry_at"], utc=True)
-    return df
+    return _utc_times(df)
 
 
 def load_financing_cash_flows(
@@ -211,12 +213,78 @@ def load_financing_cash_flows(
     sql += " ORDER BY account_id, ts, symbol, kind"
     with get_conn(dsn) as conn:
         df = pd.read_sql(sql, conn, params=params)
-    if not df.empty:
-        if "_time" in df.columns:
-            df["_time"] = pd.to_datetime(df["_time"], utc=True)
-        if "entry_at" in df.columns:
-            df["entry_at"] = pd.to_datetime(df["entry_at"], utc=True)
-    return df
+    return _utc_times(df)
+
+
+def get_continued_run(run_id: str, dsn: str | None = None) -> tuple[str, float] | None:
+    """The run that ``run_id`` continues, with the equity it took over from it.
+
+    None for a run that started its own account.
+    """
+    sql = """SELECT detail->>'continued_from', (detail->>'opening_equity')::float8
+             FROM runtime_events
+             WHERE run_id = %s AND event_type = 'state_recovered'
+               AND detail->>'continued_from' IS NOT NULL
+             ORDER BY ts LIMIT 1"""
+    with get_conn(dsn) as conn:
+        cur = conn.cursor()
+        cur.execute(sql, (run_id,))
+        row = cur.fetchone()
+        cur.close()
+    return (row[0], row[1]) if row else None
+
+
+def derive_closed_trades(
+    run_id: str,
+    account_id: str,
+    *,
+    continued_from: str | None,
+) -> pd.DataFrame:
+    """One account's ``closed_trades`` in a run, each trade whole.
+
+    A position the run took over from ``continued_from`` (``get_continued_run``)
+    was opened, and charged financing, in an earlier run: those rows are read
+    too, going back only as far as the open of every position the run touched.
+    The earlier runs' own exits stay theirs, so an exit counts in one run; an
+    order group with exits in two counts as one trade in each.
+    """
+    from librae.core.metrics import closed_trades
+
+    # The readers name the timestamp column ``_time``; closed_trades takes the
+    # tables' own column names.
+    def rows_of(run: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+        return (
+            load_position_events(run, account_id=account_id).rename(columns={"_time": "ts"}),
+            load_financing_cash_flows(run, account_id=account_id).rename(columns={"_time": "ts"}),
+        )
+
+    def positions_of(rows: pd.DataFrame) -> set[tuple[str, datetime]]:
+        return set() if rows.empty else set(zip(rows["symbol"], rows["entry_at"], strict=True))
+
+    def held(rows: pd.DataFrame, positions: set[tuple[str, datetime]]) -> pd.DataFrame:
+        keys = zip(rows["symbol"], rows["entry_at"], strict=True)
+        return rows[[key in positions for key in keys]]
+
+    events, financing = rows_of(run_id)
+    carried = 0
+    while continued_from is not None:
+        opens = events if events.empty else events[events["event_type"] == "open"]
+        taken_over = positions_of(events) | positions_of(financing)
+        taken_over -= positions_of(opens)
+        if not taken_over:
+            break
+        earlier_events, earlier_financing = rows_of(continued_from)
+        if not earlier_events.empty:
+            earlier_events = held(earlier_events, taken_over)
+            events = pd.concat([earlier_events, events], ignore_index=True)
+            carried += len(earlier_events)
+        if not earlier_financing.empty:
+            financing = pd.concat(
+                [held(earlier_financing, taken_over), financing], ignore_index=True
+            )
+        earlier = get_continued_run(continued_from)
+        continued_from = earlier[0] if earlier else None
+    return closed_trades(events, financing, carried_events=carried)
 
 
 def load_signal_events(run_id: str, dsn: str | None = None) -> pd.DataFrame:

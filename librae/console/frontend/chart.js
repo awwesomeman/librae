@@ -38,6 +38,7 @@
   let handles = [];
   let ribbon = null;
   let gapBands = null;
+  let signalWindow = null;
   let fillsHidden = false;
   let markersByTime = new Map();
   // The last span asked for, so one is never asked twice in a row; a view to show once the
@@ -289,11 +290,13 @@
   function setMarkers(markers) {
     hideTip();
     markersByTime = new Map();
-    for (const marker of markers) {
+    // A marker that always shows its text needs no legend entry or tooltip.
+    const unnamed = markers.filter((marker) => isFill(marker) || !marker.text);
+    for (const marker of unnamed) {
       if (!markersByTime.has(marker.time)) markersByTime.set(marker.time, []);
       markersByTime.get(marker.time).push(marker);
     }
-    drawLegend(markers);
+    drawLegend(unnamed);
     // A buy sits below its bar and a sell above it, so no fill covers a candle;
     // anything else sits on its price. The fill's own price stays in the tooltip.
     placed = markers.map((marker) => ({
@@ -333,7 +336,8 @@
     const xs = placed.map(({ point }) => chart.timeScale().timeToCoordinate(point.time));
     const edge = chart.timeScale().width();
     const visible = placed.map(({ text }, index) => {
-      if (!text || xs[index] === null || spacing < MIN_TEXT_SPACING) return false;
+      if (!text || xs[index] === null) return false;
+      if (placed[index].fill && spacing < MIN_TEXT_SPACING) return false;
       // Centred on its marker, the text needs half its width to each edge of the plot.
       let room = 2 * Math.min(xs[index], edge - xs[index]);
       for (const at of [index - 1, index + 1]) {
@@ -475,6 +479,74 @@
     };
   }
 
+  // The stretch measured after a signal, shaded, and a dashed line where the market had been
+  // closed, both named in the plot. A name with no room of its own is left out.
+  function signalPrimitive() {
+    let shown = { window: null, closures: [] };
+    let redraw = () => {};
+    const LINE = 16;
+    const view = {
+      zOrder: () => "bottom",
+      renderer: () => ({
+        draw(target) {
+          target.useMediaCoordinateSpace(({ context, mediaSize }) => {
+            const scale = chart.timeScale();
+            const half = isFinite(barSpacing()) ? barSpacing() / 2 : 0;
+            context.font = '500 12px Inter, system-ui, sans-serif';
+            context.textBaseline = "alphabetic";
+            if (shown.window) {
+              const [a, b] = [scale.timeToCoordinate(shown.window.from), scale.timeToCoordinate(shown.window.to)];
+              if (a !== null && b !== null) {
+                const [left, right] = [Math.max(0, a - half), Math.min(mediaSize.width, b + half)];
+                context.fillStyle = shown.window.color;
+                context.globalAlpha = 0.08;
+                context.fillRect(left, 0, right - left, mediaSize.height);
+                context.globalAlpha = 1;
+                if (context.measureText(shown.window.label).width < right - left) {
+                  context.textAlign = "center";
+                  context.fillText(shown.window.label, (left + right) / 2, LINE);
+                }
+              }
+            }
+            let taken = 0;
+            const lines = shown.closures
+              .map(({ time, label }) => ({ x: scale.timeToCoordinate(time), label }))
+              .filter(({ x }) => x !== null);
+            for (const { x, label } of lines) {
+              const edge = Math.round(x - half) + 0.5;
+              context.strokeStyle = "#8a9aa4";
+              context.setLineDash([3, 4]);
+              context.beginPath();
+              // From below the window's own name.
+              context.moveTo(edge, LINE + 8);
+              context.lineTo(edge, mediaSize.height);
+              context.stroke();
+              context.setLineDash([]);
+              const width = context.measureText(label).width;
+              // Beside its line, on the side with room.
+              const start = edge + 8 + width <= mediaSize.width ? edge + 8 : edge - 8 - width;
+              if (start < taken) continue;
+              context.textAlign = "left";
+              context.fillStyle = "#5a6d7b";
+              context.fillText(label, start, mediaSize.height - 8);
+              taken = start + width + 12;
+            }
+          });
+        },
+      }),
+    };
+    return {
+      paneViews: () => [view],
+      attached: ({ requestUpdate }) => {
+        redraw = requestUpdate;
+      },
+      set(window, closures) {
+        shown = { window: window ?? null, closures: closures ?? [] };
+        redraw();
+      },
+    };
+  }
+
   // A view as times, in the chart's seconds. A logical index past either end of the data is
   // whitespace, which counts in whole bars of the data's step from the nearest point.
   function timeAt(logical) {
@@ -567,7 +639,11 @@
       },
       localization: { locale: "en-US" },
       grid: { vertLines: { color: "#f1f4f6" }, horzLines: { color: "#f1f4f6" } },
-      rightPriceScale: { borderColor: "#e3e9ed" },
+      rightPriceScale: {
+        borderColor: "#e3e9ed",
+        // The names above and below the candles around a signal need room of their own.
+        ...(spec.closures && { scaleMargins: { top: 0.16, bottom: 0.16 } }),
+      },
       timeScale: {
         borderColor: "#e3e9ed",
         timeVisible: true,
@@ -595,6 +671,10 @@
     handles[0].api.attachPrimitive(ribbon);
     gapBands = gapPrimitive();
     handles[0].api.attachPrimitive(gapBands);
+    signalWindow = signalPrimitive();
+    handles[0].api.attachPrimitive(signalWindow);
+    // A chart around one signal has no newest end to go to.
+    document.getElementById("latest").hidden = Boolean(spec.closures);
     chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
       placeMarkers();
       scheduleAsk();
@@ -631,6 +711,7 @@
     });
     ribbon.set(spec.held);
     gapBands.set(spec.gaps);
+    signalWindow.set(spec.window, spec.closures);
     setMarkers(spec.markers);
     setPosition(spec.position);
     const panes = chart.panes();
@@ -647,6 +728,8 @@
       spec.height,
       spec.recent,
       spec.fit_all,
+      // A chart around another signal opens on all of its own bars.
+      spec.closures ? spec.series[0].data[0] : null,
       spec.series.map(({ type, name, pane, color }) => [type, name, pane, color]),
     ]);
     const fresh = nextLayout !== layout;

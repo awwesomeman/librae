@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import importlib
 import json
 import re
@@ -14,7 +15,7 @@ import pytest
 from librae.console import common, db, queries, tz
 from streamlit.testing.v1 import AppTest
 
-from tests.console.signal_samples import RUNS, sample, with_signal_runs
+from tests.console.signal_samples import sample, with_signal_runs
 
 APP = Path(__file__).resolve().parents[2] / "librae" / "console" / "app.py"
 PAGES = ("runs", "strategy", "signal")
@@ -525,11 +526,14 @@ def _signal_app(monkeypatch, name: str) -> AppTest:
 
 
 def _figure_rows(app: AppTest) -> list[list[list[str]]]:
-    """The cells of each table of figures on the page, row by row."""
+    """The cells of each table of figures on the page, row by row, a note after its figure."""
     tables = [e.proto.body for e in app.get("html") if 'class="figures"' in e.proto.body]
     return [
         [
-            re.findall(r"<t[hd][^>]*>([^<]*)</t[hd]>", row)
+            [
+                " ".join(unescape(re.sub(r"<[^>]+>", " ", cell)).split())
+                for cell in re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", row)
+            ]
             for row in re.findall(r"<tr[^>]*>(.*?)</tr>", body.split("<tbody>")[1])
         ]
         for body in tables
@@ -541,49 +545,17 @@ def _page_text(app: AppTest) -> str:
     return " ".join([html, *(c.value for c in app.caption)])
 
 
-@pytest.mark.parametrize("run_id", ["run-signal-direction", "run-signal-volatility"])
-def test_the_signal_page_prints_the_figures_the_queries_work_out(run_id, monkeypatch) -> None:
-    app = _signal_app(monkeypatch, RUNS[run_id])
-    bars, signals = sample(run_id)
-    direction, volatility = _figure_rows(app)
-
-    assert [row[0] for row in direction] == ["1 bar", "4 bars", "12 bars", "24 bars"]
-    for row, ranges, horizon in zip(direction, volatility, queries.SIGNAL_HORIZONS, strict=True):
-        moves = queries.signal_moves(pd.Series(signals["entry"]), bars, horizon, "open")
-        want = queries.signal_summary(moves)
-        shown = [float(cell.rstrip("%")) for cell in row[1:4]]
-        figures = [want["signal_return"], want["usual_return"], want["difference"]]
-        assert shown == pytest.approx([100 * f for f in figures], abs=0.0051)
-        assert row[4] == str(want["signals"])
-        # Both multiples cover the same signals, so their number is there once.
-        assert want["similar_signals"] == want["signals"]
-        assert ranges[1:] == [
-            f"{want['usual_multiple']:.2f}×",
-            str(want["signals"]),
-            f"{want['similar_multiple']:.2f}×",
-        ]
-    # The sentence above each table repeats the row the charts follow.
-    text = _page_text(app)
-    size = direction[-1][3].lstrip("+-")
-    way = "lower" if direction[-1][3].startswith("-") else "higher"
-    assert f"24 bars after a signal, price averages {size} {way} than without one." in text
-    assert (
-        f"Range over 24 bars: {volatility[-1][1]} usual, {volatility[-1][3]} that of similar bars."
-        in text
-    )
-
-
-def _signal_page(monkeypatch, run_id: str, answers: dict[str, pd.DataFrame]) -> AppTest:
-    """The Signal page of ``run_id``, with ``answers`` to some of its queries."""
+def _signal_page(monkeypatch, run_id: str, **changes) -> AppTest:
+    """The Signal page of ``run_id``. ``changes`` alters the rows of the queries it names."""
     from tests.console.sample_data import query
 
-    monkeypatch.setattr(
-        db,
-        "query",
-        lambda sql, params=(): (
-            answers[sql] if sql in answers else with_signal_runs(query)(sql, params)
-        ),
-    )
+    altered = {getattr(queries, name): change for name, change in changes.items()}
+
+    def read(sql, params=()):
+        rows = with_signal_runs(query)(sql, params)
+        return altered[sql](rows) if sql in altered else rows
+
+    monkeypatch.setattr(db, "query", read)
     app = AppTest.from_string(
         "from librae.console import common\n"
         "from librae.console.views import signal\n"
@@ -594,75 +566,340 @@ def _signal_page(monkeypatch, run_id: str, answers: dict[str, pd.DataFrame]) -> 
     return app
 
 
-def test_the_signal_page_says_what_time_it_covers_and_that_a_long_run_goes_back_further(
-    monkeypatch,
-) -> None:
-    bars, _ = sample("run-signal-direction")
-    first, last = (f"{tz.local(ts):%Y-%m-%d %H:%M}" for ts in bars["ts"].iloc[[0, -1]])
-    whole = _page_text(_signal_page(monkeypatch, "run-signal-direction", {}))
-    assert f"Covers {first} to {last}." in whole
-
-    monkeypatch.setattr(queries, "HISTORY_ROWS", len(bars))
-    since = bars["ts"].iloc[0] - pd.Timedelta(days=400)
-    decided = {queries.FIRST_DECISION: pd.DataFrame({"ts": [since]})}
-    text = unescape(_page_text(_signal_page(monkeypatch, "run-signal-direction", decided)))
-    assert (
-        f"Covers {first} to {last}, the run's latest {len(bars):,} bars; "
-        f"it goes back to {tz.local(since):%Y-%m-%d}." in text
-    )
+def _signal_chart(app: AppTest) -> dict:
+    """The spec of the candles around a signal."""
+    (chart,) = app.get("component_instance")
+    return json.loads(chart.proto.json_args)["spec"]
 
 
-def test_the_signal_page_reads_verdict_first_and_keeps_the_rest_where_it_applies(
-    monkeypatch,
-) -> None:
-    app = _signal_app(monkeypatch, "Direction Works")
+def _sampled(monkeypatch, bars: pd.DataFrame, **signals) -> None:
+    """Give every signal run these bars and signals."""
+    from tests.console import signal_samples
+
+    fired = {name: pd.DatetimeIndex(ts) for name, ts in signals.items()}
+    monkeypatch.setattr(signal_samples, "sample", lambda _: (bars, fired))
+
+
+@pytest.mark.parametrize("run_id", ["run-signal-direction", "run-signal-volatility"])
+def test_the_signal_page_prints_the_figures_the_queries_work_out(run_id, monkeypatch) -> None:
+    app = _signal_page(monkeypatch, run_id)
+    bars, signals = sample(run_id)
+    fired, none = signals["entry"], pd.DatetimeIndex([], tz="UTC")
+    at = queries.bars_at_times_of(pd.DatetimeIndex(bars["ts"]), fired, "24/7", None)
+    windows = queries.measure_windows(bars, at, none, "open", 24, "H1")
+    moves = queries.signal_moves(windows, fired, "24/7", 24)
+    summary = queries.signal_summary(moves)
+    average = queries.average_bar(bars, None, none, "open", 24, "H1")
+
+    direction, volatility, _ = _figure_rows(app)
+    lengths = {"1 bar": 1, "6 bars": 6, "12 bars": 12, "24 bars": 24}
+    assert [row[0] for row in direction] == [row[0] for row in volatility] == list(lengths)
+
+    def numbers(cells: list[str]) -> list[float]:
+        return [float(n) for n in re.findall(r"[-\d.]+", " ".join(cells).replace("−", "-"))]
+
+    for row, ranges in zip(direction, volatility, strict=True):
+        want, usual = summary.loc[lengths[row[0]]], average["change"][lengths[row[0]]]
+        figures = [want["change"], usual, want["change"] - usual, want["change_error"]]
+        assert numbers(row[1:]) == pytest.approx([100 * f for f in figures], abs=0.0051)
+        assert numbers(ranges[1:3]) == pytest.approx(
+            [100 * want["range"], 100 * want["usual"]], abs=0.0051
+        )
+        assert numbers(ranges[3:]) == pytest.approx(
+            [want["times"], want["times_error"]], abs=0.0051
+        )
+    text = unescape(_page_text(app))
+    assert f"{summary['rises'][24]:.0%} of signals were followed by a rise" in text
+    assert f"already this volatile: {queries.similar_times(moves):.2f}×." in text
+
+
+@pytest.mark.parametrize("run_id", ["run-signal-direction", "run-signal-rare", "run-signals"])
+def test_a_run_too_long_to_hold_reads_the_same(run_id, monkeypatch) -> None:
+    held = _signal_page(monkeypatch, run_id)
+    db.backtest_query.clear()
+    monkeypatch.setattr(queries, "MOST_BARS", 200)
+    monkeypatch.setattr(queries, "MOST_OTHERS", 10_000)
+    long = _signal_page(monkeypatch, run_id, RUN_BARS=None)
+    assert _page_text(long) == _page_text(held)
+    assert _signal_chart(long) == _signal_chart(held)
+    figures = [[json.loads(c.proto.spec) for c in app.get("plotly_chart")] for app in (long, held)]
+    assert figures[0] == figures[1]
+
+
+def test_a_long_runs_averages_say_what_they_are_taken_over(monkeypatch) -> None:
+    monkeypatch.setattr(queries, "MOST_BARS", 1_000)
+    monkeypatch.setattr(queries, "MOST_OTHERS", 1_500)
+    monkeypatch.setattr(queries, "AVERAGE_BARS", 1_000)
+    text = unescape(_page_text(_signal_page(monkeypatch, "run-signal-volatility")))
+    assert "Average bar: one in every 7 bars in this run, with or without a signal." in text
+    assert "The usual range is from a random sample of the bars at these times of day." in text
+    assert "already this volatile" not in text
+    assert "<p>No clear difference from the average bar</p>" in text
+    assert "<p>More than usual</p>" in text
+
+
+def test_a_sample_is_not_split_over_time_and_the_page_says_why(monkeypatch) -> None:
+    for name, most in (("MOST_BARS", 1_000), ("MOST_OTHERS", 1_500)):
+        monkeypatch.setattr(queries, name, most)
+    app = _signal_page(monkeypatch, "run-signal-direction")
+    app.number_input(key="librae_signal_ahead_run-signal-direction_BTCUSDT").set_value(3).run()
+    tables = _figure_rows(app)
+    why = "Not shown over time for this run: what is usual comes from a random sample of its bars"
+    assert why not in _page_text(app) and len(app.get("plotly_chart")) == 2
+    app.segmented_control(key="librae_signal_view").set_value("Over time").run()
+    assert not app.exception
     text = _page_text(app)
+    assert f"{why}, too few to split into 5 groups." in text
+    assert "each compared with the same time of day in its own period" not in text
+    # The change after each group is measured on the signals alone, and stays.
+    (chart,) = app.get("plotly_chart")
+    assert max(len(trace["x"]) for trace in json.loads(chart.proto.spec)["data"]) == 5
+    assert "Signals split into 5 equal groups" in text and _figure_rows(app) == tables
+
+
+def test_an_average_over_some_bars_widens_the_interval_by_its_own_error(monkeypatch) -> None:
+    def far_off(rows: pd.DataFrame) -> pd.DataFrame:
+        return rows.assign(deviation=100 * rows["deviation"])
+
+    monkeypatch.setattr(queries, "MOST_BARS", 1_000)
+    monkeypatch.setattr(queries, "AVERAGE_BARS", 1_000)
+    app = _signal_page(monkeypatch, "run-signal-direction")
+    assert "<p>Higher than after the average bar</p>" in _page_text(app)
+    db.backtest_query.clear()
+    app = _signal_page(monkeypatch, "run-signal-direction", AVERAGE_BAR=far_off)
+    assert "<p>No clear difference from the average bar</p>" in _page_text(app)
+    assert "At 24 bars the dashed line is inside it" in _page_text(app)
+    difference, error = (float(n) for n in re.findall(r"[\d.]+", _figure_rows(app)[0][-1][3]))
+    assert error > difference
+    # And so are each group's.
+    app.number_input(key="librae_signal_ahead_run-signal-direction_BTCUSDT").set_value(3).run()
+    app.segmented_control(key="librae_signal_view").set_value("Over time").run()
+    figure = json.loads(app.get("plotly_chart")[0].proto.spec)
+    (trace,) = [each for each in figure["data"] if "error_y" in each]
+    values, errors = (
+        np.frombuffer(base64.b64decode(each["bdata"]), each["dtype"])
+        for each in (trace["y"], trace["error_y"]["array"])
+    )
+    assert len(values) == 5 and (abs(values) < errors).all()
+
+
+def test_the_signal_page_answers_from_the_interval_and_keeps_its_order(monkeypatch) -> None:
+    app = _signal_page(monkeypatch, "run-signal-direction")
+    text = unescape(_page_text(app))
     parts = [
         "strategy-title",
-        "Covers ",
-        "price averages",
-        "Direction</h2>",
-        "Volatility</h2>",
-        "Price</h2>",
-        "Latest Signals</h2>",
+        "Price around a signal</h2>",
+        "What usually happens next</h2>",
+        "Measured on all 200 signals, 2026-01-04 to 2026-11-27.",
+        "Average bar: every bar in this run, with or without a signal.",
+        "Which way does price go?</h3><p>Higher than after the average bar</p>",
+        "How much does price move?</h3><p>No clear difference from usual</p>",
+        "Latest signals</h2>",
     ]
     assert [text.find(part) for part in parts] == sorted(text.find(part) for part in parts)
     assert all(part in text for part in parts)
+    assert "At 24 bars the dashed line is outside it" in text
+    assert len(app.get("plotly_chart")) == 2
     # The page is not about the account, on its cards either.
     assert "Total Return" not in text and "Equity" not in text
-    # A backtest's last signal is only where its data ends.
-    assert [m.label for m in app.metric] == ["Signals"]
-    assert app.selectbox(key="librae_signal_price").options == ["Open", "Close"]
-    assert "= 1 day" in text  # 24 hourly bars of a market that never closes
+
+    text = unescape(_page_text(_signal_page(monkeypatch, "run-signal-volatility")))
+    assert "<p>No clear difference from the average bar</p>" in text
+    assert "<p>More than usual</p>" in text
+    assert "At 24 bars the dashed line is inside it" in text
 
 
-def test_a_second_count_of_signals_shows_only_where_it_differs(monkeypatch) -> None:
-    assert [len(row) for row in _figure_rows(_signal_app(monkeypatch, "Direction Works"))[1]] == (
-        [4] * 4
+def test_a_rise_smaller_than_the_average_bars_is_not_called_a_fall(monkeypatch) -> None:
+    """Price rises after every bar, and less after a signal."""
+    bars, signals = sample("run-signal-random")
+    held = np.zeros(len(bars))
+    for place in bars.index[bars["ts"].isin(signals["entry"])]:
+        held[place + 1 : place + 13] = 1
+    rising = np.exp(np.cumsum(0.002 - 0.001 * held))
+    bars = bars.assign(**{name: bars[name] * rising for name in ("open", "high", "low", "close")})
+    _sampled(monkeypatch, bars, **signals)
+    app = _signal_page(monkeypatch, "run-signal-random")
+    (*_, (_, after, _, difference)), *_ = _figure_rows(app)
+    assert after.startswith("+") and difference.startswith("−")
+    text = _page_text(app)
+    assert "<p>Lower than after the average bar</p>" in text and "fall" not in text
+
+
+def test_only_the_chosen_length_decides_the_answer(monkeypatch) -> None:
+    """At 12 bars the drift stands out of the noise; from close to 200 bars it no longer does."""
+    app = _signal_page(monkeypatch, "run-signal-direction")
+    app.number_input(key="librae_signal_ahead_run-signal-direction_BTCUSDT").set_value(200).run()
+    assert not app.exception
+    direction, *_ = _figure_rows(app)
+    assert [row[0] for row in direction] == ["1 bar", "50 bars", "100 bars", "200 bars"]
+    difference, error = (float(n) for n in re.findall(r"[\d.]+", direction[0][3]))
+    assert difference > error  # one bar ahead, on its own, would be called a rise
+    assert "<p>No clear difference from the average bar</p>" in _page_text(app)
+
+
+def test_the_signals_are_measured_as_far_as_the_run_holds(monkeypatch) -> None:
+    def held(rows: pd.DataFrame) -> pd.DataFrame:
+        return rows.assign(median_held=40.0)
+
+    app = _signal_page(monkeypatch, "run-signal-direction", SIGNAL_TRADES=held)
+    ahead = app.number_input(key="librae_signal_ahead_run-signal-direction_BTCUSDT")
+    assert ahead.value == 40
+    assert [row[0] for row in _figure_rows(app)[0]] == ["1 bar", "10 bars", "20 bars", "40 bars"]
+    assert "bars (40 h)" in _page_text(app)
+    # Two bars leave no quarter or half to list.
+    ahead.set_value(2).run()
+    assert [row[0] for row in _figure_rows(app)[0]] == ["1 bar", "2 bars"]
+    ahead.set_value(1).run()
+    assert not app.exception
+    assert [row[0] for row in _figure_rows(app)[1]] == ["1 bar"]
+
+
+def test_over_time_splits_the_same_signals_into_equal_groups(monkeypatch) -> None:
+    app = _signal_page(monkeypatch, "run-signal-direction")
+    app.number_input(key="librae_signal_ahead_run-signal-direction_BTCUSDT").set_value(3).run()
+    tables = _figure_rows(app)
+    app.segmented_control(key="librae_signal_view").set_value("Over time").run()
+    assert not app.exception
+    text = _page_text(app)
+    # Six groups of 33 would do, but for the signals that overlap; five have 30 without them.
+    assert "Signals split into 5 equal groups, oldest first, 3 bars later. Above the line" in text
+    assert "The same 5 groups, each compared with the same time of day in its own period." in text
+    figures = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
+    for figure in figures:
+        assert max(len(trace["x"]) for trace in figure["data"]) == 5
+    assert _figure_rows(app) == tables
+
+
+def _choices(positive: int, negative: int, *, long: bool, short: bool) -> list[tuple]:
+    from librae.console.views import signals
+
+    recorded = pd.DataFrame(
+        {"signal_type": ["entry", "exit"], "positive": positive, "negative": negative}
     )
-    from tests.console import signal_samples
+    found = signals.choices(recorded, long=long, short=short)
+    return [(each.label, each.side, each.sells, each.mixed) for each in found]
 
+
+def test_a_signals_button_says_whether_it_buys_or_sells() -> None:
+    assert _choices(5, 0, long=True, short=False) == [
+        ("Entry (buy)", 0, False, False),
+        ("Exit (sell)", 0, True, False),
+    ]
+    # A run that only sells short stores 1.0 too, and is not to be shown as buying.
+    assert _choices(5, 0, long=False, short=True) == [
+        ("Entry (sell)", 0, True, False),
+        ("Exit (buy)", 0, False, False),
+    ]
+    # The sign tells the sides apart wherever a run stores it.
+    assert _choices(5, 2, long=True, short=True) == [
+        ("Entry (buy)", 1, False, False),
+        ("Entry (sell)", -1, True, False),
+        ("Exit (sell)", 1, True, False),
+        ("Exit (buy)", -1, False, False),
+    ]
+    assert _choices(0, 2, long=False, short=True)[0] == ("Entry (sell)", -1, True, False)
+    assert [mixed for *_, mixed in _choices(5, 0, long=True, short=True)] == [True, True]
+    assert _choices(5, 0, long=False, short=False)[0] == ("Entry", 0, False, False)
+
+
+def test_signals_that_cannot_be_told_apart_are_said_to_be_mixed(monkeypatch) -> None:
+    def both(rows: pd.DataFrame) -> pd.DataFrame:
+        return rows.assign(long=True, short=True)
+
+    mixed = _signal_page(monkeypatch, "run-signal-direction", SIGNAL_TRADES=both)
+    assert "Long and short signals are mixed here." in _page_text(mixed)
+    assert "mixed" not in _page_text(_signal_page(monkeypatch, "run-signal-direction"))
+
+
+def test_a_short_run_reads_as_selling_and_its_prices_are_not_turned_over(monkeypatch) -> None:
+    long = _signal_page(monkeypatch, "run-signal-direction")
+    short = _signal_page(
+        monkeypatch, "run-signal-direction", SIGNAL_TRADES=lambda rows: rows.assign(short=True)
+    )
+    text = _page_text(short)
+    assert "Entry (sell)" in text and "Entry (buy)" not in text
+    assert "For a sell signal, a fall afterwards is what you want." in text
+    assert _figure_rows(short) == _figure_rows(long)
+    assert _signal_chart(short)["markers"][0]["shape"] == "arrowDown"
+    assert _signal_chart(long)["markers"][0]["shape"] == "arrowUp"
+
+
+def test_a_run_with_two_signals_lets_you_choose_and_one_with_one_names_it(monkeypatch) -> None:
+    one = _signal_page(monkeypatch, "run-signal-direction")
+    assert not [w for w in one.segmented_control if w.label == "Signal"]
+    assert '<span class="field-value">Entry</span>' in _page_text(one)
+
+    two = _signal_page(monkeypatch, "run-signal-both")
+    (choice,) = [w for w in two.segmented_control if w.label == "Signal"]
+    assert choice.options == ["Entry", "Exit"]
+    entry = _figure_rows(two)
+    choice.set_value("Exit").run()
+    assert not two.exception and _figure_rows(two) != entry
+
+
+def test_each_symbol_of_a_run_is_measured_on_its_own_bars(monkeypatch) -> None:
+    def two(rows: pd.DataFrame) -> pd.DataFrame:
+        return pd.concat([rows, rows.assign(symbol="ETHUSDT", positive=3)], ignore_index=True)
+
+    app = _signal_page(
+        monkeypatch,
+        "run-signal-direction",
+        SIGNAL_SYMBOLS=two,
+        LATEST_MARKS=lambda rows: pd.concat([rows, rows.assign(symbol="ETHUSDT")]),
+    )
+    symbols = app.selectbox(key="librae_signal_symbol_run-signal-direction")
+    assert symbols.options == ["BTCUSDT", "ETHUSDT"]
+    reads = []
+    read = db.query
+    monkeypatch.setattr(
+        db, "query", lambda sql, params=(): reads.append(params) or read(sql, params)
+    )
+    symbols.set_value("ETHUSDT").run()
+    assert not app.exception
+    assert any("ETHUSDT" in params for params in reads)
+    assert not any("BTCUSDT" in params for params in reads)
+
+
+def test_the_price_chart_opens_on_the_latest_signal_it_can_measure(monkeypatch) -> None:
+    app = _signal_page(monkeypatch, "run-signals")
+    # The last eight signals of this run have fewer than 24 bars after them.
+    assert ", signal 69 of 77" in _page_text(app)
+    chart = _signal_chart(app)
+    assert chart["window"]["label"] == "24 bars after the signal"
+    hour = 3600
+    assert chart["window"]["from"] - chart["markers"][0]["time"] == hour
+    assert chart["window"]["to"] - chart["window"]["from"] == 24 * hour
+    assert len(chart["series"][0]["data"]) <= sum(queries.bars_around(24))
+
+    app.button(key="librae_signal_previous").click().run()
+    assert ", signal 68 of 77" in _page_text(app)
+    for _ in range(9):
+        app.button(key="librae_signal_next").click().run()
+    assert ", signal 77 of 77" in _page_text(app)
+    assert app.button(key="librae_signal_next").disabled
+    assert re.fullmatch(r"\d of 24 bars after the signal", _signal_chart(app)["window"]["label"])
+
+
+def test_more_signals_than_bars_averaged_still_leaves_bars_to_compare_with(monkeypatch) -> None:
+    """The average bar of a long run is taken over a seventh of its bars, the signals over all."""
     bars, _ = sample("run-signal-random")
-    # The first signals come before there are enough bars to say how volatile it was.
-    early = (bars, {"entry": pd.DatetimeIndex(bars["ts"].iloc[2:400:7])})
-    monkeypatch.setattr(signal_samples, "sample", lambda _: early)
-    table = _figure_rows(_signal_app(monkeypatch, "Random Signal"))[1]
-    assert all(len(row) == 5 and row[2] != row[4] for row in table)
+    _sampled(monkeypatch, bars, entry=bars["ts"].iloc[100:7900:4])
+    monkeypatch.setattr(queries, "MOST_BARS", 1_000)
+    monkeypatch.setattr(queries, "AVERAGE_BARS", 1_000)
+    text = _page_text(_signal_page(monkeypatch, "run-signal-random"))
+    assert "one in every 7 bars" in text and "Nothing to compare with" not in text
 
 
-def test_a_futures_run_leaves_out_what_crosses_a_contract_change(monkeypatch) -> None:
+def test_a_long_runs_newest_signals_are_drawn_before_all_are_measured(monkeypatch) -> None:
     from tests.console.sample_data import query
 
-    since = pd.Timestamp("2026-11-18 05:00", tz="UTC")  # half an hour before November's last trade
-    latest = [since + pd.Timedelta(minutes=20)]
+    monkeypatch.setattr(queries, "MOST_BARS", 1_000)
+    reads: list[tuple[str, pd.DataFrame]] = []
 
     def read(sql, params=()):
-        frame = with_signal_runs(query)(sql, params)
-        if sql == queries.SIGNAL_RUNS:
-            return frame.assign(mode="sim")  # a backtest shows no Since Last Signal
-        if sql == queries.LATEST_MARKS:
-            return frame.assign(ts=latest[0], calendar_id="XTAIFEX")
-        return frame.assign(ts=since) if sql == queries.SIGNAL_REFERENCE else frame
+        rows = with_signal_runs(query)(sql, params)
+        reads.append((sql, rows))
+        return rows
 
     monkeypatch.setattr(db, "query", read)
     app = AppTest.from_string(
@@ -672,118 +909,179 @@ def test_a_futures_run_leaves_out_what_crosses_a_contract_change(monkeypatch) ->
         "common.sidebar()\nsignal.render()",
     ).run()
     assert not app.exception
+    names = {getattr(queries, n): n for n in ("BARS_AROUND", "SIGNAL_WINDOWS", "AVERAGE_BAR")}
 
-    def since_last_signal():
-        return next(m.value for m in app.metric if m.label == "Since Last Signal")
+    def slow() -> list[tuple[str, bool]]:
+        """The slow reads so far, and which measured more than the newest signals."""
+        return [
+            (names[sql], sql == queries.SIGNAL_WINDOWS and len(rows) > 50)
+            for sql, rows in reads
+            if sql in names
+        ]
 
-    assert since_last_signal().endswith("%")
-    latest[0] = since + pd.Timedelta(minutes=30)
-    app.run()
-    assert since_last_signal() == "–"
-    app.number_input(key="librae_signal_n").set_value(24 * 40).run()
-    assert any("on the same futures contract" in info.value for info in app.info)
-
-
-def test_a_horizon_of_ones_own_joins_the_table_and_drives_the_sentences(monkeypatch) -> None:
-    app = _signal_app(monkeypatch, "Direction Works")
-    app.number_input(key="librae_signal_n").set_value(6).run()
-
-    assert not app.exception
-    assert [row[0] for row in _figure_rows(app)[0]] == [
-        "1 bar",
-        "4 bars",
-        "6 bars",
-        "12 bars",
-        "24 bars",
-    ]
-    assert "6 bars after a signal, price averages" in _page_text(app)
+    everything = [("SIGNAL_WINDOWS", True), ("AVERAGE_BAR", False)]
+    assert slow() == [("SIGNAL_WINDOWS", False), ("BARS_AROUND", False), *everything]
+    assert not any(sql == queries.RUN_BARS for sql, _ in reads)
+    (around,) = [rows for sql, rows in reads if sql == queries.BARS_AROUND]
+    assert len(around) == sum(queries.bars_around(24))
+    # A backtest's rows stay as they are, so what was measured is not read again.
+    reads.clear()
+    app.button(key="librae_signal_previous").click().run()
+    assert slow() == [("BARS_AROUND", False)]
+    app.segmented_control(key="librae_signal_view").set_value("Over time").run()
+    assert not app.exception and slow() == [("BARS_AROUND", False)]
 
 
-def test_a_run_with_one_signal_calls_it_signal_and_one_with_two_lets_you_choose(
-    monkeypatch,
-) -> None:
-    one = _signal_app(monkeypatch, "Direction Works")
-    assert "librae_signal_type" not in [w.key for w in one.segmented_control]
-    drawn = _page_text(one) + "".join(c.proto.json_args for c in one.get("component_instance"))
-    assert "Signal" in drawn and "Entry" not in drawn
-
-    two = _signal_app(monkeypatch, "Two Signals")
-    assert two.segmented_control(key="librae_signal_type").options == ["Entry", "Exit"]
-    entry = _figure_rows(two)
-    two.segmented_control(key="librae_signal_type").set_value("exit").run()
-    assert not two.exception
-    assert _figure_rows(two) != entry
-
-
-def test_a_run_with_few_signals_says_they_are_too_few_to_judge(monkeypatch) -> None:
-    app = _signal_app(monkeypatch, "Rare Signal")
-    text = _page_text(app)
-    assert text.count("Only 6 signals: too few to judge.") == 1
-    assert "The chart needs 50 signals" in text
-    assert "The chart starts at 30 non-overlapping windows" in text
-    assert "too few" not in _page_text(_signal_app(monkeypatch, "Random Signal"))
-
-
-@pytest.mark.parametrize("every_bar", [False, True])
-def test_a_burst_of_signals_is_too_few_however_many_there_are(every_bar, monkeypatch) -> None:
-    from tests.console import signal_samples
-
+def test_the_newest_measured_signal_is_found_behind_many_that_are_not(monkeypatch) -> None:
     bars, _ = sample("run-signal-random")
-    if every_bar:  # nothing to compare with, and still too few
-        bars = bars.tail(100)
-    burst = pd.DatetimeIndex(bars["ts"] if every_bar else bars["ts"].iloc[500:540])
-    monkeypatch.setattr(signal_samples, "sample", lambda _: (bars, {"entry": burst}))
-    text = _page_text(_signal_app(monkeypatch, "Random Signal"))
-    assert ("Nothing to compare with" in text) == every_bar
-    windows, signals = (4, 75) if every_bar else (2, 40)
-    assert (
-        f"Only {windows} non-overlapping windows among {signals} signals: too few to judge." in text
+    # The last 70 signals wait for bars that have not come.
+    _sampled(monkeypatch, bars, entry=bars["ts"].iloc[[*range(100, 400, 3), *range(7930, 8000)]])
+    texts = []
+    for most in (100_000, 1_000):
+        monkeypatch.setattr(queries, "MOST_BARS", most)
+        app = _signal_page(
+            monkeypatch, "run-signal-random", SIGNAL_RUNS=lambda rows: rows.assign(mode="sim")
+        )
+        app.number_input(key="librae_signal_ahead_run-signal-random_BTCUSDT").set_value(100).run()
+        texts.append(_page_text(app))
+    assert all(", signal 100 of 170" in text for text in texts)
+
+
+def test_a_long_look_ahead_is_drawn_in_coarser_candles(monkeypatch) -> None:
+    app = _signal_page(monkeypatch, "run-signal-direction")
+    assert not any("candle" in c.value for c in app.caption)
+    app.number_input(key="librae_signal_ahead_run-signal-direction_BTCUSDT").set_value(400).run()
+    assert not app.exception
+    assert any(c.value == "Each candle covers 4 h." for c in app.caption)
+    assert len(_signal_chart(app)["series"][0]["data"]) <= queries.SIGNAL_CANDLES
+
+
+@pytest.mark.parametrize("mode", ["backtest", "sim"])
+def test_too_few_signals_get_no_answer_interval_or_chart(mode, monkeypatch) -> None:
+    app = _signal_page(
+        monkeypatch, "run-signal-rare", SIGNAL_RUNS=lambda rows: rows.assign(mode=mode)
     )
+    text = unescape(_page_text(app))
+    count = "6 signals so far" if mode == "sim" else "6 signals"
+    assert f"<strong>Too few to judge:</strong> {count}, at least 30 needed." in text
+    assert text.count("<p>Not enough signals yet</p>") == 2
+    assert text.count("The chart appears after 30 signals.") == 2
+    assert not app.get("plotly_chart") and "Shaded" not in text
+    assert not [w for w in app.segmented_control if w.key == "librae_signal_view"]
+    direction, volatility, _ = _figure_rows(app)
+    assert all(row[1] != "–" and row[2] != "–" for row in (*direction, *volatility))
+    assert all(row[3] == "–" for row in (*direction, *volatility))
+    assert "Too few" not in _page_text(_signal_page(monkeypatch, "run-signal-random"))
+
+
+@pytest.mark.parametrize(
+    ("fired", "why"),
+    [
+        (slice(500, 540), "only 2 of 40 signals are more than 24 bars apart"),
+        (slice(-40, None), "15 of 40 signals have 24 bars after them"),
+    ],
+)
+def test_enough_signals_can_still_be_too_few_to_judge(fired, why, monkeypatch) -> None:
+    bars, _ = sample("run-signal-random")
+    _sampled(monkeypatch, bars, entry=bars["ts"].iloc[fired])
+    text = _page_text(_signal_page(monkeypatch, "run-signal-random"))
+    assert f"{why}, at least 30 needed." in text
 
 
 def test_a_sims_warmup_is_not_what_its_signals_are_compared_with(monkeypatch) -> None:
     """A sim whose signal fired on every bar it decided has nothing to compare it with."""
-    from tests.console import signal_samples
-    from tests.console.sample_data import query
-
     bars, _ = sample("run-signal-random")
     decided = bars["ts"].iloc[-1000:]
-    everywhere = (bars, {"entry": pd.DatetimeIndex(decided)})
-    monkeypatch.setattr(signal_samples, "sample", lambda _: everywhere)
-
-    def read(sql, params=()):
-        if sql == queries.FIRST_DECISION:
-            return pd.DataFrame({"ts": [decided.iloc[0]]})
-        return with_signal_runs(query)(sql, params)
-
-    monkeypatch.setattr(db, "query", read)
-    app = AppTest.from_string(
-        "from librae.console import common\n"
-        "from librae.console.views import signal\n"
-        "common.request_signal('run-signal-random')\n"
-        "common.sidebar()\nsignal.render()",
-    ).run()
-    assert not app.exception
-    assert all(row[2:4] == ["–", "–"] for row in _figure_rows(app)[0])
-    assert "Nothing to compare with" in _page_text(app)
-    # Nor do the figures cover the time before it decided.
-    assert f"Covers {tz.local(decided.iloc[0]):%Y-%m-%d %H:%M} to " in _page_text(app)
+    _sampled(monkeypatch, bars, entry=decided)
+    app = _signal_page(
+        monkeypatch,
+        "run-signal-random",
+        FIRST_DECISION=lambda _: pd.DataFrame({"ts": [decided.iloc[0]]}),
+    )
+    direction, volatility, _ = _figure_rows(app)
+    assert all(row[2:4] == ["–", "–"] and row[1] != "–" for row in (*direction, *volatility))
+    text = _page_text(app)
+    assert text.count("<p>Nothing to compare with</p>") == 2
+    assert f"975 of 1,000 signals, {tz.local(decided.iloc[0]):%Y-%m-%d} to " in text
 
 
-def test_signals_on_every_bar_leave_nothing_to_compare_with(monkeypatch) -> None:
-    from tests.console import signal_samples
+def test_a_window_across_a_futures_contract_change_is_left_out_and_said(monkeypatch) -> None:
+    def futures(rows: pd.DataFrame) -> pd.DataFrame:
+        return rows.assign(calendar_id="XTAIFEX", session_mode="extended")
 
+    text = _page_text(_signal_page(monkeypatch, "run-signal-direction", LATEST_MARKS=futures))
+    found = re.search(r"Measured on (\d+) of 200 signals", text)
+    crossing = re.search(r"(\d+) left out: a futures contract change falls within their 24", text)
+    assert int(found[1]) + int(crossing[1]) == 200 and int(crossing[1]) > 0
+
+
+def test_signals_left_out_for_a_contract_change_are_not_said_to_lack_bars(monkeypatch) -> None:
+    """All of them fire within 24 bars of a change, with months of bars to come."""
     bars, _ = sample("run-signal-random")
-    everywhere = (bars, {"entry": pd.DatetimeIndex(bars["ts"])})
-    monkeypatch.setattr(signal_samples, "sample", lambda _: everywhere)
-    app = _signal_app(monkeypatch, "Random Signal")
+    changes = queries.contract_changes(bars["ts"], "XTAIFEX", rolled=False)
+    before = bars["ts"].searchsorted(changes[2:10])
+    fired = bars["ts"].iloc[np.add.outer(before, np.arange(-20, -2)).ravel()]
+    _sampled(monkeypatch, bars, entry=fired)
 
-    (direction,) = _figure_rows(app)
-    assert all(row[2:4] == ["–", "–"] and row[1] != "–" for row in direction)
-    text = unescape(_page_text(app))
-    assert "Nothing to compare with: every bar" in text
-    assert "could be the market's own moves" in text and "too few" not in text
-    assert "librae_signal_k" not in [w.key for w in app.number_input]
+    def futures(rows: pd.DataFrame) -> pd.DataFrame:
+        return rows.assign(calendar_id="XTAIFEX", session_mode="extended")
+
+    text = _page_text(_signal_page(monkeypatch, "run-signal-random", LATEST_MARKS=futures))
+    assert "0 of 144 signals can be measured over 24 bars, at least 30 needed." in text
+    assert "144 left out: a futures contract change falls within their 24 bars." in text
+
+
+def test_the_latest_signals_say_what_became_of_each(monkeypatch) -> None:
+    ended = _figure_rows(_signal_page(monkeypatch, "run-signals"))[-1]
+    assert len(ended) == 5
+    # A backtest's last signal is only where its data ends.
+    assert all(row[2:] == ["Run ended first", "–", "–"] for row in ended)
+
+    def sim(rows: pd.DataFrame) -> pd.DataFrame:
+        return rows.assign(mode="sim")
+
+    newest, *older = _figure_rows(_signal_page(monkeypatch, "run-signals", SIGNAL_RUNS=sim))[-1]
+    assert newest[0].endswith(" ago") and not any(row[0].endswith("ago") for row in older)
+    assert all(row[2].endswith(" so far") and row[3].endswith("%") for row in (newest, *older))
+
+    done = _figure_rows(_signal_page(monkeypatch, "run-signal-direction"))[-1]
+    assert all(re.fullmatch(r"[+−][\d.]+%", row[3]) for row in done)
+
+
+def test_a_sims_signal_on_its_newest_bar_waits_for_the_next(monkeypatch) -> None:
+    bars, signals = sample("run-signal-random")
+    _sampled(monkeypatch, bars, entry=[*signals["entry"], bars["ts"].iloc[-1]])
+    app = _signal_page(
+        monkeypatch, "run-signal-random", SIGNAL_RUNS=lambda rows: rows.assign(mode="sim")
+    )
+    newest = _figure_rows(app)[-1][0]
+    assert newest[1:] == ["–", "Waiting for the next bar", "–", "–"]
+    app.button(key="librae_signal_next").click().run()
+    assert not app.exception and _signal_chart(app)["window"] is None
+
+
+@pytest.mark.parametrize(
+    ("changes", "says"),
+    [
+        ({"SIGNAL_SYMBOLS": lambda rows: rows.head(0)}, "This run recorded no signals."),
+        ({"LATEST_MARKS": lambda rows: rows.head(0)}, "This run stored no bars for this symbol"),
+        ({"RUN_SIGNALS": lambda rows: rows.head(0)}, "None of these signals falls on a bar"),
+    ],
+)
+def test_a_run_without_signals_or_bars_says_so(changes, says, monkeypatch) -> None:
+    app = _signal_page(monkeypatch, "run-signal-direction", **changes)
+    assert any(says in info.value for info in app.info)
+    assert not app.get("plotly_chart") and not app.get("component_instance")
+
+
+@pytest.mark.parametrize("bars_stored", [2, 30])
+def test_a_run_with_hardly_any_bars_still_draws(bars_stored, monkeypatch) -> None:
+    bars, _ = sample("run-signal-random")
+    bars = bars.head(bars_stored)
+    _sampled(monkeypatch, bars, entry=bars["ts"].iloc[[0, -1]])
+    app = _signal_page(monkeypatch, "run-signal-random")
+    assert "2 signals, at least 30 needed." in _page_text(app)
+    assert len(_figure_rows(app)) == 3
 
 
 def test_signal_analysis_keeps_its_own_selection_and_never_reads_accounts(monkeypatch) -> None:
@@ -833,12 +1131,14 @@ def test_signal_analysis_keeps_its_own_selection_and_never_reads_accounts(monkey
 @pytest.mark.parametrize(
     ("timed_out", "message", "still_drawn"),
     [
-        (queries.RECENT_MARKS_SIGNALS, "The strategy cards are not shown", "Direction"),
-        (queries.ACCOUNT_OVERVIEW_SIGNALS, "The strategy cards are not shown", "Direction"),
-        (queries.RUN_BARS, "The signal measurements are not shown", "Latest Signals"),
-        (queries.SIGNAL_SUMMARY, "The latest signals are not shown", "Direction"),
-        (queries.SIGNAL_SYMBOLS, "The signal runs are not shown", "Direction Works"),
-        (queries.SIGNAL_RUNS, "The signal runs are not shown", "Signal"),
+        ("RECENT_MARKS_SIGNALS", "The strategy cards are not shown", "Which way"),
+        ("ACCOUNT_OVERVIEW_SIGNALS", "The strategy cards are not shown", "Which way"),
+        ("SIGNAL_BARS", "The signal measurements are not shown", "Direction Works"),
+        ("SIGNAL_WINDOWS", "The signal measurements are not shown", "Direction Works"),
+        ("AVERAGE_BAR", "The averages after a signal are not shown", "Latest signals"),
+        ("BARS_AROUND", "The prices around the signal are not shown", "Which way"),
+        ("SIGNAL_SYMBOLS", "The signal runs are not shown", "Direction Works"),
+        ("SIGNAL_RUNS", "The signal runs are not shown", "Signal"),
     ],
 )
 def test_a_timed_out_read_names_what_is_missing_and_leaves_the_rest_of_the_page(
@@ -848,8 +1148,10 @@ def test_a_timed_out_read_names_what_is_missing_and_leaves_the_rest_of_the_page(
 
     from tests.console.sample_data import query
 
+    monkeypatch.setattr(queries, "MOST_BARS", 1_000)  # so that it is read as a long run is
+
     def read(sql, params=()):
-        if sql == timed_out:
+        if sql == getattr(queries, timed_out):
             raise QueryCanceled("canceling statement due to statement timeout")
         return with_signal_runs(query)(sql, params)
 
@@ -3158,11 +3460,8 @@ def test_every_hover_the_pages_draw_follows_the_hover_format(monkeypatch) -> Non
     shown += _drawn_hovers(_signal_app(monkeypatch, "Two Signals"))
 
     hovers = set(built) | {unescape(text) for text in shown}
-    # The signal, event, header and control hovers are among them, not only the tables'.
+    # The event, header and control hovers are among them, not only the tables'.
     for part in (
-        "Price change since the latest signal",
-        "Average return after a signal",
-        "Which of the strategy's two signals to measure",
         "state_recovered",
         "Check interval",
         "Reload the whole page",

@@ -58,9 +58,6 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .page-topline { display: flex; justify-content: space-between; gap: 1rem; color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 .breadcrumb-slash { margin: 0 .65rem; color: var(--text-muted); }
 .page-description { color: var(--text-secondary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); margin: var(--space-4) 0 var(--space-2); }
-.verdict { margin: var(--space-2) 0 0; }
-.verdict p { margin: 0; color: var(--text-secondary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
-.verdict p:first-child { color: var(--text-primary); font-size: var(--fs-section); font-weight: var(--fw-section); line-height: var(--lh-section); }
 .section-heading { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-4); margin: var(--space-4) 0 0; }
 [data-testid="stHeading"] { margin-top: var(--space-4); }
 .section-heading.inline { margin: 0; }
@@ -183,24 +180,41 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .kpi.up .kpi-value, .card-return.up { color: var(--gain); }
 .kpi.down .kpi-value, .card-return.down { color: var(--loss); }
 .card-return { color: var(--text-muted); font-size: var(--fs-body); font-weight: var(--fw-section); line-height: var(--lh-body); }
-/* A few rows of figures read as text. The answer columns are heavier than those that support
-   them; the chosen row takes the chosen card's wash. A heading's tooltip opens from the table's
-   left edge, under the headings, so it stays on a phone's screen whichever column it is in. */
-.figures { position: relative; }
+/* A few rows of figures read as text. The answer column is heavier than those that support it,
+   and the chosen row is washed and heavier in its label. */
+.figures { overflow-x: auto; }
 .figures table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-.figures th, .figures td { padding: 7px var(--space-2); border: 0; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+.figures th, .figures td { padding: 9px var(--space-2); border: 0; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+.figures tbody tr:last-child :is(th, td) { border-bottom: 0; }
 .figures :is(th, td):first-child { text-align: left; }
 .figures thead th { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 .figures tbody :is(th, td) { color: var(--text-secondary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
 .figures tbody td.answer { color: var(--text-primary); font-weight: var(--fw-figure); }
+.figures tbody td.gain { color: var(--gain); }
+.figures tbody td.loss { color: var(--loss); }
+.figures .note { color: var(--text-secondary); font-weight: var(--fw-body); }
 .figures tbody tr.chosen { background: var(--accent-wash); }
-.figures .detail-hint { position: static; }
-.figures .detail-tooltip { top: 36px; text-align: left; }
-/* The horizon in time stands on the line of the control it follows. */
+.figures tbody tr.chosen th { color: var(--text-primary); font-weight: var(--fw-figure); }
+.few-note { margin: 0; padding: 12px 14px; border-radius: var(--radius-card); background: var(--warn-bg); color: var(--warn-text); font-size: var(--fs-body); line-height: var(--lh-body); }
+.few-note strong { font-weight: var(--fw-figure); }
+/* The Signal page. A note after a control, and the page's sections. */
+.st-key-librae_signal_controls { gap: var(--space-3) var(--space-6); }
 .st-key-librae_signal_controls .field-note { display: inline-flex; align-items: center; min-height: var(--control-height); }
-/* The two answers sit side by side while each has room for its table. */
-.st-key-librae_signal_answers [data-testid="stHorizontalBlock"] { flex-wrap: wrap; gap: var(--space-4) var(--space-6); }
-.st-key-librae_signal_answers [data-testid="stColumn"] { flex: 1 1 340px; min-width: min(100%, 340px); }
+:is(.st-key-librae_signal_price_head, .st-key-librae_signal_next_head) { justify-content: space-between; margin-top: var(--space-4); }
+:is(.st-key-librae_signal_price_head, .st-key-librae_signal_next_head) > *:first-child { margin-right: auto; }
+:is(.st-key-librae_signal_price_head, .st-key-librae_signal_next_head) button { min-height: var(--control-height); padding: 0 var(--control-pad); }
+.signal-note { margin: 0; color: var(--text-secondary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
+.signal-note.small { color: var(--text-muted); font-size: var(--fs-label); }
+.signal-answer h3 { margin: 0; color: var(--text-secondary); font-size: var(--fs-label) !important; font-weight: var(--fw-label) !important; line-height: var(--lh-label) !important; }
+.signal-answer p { margin: var(--space-1) 0 0; color: var(--text-primary); font-size: var(--fs-figure); font-weight: var(--fw-figure); line-height: var(--lh-figure); }
+.signal-no-chart { box-sizing: border-box; display: grid; place-items: center; height: 250px; padding: var(--space-6); border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--fill); color: var(--text-secondary); font-size: var(--fs-body); text-align: center; }
+/* Two answers side by side share their rows, so a chart, a note of any length and a table stay
+   level with the ones beside them. Each column holds the same four parts. */
+.st-key-librae_signal_answers [data-testid="stHorizontalBlock"] { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: var(--space-3) var(--space-6); }
+.st-key-librae_signal_answers [data-testid="stColumn"] { display: grid; grid-row: span 4; grid-template-rows: subgrid; width: auto; min-width: 0; }
+.st-key-librae_signal_answers [data-testid="stColumn"] > [data-testid="stVerticalBlock"] { display: grid; grid-row: 1 / -1; grid-template: subgrid / minmax(0, 1fr); min-width: 0; }
+.st-key-librae_signal_answers [data-testid="stPlotlyChart"] { position: relative; }
+.st-key-librae_signal_answers [data-testid="stPlotlyChart"]::after { content: ""; position: absolute; inset: 0; border: 1px solid var(--border); border-radius: var(--radius-card); pointer-events: none; }
 .st-key-librae_strategy_section { width: 100%; margin-top: var(--space-3); }
 .st-key-librae_strategy_section [role="radiogroup"] { gap: 0 24px; border-bottom: 1px solid var(--border); }
 .st-key-librae_strategy_section [role="radiogroup"] label { margin: 0; padding: 10px 0 12px; border-bottom: 2px solid transparent; }

@@ -193,6 +193,7 @@ from .state import (
     PendingOhlcvDelivery,
     StateStoreUnavailableError,
     TrackedOrder,
+    describe_checkpoint_book,
     normalize_runtime_revision,
 )
 
@@ -719,7 +720,9 @@ class LiveTrader:
             already-resolved source capability and subscription snapshot.
         runtime_revision: Caller-owned opaque runtime identity. Live mode
             requires it so checkpoints cannot cross code or image revisions;
-            a sim whose checkpoint names another revision starts a new run.
+            a sim whose checkpoint names another revision starts a new run
+            that continues the checkpoint's: its cash, positions and pending
+            decisions, and its halt.
         halt_file: Live-only path a halt is written to before it acts, in a
             writable directory that outlives the process. Live mode requires
             it, so a restart stays halted until ``reset_halt`` even when the
@@ -1278,6 +1281,7 @@ class LiveTrader:
         self._on_runtime_event = on_runtime_event
         # Before the restore, which refills it from the checkpoint.
         self._pending_ohlcv: list[PendingOhlcvDelivery] = []
+        continued_from: str | None = None
         if self._state_store is not None:
             restored = self._state_store.load(self._state_key)
             if (
@@ -1286,20 +1290,24 @@ class LiveTrader:
                 and restored.runtime_revision != self._runtime_revision
             ):
                 # One run is one strategy version: a sim on another revision
-                # starts a new run, whose first checkpoint replaces this one.
-                # The old run's rows stay. Live refuses instead (_restore_state).
+                # starts a new run, which goes on with the old one's account.
+                # The old run keeps the rows this checkpoint holds (_link_to).
+                # Live refuses instead (_validate_checkpoint).
                 logger.warning(
                     "Sim checkpoint %s was written by runtime revision %r, not %r; "
-                    "starting run %s instead of resuming run %s",
+                    "run %s continues run %s",
                     self._state_key,
                     restored.runtime_revision,
                     self._runtime_revision,
                     self._run_id,
                     restored.run_id,
                 )
-                restored = None
+                continued_from = restored.run_id
+                restored = replace(
+                    restored, run_id=self._run_id, runtime_revision=self._runtime_revision
+                )
             if restored is not None:
-                self._restore_state(restored, on_run_registered)
+                self._restore_state(restored, on_run_registered, continued_from)
 
         # Features read the last warmup_periods bars; the cache keeps, and
         # readiness waits for, the longer history the ADV limit may need.
@@ -1375,6 +1383,8 @@ class LiveTrader:
             if on_run_registered is not None:
                 on_run_registered(self._run_id)
             self._persist_state()
+        elif continued_from is not None:
+            self._open_continued_run(continued_from)
 
     # --- Durable runtime state ---
 
@@ -1667,9 +1677,8 @@ class LiveTrader:
             owed_roll_opens=dict(self._owed_roll_opens),
         )
 
-    def _restore_state(
-        self, state: LiveRuntimeState, on_run_registered: Callable[[str], None] | None
-    ) -> None:
+    def _validate_checkpoint(self, state: LiveRuntimeState) -> None:
+        """Refuse a checkpoint this run cannot go on from, and put its quantities on its grid."""
         if state.state_key != self._state_key:
             raise ValueError("runtime state key does not match this configuration")
         if state.config_hash != self._config.config_hash or state.mode != self._config.mode:
@@ -1681,7 +1690,6 @@ class LiveTrader:
                 "select the matching runtime revision or perform an explicit "
                 "checkpoint migration or flat-account reset"
             )
-        self._run_id = state.run_id
         if state.account_id != self._account_id:
             raise ValueError("runtime state account does not match this run")
         if state.execution_identity != self._execution_identity:
@@ -1741,6 +1749,24 @@ class LiveTrader:
                 )
             owed_roll_opens[symbol] = replace(owed, quantity=quantity)
         state.owed_roll_opens = owed_roll_opens
+
+    def _restore_state(
+        self,
+        state: LiveRuntimeState,
+        on_run_registered: Callable[[str], None] | None,
+        continued_from: str | None = None,
+    ) -> None:
+        """Go on from ``state``: as its run, or as a new one continuing ``continued_from``."""
+        # Before validation, which moves quantities onto this run's grid. It names
+        # the run that wrote the checkpoint: the new one is not stored yet.
+        book = describe_checkpoint_book(
+            state.to_dict() | {"run_id": continued_from or state.run_id}
+        )
+        try:
+            self._validate_checkpoint(state)
+        except ValueError as exc:
+            raise ValueError(f"{str(exc).rstrip('.')}. {book}") from exc
+        self._run_id = state.run_id
         self._load_state(state)
         for symbol, bars in self._funding_bars.items():
             if symbol in state.last_execution_bar_ts and not bars:
@@ -1789,9 +1815,100 @@ class LiveTrader:
                         "active_orders": len(self._active_orders),
                         "halted": self._halted,
                         "entries_paused": self._entries_paused,
+                        **(self._link_to(continued_from) if continued_from else {}),
                     },
                 )
             )
+
+    def _link_to(self, continued_from: str) -> dict[str, object]:
+        """The new run's link to the one it continues, and where that one's account ends.
+
+        Rows ``continued_from`` wrote past its checkpoint are not in the
+        account taken over: this run makes them again under its own id, as a
+        restart would have over the old ones. With these the sink ends the old
+        run at the checkpoint and opens this one with the equity taken over, so
+        that the two add up to the account.
+        """
+        tick = timedelta(microseconds=1)
+        never = datetime.min.replace(tzinfo=UTC)
+        funding_from: dict[str, datetime] = {}
+        for symbol, bars in self._funding_bars.items():
+            if not bars:
+                # Without a bar, or from a checkpoint that did not keep them.
+                funding_from[symbol] = self._last_execution_bar_ts.get(symbol, never) + tick
+                continue
+            # Every bar before the oldest kept is paid, and none after it is
+            # (_mark_funding_paid). A flat bar does not say whether it was, so
+            # its payments are left in place, even one this run makes again.
+            oldest = min(bars)
+            bar = bars[oldest]
+            funding_from[symbol] = oldest + (
+                self._interval_delta if bar is None else bar.payments * tick
+            )
+        return {
+            "continued_from": continued_from,
+            "event_sequence": self._event_sequence,
+            "opening_equity": self._prev_equity,
+            "last_point": self._last_point(),
+            "financing_from": {
+                "funding": {symbol: ts.isoformat() for symbol, ts in funding_from.items()},
+                "borrow": {
+                    symbol: (self._last_financing_ts.get(symbol, never) + tick).isoformat()
+                    for symbol in self._symbols
+                },
+            },
+        }
+
+    def _last_point(self) -> dict[str, object] | None:
+        """The equity point ``_prev_equity`` is of, without the equity; None before any bar.
+
+        A halt reset values the account anew and clears the point's time: that
+        value is as of the last bar filled. A point is stamped with its event,
+        which on mixed grids is later than any bar's start.
+        """
+        ts = self._prev_equity_ts or max(
+            (
+                at
+                for at in (*self._last_execution_bar_ts.values(), self._last_cycle_ts)
+                if at is not None
+            ),
+            default=None,
+        )
+        if ts is None:
+            return None
+        equity, base, peak = self._prev_equity, self._prev_equity_base, self._equity_peak
+        gross, net, concentration = self._exposures(equity)
+        return {
+            "ts": ts.isoformat(),
+            "drawdown": (equity - peak) / peak if peak > 0 else 0.0,
+            "period_return": equity / base - 1.0 if base else 0.0,
+            "gross_exposure": gross,
+            "net_exposure": net,
+            "concentration": concentration,
+            "turnover": self._prev_equity_traded_notional / equity if equity > EPSILON else 0.0,
+        }
+
+    def _open_continued_run(self, continued_from: str) -> None:
+        """Write a continuing run's first checkpoint, and announce its halt.
+
+        The checkpoint replaces the old run's, so it comes after the link and
+        the old run's KPIs: a start that fails or dies before it leaves the old
+        one, and the next start does all of this again.
+        """
+        if self._on_performance:
+            # Its stored KPIs date from its last close, or count rows the link removed.
+            self._on_performance(continued_from, self._account_id)
+        self._persist_state()
+        if self._halted:
+            # A new revision may fix what halted the run, but the halt is about
+            # the account, so it stays until an operator resets it.
+            title = "Halt Carried Over"
+            detail = (
+                f"run {self._run_id} continues run {continued_from}, which was halted before "
+                f"this start ({self._positions_note()}); nothing trades until the halt is reset"
+            )
+            self._alert_halt(title, detail, stopped=None)
+            self._record_runtime_event("halted", {"reason": title, "message": detail})
 
     def _load_state(self, state: LiveRuntimeState) -> None:
         """Take over every field ``_snapshot_state`` records."""
@@ -10916,16 +11033,8 @@ class LiveTrader:
         period_return = equity / base - 1.0 if base > 0 else 0.0
         self._prev_equity, self._prev_equity_ts, self._prev_equity_base = equity, ts, base
         self._prev_equity_traded_notional = traded_notional
-        signed_weights = calculate_position_weights(
-            self._positions,
-            equity,
-            prices=self._last_prices,
-            get_cost_model=self._get_cost_model,
-        )
         self._portfolio_diagnostics = (
-            sum(abs(weight) for weight in signed_weights.values()),
-            sum(signed_weights.values()),
-            max((abs(weight) for weight in signed_weights.values()), default=0.0),
+            *self._exposures(equity),
             traded_notional / equity if equity > EPSILON else 0.0,
         )
         self._pending_traded_notional = 0.0
@@ -10949,6 +11058,20 @@ class LiveTrader:
 
         # Bars in the weekly summary's window (_send_summary_if_due).
         self._status_period_count += 1
+
+    def _exposures(self, equity: float) -> tuple[float, float, float]:
+        """The held positions' gross and net exposure and largest weight, over ``equity``."""
+        weights = calculate_position_weights(
+            self._positions,
+            equity,
+            prices=self._last_prices,
+            get_cost_model=self._get_cost_model,
+        ).values()
+        return (
+            sum(abs(weight) for weight in weights),
+            sum(weights),
+            max((abs(weight) for weight in weights), default=0.0),
+        )
 
     def _refresh_performance(self) -> None:
         """Recompute the stored KPIs when a fill, payment or bankruptcy changed them."""

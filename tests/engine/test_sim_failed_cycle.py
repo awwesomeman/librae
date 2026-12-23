@@ -21,7 +21,12 @@ from librae.live.state import (
     StateStoreUnavailableError,
 )
 
-from tests.engine.live_factories import capture_alerts
+from tests.engine.live_factories import (
+    _test_cfg,
+    _test_execution_identity,
+    capture_alerts,
+    make_live_runner,
+)
 from tests.engine.test_bar_grid_alignment import (
     _EXECUTION,
     _entries,
@@ -32,6 +37,7 @@ from tests.engine.test_bar_grid_alignment import (
     _utc,
 )
 from tests.engine.test_financing_cash_flows import _RISING, _hour, _LateFunding, _Targets
+from tests.engine.test_live_runner import _mock_order_adapter
 
 _SYMBOLS = ("PERP", "ALT")
 # Set for the hour whose bar is decided; filled on the next.
@@ -398,6 +404,8 @@ def test_every_checkpoint_field_comes_back_from_the_last_checkpoint() -> None:
     ``_snapshot_state`` or ``_load_state`` leaves out, now or when it is added,
     does not come back."""
     runner = _Pair(grouped=False).runner
+    # Without one, a snapshot that left it out would show the same default.
+    runner._runtime_revision = "image-1"
     own = runner._snapshot_state()
     # What the process is, rather than what a cycle changes.
     identity = {
@@ -440,9 +448,22 @@ def test_every_checkpoint_field_comes_back_from_the_last_checkpoint() -> None:
         "config_hash": runner._config.config_hash,
         "mode": "sim",
         "account_id": runner._account_id,
-        "execution_identity": None,
-        "runtime_revision": runner._runtime_revision,
+        "execution_identity": None,  # a sim has none; live's is below
+        "runtime_revision": "image-1",
     }
+
+
+def test_a_live_checkpoint_names_its_broker_account_and_revision() -> None:
+    runner = make_live_runner(
+        config=_test_cfg(mode="live"),
+        order_adapter=_mock_order_adapter(),
+        runtime_revision="image-1",
+    )
+
+    written = runner._state_store.load(runner._state_key)
+
+    assert written.execution_identity == _test_execution_identity()
+    assert written.runtime_revision == "image-1"
 
 
 class _LimitOnA(Strategy):

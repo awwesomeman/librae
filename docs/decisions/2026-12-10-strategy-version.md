@@ -97,6 +97,63 @@ shown beside the version, not hidden.
   overwrites the checkpoint; the old run's history stays in the database. The
   checkpoint already holds the revision, so its state schema version does not
   change. Live is unchanged and still refuses.
+
+  *Amended 2026-12-23:* the new run continues the old one's account instead of
+  starting from the configured cash. An image change says nothing about the
+  account, and starting over left the old run's positions open for good and
+  the new run without them.
+  - The new run restores the checkpoint as a restart would, under its own
+    `run_id` and revision: cash, positions, pending decisions, bar and funding
+    watermarks, drawdown peak and halt. It therefore works through bars missed
+    while the sim was down, and ends where a sim that kept its image would.
+  - A halt is kept, since it is about the account; the new run announces it
+    (*Halt Carried Over*) and waits for an operator's reset.
+  - The link is the new run's `state_recovered` event, whose `detail` gains
+    `continued_from` (the old run), `opening_equity` (the equity taken over) and
+    where the old run ends: `event_sequence` (the last of its fills the
+    checkpoint holds), `last_point` (its last equity point) and `financing_from`
+    (the first payment time not held, by kind and symbol). It is written
+    before the new run's first checkpoint, and a start that cannot write it
+    fails and leaves the old checkpoint for the next one. No table changes.
+  - The old run ends at the checkpoint. Rows it wrote after that one, such as
+    those of the bar a failing strategy halts on, are not in the account taken
+    over, and the new run writes them again. A restart of the same run writes
+    them under the same keys; under a new `run_id` they would stand twice. So the
+    link's own transaction deletes the old run's later fills, financing payments and
+    equity points, and makes its last point the equity taken over; `detail`
+    keeps the counts under `removed`. Only a sim's hand-over does this, only to
+    the run it continues. Then the old run's `strategy_performance` is
+    recomputed. All of it comes before the first checkpoint, so a start that
+    dies on the way is done again by the next.
+  - The new run's equity curve opens with the equity it took over, written in the
+    link's transaction, so no link stands without it. It is stamped a microsecond
+    before the bar that equity is of: the new run decides that bar again when
+    another symbol's comes late, and the point it then writes must not replace
+    the opening one. Its `strategy_performance.net_pnl` counts from
+    `opening_equity`; `initial_cash` stays the configured cash. A run that
+    continues none is measured from its configured cash, as before.
+  - The runs' P&L, fills, costs and financing thus add up to the account's, with
+    no rule for the reader. An exit counts in the run that makes it, with all
+    the costs and financing its position had accrued, so a trade that crosses
+    runs counts once. The exception is an order group whose exits fall in two
+    runs, such as one reduced before the image change and closed after it: it
+    is one trade in each, of that run's exits, and the number of trades adds up
+    to one more than the account's.
+  - One case leaves a financing payment in both runs: an order group fills on a
+    bar the checkpoint holds as flat, once another symbol's late bar arrives, a
+    settlement falls inside that bar, and the process dies before the next
+    checkpoint. The checkpoint does not say whether a flat bar was charged, so
+    what the old run wrote for it stays. Financing then counts that payment
+    twice; P&L, which is taken from the equity curve, does not.
+  - Signals, bars and other runtime events are not cut: the bar decided again
+    has them in both runs. They record what each run saw and did, and add up to
+    nothing.
+  - The state schema version still does not change: the checkpoint has the same
+    fields with the same meaning, whichever run wrote it. A bump would make
+    every sim refuse its checkpoint at the very redeploy that brings this in.
+  - A checkpoint this build cannot read, or that fails its checks, is still
+    refused, and the message names the cash and positions `--reset-state` would
+    drop: giving up a position is an operator's decision.
 - `strategy_version` and `code_revision` are immutable once written: the upsert
   in `write_run_metadata` adds both to its `IS NOT DISTINCT FROM` conditions, so
   writing the same `run_id` with different code is refused rather than
@@ -179,6 +236,9 @@ changes no running host.
    version; changing params or the revision changes it; the same `run_id` with
    another revision is refused; a sim restored under another revision starts a
    new run. Independent review, as it changes what the engine writes.
+   *Amended 2026-12-23:* that new run continues the account (above). The
+   engine and what it writes come first; the console reads the link in a PR of
+   its own.
 3. **Console.** Version code and the settings difference, with a preview first.
 4. **`trade.sh backtest`.** The runner accepts `--start` and `--end`, so
    `DEPLOY_PROTOCOL` moves to 1 and `trade.sh backtest` alone requires it;
@@ -219,6 +279,13 @@ and live arguments; `trade.sh backtest` runs the same checks with mode
   from its backtest would never match its own backtest.
 - **A sim keeps one run across images.** Its record would mix two programs
   under one run, which is the ambiguity the version exists to remove.
+- **Leave the old run's rows past its checkpoint and have readers skip them.**
+  Every reader of an account would need the rule, and one without it counts a
+  bar twice.
+- **Copy the open positions into the new run as fills at the hand-over.** Each
+  run would then read whole on its own, but the tables would hold fills that
+  never happened, and the trade's costs and holding time would be split or
+  counted twice.
 - **Developers upload backtest results.** librae has no export or import
   format, and an uploaded result cannot be checked against an image.
 - **A write role for developers.** It breaks the rule that only the platform
@@ -230,7 +297,9 @@ and live arguments; `trade.sh backtest` runs the same checks with mode
 - Runs written before the migration, and runs without a revision, show as
   *Unversioned*.
 - A sim's record splits at each image change; the versions tell the runs
-  apart.
+  apart. *Amended 2026-12-23:* its account does not: each run continues the one
+  before, so a figure of one run covers that image's period only, and the
+  account's is the sum over the linked runs.
 - Backtests on the deployment host share it with the database and the sims;
   `--memory` bounds each one, and they run one at a time.
 - A strategy repo whose backtest bypasses the engine has no backtest in the
