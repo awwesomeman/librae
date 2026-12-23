@@ -317,8 +317,19 @@ def strategy_card(card: pd.Series, *, selected: bool, figures: bool = True) -> s
     )
 
 
-def run_summary(rows: list[list[tuple[str, str, str, str]]]) -> None:
-    """Headline figures, one row of tiles per group; each is a label, value, tone and definition."""
+def _kpi_figure(value: str, note: str = "") -> str:
+    figure = f'<div class="kpi-value">{escape(value)}</div>'
+    if not note:
+        return figure
+    return f'<div class="kpi-noted">{figure}<span class="kpi-note">{escape(note)}</span></div>'
+
+
+def run_summary(rows: list[list[tuple[str, ...]]]) -> None:
+    """Headline figures, one row of tiles per group.
+
+    Each is a label, value, tone and definition, then optionally a short note beside the value:
+    what it leaves out, or why there is none.
+    """
     st.html(
         '<div class="kpis" aria-label="Performance Summary">'
         + "".join(
@@ -326,8 +337,8 @@ def run_summary(rows: list[list[tuple[str, str, str, str]]]) -> None:
             + "".join(
                 f'<div class="kpi{" " + tone if tone else ""}"><div class="kpi-label">'
                 + label_hint(label, explanation)
-                + f'</div><div class="kpi-value">{escape(value)}</div></div>'
-                for label, value, tone, explanation in items
+                + f"</div>{_kpi_figure(value, *note)}</div>"
+                for label, value, tone, explanation, *note in items
             )
             + "</div>"
             for items in rows

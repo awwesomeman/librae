@@ -173,6 +173,9 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
   .kpi-row > .kpi:nth-child(even) .detail-tooltip { left: auto; right: 0; }
 }
 .kpi-value { margin-top: var(--space-1); color: var(--text-primary); font-size: var(--fs-figure); font-weight: var(--fw-figure); line-height: var(--lh-figure); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* The note stands beside its figure and drops below it where the tile is too narrow. */
+.kpi-noted { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); }
+.kpi-note { color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 .kpi.up .kpi-value, .card-return.up { color: var(--gain); }
 .kpi.down .kpi-value, .card-return.down { color: var(--loss); }
 .card-return { color: var(--text-muted); font-size: var(--fs-body); font-weight: var(--fw-section); line-height: var(--lh-body); }

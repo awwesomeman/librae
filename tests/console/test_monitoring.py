@@ -51,7 +51,7 @@ def _results(app: AppTest) -> dict[str, str]:
     strips = [item.proto.body for item in app.get("html") if 'class="kpis"' in item.proto.body]
     return {
         kpi.find(".//span[@class='detail-hint help-icon']/span").text: kpi.find(
-            "./div[@class='kpi-value']"
+            ".//div[@class='kpi-value']"
         ).text
         for strip in strips
         for kpi in fromstring(strip).iter("div")
