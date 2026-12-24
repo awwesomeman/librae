@@ -492,7 +492,8 @@ class _TimescaleCallbacks:
         )
 
     # The engine queues each event until this returns and offers it again on
-    # a later cycle; write_trade_event ignores an event_id it already holds.
+    # a later cycle, or a live one after a restart; write_trade_event ignores
+    # an event_id it already holds.
     durable_position_event_delivery = True
 
     def on_position_event(self, event: PositionEvent, sequence: int) -> None:
