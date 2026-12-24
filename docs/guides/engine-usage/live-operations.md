@@ -144,12 +144,14 @@ out keeps its other entries, which hedge it; any other group keeps only its
 exits. The groups that have sent an entry are checkpointed at placement. A
 drop the store does not take fails the start, recording nothing.
 
-A running process drops the same entries (reason `unsent_for_a_bar`) once they
-have been queued for the length of a bar without going out, held back by a
-state store outage or by an order working ahead of them: by then the strategy
-has a newer bar to decide on. Entries that wait for a contract switch count
-from it. The first poll whose store answers drops them before it sends
-anything, and one whose drop the store does not take sends nothing.
+A running process drops the same entries (reason `held_by_store_outage`) when a
+state store outage held them back until their symbol, by its calendar, had
+completed a newer bar for the strategy to decide on; a group goes whole once
+one of its legs is outdated. The first poll whose store answers drops them
+before it sends anything, and one whose drop the store does not take sends
+nothing. An entry the outage did not hold back is never dropped for its age:
+over a closed market, behind an order still working or between slow polls it
+waits its turn.
 
 The `broker_orders` row's `error` keeps what a
 failed placement raised: the venue's reason for a definite refusal, which is

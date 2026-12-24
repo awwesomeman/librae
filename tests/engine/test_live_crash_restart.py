@@ -350,7 +350,7 @@ class _World:
             (event.symbol, "entry")
             for event in self.events
             if event.event_type == "decision_skipped"
-            and event.detail["reason"] in ("planned_before_restart", "unsent_for_a_bar")
+            and event.detail["reason"] in ("planned_before_restart", "held_by_store_outage")
         }
         told = " ".join(
             alert["text"] for alert in self.alerts if alert["kind"] == "decision_skipped"
@@ -575,18 +575,6 @@ def test_a_target_a_store_outage_held_for_a_bar_is_replanned_from_the_newest() -
 
     assert wrong == {}
     assert dropped
-
-
-def test_an_entry_behind_an_order_working_for_a_bar_is_dropped() -> None:
-    """The one working is the broker's: it is followed until it fills."""
-    script = {_DECISION: [_long("AAA", 5.0), _short("BBB", 6.0)]}
-
-    world = _clean(script, slow=True, polls=[5, 6, 7, 8, 9])
-
-    assert world.sent == [(_DECISION, "AAA", "entry", 5.0)]
-    assert world.dropped() == {("BBB", "entry")}
-    assert world.positions == {"AAA": 5.0} and not world.off_the_book()
-    assert world.calls == [_SETUP, _DECISION, 8, 9]
 
 
 def test_a_drop_the_store_fails_is_made_and_told_once_by_the_next_poll() -> None:

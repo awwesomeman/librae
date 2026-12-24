@@ -506,7 +506,7 @@ class _DownStore(MemoryLiveStateStore):
 def test_an_outage_past_the_switch_keeps_the_roll_and_drops_an_entry_a_bar_late(
     back_after, sent
 ) -> None:
-    """The bar an entry has counts from the switch it waits for, however long before it was queued."""
+    """The first bar to close after the decision is the switch bar the entry waits for."""
     store = _DownStore(restart_durable_for_tests=True)
     live = _holding({BEFORE: [_long(1.0)]}, store=store)
     store.down = True
