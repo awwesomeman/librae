@@ -14,7 +14,7 @@ from librae.console import queries
 
 def signal_windows(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
     """``SIGNAL_WINDOWS``'s rows."""
-    times, _, _, lookback, *_, length, parts, from_open, _, _, _, horizon = params
+    times, _, _, lookback, *_, length, parts, _, _, _, horizon = params
     places = {ts: n for n, ts in enumerate(bars["ts"])}
     rows = []
     for at in sorted(pd.Timestamp(ts) for ts in times):
@@ -28,13 +28,11 @@ def signal_windows(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
             row["volatility"] = ((lately["high"] - lately["low"]) / lately["close"]).mean()
         path = bars.iloc[place + 1 : place + horizon + 2].reset_index(drop=True)
         if len(path):
-            start = path["open" if from_open else "close"][0]
-            highest = lowest = start
+            start = highest = lowest = path["open"][0]
             row |= {"starts": path["ts"][0], "start_price": start}
             row |= {"steps": [], "closes": [], "spans": [], "ends": []}
             for step, bar in enumerate(path.itertuples()):
-                if step or from_open:
-                    highest, lowest = max(highest, bar.high), min(lowest, bar.low)
+                highest, lowest = max(highest, bar.high), min(lowest, bar.low)
                 if step in parts or step == len(path) - 1:
                     after = place + step + 2
                     ended = bars["ts"].iloc[after] if after < len(bars) else bar.ts + length
@@ -64,10 +62,10 @@ def assert_same_windows(found: queries.Windows, expected: queries.Windows) -> No
 
 def average_bar(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
     """``AVERAGE_BAR``'s rows."""
-    bar_length, from_open, _, _, since, every, _, lengths, changes, _ = params
+    bar_length, _, _, since, every, _, lengths, changes, _ = params
     if since is not None:
         bars = bars[bars["ts"] >= since].reset_index(drop=True)
-    ts, price = bars["ts"].tolist(), bars["open" if from_open else "close"].to_numpy()
+    ts, price = bars["ts"].tolist(), bars["open"].to_numpy()
     close, rows = bars["close"].to_numpy(), []
     for length in lengths:
         moves = []

@@ -28,7 +28,7 @@
   --side-line: #314852; --side-active: #23424e; --side-text: #edf4f6; --side-muted: #9bb0ba; --side-link: #9bd3d9;
   /* Type: three levels of text (page title, section header, field label), each with one size,
      weight and line height wherever it appears, plus the body text of values and the larger
-     key figures. Every font-size in this file is one of these. */
+     key figures, whose size also titles the parts of a page split in two. Every font-size in this file is one of these. */
   --fs-title: 24px; --fw-title: 600; --lh-title: 1.25; --ls-title: -.01em;
   --fs-section: 15px; --fw-section: 600; --lh-section: 1.35;
   --fs-label: 12.5px; --fw-label: 500; --lh-label: 1.45;
@@ -62,7 +62,7 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 [data-testid="stHeading"] { margin-top: var(--space-4); }
 .section-heading.inline { margin: 0; }
 .st-key-librae_fills_head { margin-top: var(--space-4); }
-.section-heading h2 { margin: 0; padding: 0; color: var(--text-primary); }
+.section-heading h2, .section-heading h3 { margin: 0; padding: 0; color: var(--text-primary); }
 .section-heading > span { color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 [data-testid="stSidebar"] { border-right: 1px solid var(--side-line); }
 [data-testid="stSidebarUserContent"] { padding-top: 1.6rem; }
@@ -183,6 +183,10 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 /* A few rows of figures read as text. The answer column is heavier than those that support it,
    and the chosen row is washed and heavier in its label. */
 .figures { overflow-x: auto; }
+/* A header's help opens over the figures, and leftwards, as its column can be the last. Scrolling
+   would cut it off, and a table with help is narrow enough not to need it on a wider screen. */
+@media (min-width: 641px) { .figures:has(.detail-hint) { overflow-x: visible; } }
+.figures .detail-tooltip { left: auto; right: 0; text-align: left; }
 .figures table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .figures th, .figures td { padding: 9px var(--space-2); border: 0; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
 .figures tbody tr:last-child :is(th, td) { border-bottom: 0; }
@@ -200,10 +204,18 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 /* The Signal page. A note after a control, and the page's sections. */
 .st-key-librae_signal_controls { gap: var(--space-3) var(--space-6); }
 .st-key-librae_signal_controls .field-note { display: inline-flex; align-items: center; min-height: var(--control-height); }
-:is(.st-key-librae_signal_price_head, .st-key-librae_signal_next_head) { justify-content: space-between; margin-top: var(--space-4); }
-:is(.st-key-librae_signal_price_head, .st-key-librae_signal_next_head) > *:first-child { margin-right: auto; }
-:is(.st-key-librae_signal_price_head, .st-key-librae_signal_next_head) button { min-height: var(--control-height); padding: 0 var(--control-pad); }
+/* Its two parts, one signal and all of them, each open with a rule and a heading between the
+   page's title and a section's in size. */
+:is(.st-key-librae_signal_one_head, .st-key-librae_signal_all_head, .st-key-librae_signal_pick) { gap: var(--space-2) var(--space-3); }
+:is(.st-key-librae_signal_one_head, .st-key-librae_signal_all_head) { margin-top: var(--space-6); padding-top: var(--space-6); border-top: 1px solid var(--border-strong); }
+.st-key-librae_signal_one_head { margin-top: var(--space-2); }
+:is(.st-key-librae_signal_one_head, .st-key-librae_signal_all_head) > *:first-child { margin-right: auto; }
+.st-key-librae_signal_date :is([data-baseweb="input"], [data-baseweb="base-input"], input) { box-sizing: border-box; height: var(--control-height); padding-block: 0; }
+.region-heading { margin: 0; color: var(--text-primary); font-size: var(--fs-figure) !important; line-height: var(--lh-figure) !important; }
+:is(.st-key-librae_signal_one_head, .st-key-librae_signal_all_head) button { min-height: var(--control-height); padding: 0 var(--control-pad); }
 .signal-note { margin: 0; color: var(--text-secondary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
+.signal-note.asks { margin: var(--space-2) 0; }
+.signal-note.asks strong { color: var(--text-primary); font-weight: var(--fw-label); }
 .signal-note.small { color: var(--text-muted); font-size: var(--fs-label); }
 .signal-answer h3 { margin: 0; color: var(--text-secondary); font-size: var(--fs-label) !important; font-weight: var(--fw-label) !important; line-height: var(--lh-label) !important; }
 .signal-answer p { margin: var(--space-1) 0 0; color: var(--text-primary); font-size: var(--fs-figure); font-weight: var(--fw-figure); line-height: var(--lh-figure); }

@@ -465,7 +465,8 @@ element shows its text on plain hover with no marker (`help-plain`); a chart
 keeps a short "Hover over … to see …" caption where hover carries information.
 Streamlit's own `help=` on a metric is restyled to the KPI tile's ⓘ. A table
 header and a widget label keep Streamlit's native help marker and tooltip, which
-cannot be restyled.
+cannot be restyled; the page's own tables of figures mark a header as an inline
+label.
 
 **Signal** uses the same list and header over runs with recorded signals,
 without the account control or the cards' return and equity, and shares the chosen strategy and mode with Strategy. **View Signals** in Strategy opens
@@ -475,14 +476,24 @@ they can label a standalone analysis without a portfolio backtest.
 `store_bars=True` for charts and forward outcomes. Ad-hoc signals saved
 without a run ID are not selectable in the console.
 
-The page measures every signal of the chosen kind and says how many of them it could and
-over which dates. **Look ahead** starts at the median holding time of the run's closed
-trades, or 24 bars where there are none. From the top:
+**Look ahead** is how many bars after a signal the page follows price for. It starts at the
+median holding time of the run's closed trades, or 24 bars where there are none. A change
+counts from the open of the bar after the signal, the earliest price a trade could get. The
+rest of the page is in two parts.
 
-- **Price around a signal**: the candles around one signal, the latest whose whole
-  look-ahead is known, with buttons to the ones before and after it. The look-ahead is
-  shaded and the hours the market was closed are marked. A long look-ahead is drawn in
-  coarser candles, which a caption says.
+**One signal up close** is for checking that signals appear where the strategy means them to.
+One example says nothing about whether they work.
+
+- The candles around one signal, with the look-ahead shaded and the hours the market was
+  closed marked. A long look-ahead is drawn in coarser candles, which a caption says.
+- It opens on the latest signal whose whole look-ahead is known. Previous and Next go to the
+  ones beside it, and a date to the first signal on that day or after it.
+- **Latest signals**: the last five and what became of each, with the one in the chart
+  marked. In a sim or live run, one whose look-ahead has not passed shows the price so far.
+
+**All signals on average** measures every signal of the chosen kind and says how many of them
+it could and over which dates.
+
 - **Which way does price go?** The average change after a signal, against the average
   bar: every bar of the run since its first decision, with a signal or without. The answer
   is about the difference: price can rise after a signal and still be lower than after the
@@ -495,21 +506,24 @@ trades, or 24 bars where there are none. From the top:
   as many bars as the look-ahead within `queries.VOLATILITY_BARS`, so a signal that
   merely follows recent volatility falls back toward 1.00×. The match is coarse and
   leaves some of it.
-- **Latest signals**: the last five and what became of each. In a sim or live run, one
-  whose look-ahead has not passed shows the price so far.
 
-**Over time** splits the signals into equal groups, oldest first, and shows each group's
-difference from the average bar and its ratio to the same time of day in its own period.
-The ratio is left out, and the page says why, where what is usual comes from a sample: that is
-too small to share out over the groups.
+Its charts and tables show the same signals in one of two ways:
+
+- **Time after signal**: the averages bar by bar up to the look-ahead, for whether a
+  difference builds up or fades.
+- **Signal date**: the signals in equal groups, oldest first, for whether the difference is
+  there all along or only in some periods. Each group has its difference from the average bar
+  and its ratio to the same time of day in its own period. The ratio is not split, and the
+  page says why, where what is usual comes from a sample, which is too small to share out over
+  the groups, or where every bar at that time of day has a signal.
 
 Two things can make **How much does price move?** answer without the signal telling anything:
 
 - Signals that come in streaks, while volatility lasts too, are easily called more or less
   than usual: the interval counts streaks close to each other as separate observations.
 - Where trading hours change partway through the run, as when a night session starts, the same
-  time of day before and after the change is not alike. Judge such a run over time, or with a
-  run over a shorter period.
+  time of day before and after the change is not alike. Judge such a run by signal date, or
+  with a run over a shorter period.
 
 A heading answers from the 95% interval at the chosen look-ahead alone, 1.96 standard
 errors either side of the signals' average; the shorter lengths in the table do not
@@ -557,8 +571,8 @@ the page says:
 What each average can be off by for being a sample is added to the interval. For the average
 bar that counts where many signals look a few bars ahead, and hardly at a long look-ahead.
 
-The newest signals are measured first, so the price chart and the latest signals of a
-long run are drawn before its averages. The more signals and the longer the look-ahead,
+The newest signals are measured first, so the part about one signal is drawn before a
+long run's averages. The more signals and the longer the look-ahead,
 the longer those take; at the statement timeout the page says that they are missing.
 
 Do not collect a run's bars into an array in the database: the planner can copy it for

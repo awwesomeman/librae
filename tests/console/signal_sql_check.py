@@ -33,7 +33,6 @@ class Case:
     fires: float = 0.1
     calendar_id: str = "24/7"
     rolled: bool = False
-    price_col: str = "open"
     side: int = 0
     decided_at: int | None = None
     periods_at: tuple[int, ...] = field(default_factory=tuple)
@@ -50,8 +49,7 @@ _NOVEMBER = _clock("2026-11-10 00:00", 1500, "10min")
 CASES = [
     Case("every bar of a short window", _clock("2026-03-01", 500, "h"), 5),
     Case("a path of spaced points", _clock("2026-03-01", 700, "h"), 50),
-    Case("from the close", _clock("2026-03-01", 500, "h"), 24, price_col="close"),
-    Case("one bar ahead from the close", _clock("2026-03-01", 300, "h"), 1, price_col="close"),
+    Case("one bar ahead", _clock("2026-03-01", 300, "h"), 1),
     Case("daily bars", _clock("2024-03-01", 400, "D"), 2, calendar_id="XNYS"),
     Case("a rolled series", _NOVEMBER, 12, calendar_id="XTAIFEX", rolled=True),
     Case("a venue alias", _NOVEMBER, 12, calendar_id="XTAIFEX"),
@@ -66,7 +64,7 @@ CASES = [
     Case("fewer bars than the window", _clock("2026-03-01", 20, "h"), 40, fires=0.5),
     Case("a daylight saving change", _clock("2026-03-05", 400, "h"), 6, calendar_id="XNYS"),
     Case("an average over some bars", _NOVEMBER, 24, calendar_id="XTAIFEX", rolled=True, every=7),
-    Case("an average from the close", _NOVEMBER, 5, decided_at=100, every=11, price_col="close"),
+    Case("an average after a warm-up", _NOVEMBER, 5, decided_at=100, every=11),
 ]
 
 
@@ -152,7 +150,7 @@ def check(cursor: object, case: Case, seed: int) -> int:
     since = None if case.decided_at is None else case.ts[case.decided_at]
     changes = queries.contract_changes(bars["ts"], case.calendar_id, rolled=case.rolled)
     assert len(changes) or case.calendar_id != "XTAIFEX"
-    how = (case.price_col, case.horizon, case.timeframe)
+    how = (case.horizon, case.timeframe)
 
     def read(sql: str, params: tuple, key: str = "ts") -> pd.DataFrame:
         """The rows the database gives, once they are the reference's."""
