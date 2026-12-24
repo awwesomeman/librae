@@ -695,7 +695,7 @@ def test_the_signal_page_reads_the_interval_and_keeps_its_order(monkeypatch) -> 
     parts = [
         "strategy-title",
         "from the next bar’s open",
-        "One signal up close</h2>",
+        "Price and signals</h2>",
         "Opens on the latest one with all 24 bars after it.",
         "Latest signals</h3>",
         "All signals on average</h2>",
@@ -908,9 +908,12 @@ def test_the_price_chart_opens_on_the_latest_signal_it_can_measure(monkeypatch) 
     chart = _signal_chart(app)
     assert chart["window"]["label"] == "24 bars after the signal"
     hour = 3600
-    assert chart["window"]["from"] - chart["markers"][0]["time"] == hour
+    assert chart["window"]["from"] - _named(chart)["time"] == hour
     assert chart["window"]["to"] - chart["window"]["from"] == 24 * hour
-    assert len(chart["series"][0]["data"]) <= sum(queries.bars_around(24))
+    # It opens on the bars around the signal, with more either side to drag to.
+    first, last = chart["lazy"]["opens"]
+    assert last - first < sum(queries.bars_around(24)) * hour
+    assert chart["series"][0]["data"][0][0] < first < _named(chart)["time"] < last
 
     app.button(key="librae_signal_previous").click().run()
     assert ", signal 68 of 77" in _page_text(app)
@@ -919,6 +922,21 @@ def test_the_price_chart_opens_on_the_latest_signal_it_can_measure(monkeypatch) 
     assert ", signal 77 of 77" in _page_text(app)
     assert app.button(key="librae_signal_next").disabled
     assert re.fullmatch(r"\d of 24 bars after the signal", _signal_chart(app)["window"]["label"])
+
+
+def _named(chart: dict) -> dict:
+    """The mark of the chosen signal, the one with its name beside it."""
+    (mark,) = [mark for mark in chart["markers"] if "text" in mark]
+    return mark
+
+
+def _send(app: AppTest, value: dict) -> dict:
+    """The chart after it sent ``value``, as it does when the reader drags or clicks."""
+    (chart,) = app.get("component_instance")
+    app.session_state[json.loads(chart.proto.json_args)["key"]] = value
+    app.run()
+    assert not app.exception
+    return _signal_chart(app)
 
 
 def _shown(app: AppTest) -> tuple[date, str, list[str]]:
@@ -949,10 +967,124 @@ def test_a_date_jumps_to_its_first_signal_or_the_next_one_after_it(monkeypatch) 
         assert not app.exception
         at = fired[place]
         assert _shown(app) == (at.date(), f"{at:%H:%M}, signal {place + 1} of 200", [])
-        assert _signal_chart(app)["markers"][0]["time"] == at.timestamp()
+        assert _named(_signal_chart(app))["time"] == at.timestamp()
     # The buttons go on from there, and the date with them.
     app.button(key="librae_signal_previous").click().run()
     assert _shown(app)[:2] == (days[gap].date(), f"{fired[gap]:%H:%M}, signal {gap + 1} of 200")
+
+
+def _asked(start: pd.Timestamp, bars: int) -> dict:
+    """What the chart sends for a view of so many hourly bars."""
+    first = int(start.timestamp())
+    return {"from": first, "to": first + bars * 3600, "length": bars * 3600}
+
+
+@pytest.mark.parametrize("most", [100_000, 1_000], ids=["held", "read in parts"])
+def test_dragging_loads_that_stretch_with_its_signals(most, monkeypatch) -> None:
+    monkeypatch.setattr(queries, "MOST_BARS", most)
+    app = _signal_page(monkeypatch, "run-signal-direction")
+    fired = sample("run-signal-direction")[1]["entry"]
+    newest = _shown(app)
+    start, hour = pd.Timestamp("2026-05-04", tz="UTC"), pd.Timedelta(hours=1)
+
+    chart = _send(app, request := _asked(start, 100))
+    times = [row[0] for row in chart["series"][0]["data"]]
+    span = (start - 100 * hour, start + 201 * hour)
+    assert (times[0], times[-1]) == tuple(int(ts.timestamp()) for ts in span)
+    inside = fired[(fired >= span[0]) & (fired <= span[1])]
+    assert [mark["pick"] for mark in chart["markers"]] == [ts.timestamp() for ts in inside]
+    assert chart["lazy"]["request"] == request
+    # The signal chosen stays the same, out of sight with its look-ahead.
+    assert _shown(app) == newest and chart["window"] is None
+
+    # A longer view has longer candles, and one mark for those that share a candle.
+    chart = _send(app, _asked(start, 2_000))
+    assert chart["lazy"]["step"] == 24 * 3600 and chart["lazy"]["finer_below"] == 240 * 4 * 3600
+    picks = [mark["pick"] for mark in chart["markers"]]
+    assert len({mark["time"] for mark in chart["markers"]}) == len(picks) < len(fired)
+    assert any("Some marks stand for several signals" in c.value for c in app.caption)
+
+
+def test_clicking_a_mark_chooses_its_signal_without_moving_the_chart(monkeypatch) -> None:
+    app = _signal_page(monkeypatch, "run-signal-direction")
+    fired = sample("run-signal-direction")[1]["entry"]
+    request = _asked(fired[-3] - pd.Timedelta(hours=10), 100)
+    dragged = _send(app, request)
+    chart = _send(app, request | {"pick": int(fired[-3].timestamp())})
+    at = fired[-3]
+    chosen = (at.date(), f"{at:%H:%M}, signal 198 of 200", [f"{at:%Y-%m-%d %H:%M}"])
+    assert _shown(app) == chosen
+    assert _named(chart)["time"] == at.timestamp()
+    assert chart["window"]["from"] == at.timestamp() + 3600
+    assert chart["series"] == dragged["series"] and chart["lazy"] == dragged["lazy"] | {
+        "request": chart["lazy"]["request"]
+    }
+    # It stays chosen while the reader drags on, and the buttons go on from it, to a new chart.
+    key = json.loads(app.get("component_instance")[0].proto.json_args)["key"]
+    _send(app, _asked(pd.Timestamp("2026-05-04", tz="UTC"), 100))
+    assert _shown(app) == chosen
+    app.button(key="librae_signal_next").click().run()
+    chart = _signal_chart(app)
+    assert _named(chart)["time"] == fired[-2].timestamp() and chart["lazy"]["request"] is None
+    assert json.loads(app.get("component_instance")[0].proto.json_args)["key"] != key
+
+
+def test_another_look_ahead_opens_the_chart_on_its_signal_again(monkeypatch) -> None:
+    app = _signal_page(monkeypatch, "run-signal-direction")
+    _send(app, _asked(pd.Timestamp("2026-05-04", tz="UTC"), 100))
+    app.number_input(key="librae_signal_ahead_run-signal-direction_BTCUSDT").set_value(48).run()
+    chart = _signal_chart(app)
+    assert chart["lazy"]["request"] is None and chart["window"]["label"].startswith("48 bars")
+    assert chart["lazy"]["opens"][0] < _named(chart)["time"] < chart["lazy"]["opens"][1]
+
+
+def test_a_new_signal_does_not_take_the_chart_away_from_the_reader(monkeypatch) -> None:
+    bars, signals = sample("run-signal-random")
+    fired = signals["entry"]
+    _sampled(monkeypatch, bars, entry=fired[:-1])
+    app = _signal_page(
+        monkeypatch, "run-signal-random", SIGNAL_RUNS=lambda rows: rows.assign(mode="sim")
+    )
+    before = _signal_chart(app)
+    _sampled(monkeypatch, bars, entry=fired)
+    app.run()
+    assert not app.exception
+    assert _shown(app)[1] == f"{fired[-2]:%H:%M}, signal 199 of 200"
+    assert _signal_chart(app)["lazy"] == before["lazy"]
+
+
+def test_a_contract_change_is_marked_with_the_closure_it_falls_on(monkeypatch) -> None:
+    def futures(rows: pd.DataFrame) -> pd.DataFrame:
+        return rows.assign(calendar_id="XTAIFEX", session_mode="extended")
+
+    bars, signals = sample("run-signal-direction")
+    local = bars["ts"].dt.tz_convert("Asia/Taipei")
+    night = (local.dt.hour >= 15) & (local.dt.dayofweek < 5)
+    morning = (local.dt.hour < 5) & local.dt.dayofweek.between(1, 5)
+    day = local.dt.hour.between(9, 13) & (local.dt.dayofweek < 5)
+    _sampled(monkeypatch, bars[night | morning | day].reset_index(drop=True), **signals)
+    app = _signal_page(
+        monkeypatch,
+        "run-signal-direction",
+        LATEST_MARKS=futures,
+        SIGNAL_SYMBOLS=lambda rows: rows.assign(rolled=True),
+    )
+    # librae's rolled series leaves November's month as the session of 15:00 Taipei on the 16th
+    # starts.
+    chart = _send(app, _asked(pd.Timestamp("2026-11-16", tz="UTC"), 24))
+    (change,) = [each for each in chart["breaks"] if each["label"].startswith("Contract change")]
+    at = pd.Timestamp("2026-11-16 15:00", tz="Asia/Taipei").timestamp()
+    assert change == {
+        "time": at,
+        "label": "Contract change · Market closed 05:45–07:00",
+        "major": True,
+    }
+    others = [each for each in chart["breaks"] if each != change]
+    assert others and all(each["label"].startswith("Market closed") for each in others)
+    # Only the weekend's is as long as a day.
+    assert [each["label"] for each in others if each["major"]] == [
+        "Market closed Fri 21:00–Mon 00:45"
+    ]
 
 
 def test_a_date_beyond_the_signals_still_shows_one_of_them(monkeypatch) -> None:
@@ -1070,8 +1202,11 @@ def test_a_long_look_ahead_is_drawn_in_coarser_candles(monkeypatch) -> None:
     assert not any("candle" in c.value for c in app.caption)
     app.number_input(key="librae_signal_ahead_run-signal-direction_BTCUSDT").set_value(400).run()
     assert not app.exception
-    assert any(c.value == "Each candle covers 4 h." for c in app.caption)
-    assert len(_signal_chart(app)["series"][0]["data"]) <= queries.SIGNAL_CANDLES
+    assert any(c.value.startswith("Each candle covers 4 h.") for c in app.caption)
+    chart = _signal_chart(app)
+    first, last = chart["lazy"]["opens"]
+    assert chart["lazy"]["step"] == 4 * 3600
+    assert (last - first) / chart["lazy"]["step"] <= queries.SIGNAL_CANDLES
 
 
 @pytest.mark.parametrize("mode", ["backtest", "sim"])
@@ -1276,7 +1411,7 @@ def test_signal_analysis_keeps_its_own_selection_and_never_reads_accounts(monkey
         ("SIGNAL_BARS", "The signal measurements are not shown", "Direction Works"),
         ("SIGNAL_WINDOWS", "The signal measurements are not shown", "Direction Works"),
         ("AVERAGE_BAR", "The averages after a signal are not shown", "Latest signals"),
-        ("BARS_AROUND", "The prices around the signal are not shown", "Average price change"),
+        ("BARS_AROUND", "The prices around the signals are not shown", "Average price change"),
         ("SIGNAL_SYMBOLS", "The signal runs are not shown", "Direction Works"),
         ("SIGNAL_RUNS", "The signal runs are not shown", "Signal"),
     ],

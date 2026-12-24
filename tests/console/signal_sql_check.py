@@ -198,6 +198,18 @@ def check(cursor: object, case: Case, seed: int) -> int:
     middle = case.ts[len(case.ts) // 2]
     around = read(queries.BARS_AROUND, (RUN, SYMBOL, middle, 7, RUN, SYMBOL, middle, 9))
     compare(around, queries.around(held, middle, 7, 9), "ts", f"{case.name}, around")
+
+    # The candles a drag reads, from the run's own bars and from longer ones.
+    span = (case.ts[len(case.ts) // 4], middle)
+    rows = _read(cursor, queries.RUN_BARS_BETWEEN, (RUN, SYMBOL, *span, 1_000))
+    inside = held[held["ts"].between(*span)].reset_index(drop=True)
+    compare(queries.oldest_first(rows), inside, "ts", f"{case.name}, between")
+    for resolution in ("H4", "D1"):
+        start, end = queries.candle_span(case.timeframe, resolution, span, span[1] - span[0])
+        bucket = (queries.bucket_seconds(resolution), queries.BUCKET_ORIGIN)
+        rows = read(queries.RUN_BARS_BUCKETS, (*bucket, RUN, SYMBOL, start, end))
+        inside = held[held["ts"].between(start, end)]
+        compare(rows, queries.candles(inside, resolution), "ts", f"{case.name}, {resolution}")
     return len(fired)
 
 

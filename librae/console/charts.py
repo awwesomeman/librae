@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from itertools import pairwise
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pandas as pd
@@ -29,6 +30,7 @@ _component = components.declare_component("chart", path=str(Path(__file__).with_
 # Colour is the console's accent and greys; green and red mean a rising or falling
 # price here, as on trading screens, and a position's profit or loss.
 _ACCENT = "#087f8c"
+_SIGNAL = "#6fb3bb"
 _EQUITY_COLOR = _ACCENT
 _DRAWDOWN_COLOR = "#6b7f8c"
 _LINE_COLORS = (_ACCENT, "#33454f", "#8a9aa4", "#c2ccd2")
@@ -133,6 +135,23 @@ def requested_view(value: object) -> tuple[pd.Timestamp, pd.Timestamp] | None:
     return (first, last) if first < last else None
 
 
+def requested_length(value: object) -> pd.Timedelta | None:
+    """How long the bars in the view asked for are together, from a chart that counts in bars."""
+    try:
+        length = pd.Timedelta(seconds=float(value["length"]))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    return length if length > pd.Timedelta(0) else None
+
+
+def picked_signal(value: object) -> pd.Timestamp | None:
+    """The signal whose mark the reader clicked, if the chart's value holds one."""
+    try:
+        return pd.Timestamp(int(value["pick"]), unit="s", tz="UTC")
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def _utc(seconds: float) -> pd.Timestamp:
     """A chart time back in UTC; a wall-clock time a zone skips or repeats takes its later one."""
     wall = pd.Timestamp(seconds, unit="s").floor("s")
@@ -146,6 +165,8 @@ def zoomable(
     *,
     finer_below: int | None,
     request: object,
+    opens: tuple[pd.Timestamp, pd.Timestamp] | None = None,
+    longest: pd.Timedelta | None = None,
 ) -> dict:
     """``spec`` drawn as a zoomable chart: it asks for the span in view when the bars it has
     no longer serve it, past their ends or shorter than ``finer_below`` seconds, where
@@ -154,6 +175,11 @@ def zoomable(
 
     ``bounds`` is the series' first and last time (either None where unknown), past which
     there is nothing to ask for; ``request`` is the value this spec answers.
+
+    ``opens`` is the first and last candle a new chart shows, and makes the chart count in bars
+    instead of clock time: it sends the ``length`` of the bars in view with its span, compares
+    that with ``finer_below``, and keeps the view on the same bars when those of a market with
+    closures are added to it. Such a chart zooms out to ``longest`` of bars at most.
     """
     ends = [
         None if b is None or pd.isna(b) else int(_seconds(pd.Series([b])).iloc[0]) for b in bounds
@@ -164,6 +190,9 @@ def zoomable(
         "finer_below": finer_below,
         "request": request if isinstance(request, dict) else None,
     }
+    if opens is not None and longest is not None:
+        spec["lazy"]["opens"] = _seconds(pd.Series(opens)).tolist()
+        spec["lazy"]["longest"] = int(longest.total_seconds())
     return spec
 
 
@@ -517,61 +546,73 @@ def _candlesticks(candles: pd.DataFrame) -> dict:
     }
 
 
-def price_around_signal(
+def price_and_signals(
     candles: pd.DataFrame,
-    signal: pd.Timestamp,
+    signals: pd.DatetimeIndex,
+    chosen: pd.Timestamp,
     label: str,
     *,
-    sells: bool,
+    points: Literal["up", "down"] | None,
     window: tuple[pd.Timestamp, pd.Timestamp, str] | None,
-    closures: list[tuple[pd.Timestamp, str]],
+    breaks: list[tuple[pd.Timestamp, str, bool]],
 ) -> dict:
-    """The candles around one signal, all in view.
+    """Candles, with one mark on each that holds any of the ``signals``.
 
-    ``window`` is the first and last bar of the stretch measured after the signal, and its label:
-    a shaded band. Each closure is when the market opened again, and what it says beside a dashed
-    line there. A sell signal points down from above the candles around it, so its name covers
-    none of them, any other up from below.
+    The ``chosen`` signal's is larger and named, and stands clear of the candles around it; a
+    click on another sends its time back (``picked_signal``). A mark points ``up`` from below
+    its candle, ``down`` from above it, and is a dot where buys and sells are mixed.
+
+    ``window`` is the first and last bar of the stretch measured after the chosen signal, and its
+    label: a shaded band. Each of ``breaks`` is a candle that follows a closure or a contract
+    change, what the dashed line there says, and whether it stays when the lines get crowded.
     """
     candles = candles.assign(time=_seconds(candles["ts"]))
-    candles = candles[_rising(candles["time"])]
-    starts = candles["time"].to_numpy()
+    candles = candles[_rising(candles["time"])].reset_index(drop=True)
+    starts = pd.DatetimeIndex(candles["ts"])
 
-    def index(ts: pd.Timestamp) -> int:
-        """Which candle holds ``ts``."""
-        at = int(_seconds(pd.Series([ts])).iloc[0])
-        return max(0, int(np.searchsorted(starts, at, side="right")) - 1)
+    def place(ts: object) -> np.ndarray:
+        """Which candle holds each time."""
+        return np.maximum(0, starts.searchsorted(ts, side="right") - 1)
 
     def candle(ts: pd.Timestamp) -> int:
         """The chart time of the candle that holds ``ts``."""
-        return int(starts[index(ts)])
+        return int(candles["time"].iloc[place(ts)])
 
-    # The name is about a tenth of the chart's width, centred on its candle.
-    at, beside = index(signal), -(-len(candles) // 20)
-    around = candles.iloc[max(0, at - beside) : at + beside + 1]
-    spec = _spec(
-        [_candlesticks(candles)],
-        height=340,
-        fit_all=True,
-        markers=[
-            {
-                "time": candle(signal),
-                "shape": "arrowDown" if sells else "arrowUp",
+    shape = {"up": "arrowUp", "down": "arrowDown", None: "circle"}[points]
+    above = points == "down"
+    markers = []
+    places, firsts = np.unique(place(signals), return_index=True)
+    for at, first in zip(places, firsts, strict=True):
+        mark = {
+            "time": int(candles["time"].iloc[at]),
+            "shape": shape,
+            "color": _SIGNAL,
+            "placement": "aboveBar" if above else "belowBar",
+            "label": label,
+            "pick": int(signals[first].timestamp()),
+        }
+        if chosen in signals and at == place(chosen):
+            # The name is about a tenth of a view's width, centred on its candle.
+            beside = -(-min(len(candles), queries.SIGNAL_CANDLES) // 20)
+            around = candles.iloc[max(0, at - beside) : at + beside + 1]
+            mark |= {
                 "color": _ACCENT,
-                "placement": "atPriceTop" if sells else "atPriceBottom",
-                "price": float(around["high"].max() if sells else around["low"].min()),
-                "label": label,
+                "placement": "atPriceTop" if above else "atPriceBottom",
+                "price": float(around["high"].max() if above else around["low"].min()),
                 "text": label,
+                "pick": int(chosen.timestamp()),
             }
-        ],
-    )
+        markers.append(mark)
+    spec = _spec([_candlesticks(candles)], height=340, fit_all=False, markers=markers)
     spec["window"] = window and {
         "from": candle(window[0]),
         "to": candle(window[1]),
         "label": window[2],
         "color": _ACCENT,
     }
-    spec["closures"] = [{"time": candle(ts), "label": text} for ts, text in closures]
+    spec["breaks"] = [
+        {"time": candle(ts), "label": text, "major": major} for ts, text, major in breaks
+    ]
     return spec
 
 

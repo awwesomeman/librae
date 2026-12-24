@@ -216,6 +216,7 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 :is(.st-key-librae_signal_one_head, .st-key-librae_signal_all_head) button { min-height: var(--control-height); padding: 0 var(--control-pad); }
 .signal-note { margin: 0; color: var(--text-secondary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
 .signal-note.small { color: var(--text-muted); font-size: var(--fs-label); }
+.st-key-librae_signal_chart { min-height: 340px; }
 .signal-no-chart { box-sizing: border-box; display: grid; place-items: center; height: 250px; padding: var(--space-6); border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--fill); color: var(--text-secondary); font-size: var(--fs-body); text-align: center; }
 /* Two answers side by side share their rows, so a chart, a note of any length and a table stay
    level with the ones beside them. Each column holds the same four parts. */

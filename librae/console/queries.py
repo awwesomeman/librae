@@ -3111,8 +3111,10 @@ def around(bars: pd.DataFrame, ts: pd.Timestamp, before: int, after: int) -> pd.
     return bars.iloc[max(0, place - before) : place + after].reset_index(drop=True)
 
 
-# The most candles the chart around a signal draws; a longer window is drawn in coarser ones.
+# About how many candles the signal chart opens with, and the most a view of it holds once the
+# reader moves it: a few more, so that dragging alone does not change their length.
 SIGNAL_CANDLES = 240
+VIEW_CANDLES = 300
 
 
 def bars_around(horizon: int) -> tuple[int, int]:
@@ -3123,20 +3125,62 @@ def bars_around(horizon: int) -> tuple[int, int]:
     return max(24, horizon // 5), horizon + 1 + max(6, horizon // 14)
 
 
-def signal_candles(bars: pd.DataFrame, timeframe: str) -> tuple[pd.DataFrame, str]:
-    """``bars`` at the finest resolution that takes at most ``SIGNAL_CANDLES``, and which it is."""
-    for resolution in resolution_options(timeframe):
-        if resolution == timeframe:
-            starts = bars["ts"]
-        else:
-            step = interval_to_timedelta(resolution)
-            starts = BUCKET_ORIGIN + (bars["ts"] - BUCKET_ORIGIN) // step * step
-        if starts.nunique() <= SIGNAL_CANDLES:
-            break
-    candles = bars.groupby(starts.rename("ts")).agg(
-        open=("open", "first"), high=("high", "max"), low=("low", "min"), close=("close", "last")
+def candle_resolution(timeframe: str, length: pd.Timedelta, most: int) -> str:
+    """The finest resolution that draws ``length`` of bars in at most ``most`` candles.
+
+    ``length`` leaves out the hours a market is closed, unlike a span on the clock, so a view
+    across a weekend keeps its candles.
+    """
+    options = resolution_options(timeframe)
+    return next((r for r in options if length <= most * interval_to_timedelta(r)), options[-1])
+
+
+def candles_below(timeframe: str, resolution: str) -> int | None:
+    """The length of bars in view, in seconds, under which finer candles than ``resolution``
+    are read; None at the finest."""
+    options = resolution_options(timeframe)
+    at = options.index(resolution)
+    return SIGNAL_CANDLES * bucket_seconds(options[at - 1]) if at else None
+
+
+def candle_span(
+    timeframe: str,
+    resolution: str,
+    view: tuple[pd.Timestamp, pd.Timestamp],
+    length: pd.Timedelta,
+) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """The span to read for a ``view`` that runs between two bars and holds ``length`` of them.
+
+    As much again is added either side, so that a reader can drag before the next read. Of more
+    than ``MAX_SOURCE_BARS`` it keeps the middle. It runs from the start of one candle to the
+    last instant of another.
+    """
+    first, last = view
+    most = MAX_SOURCE_BARS * interval_to_timedelta(timeframe)
+    if length > most:
+        middle = first + (last - first) / 2
+        first, last = middle - most / 2, middle + most / 2
+    else:
+        pad = min(length, (most - length) / 2)
+        first, last = first - pad, last + pad
+    end = bucket_start(last, resolution) + interval_to_timedelta(resolution)
+    return bucket_start(first, resolution), end - pd.Timedelta(microseconds=1)
+
+
+def candles(bars: pd.DataFrame, resolution: str) -> pd.DataFrame:
+    """``bars`` in candles of ``resolution``, as ``RUN_BARS_BUCKETS`` reads them."""
+    step = interval_to_timedelta(resolution)
+    starts = BUCKET_ORIGIN + (bars["ts"] - BUCKET_ORIGIN) // step * step
+    return (
+        bars.groupby(starts.rename("ts"))
+        .agg(
+            open=("open", "first"),
+            high=("high", "max"),
+            low=("low", "min"),
+            close=("close", "last"),
+        )
+        .reset_index()
     )
-    return candles.reset_index(), resolution
 
 
 def market_closures(

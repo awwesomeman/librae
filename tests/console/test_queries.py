@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from itertools import pairwise
 
 import numpy as np
 import pandas as pd
@@ -1267,14 +1268,49 @@ def test_the_chart_around_a_signal_stays_readable_however_long_the_window() -> N
     bars = pd.DataFrame({"ts": ts, "open": np.arange(len(ts)), "close": np.arange(len(ts)) + 1.0})
     bars = bars.assign(high=bars["close"] + 1, low=bars["open"] - 1)
 
-    candles, resolution = queries.signal_candles(bars, "M1")
-    assert resolution == "M5" and len(candles) <= queries.SIGNAL_CANDLES
+    length = len(bars) * pd.Timedelta(minutes=1)
+    assert queries.candle_resolution("M1", length, queries.SIGNAL_CANDLES) == "M5"
+    candles = queries.candles(bars, "M5")
+    assert len(candles) <= queries.SIGNAL_CANDLES
     first = candles.iloc[0]
     assert (first["open"], first["high"], first["low"], first["close"]) == (0, 6, -1, 5)
-    same, resolution = queries.signal_candles(bars.head(50), "M1")
-    assert resolution == "M1" and same["ts"].tolist() == ts[:50].tolist()
+    assert queries.candle_resolution("M1", pd.Timedelta(minutes=50), 50) == "M1"
+    assert queries.candles(bars.head(50), "M1")["ts"].tolist() == ts[:50].tolist()
     # The window starts at the bar after the signal's, and all of it is read.
     assert after > 841 and queries.bars_around(1)[1] > 2
+
+
+def test_dragging_never_changes_the_candles_and_zooming_in_far_enough_does() -> None:
+    """The view a chart asks finer candles below gets them, and one as long as it opened with, or
+    a little longer, keeps those it has."""
+    for timeframe in ("M1", "H1"):
+        options = queries.resolution_options(timeframe)
+        for finer, resolution in pairwise(options):
+            below = pd.Timedelta(seconds=queries.candles_below(timeframe, resolution))
+            assert queries.candle_resolution(timeframe, below, queries.VIEW_CANDLES) == finer
+        assert queries.candles_below(timeframe, timeframe) is None
+        length = queries.SIGNAL_CANDLES * pd.Timedelta(hours=1)
+        opened = queries.candle_resolution(timeframe, length, queries.SIGNAL_CANDLES)
+        for longer in (1.0, 1.1, 1.2):
+            assert queries.candle_resolution(timeframe, longer * length, 300) == opened
+
+
+@pytest.mark.parametrize("bars", [300, 90_000, 200_000, 500_000])
+def test_a_view_reads_as_much_again_either_side_within_the_most_bars(bars) -> None:
+    minute, middle = pd.Timedelta(minutes=1), pd.Timestamp("2026-03-02", tz="UTC")
+    length = bars * minute
+    view = (middle - length / 2, middle + length / 2)
+    resolution = queries.candle_resolution("M1", length, queries.VIEW_CANDLES)
+    start, end = queries.candle_span("M1", resolution, view, length)
+    step = queries.bucket_seconds(resolution) * pd.Timedelta(seconds=1)
+    assert end - start <= queries.MAX_SOURCE_BARS * minute + 2 * step
+    if bars <= queries.MAX_SOURCE_BARS:
+        assert start <= view[0] and end >= view[1]
+    if bars == 300:
+        assert (start, end + pd.Timedelta(microseconds=1)) == (
+            view[0] - length,
+            view[1] + length + minute,
+        )
 
 
 def test_closures_are_the_hours_the_market_was_shut_not_missing_bars() -> None:

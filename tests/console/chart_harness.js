@@ -1,0 +1,85 @@
+// Runs chart.js against a stand-in for the page and the chart library, and prints what it did.
+//
+//   node chart_harness.js chart.js < steps.json
+//
+// Each step is [name, value]: "render" a spec, "view" a logical range as the reader's own pan or
+// zoom does, "click" on the object with an id. Prints the component values sent and, after each
+// step, the logical range in view.
+const fs = require("fs");
+const vm = require("vm");
+
+let range = null;
+let ranged = () => {};
+let clicked = () => {};
+const listeners = {};
+const waiting = [];
+const sent = [];
+const ranges = [];
+
+const set = (next) => {
+  range = next;
+  ranged();
+};
+const times = { minBarSpacing: 0.5 };
+const timeScale = {
+  getVisibleLogicalRange: () => range,
+  setVisibleLogicalRange: set,
+  fitContent: () => set({ from: 0, to: data.length }),
+  subscribeVisibleLogicalRangeChange: (call) => { ranged = call; },
+  logicalToCoordinate: (at) => at * 10,
+  timeToCoordinate: () => 0,
+  width: () => 800,
+  options: () => times,
+  applyOptions: (next) => Object.assign(times, next),
+};
+let data = [];
+const quiet = new Proxy({}, { get: (_, name) => (name === "setData" ? (rows) => { data = rows; } : () => quiet) });
+const chart = {
+  timeScale: () => timeScale,
+  addSeries: () => quiet,
+  panes: () => [],
+  subscribeClick: (call) => { clicked = call; },
+  subscribeCrosshairMove: () => {},
+  applyOptions: () => {},
+  remove: () => {},
+};
+const element = (id) => ({
+  style: {},
+  clientWidth: 800,
+  getBoundingClientRect: () => ({ height: 340 }),
+  addEventListener: (kind, call) => { listeners[`${id}:${kind}`] = call; },
+});
+const elements = {};
+const window = {
+  LightweightCharts: { createChart: () => chart, createSeriesMarkers: () => quiet, CrosshairMode: {}, LineStyle: {} },
+  addEventListener: (_, call) => { listeners.message = call; },
+  parent: {
+    postMessage: ({ type, value }) => {
+      if (type === "streamlit:setComponentValue") sent.push(value);
+    },
+  },
+};
+vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), {
+  window,
+  document: {
+    getElementById: (id) => (elements[id] ??= element(id)),
+    createElement: () => ({}),
+  },
+  ResizeObserver: class { observe() {} },
+  requestAnimationFrame: (call) => call(),
+  setTimeout: (call) => waiting.push(call),
+  clearTimeout: () => { waiting.length = 0; },
+});
+for (const [name, value] of JSON.parse(fs.readFileSync(0, "utf8"))) {
+  if (name === "render") {
+    listeners.message({ source: window.parent, data: { type: "streamlit:render", args: { spec: value } } });
+  } else if (name === "view") {
+    listeners["plot:mousedown"]();
+    set({ from: value[0], to: value[1] });
+  } else {
+    clicked({ hoveredObjectId: value ?? undefined });
+  }
+  waiting.splice(0).forEach((call) => call());
+  ranges.push([range.from, range.to]);
+}
+console.log(JSON.stringify({ sent, ranges }));

@@ -481,13 +481,20 @@ median holding time of the run's closed trades, or 24 bars where there are none.
 counts from the open of the bar after the signal, the earliest price a trade could get. The
 rest of the page is in two parts.
 
-**One signal up close** is for checking that signals appear where the strategy means them to.
+**Price and signals** is for checking that signals appear where the strategy means them to.
 One example says nothing about whether they work.
 
-- The candles around one signal, with the look-ahead shaded and the hours the market was
-  closed marked. A long look-ahead is drawn in coarser candles, which a caption says.
-- It opens on the latest signal whose whole look-ahead is known. Previous and Next go to the
-  ones beside it, and a date to the first signal on that day or after it.
+- The run's bars with a mark on every candle that has a signal: an arrow up for a buy and down
+  for a sell, or a dot where the two are mixed. One signal is chosen: its mark is larger and
+  its look-ahead shaded. Dashed lines mark closures and contract changes, and only the longer
+  closures where they would crowd.
+- It opens on the latest signal whose whole look-ahead is known. A click on a mark chooses
+  that signal where it is; Previous and Next, or a date's first signal, move the chart to it.
+- Dragging and zooming load bars and signals as in Price And Fills, but a view is measured in
+  bars, as `countBack` does in TradingView's `getBars`, so a drag across a weekend is filled.
+  A view holds up to `queries.VIEW_CANDLES` candles, of a length to match, and at most
+  `queries.MAX_SOURCE_BARS` of the run's bars. The signals are those the page has already
+  read, one mark per candle.
 - **Latest signals**: the last five and what became of each, with the one in the chart
   marked. In a sim or live run, one whose look-ahead has not passed shows the price so far.
 

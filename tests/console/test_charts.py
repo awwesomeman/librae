@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -541,14 +543,13 @@ def test_a_zoomable_chart_asks_for_its_view_and_keeps_it_on_new_bars(monkeypatch
     from librae.console import tz
 
     script = (FRONTEND / "chart.js").read_text(encoding="utf-8")
-    # The view is sent as the component value, never twice the same, after the reader stops.
-    assert '"streamlit:setComponentValue", { value: { from: span[0], to: span[1] }' in script
+    # The view is never sent twice the same, and only after the reader stops.
     assert (
         "if (key === lastSent) return;" in script
         and "setTimeout(askIfNeeded, ASK_DELAY_MS)" in script
     )
     # It asks past the bars' ends where the series goes on, or below the finer-bars length.
-    assert "view[1] - view[0] < finer" in script and "(start === null || first > start)" in script
+    assert "length < finer" in script and "(start === null || first > start)" in script
     # New bars keep the view on the same times, and where it opens is not a rebuild.
     assert "if (view && handles[0].data.length) showTimes(view);" in script
     assert "spec.focus_from," not in script.split("const nextLayout")[1].split("]);")[0]
@@ -570,3 +571,105 @@ def test_a_zoomable_chart_asks_for_its_view_and_keeps_it_on_new_bars(monkeypatch
     assert charts.requested_view(None) is None
     assert charts.requested_view({"from": 5, "to": 1}) is None
     assert charts.requested_view({"from": "x"}) is None
+
+
+def _played(*steps: tuple[str, object]) -> tuple[list[dict], list[list[float]]]:
+    """What the chart script sends for these steps, and the bars in view after each."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("needs node")
+    done = subprocess.run(
+        [node, str(Path(__file__).with_name("chart_harness.js")), str(FRONTEND / "chart.js")],
+        input=json.dumps(steps),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    result = json.loads(done.stdout)
+    return result["sent"], result["ranges"]
+
+
+def _hours(first: str, count: int) -> pd.DataFrame:
+    ts = pd.date_range(first, periods=count, freq="h", tz="UTC")
+    return pd.DataFrame({"ts": ts, "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5})
+
+
+BOUNDS = (pd.Timestamp("2026-01-01", tz="UTC"), pd.Timestamp("2026-12-01", tz="UTC"))
+
+
+def test_the_fills_chart_sends_only_the_span_in_view() -> None:
+    no_fills = pd.DataFrame(columns=["ts", "price", "label"])
+    spec = charts.candles_with_markers(_hours("2026-03-02", 100), no_fills)
+    spec = charts.zoomable(spec, "H1", BOUNDS, finer_below=None, request=None)
+
+    sent, _ = _played(("render", spec), ("view", [-10, 50]), ("click", None))
+
+    start = _second("2026-03-02")
+    assert sent == [{"from": start - 10 * 3600, "to": start + 50 * 3600}]
+
+
+def _signals_spec(bars: pd.DataFrame, request: dict | None = None) -> dict:
+    fired = pd.DatetimeIndex(bars["ts"].iloc[[-30, -20]])
+    spec = charts.price_and_signals(
+        bars, fired, fired[-1], "Entry signal", points="up", window=None, breaks=[]
+    )
+    opens = (bars["ts"].iloc[-40], bars["ts"].iloc[-1])
+    length = pd.Timedelta(days=1000)
+    return charts.zoomable(
+        spec, "H1", BOUNDS, finer_below=None, request=request, opens=opens, longest=length
+    )
+
+
+def test_the_signal_chart_keeps_its_bars_in_view_when_those_before_a_weekend_load() -> None:
+    monday = _hours("2026-03-02", 100)
+    friday = pd.concat([_hours("2026-02-26", 48), monday], ignore_index=True)
+    opened = _signals_spec(monday)
+
+    # It opens on the bars it is told to, asks for nothing until the reader moves it, and then
+    # says how long the bars in view are.
+    sent, ranges = _played(("render", opened), ("render", opened), ("view", [-10, 30]))
+    assert ranges[:2] == [[59.5, 99.5]] * 2
+    start = _second("2026-03-02")
+    request = {"from": start - 10 * 3600, "to": start + 30 * 3600, "length": 40 * 3600}
+    assert sent == [request]
+    assert charts.requested_length(request) == pd.Timedelta(hours=40)
+
+    # The ten empty places take the last ten bars before the weekend; what was in view stays.
+    answer = _signals_spec(friday, request)
+    sent, ranges = _played(("render", opened), ("view", [-10, 30]), ("render", answer))
+    assert ranges[-1] == [38, 78] and sent == [request]
+
+
+def test_a_click_on_a_signals_mark_sends_its_time_and_the_span_last_asked_for() -> None:
+    opened = _signals_spec(_hours("2026-03-02", 100))
+    other, chosen = (mark["pick"] for mark in opened["markers"])
+    assert "text" in opened["markers"][1] and "text" not in opened["markers"][0]
+
+    sent, ranges = _played(("render", opened), ("click", None), ("click", str(other)))
+    assert sent == [{"pick": other}] and ranges[0] == ranges[-1]
+    assert charts.requested_view(sent[0]) is None
+    assert charts.picked_signal(sent[0]) == pd.Timestamp(other, unit="s", tz="UTC")
+
+    sent, _ = _played(("render", opened), ("view", [-10, 30]), ("click", str(chosen)))
+    assert sent == [sent[0], sent[0] | {"pick": chosen}] and "pick" not in sent[0]
+
+
+@pytest.mark.parametrize("value", [None, {}, {"pick": "x", "length": "x"}, {"length": -5}])
+def test_a_value_the_signal_chart_did_not_send_is_ignored(value: object) -> None:
+    assert charts.picked_signal(value) is None and charts.requested_length(value) is None
+
+
+def test_a_candle_with_several_signals_gets_one_mark() -> None:
+    bars = queries.candles(_hours("2026-03-02", 100), "H4")
+    fired = pd.date_range("2026-03-03 00:00", periods=3, freq="h", tz="UTC")
+    for points, shape, place in (
+        ("up", "arrowUp", "atPriceBottom"),
+        ("down", "arrowDown", "atPriceTop"),
+        (None, "circle", "atPriceBottom"),
+    ):
+        spec = charts.price_and_signals(
+            bars, fired, fired[1], "Entry signal", points=points, window=None, breaks=[]
+        )
+        (mark,) = spec["markers"]
+        assert (mark["shape"], mark["placement"]) == (shape, place)
+        assert mark["time"] == _second("2026-03-03") and mark["pick"] == fired[1].timestamp()

@@ -100,6 +100,17 @@ def bars_around(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
     return pd.concat([through, bars[bars["ts"] > at].head(after)], ignore_index=True)
 
 
+def buckets(bars: pd.DataFrame, seconds: int) -> pd.DataFrame:
+    """``RUN_BARS_BUCKETS``'s rows."""
+    rows: dict[pd.Timestamp, list] = {}
+    for ts, start, high, low, close in bars.itertuples(index=False):
+        past = (ts - queries.BUCKET_ORIGIN).total_seconds() % seconds
+        row = rows.setdefault(ts - pd.Timedelta(seconds=past), [start, high, low, close])
+        row[1:] = [max(row[1], high), min(row[2], low), close]
+    columns = ["ts", "open", "high", "low", "close"]
+    return pd.DataFrame([(ts, *row) for ts, row in rows.items()], columns=columns)
+
+
 def answers(
     sql: str, params: tuple, bars: pd.DataFrame, signals: pd.DataFrame
 ) -> pd.DataFrame | None:
@@ -119,4 +130,10 @@ def answers(
         return average_bar(bars, params)
     if sql == queries.BARS_AROUND:
         return bars_around(bars, params)
+    if sql == queries.RUN_BARS_BETWEEN:
+        *_, start, end, limit = params
+        return bars[bars["ts"].between(start, end)].iloc[::-1].head(limit).reset_index(drop=True)
+    if sql == queries.RUN_BARS_BUCKETS:
+        seconds, *_, start, end = params
+        return buckets(bars[bars["ts"].between(start, end)], seconds)
     return None

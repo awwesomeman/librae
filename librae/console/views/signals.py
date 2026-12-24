@@ -14,12 +14,16 @@ from streamlit.delta_generator import DeltaGenerator
 
 from librae.console import charts, common, db, queries, tz, ui
 from librae.core.trading_calendar import ALWAYS_OPEN_CALENDAR
+from librae.core.utils import interval_to_timedelta
 
 _BY_TIME, _BY_DATE = "Time after signal", "Signal date"
 # The signal the reader chose to look at, with the ``_Reading.key`` it was chosen among. It is
 # forgotten once another strategy or signal is shown, so each opens on its newest.
 _CHOSEN_KEY = "librae_signal_chosen"
 _DATE_KEY = "librae_signal_date"
+# How many times the reader went to a signal, and the chart shown with the signal it opened around.
+_JUMPS_KEY = "librae_signal_jumps"
+_OPENED_KEY = "librae_signal_opened"
 _LATEST_ROWS = 5
 # How many of the newest signals are measured first, for the parts of the page that show one.
 _NEWEST = 50
@@ -350,7 +354,9 @@ def _count(bars: int) -> str:
 
 
 def _choose_signal(key: str, ts: pd.Timestamp | None) -> None:
+    """Choose a signal and take the chart to it."""
     st.session_state[_CHOSEN_KEY] = (key, ts)
+    st.session_state[_JUMPS_KEY] = st.session_state.get(_JUMPS_KEY, 0) + 1
 
 
 def _choose_date(key: str, times: pd.DatetimeIndex) -> None:
@@ -407,66 +413,172 @@ def _pick_signal(key: str, times: pd.DatetimeIndex, at: int) -> None:
 
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
 def _one(reading: _Reading) -> None:
-    """One signal up close, and the latest ones to choose among."""
+    """Price with the signals on it, and what became of the latest ones."""
     _latest(reading, _price(reading))
 
 
-@common.says_when_unread("The prices around the signal")
+@common.says_when_unread("The prices around the signals")
 def _price(reading: _Reading) -> pd.Timestamp:
-    """The candles around one signal, the reader's or the newest with its whole window; which."""
+    """The candles the reader dragged to, or those around one signal; which signal is chosen."""
     times, newest = _fired(reading), _newest(reading)
     measured = np.flatnonzero(newest.measured)
-    at = len(times) - (len(newest.rows) - int(measured[-1]) if len(measured) else 1)
+    # A jump, or another look-ahead, is another chart, which opens around its signal. Until then
+    # it stays where the reader left it, whatever a refresh adds.
+    chart = f"signal_price_{reading.key}_{reading.horizon}_{st.session_state.get(_JUMPS_KEY, 0)}"
+    request = st.session_state.get(chart)
+    picked = charts.picked_signal(request)
+    if picked is not None:
+        st.session_state[_CHOSEN_KEY] = (reading.key, picked)
     key, ts = st.session_state.get(_CHOSEN_KEY, (None, None))
-    if key == reading.key:
+    opened, around = st.session_state.get(_OPENED_KEY, (None, None))
+    if key != reading.key:
+        st.session_state.pop(_CHOSEN_KEY, None)
+        ts = around if opened == chart else None
+    if ts is not None:
         at = max(0, int(times.searchsorted(ts, side="right")) - 1)
     else:
-        st.session_state.pop(_CHOSEN_KEY, None)
+        at = len(times) - (len(newest.rows) - int(measured[-1]) if len(measured) else 1)
+    signal = times[at]
+    if opened != chart:
+        around = signal
+        st.session_state[_OPENED_KEY] = (chart, around)
     with st.container(horizontal=True, vertical_alignment="center", key="librae_signal_one_head"):
-        ui.region_header("One signal up close")
+        ui.region_header("Price and signals")
         _pick_signal(reading.key, times, at)
     opens_on = f"the latest one with all {_count(reading.horizon)} after it"
     st.html(
-        '<p class="signal-note">What price did before and after a single signal, to check that '
-        "signals appear where you expect. "
+        '<p class="signal-note">Where the signals appear, and what price did around the chosen one. '
         f"Opens on {opens_on if len(measured) else 'the latest one'}. "
         "One example cannot show whether signals work.</p>"
     )
-    signal, (before, later) = times[at], queries.bars_around(reading.horizon)
-    bars = _bars(reading)
-    if bars is not None:
-        bars = queries.around(bars, signal, before, later)
-    else:
-        where = (reading.run_id, reading.symbol, signal)
-        bars = reading.read(queries.BARS_AROUND, (*where, before, *where, later))
-    after = bars.loc[bars["ts"] > signal, "ts"].reset_index(drop=True)
-    window = None
-    if len(after):
-        ahead = min(reading.horizon, len(after) - 1)
-        whole = _count(reading.horizon)
-        text = whole if ahead == reading.horizon else f"{ahead:,} of {whole}"
-        window = (after[0], after[ahead], f"{text} after the signal")
-    candles, resolution = queries.signal_candles(bars, reading.timeframe)
-    charts.show(
-        charts.price_around_signal(
-            candles,
-            signal,
-            f"{reading.choice.signal_type.title()} signal",
-            sells=reading.choice.sells,
-            window=window,
-            closures=[
-                (opened, _closure(closed, opened))
-                for closed, opened in queries.market_closures(
-                    bars["ts"], reading.timeframe, reading.calendar_id, reading.session_mode
-                )
-            ],
-        ),
-        key=f"signal_price_{reading.key}",
+    before, later = queries.bars_around(reading.horizon)
+    candles, resolution, view = _candles(
+        reading, _bars_around(reading, around, before, later)["ts"], request
     )
+    step = interval_to_timedelta(resolution)
+    drawn = (candles["ts"].iloc[0], candles["ts"].iloc[-1] + step)
+    shown = times[slice(*times.searchsorted(drawn))]
+    choice = reading.choice
+    spec = charts.price_and_signals(
+        candles,
+        shown,
+        signal,
+        f"{choice.signal_type.title()} signal",
+        points=None if choice.mixed else "down" if choice.sells else "up",
+        window=_window(reading, signal, drawn),
+        breaks=_breaks(reading, candles["ts"], resolution),
+    )
+    bounds = (_first_bar(reading), _last_bar(reading))
+    spec = charts.zoomable(
+        spec,
+        resolution,
+        tuple(queries.bucket_start(ts, resolution) for ts in bounds),
+        finer_below=queries.candles_below(reading.timeframe, resolution),
+        request=request,
+        opens=tuple(queries.bucket_start(ts, resolution) for ts in view),
+        longest=queries.MAX_SOURCE_BARS * interval_to_timedelta(reading.timeframe),
+    )
+    # Its height is held while a jump puts another chart in place, so the page does not move.
+    with st.container(key="librae_signal_chart"):
+        charts.show(spec, key=chart)
+    hints = []
     if resolution != reading.timeframe:
         size = queries.horizon_time(1, resolution, ALWAYS_OPEN_CALENDAR)
-        st.caption(f"Each candle covers {size}.")
+        hints.append(f"Each candle covers {size}.")
+    hints.append("Drag to pan, scroll to zoom: a closer view loads finer bars.")
+    if len(spec["markers"]) < len(shown):
+        hints.append("Some marks stand for several signals: zoom in to tell them apart.")
+    hints.append("Click a mark to choose its signal.")
+    st.caption(" ".join(hints))
     return signal
+
+
+def _bars_around(
+    reading: _Reading, ts: pd.Timestamp, before: int, after: int, *, keep: bool = True
+) -> pd.DataFrame:
+    """Up to so many bars through a time, and up to so many after it.
+
+    ``keep`` holds on to a backtest's rows; those of a drag are read once, and would push out
+    the averages, which take far longer.
+    """
+    bars = _bars(reading)
+    if bars is not None:
+        return queries.around(bars, ts, before, after)
+    where = (reading.run_id, reading.symbol, ts)
+    read = reading.read if keep else db.query
+    return read(queries.BARS_AROUND, (*where, before, *where, after))
+
+
+def _candles(
+    reading: _Reading, opening: pd.Series, request: object
+) -> tuple[pd.DataFrame, str, tuple[pd.Timestamp, pd.Timestamp]]:
+    """The candles for the view asked for, or for the bars it opens on; their resolution; the view."""
+    timeframe, step = reading.timeframe, interval_to_timedelta(reading.timeframe)
+    view, length = charts.requested_view(request), charts.requested_length(request)
+    if view is None or length is None:
+        view = first, last = opening.iloc[0], opening.iloc[-1]
+        length, most = len(opening) * step, queries.SIGNAL_CANDLES
+    else:
+        # From one bar to another, past any hours the market was closed at either end.
+        start = _bars_around(reading, view[0], 1, 0, keep=False)["ts"]
+        end = _bars_around(reading, view[1], 0, 1, keep=False)["ts"]
+        first = start.iloc[0] if len(start) else _first_bar(reading)
+        last = end.iloc[0] if len(end) else _last_bar(reading)
+        length, most = min(length, last - first + step), queries.VIEW_CANDLES
+    resolution = queries.candle_resolution(timeframe, length, most)
+    start, end = queries.candle_span(timeframe, resolution, (first, last), length)
+    bars, where = _bars(reading), (reading.run_id, reading.symbol, start, end)
+    if bars is not None:
+        candles = queries.candles(bars[bars["ts"].between(start, end)], resolution)
+    elif resolution == timeframe:
+        rows = db.query(queries.RUN_BARS_BETWEEN, (*where, queries.MAX_POINTS))
+        candles = queries.oldest_first(rows)
+    else:
+        bucket = (queries.bucket_seconds(resolution), queries.BUCKET_ORIGIN)
+        candles = db.query(queries.RUN_BARS_BUCKETS, (*bucket, *where))
+    return candles, resolution, view
+
+
+def _window(
+    reading: _Reading, signal: pd.Timestamp, drawn: tuple[pd.Timestamp, pd.Timestamp]
+) -> tuple[pd.Timestamp, pd.Timestamp, str] | None:
+    """The first and last bar measured after a signal and what the shade says, if any is drawn."""
+    ts = _bars_around(reading, signal, *queries.bars_around(reading.horizon))["ts"]
+    after = ts[ts > signal].reset_index(drop=True)
+    if after.empty:
+        return None
+    ahead = min(reading.horizon, len(after) - 1)
+    if after[ahead] < drawn[0] or after[0] >= drawn[1]:
+        return None
+    whole = _count(reading.horizon)
+    text = whole if ahead == reading.horizon else f"{ahead:,} of {whole}"
+    return after[0], after[ahead], f"{text} after the signal"
+
+
+def _breaks(
+    reading: _Reading, starts: pd.Series, resolution: str
+) -> list[tuple[pd.Timestamp, str, bool]]:
+    """The candles that follow a closure or a contract change: which, why, and whether it is one
+    of the few that matter in a long view."""
+    step, candles = interval_to_timedelta(resolution), pd.DatetimeIndex(starts)
+    found: dict[pd.Timestamp, tuple[str, bool]] = {}
+
+    def candle(ts: pd.Timestamp) -> pd.Timestamp | None:
+        """The candle that holds ``ts``, or the next one where the market was closed."""
+        at = int(candles.searchsorted(ts - step, side="right"))
+        return candles[at] if at < len(candles) else None
+
+    for closed, opened in queries.market_closures(
+        starts, resolution, reading.calendar_id, reading.session_mode
+    ):
+        long = opened - closed >= pd.Timedelta(days=1)
+        found[candle(opened)] = (_closure(closed, opened), long)
+    _, changes = _spans(reading)
+    for change in changes[(changes >= candles[0]) & (changes < candles[-1] + step)]:
+        closure = found.get(candle(change), ("", False))[0]
+        found[candle(change)] = (" · ".join(filter(None, ("Contract change", closure))), True)
+    found.pop(None, None)
+    return [(ts, *found[ts]) for ts in sorted(found)]
 
 
 def _closure(closed: pd.Timestamp, opened: pd.Timestamp) -> str:

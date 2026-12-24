@@ -10,6 +10,11 @@
 // resolution, it sends the span in view as its component value; Python reads
 // that span at a resolution that fits and sends new bars, which replace the old
 // ones with the view kept on the same times.
+//
+// The chart of a run's signals (lazy.opens) counts what is in view in bars, as a
+// datafeed's countBack does: a drag past the first bar loaded asks for that many
+// more, which a weekend must not use up. A click on a signal's mark sends its time
+// back as "pick", beside the span last asked for.
 (() => {
   "use strict";
 
@@ -41,9 +46,13 @@
   let signalWindow = null;
   let fillsHidden = false;
   let markersByTime = new Map();
-  // The last span asked for, so one is never asked twice in a row; a view to show once the
+  // The last span asked for, so one is never asked twice in a row, and that span with the mark
+  // last clicked, as sent; how often a drag was followed up; a view to show once the
   // answer to a button's request arrives; set while the chart moves its own view.
   let lastSent = null;
+  let asked = null;
+  let picked;
+  let followUps = 0;
   let pendingView = null;
   let moving = false;
   let askTimer = null;
@@ -159,7 +168,10 @@
   }
 
   function lastReadout() {
-    const values = handles.map(({ data }) => data[data.length - 1]);
+    // Bars loaded past the right edge of a view that counts in bars are not its latest.
+    const range = countsBars() && chart.timeScale().getVisibleLogicalRange();
+    const values = handles.map(({ data }) =>
+      data[range ? Math.max(0, Math.min(data.length - 1, Math.floor(range.to))) : data.length - 1]);
     const times = values.filter(Boolean).map((point) => point.time);
     showReadout(times.length ? Math.max(...times) : undefined, values);
   }
@@ -290,8 +302,8 @@
   function setMarkers(markers) {
     hideTip();
     markersByTime = new Map();
-    // A marker that always shows its text needs no legend entry or tooltip.
-    const unnamed = markers.filter((marker) => isFill(marker) || !marker.text);
+    // One kind of signal, which the page names, needs no legend entry or tooltip.
+    const unnamed = markers.filter((marker) => marker.pick === undefined);
     for (const marker of unnamed) {
       if (!markersByTime.has(marker.time)) markersByTime.set(marker.time, []);
       markersByTime.get(marker.time).push(marker);
@@ -308,6 +320,7 @@
         shape: marker.shape,
         color: marker.color,
         size: marker.quantity !== undefined ? 0.5 : 1,
+        ...(marker.pick !== undefined && { id: String(marker.pick), size: marker.text ? 1.2 : 0.7 }),
       },
       text: marker.text ?? "",
     }));
@@ -480,11 +493,13 @@
   }
 
   // The stretch measured after a signal, shaded, and a dashed line where the market had been
-  // closed, both named in the plot. A name with no room of its own is left out.
+  // closed or the contract changed, both named in the plot. A name with no room of its own is
+  // left out, and so are the lines of short closures where they would crowd the plot.
   function signalPrimitive() {
-    let shown = { window: null, closures: [] };
+    let shown = { window: null, breaks: [] };
     let redraw = () => {};
     const LINE = 16;
+    const MIN_BREAK_SPACING = 40;
     const view = {
       zOrder: () => "bottom",
       renderer: () => ({
@@ -509,9 +524,12 @@
               }
             }
             let taken = 0;
-            const lines = shown.closures
-              .map(({ time, label }) => ({ x: scale.timeToCoordinate(time), label }))
-              .filter(({ x }) => x !== null);
+            const inside = shown.breaks
+              .map(({ time, label, major }) => ({ x: scale.timeToCoordinate(time), label, major }))
+              .filter(({ x }) => x !== null && x >= 0 && x <= mediaSize.width);
+            const crowded = inside.length > 1 &&
+              (inside.at(-1).x - inside[0].x) / (inside.length - 1) < MIN_BREAK_SPACING;
+            const lines = crowded ? inside.filter(({ major }) => major) : inside;
             for (const { x, label } of lines) {
               const edge = Math.round(x - half) + 0.5;
               context.strokeStyle = "#8a9aa4";
@@ -540,8 +558,8 @@
       attached: ({ requestUpdate }) => {
         redraw = requestUpdate;
       },
-      set(window, closures) {
-        shown = { window: window ?? null, closures: closures ?? [] };
+      set(window, breaks) {
+        shown = { window: window ?? null, breaks: breaks ?? [] };
         redraw();
       },
     };
@@ -587,13 +605,63 @@
     requestAnimationFrame(() => requestAnimationFrame(() => { moving = false; }));
   }
 
+  function countsBars() {
+    return Boolean(current.lazy && current.lazy.opens);
+  }
+
+  // Each end of a view that counts in bars: a time within the data, and how far past the data
+  // the view goes on from it, in seconds of bars.
+  function viewEnds() {
+    const range = chart.timeScale().getVisibleLogicalRange();
+    const data = handles[0].data;
+    if (!range || !data.length) return null;
+    return [range.from, range.to].map((at) => {
+      const held = Math.max(0, Math.min(data.length - 1, at));
+      return { time: timeAt(held), past: (at - held) * current.lazy.step };
+    });
+  }
+
+  function showEnds(ends) {
+    const [from, to] = ends.map(({ time, past }) => logicalAt(time) + past / current.lazy.step);
+    moving = true;
+    chart.timeScale().setVisibleLogicalRange({ from, to });
+    requestAnimationFrame(() => requestAnimationFrame(() => { moving = false; }));
+  }
+
+  function showOpening() {
+    const [first, last] = current.lazy.opens;
+    chart.timeScale().setVisibleLogicalRange({ from: logicalAt(first) - 0.5, to: logicalAt(last) + 0.5 });
+  }
+
+  // A longer view could not be read whole. Setting the limit moves the view, so it is put back.
+  function limitZoom() {
+    const scale = chart.timeScale();
+    const { longest, step } = current.lazy;
+    const spacing = Math.max(0.5, (scale.width() * step) / longest);
+    if (spacing === scale.options().minBarSpacing) return;
+    const range = scale.getVisibleLogicalRange();
+    scale.applyOptions({ minBarSpacing: spacing });
+    if (range) scale.setVisibleLogicalRange(range);
+  }
+
+  function barsInView() {
+    const range = chart.timeScale().getVisibleLogicalRange();
+    return (range.to - range.from) * current.lazy.step;
+  }
+
+  function send(span) {
+    asked = span;
+    const value = picked === undefined ? span : { ...span, pick: picked };
+    post("streamlit:setComponentValue", { value, dataType: "json" });
+  }
+
   function ask(range, view) {
     const span = [Math.floor(range[0]), Math.ceil(range[1])];
     const key = JSON.stringify(span);
     if (key === lastSent) return;
     lastSent = key;
     pendingView = view ? { key, view } : null;
-    post("streamlit:setComponentValue", { value: { from: span[0], to: span[1] }, dataType: "json" });
+    send({ from: span[0], to: span[1], ...(countsBars() && { length: Math.round(barsInView()) }) });
   }
 
   // Ask for the span in view when the bars loaded no longer serve it: it runs past their ends
@@ -610,7 +678,8 @@
     const before = view[0] < first - margin && (start === null || first > start);
     const after = view[1] > last + margin && (end === null || last < end);
     const finer = current.lazy.finer_below;
-    const coarse = finer !== null && view[1] - view[0] < finer;
+    const length = countsBars() ? barsInView() : view[1] - view[0];
+    const coarse = finer !== null && length < finer;
     if (before || after || coarse) ask(view);
   }
 
@@ -618,6 +687,22 @@
   // with, which follow the span shown or the spacing of its trades.
   function scheduleAsk() {
     if (!current || !current.lazy || moving || !touched) return;
+    followUps = 0;
+    clearTimeout(askTimer);
+    askTimer = setTimeout(askIfNeeded, ASK_DELAY_MS);
+  }
+
+  // Few of the bars a drag asked for exist where the market was closed for most of that time,
+  // so the chart asks on, as long as each answer adds some at the end the view runs past.
+  function followUp(before) {
+    const data = handles[0].data;
+    if (!data.length || !touched || followUps >= 5) return;
+    const [start, end] = viewTimes();
+    const last = data.length - 1;
+    const earlier = start < data[0].time && data[0].time < before[0];
+    const later = end > data[last].time && data[last].time > before[1];
+    if (!earlier && !later) return;
+    followUps += 1;
     clearTimeout(askTimer);
     askTimer = setTimeout(askIfNeeded, ASK_DELAY_MS);
   }
@@ -642,7 +727,7 @@
       rightPriceScale: {
         borderColor: "#e3e9ed",
         // The names above and below the candles around a signal need room of their own.
-        ...(spec.closures && { scaleMargins: { top: 0.16, bottom: 0.16 } }),
+        ...(spec.breaks && { scaleMargins: { top: 0.16, bottom: 0.16 } }),
       },
       timeScale: {
         borderColor: "#e3e9ed",
@@ -673,13 +758,21 @@
     handles[0].api.attachPrimitive(gapBands);
     signalWindow = signalPrimitive();
     handles[0].api.attachPrimitive(signalWindow);
-    // A chart around one signal has no newest end to go to.
-    document.getElementById("latest").hidden = Boolean(spec.closures);
+    // The signals' chart has the page's own buttons to go to one.
+    document.getElementById("latest").hidden = Boolean(spec.breaks);
     chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
       placeMarkers();
+      if (countsBars() && handles[0].data.length) lastReadout();
       scheduleAsk();
     });
+    // Only signals' marks have an id.
+    chart.subscribeClick(({ hoveredObjectId }) => {
+      if (hoveredObjectId === undefined) return;
+      picked = Number(hoveredObjectId);
+      send(asked ?? current.lazy.request ?? {});
+    });
     chart.subscribeCrosshairMove((param) => {
+      plot.style.cursor = param.hoveredObjectId === undefined ? "" : "pointer";
       showTip(param);
       if (param.time === undefined) {
         lastReadout();
@@ -696,6 +789,8 @@
     // New bars for a zoomable chart can start elsewhere or have another step, so the view is
     // kept by its times: the reader's own, or the one a button asked for.
     const lazy = !fresh && spec.lazy && current.lazy;
+    const ends = lazy && countsBars() ? viewEnds() : null;
+    const before = ends && [handles[0].data[0].time, handles[0].data.at(-1).time];
     const answered = spec.lazy && spec.lazy.request && JSON.stringify([spec.lazy.request.from, spec.lazy.request.to]);
     let view = lazy ? viewTimes() : null;
     if (pendingView && pendingView.key === answered) {
@@ -711,13 +806,18 @@
     });
     ribbon.set(spec.held);
     gapBands.set(spec.gaps);
-    signalWindow.set(spec.window, spec.closures);
+    signalWindow.set(spec.window, spec.breaks);
     setMarkers(spec.markers);
     setPosition(spec.position);
     const panes = chart.panes();
     spec.pane_heights.forEach((height, index) => {
       if (height && panes[index]) panes[index].setHeight(height);
     });
+    if (ends && handles[0].data.length) {
+      showEnds(ends);
+      followUp(before);
+      return;
+    }
     if (view && handles[0].data.length) showTimes(view);
   }
 
@@ -728,8 +828,6 @@
       spec.height,
       spec.recent,
       spec.fit_all,
-      // A chart around another signal opens on all of its own bars.
-      spec.closures ? spec.series[0].data[0] : null,
       spec.series.map(({ type, name, pane, color }) => [type, name, pane, color]),
     ]);
     const fresh = nextLayout !== layout;
@@ -737,12 +835,15 @@
       current = spec;
       build(spec);
       lastSent = null;
+      asked = null;
+      picked = undefined;
       pendingView = null;
       touched = false;
     }
     layout = nextLayout;
     fill(spec, fresh);
-    if (fresh && spec.fit_all) chart.timeScale().fitContent();
+    if (fresh && countsBars()) showOpening();
+    else if (fresh && spec.fit_all) chart.timeScale().fitContent();
     else if (fresh) showRecent();
     placeMarkers();
     lastReadout();
@@ -750,11 +851,17 @@
   }
 
   new ResizeObserver(() => {
-    if (chart && !touched && current && current.fit_all) chart.timeScale().fitContent();
+    if (chart && !touched && current) {
+      if (countsBars() && handles[0].data.length) showOpening();
+      else if (current.fit_all) chart.timeScale().fitContent();
+    }
     placeMarkers();
   }).observe(plot);
   for (const kind of ["wheel", "mousedown", "touchstart", "keydown"]) {
-    plot.addEventListener(kind, () => { touched = true; }, { passive: true, capture: true });
+    plot.addEventListener(kind, () => {
+      touched = true;
+      if (chart && countsBars()) limitZoom();
+    }, { passive: true, capture: true });
   }
   // A zoomable chart's buttons ask for bars it has not loaded: the series' end, or all of it.
   document.getElementById("latest").addEventListener("click", () => {
@@ -771,7 +878,7 @@
     if (!chart) return;
     const data = handles[0].data;
     const [start, end] = current.lazy ? current.lazy.bounds : [null, null];
-    if (start !== null && end !== null && data.length && (data[0].time > start || data[data.length - 1].time < end)) {
+    if (!countsBars() && start !== null && end !== null && data.length && (data[0].time > start || data[data.length - 1].time < end)) {
       ask([start, end], [start, end]);
     } else chart.timeScale().fitContent();
   });
