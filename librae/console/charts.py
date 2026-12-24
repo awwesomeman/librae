@@ -633,7 +633,7 @@ def _signal_figure(low: float, high: float, tickformat: str) -> go.Figure:
     fig = go.Figure()
     _plain(fig, height=_SIGNAL_HEIGHT)
     pad = 0.08 * ((high - low) or abs(high) or 1.0)
-    fig.update_layout(showlegend=False, margin={"l": 56, "r": 104, "t": 12, "b": 32})
+    fig.update_layout(showlegend=False, margin={"l": 56, "r": 104, "t": 12, "b": 44})
     fig.update_xaxes(showgrid=False, zeroline=False, fixedrange=True)
     fig.update_yaxes(
         range=[low - pad, high + pad],
@@ -710,17 +710,16 @@ def signal_path(
         _name_at_end(fig, "With signal", signal.iloc[-1], _ACCENT)
     else:
         low, high = fig.layout.yaxis.range
-        apart = (signal.iloc[-1] - usual.iloc[-1]) / (high - low) * (_SIGNAL_HEIGHT - 44)
+        apart = (signal.iloc[-1] - usual.iloc[-1]) / (high - low) * (_SIGNAL_HEIGHT - 56)
         # Two names closer than a line of text are moved apart until they are not.
         shift = max(0, round((16 - abs(apart)) / 2))
         above = shift if apart >= 0 else -shift
         _name_at_end(fig, "With signal", signal.iloc[-1], _ACCENT, shift=above)
         _name_at_end(fig, usual_name, usual.iloc[-1], _USUAL, shift=-above)
     last = steps[-1]
-    ticks = sorted({1, *(max(1, round(last * part / 4)) for part in (1, 2, 3, 4))})
     fig.update_xaxes(
-        tickvals=ticks,
-        ticktext=["1 bar", *(f"{tick}" for tick in ticks[1:])],
+        title_text="Bars after the signal",
+        tickvals=sorted({1, *(max(1, round(last * part / 4)) for part in (1, 2, 3, 4))}),
         range=[min(1, last - 1), last],
     )
     return fig
@@ -767,6 +766,7 @@ def signal_groups(
     )
     shown = list(range(0, len(starts), max(1, -(-len(starts) // 4))))
     fig.update_xaxes(
+        title_text="First signal of each group",
         tickvals=shown,
         ticktext=[dates[at] for at in shown],
         range=[-0.5, len(starts) - 0.5],

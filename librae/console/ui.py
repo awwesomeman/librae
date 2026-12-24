@@ -78,16 +78,20 @@ def region_header(title: str) -> None:
     st.html(f'<h2 class="region-heading">{escape(title)}</h2>', width="content")
 
 
-def section_header(title: str, note: str = "", *, inline: bool = False, level: int = 2) -> None:
+def section_header(
+    title: str, note: str = "", *, inline: bool = False, level: int = 2, under: str = ""
+) -> None:
     """A section's heading and, muted beside it, what it covers.
 
     ``inline`` sizes it to its text, for a heading that shares a row with a control. ``level`` is
-    3 for a section under a ``region_header``.
+    3 for a section under a ``region_header``. ``under`` is a line below the heading, in the same
+    element.
     """
     st.html(
         f'<div class="section-heading{" inline" if inline else ""}">'
         f"<h{level}>{escape(title)}</h{level}>"
-        f"<span>{escape(note)}</span></div>",
+        f"<span>{escape(note)}</span></div>"
+        + (f'<p class="section-line">{escape(under)}</p>' if under else ""),
         width="content" if inline else "stretch",
     )
 

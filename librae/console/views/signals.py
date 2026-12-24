@@ -497,8 +497,8 @@ def _all(reading: _Reading) -> None:
                 "Show by",
                 ui.tip(
                     "Two ways to look at the same signals",
-                    f"{_BY_TIME}: how the averages change bar by bar",
-                    f"{_BY_DATE}: older signals against newer ones",
+                    f"{_BY_TIME}: whether a difference builds up or fades",
+                    f"{_BY_DATE}: whether it is there all along or only in some periods",
                 ),
             )
             view = (
@@ -511,21 +511,17 @@ def _all(reading: _Reading) -> None:
                 )
                 or _BY_TIME
             )
-    st.html(f'<p class="signal-note">{_coverage(reading, moves, every)}</p>')
+    by_date = view == _BY_DATE
+    split = (
+        f" Split by date into {len(starts)} equal groups, oldest first, each measured over "
+        f"{_count(reading.horizon)}."
+        if by_date
+        else ""
+    )
+    st.html(f'<p class="signal-note">{_coverage(reading, moves, every)}{split}</p>')
     if few:
         ui.few_note("Too few to judge:", _too_few(reading, moves, int(chosen["windows"])))
-    groups = None
-    if view == _BY_DATE:
-        groups = queries.signal_group_summary(_moves(reading, tuple(starts[1:])))
-        asks = "Is the difference there all along, or only in some periods?"
-        how = (
-            f" The signals are split into {len(starts)} equal groups, oldest first, each measured "
-            f"over {_count(reading.horizon)}."
-        )
-    else:
-        asks, how = "Does a difference build up or fade as time passes after a signal?", ""
-    if not few:
-        st.html(f'<p class="signal-note asks"><strong>{asks}</strong>{how}</p>')
+    groups = queries.signal_group_summary(_moves(reading, tuple(starts[1:]))) if by_date else None
     key = f"signal_{reading.key}_{reading.horizon}"
     direction, volatility = st.container(key="librae_signal_answers").columns(2)
     with direction:
@@ -605,13 +601,22 @@ def _times_decimals(error: float) -> int:
     return 3 if error < 0.005 else 2
 
 
-_FEW_ANSWER = "Not enough signals yet"
-_ALONE_ANSWER = "Nothing to compare with"
+_SHADED = "Shaded: where the true average could plausibly be."
+_INTERVALS = "Vertical lines: where the true figure could plausibly be."
 _FEW_CHART = f"The chart appears after {queries.FEW_SIGNALS} signals."
 
 
-def _panel_head(question: str, answer: str) -> None:
-    st.html(f'<div class="signal-answer"><h3>{question}</h3><p>{answer}</p></div>')
+def _reach(reading: _Reading, groups: pd.DataFrame | None) -> str:
+    """What a chart's result line is about: by date, not one of the groups drawn."""
+    return f"{'At' if groups is None else 'All signals at'} {_count(reading.horizon)}"
+
+
+def _panel_head(title: str, result: str, note: str = "") -> None:
+    """What the chart shows and, under it, what the signals say at the chosen length, if they do.
+
+    In one element, as the panels' heads, charts, notes and tables line up side by side.
+    """
+    ui.section_header(title, note, level=3, under=result)
 
 
 def _panel_note(text: str) -> None:
@@ -631,7 +636,7 @@ def _date_table(
     whole: str | ui.Figure,
 ) -> None:
     """Each group's dates, how many signals it measured and its figure, then those of all signals,
-    which the panel's answer is about."""
+    which the panel's result is about."""
     rows: list[list[str | ui.Figure]] = [
         [
             f"{tz.local(group.first):%Y-%m-%d} to {tz.local(group.last):%Y-%m-%d}",
@@ -667,20 +672,30 @@ def _direction(
     summary = summary.assign(change_error=np.hypot(summary["change_error"], off))
     error = summary["change_error"].iloc[-1]
     difference = chosen["change"] - usual["change"]
-    if few:
-        answer = _FEW_ANSWER
-    elif alone:
-        answer = _ALONE_ANSWER
-    elif abs(difference) <= error:
-        answer = "No clear difference from the average bar"
-    else:
-        answer = f"{'Higher' if difference > 0 else 'Lower'} than after the average bar"
     decimals = _decimals(math.nan if few else error)
-    ahead = _count(reading.horizon)
-    _panel_head("Which way does price go?", answer)
+    if few:
+        result = ""
+    elif alone:
+        result = "Every bar of this run has a signal, so there is no other bar to compare with."
+    else:
+        found = (
+            " vs average bar, no clear difference"
+            if abs(difference) <= error
+            else f", {'higher' if difference > 0 else 'lower'} than after the average bar"
+        )
+        result = (
+            f"{_reach(reading, groups)}: {_percent(difference, decimals)} "
+            f"± {_percent(error, decimals, signed=False)}{found}"
+        )
+    _panel_head(
+        "Average price change after a signal"
+        if groups is None
+        else "Price change vs average bar, by signal date",
+        result,
+    )
     if few:
         _no_chart(_FEW_CHART)
-        _panel_note("Average price change.")
+        _panel_note("")
     elif groups is not None:
         groups = groups.assign(
             change=groups["change"] - usual["change"],
@@ -699,7 +714,7 @@ def _direction(
             key=f"{key}_direction_groups",
             theme=None,
         )
-        _panel_note("Above the line, price was higher than after the average bar of the whole run.")
+        _panel_note(f"Compared with the average bar of the whole run. {_INTERVALS}")
     else:
         st.plotly_chart(
             charts.signal_path(
@@ -713,7 +728,9 @@ def _direction(
             key=f"{key}_direction",
             theme=None,
         )
-        _panel_note(_direction_reading(ahead, alone, abs(difference) <= error, chosen, usual))
+        rises, usually = f"{chosen['rises']:.0%}", f"{usual['rises']:.0%}"
+        others = "" if alone else f", against {usually} of all bars"
+        _panel_note(f"{_SHADED} {rises} of signals were followed by a rise{others}.")
 
     def apart(value: float, off: float) -> ui.Figure:
         return ui.Figure(_percent(value, decimals), f"± {_percent(off, decimals, signed=False)}")
@@ -748,27 +765,6 @@ def _direction(
     )
 
 
-def _direction_reading(
-    ahead: str, alone: bool, inside: bool, chosen: pd.Series, usual: pd.Series
-) -> str:
-    text = "Shaded: where the true average could plausibly be. "
-    if alone:
-        return (
-            f"{text}Every bar of this run has a signal, so there is no other bar to compare with."
-        )
-    found = (
-        "inside it, so there is no clear difference"
-        if inside
-        else "outside it, so the difference is unlikely to be chance"
-    )
-    rises, usually = f"{chosen['rises']:.0%}", f"{usual['rises']:.0%}"
-    beside = f"and so were {usually}" if rises == usually else f"against {usually}"
-    return (
-        f"{text}At {ahead} the dashed line is {found}. {rises} of signals were followed by a "
-        f"rise, {beside} of all bars."
-    )
-
-
 def _volatility(
     reading: _Reading,
     moves: queries.SignalMoves,
@@ -780,26 +776,38 @@ def _volatility(
     chosen = summary.iloc[-1]
     alone = moves.others[-1] == 0
     error = chosen["times_error"]
+    lonely = "Every bar at this time of day has a signal, so there is no other to compare with."
     if few:
-        answer = _FEW_ANSWER
+        result = ""
     elif alone:
-        answer = _ALONE_ANSWER
-    elif abs(chosen["times"] - 1) <= error:
-        answer = "No clear difference from usual"
+        result = lonely
     else:
-        answer = f"{'More' if chosen['times'] > 1 else 'Less'} than usual"
+        found = (
+            " vs usual, no clear difference"
+            if abs(chosen["times"] - 1) <= error
+            else f", {'more' if chosen['times'] > 1 else 'less'} than usual"
+        )
+        result = (
+            f"{_reach(reading, groups)}: {_times(chosen['times'], error)} "
+            f"± {error:.{_times_decimals(error)}f}{found}"
+        )
     lengths = queries.signal_lengths(reading.horizon)
     # Two decimals, or a third where the first length moves less than they can tell apart.
     decimals = 3 if summary["range"].iloc[0] < 0.001 else 2
-    about = "Average distance between the highest and lowest price on the way."
-    lonely = "Every bar at this time of day has a signal, so there is no other to compare with."
-    _panel_head("How much does price move?", answer)
+    about = ""
+    _panel_head(
+        "Average price range after a signal"
+        if groups is None
+        else "Price range vs usual, by signal date",
+        result,
+        "Highest − lowest",
+    )
     if few:
         _no_chart(_FEW_CHART)
         _panel_note(about)
     elif groups is not None and (alone or moves.sampled):
         _no_chart(
-            lonely
+            "Nothing to split by date."
             if alone
             else "Not split by date for this run: what is usual comes from a random sample of its "
             f"bars, too few for {len(groups)} groups."
@@ -836,15 +844,13 @@ def _volatility(
             theme=None,
         )
         similar = queries.similar_times(moves)
-        if alone:
-            about += f" {lonely}"
-        elif math.isfinite(similar):
-            about += (
-                " Compared only with times that were already this volatile: "
+        if not alone and math.isfinite(similar):
+            about = (
+                "Compared only with times that were already this volatile: "
                 f"{_times(similar, error)}."
             )
-        elif moves.sampled:
-            about += " The usual range is from a random sample of the bars at these times of day."
+        elif not alone and moves.sampled:
+            about = "The usual range is from a random sample of the bars at these times of day."
         _panel_note(about)
 
     def ratio(value: float, off: float) -> ui.Figure:

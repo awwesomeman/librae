@@ -494,11 +494,11 @@ One example says nothing about whether they work.
 **All signals on average** measures every signal of the chosen kind and says how many of them
 it could and over which dates.
 
-- **Which way does price go?** The average change after a signal, against the average
-  bar: every bar of the run since its first decision, with a signal or without. The answer
-  is about the difference: price can rise after a signal and still be lower than after the
-  average bar.
-- **How much does price move?** The average distance between the highest and lowest
+- **Average price change after a signal**, against the average bar: every bar of the run
+  since its first decision, with a signal or without. The line under the title reads the
+  difference at the look-ahead: price can rise after a signal and still be lower than after
+  the average bar.
+- **Average price range after a signal**: the average distance between the highest and lowest
   price on the way, against every bar at the same time of day, with a signal or
   without, in the time zone of the symbol's calendar. Each time of day is averaged by
   itself and counts as often as signals fired at it. The note under the chart repeats
@@ -517,7 +517,7 @@ Its charts and tables show the same signals in one of two ways:
   page says why, where what is usual comes from a sample, which is too small to share out over
   the groups, or where every bar at that time of day has a signal.
 
-Two things can make **How much does price move?** answer without the signal telling anything:
+Two things can make the price range differ from usual without the signal telling anything:
 
 - Signals that come in streaks, while volatility lasts too, are easily called more or less
   than usual: the interval counts streaks close to each other as separate observations.
@@ -525,14 +525,14 @@ Two things can make **How much does price move?** answer without the signal tell
   time of day before and after the change is not alike. Judge such a run by signal date, or
   with a run over a shorter period.
 
-A heading answers from the 95% interval at the chosen look-ahead alone, 1.96 standard
+The line under a chart's title reads the 95% interval at the chosen look-ahead alone, 1.96 standard
 errors either side of the signals' average; the shorter lengths in the table do not
 change it. Signals closer together than a length share most of its bars, so the standard
 error divides by the signals that do not overlap: taken in order, each window starting
 after the last one counted has ended. Where one of those stands for a streak of signals and
 others for one each, the average is mostly the streak's, and it divides by fewer: by as
 many as would tell as much if all counted alike. With fewer than `queries.FEW_SIGNALS`
-signals that do not overlap the page gives no answer, interval or chart. An interval that
+signals that do not overlap the page gives no reading, interval or chart. An interval that
 takes in no difference does not show there is none, only that these signals cannot tell.
 
 A signal's sign is the side of the position it opens or closes, as
