@@ -991,7 +991,7 @@ def test_a_runs_periods_are_years_or_shorter_ones_where_it_has_few() -> None:
         found = queries.calendar_periods(
             pd.Timestamp(first, tz="UTC"), pd.Timestamp(last, tz="UTC"), "UTC"
         )
-        assert len(found.starts) == len(found.labels)
+        assert len(found.edges) == len(found.labels) + 1
         return found.unit, found.labels
 
     assert periods("2021-06-15", "2024-06-15") == ("year", ["2021", "2022", "2023", "2024"])
@@ -1008,10 +1008,11 @@ def test_a_period_starts_at_midnight_where_the_reader_is(zone) -> None:
     """Havana sets its clocks back at midnight, onto the hour that ends the day before."""
     first, last = (pd.Timestamp(ts, tz="UTC") for ts in ("2026-06-10", "2026-12-20"))
     periods = queries.calendar_periods(first, last, zone)
-    local = periods.starts.tz_convert(zone)
-    assert local.strftime("%Y-%m").tolist() == periods.labels and set(local.hour) == {0}
+    local = periods.edges.tz_convert(zone)
+    assert local.strftime("%Y-%m").tolist() == [*periods.labels, "2027-01"]
+    assert set(local.hour) == {0}
     second = pd.Timedelta(seconds=1)
-    for n, start in enumerate(periods.starts[1:], 1):
+    for n, start in enumerate(periods.edges[1:-1], 1):
         assert periods.of([start - second, start]).tolist() == [n - 1, n]
     assert periods.of([first, last]).tolist() == [0, len(periods.labels) - 1]
 
@@ -1051,14 +1052,73 @@ def test_each_signal_is_added_up_against_the_average_known_by_then(monkeypatch) 
     assert line["difference"].tolist() == pytest.approx([0.01, -0.03, 0.04])
     assert line["total"].tolist() == pytest.approx([0.01, -0.02, 0.02])
 
-    starts = pd.DatetimeIndex(bars["ts"].iloc[[0, 3]])
-    periods = queries.Periods("month", starts, ["early", "late"])
+    edges = pd.DatetimeIndex(bars["ts"].iloc[[0, 3, 6]])
+    periods = queries.Periods("month", edges, ["early", "late"])
     rows = queries.period_differences(windows, until, enough, periods)
     assert rows.index.tolist() == ["early", "late", "All"]
     assert rows["count"].tolist() == [1, 2, 3]
     assert rows["difference"].tolist() == pytest.approx([0.01, 0.005, 0.02 / 3])
     # The windows of bars 3 and 4 share a bar, so they are one observation, and say no error.
     assert rows["apart"].tolist() == [1, 1, 2] and np.isnan(rows["error"].iloc[1])
+
+
+def test_a_periods_error_is_half_its_95_percent_interval() -> None:
+    bars, _ = sample("run-signal-random")
+    line, windows, until, enough = _differences(bars, np.arange(0, 8_000, 10), 5)
+    periods = queries.calendar_periods(bars["ts"].iloc[0], bars["ts"].iloc[-1], "UTC")
+    rows = queries.period_differences(windows, until, enough, periods)
+    # Six bars each, ten apart: every signal is an observation of its own.
+    by_period = line["difference"].groupby(periods.of(line["ts"]))
+    expected = 1.96 * by_period.std() / np.sqrt(by_period.count())
+    assert rows["error"].iloc[:-1].tolist() == pytest.approx(expected.tolist())
+
+
+def test_the_reasons_signals_are_left_out_add_up() -> None:
+    ts = pd.date_range("2026-11-10", periods=1_500, freq="10min", tz="UTC")
+    bars = pd.DataFrame({"ts": ts, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0})
+    changes = queries.contract_changes(bars["ts"], "XTAIFEX", rolled=True)
+    at = int(ts.searchsorted(changes[0]))
+    places = [100, at - 3, at - 2, 1_490, 1_499]
+    windows = queries.measure_windows(bars, ts[places], changes, 12, "M10")
+    # Seven were recorded; two of them share a bar with another, or come before the first decision.
+    found = queries.left_out(windows, 7)
+    assert found == {"crosses": 2, "ended": 2, "unlisted": 2}
+    assert sum(found.values()) == 7 - windows.measured.sum()
+
+
+def test_a_distribution_adds_up_and_gathers_what_lies_far_out() -> None:
+    draws = np.random.default_rng(4)
+    signals = np.r_[draws.normal(0.001, 0.01, 900), 0.8, 0.9, -0.5]
+    usual = draws.normal(0, 0.01, 5_000)
+    shares = queries.distribution(signals, usual)
+    assert shares[["signals", "usual"]].sum().tolist() == pytest.approx([1, 1])
+    # The ranges fit the bulk, so three moves far out share the outermost with the rest.
+    low, high = shares["low"].iloc[0], shares["high"].iloc[-1]
+    assert -0.06 < low < -0.02 and 0.02 < high < 0.06
+    assert shares["beyond"].tolist() == [True, *[False] * (len(shares) - 2), True]
+    inner = shares["low"].iloc[-1]
+    assert shares["signals"].iloc[-1] == pytest.approx((signals > inner).mean())
+    assert shares["signals"].iloc[-1] >= 2 / len(signals)
+    # A price that did not change is in a range of its own kind: neither up nor down.
+    around = shares[(shares["low"] < 0) & (shares["high"] > 0)]
+    assert (around["low"] + around["high"]).tolist() == pytest.approx([0])
+
+
+@pytest.mark.parametrize(
+    ("signals", "usual"),
+    [
+        (np.zeros(40), np.zeros(90)),
+        (np.full(40, 0.013), np.array([])),
+        (np.linspace(0.01, 0.02, 40), np.linspace(-0.02, 0.01, 90)),
+    ],
+)
+def test_a_distribution_without_far_moves_says_none_lie_beyond(signals, usual) -> None:
+    shares = queries.distribution(signals, usual)
+    assert shares["signals"].sum() == pytest.approx(1) and not shares["beyond"].any()
+    if len(usual):
+        assert shares["usual"].sum() == pytest.approx(1)
+    else:
+        assert shares["usual"].isna().all()
 
 
 @pytest.mark.parametrize("horizon", [1, 6, 24])

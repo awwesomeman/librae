@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import pytest
 from librae.console import charts, queries
 
@@ -722,8 +723,72 @@ def test_the_adverse_excursion_is_drawn_below_zero_and_all_bars_dashed() -> None
     }
 
 
+def _over_time(periods: pd.DataFrame, count: int = 5_000) -> go.Figure:
+    ts = pd.date_range("2024-01-10", periods=count, freq="h", tz="UTC")
+    return charts.signal_over_time(
+        ts,
+        pd.Series(np.arange(float(count))),
+        periods,
+        (pd.Timestamp("2024-01-01", tz="UTC"), pd.Timestamp("2025-01-01", tz="UTC")),
+        unit="quarter",
+        decimals=2,
+        height=430,
+    )
+
+
+_QUARTERS = pd.DataFrame(
+    {
+        "starts": pd.to_datetime(["2024-01-01", "2024-07-01"], utc=True),
+        "ends": pd.to_datetime(["2024-04-01", "2024-10-01"], utc=True),
+        "difference": [0.01, -0.02],
+        "error": [0.03, 0.01],
+        "count": [40, 50],
+    },
+    index=["2024 Q1", "2024 Q3"],
+)
+
+
 def test_a_line_over_many_signals_keeps_its_ends_and_says_how_many_it_adds_up() -> None:
-    ts = pd.date_range(NOW, periods=5_000, freq="h")
-    (line,) = charts.signal_over_time(ts, pd.Series(np.arange(5_000.0)), decimals=2).data
+    (line,) = _over_time(_QUARTERS[:0]).data
     assert len(line.y) == 2_000 and (line.y[0], line.y[-1]) == (0, 4_999)
     assert (np.asarray(line.y) + 1 == line.customdata).all()
+
+
+def test_the_periods_bars_share_the_lines_time_axis_and_show_their_interval() -> None:
+    fig = _over_time(_QUARTERS)
+    line, bars = fig.data
+    assert (line.xaxis or "x") == (bars.xaxis or "x") and bars.yaxis == "y2"
+    assert list(bars.y) == [0.01, -0.02] and list(bars.error_y.array) == [0.03, 0.01]
+    middles = pd.DatetimeIndex(bars.x)
+    assert middles.strftime("%Y-%m").tolist() == ["2024-02", "2024-08"]
+    first, last = map(pd.Timestamp, fig.layout.xaxis.range)
+    assert first < middles[0] and middles[1] < last
+    low, high = fig.layout.yaxis2.range
+    assert low < -0.03 and high > 0.04
+    assert fig.layout.yaxis.domain[0] > fig.layout.yaxis2.domain[1]
+    assert "95% confidence interval" in " ".join(each.text for each in fig.layout.annotations)
+
+
+def test_a_distribution_marks_its_averages_and_medians_and_what_lies_beyond() -> None:
+    draws = np.random.default_rng(1)
+    signals, usual = np.r_[draws.normal(0, 0.01, 500), 0.5], draws.normal(0, 0.01, 2_000)
+    fig = charts.signal_distribution(
+        queries.distribution(signals, usual), signals, usual, decimals=2
+    )
+    marks = {each.name: (each.x[0], each.line.dash) for each in fig.data[2:]}
+    assert marks == {
+        "Average, with signal": (pytest.approx(signals.mean()), "solid"),
+        "Median, with signal": (pytest.approx(np.median(signals)), "dot"),
+        "Average, all bars": (pytest.approx(usual.mean()), "solid"),
+        "Median, all bars": (pytest.approx(np.median(usual)), "dot"),
+    }
+    # The average's figure is the other chart's to give.
+    assert not any(re.search(r"\d", t.hovertemplate) for t in fig.data if "Average" in t.name)
+    notes = [each.text for each in fig.layout.annotations]
+    assert sum("or higher" in note for note in notes) == 1
+    assert not any("or lower" in note for note in notes)
+
+    alone = charts.signal_distribution(
+        queries.distribution(signals, usual[:0]), signals, usual[:0], decimals=2
+    )
+    assert "all bars" not in " ".join(each.name.lower() for each in alone.data)

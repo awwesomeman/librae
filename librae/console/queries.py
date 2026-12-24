@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -2627,15 +2628,16 @@ def bars_at_params(
 
 @dataclass(frozen=True)
 class Periods:
-    """The calendar periods a run covers, oldest first: when each ``starts``, and its ``labels``."""
+    """The calendar periods a run covers, oldest first: their ``labels``, and the ``edges`` between
+    them, from when the first starts to when the last ends."""
 
     unit: str
-    starts: pd.DatetimeIndex
+    edges: pd.DatetimeIndex
     labels: list[str]
 
     def of(self, ts: object) -> np.ndarray:
         """Which period each time is in."""
-        return self.starts[1:].searchsorted(pd.DatetimeIndex(ts), side="right")
+        return self.edges[1:-1].searchsorted(pd.DatetimeIndex(ts), side="right")
 
 
 def calendar_periods(first: pd.Timestamp, last: pd.Timestamp, zone: str) -> Periods:
@@ -2652,11 +2654,10 @@ def calendar_periods(first: pd.Timestamp, last: pd.Timestamp, zone: str) -> Peri
         if start + fewest <= end
     )
     periods = pd.period_range(start, end, freq=freq)
-    first_of_two = np.ones(len(periods), dtype=bool)  # where summer time ends at midnight
-    starts = periods.start_time.tz_localize(
-        zone, ambiguous=first_of_two, nonexistent="shift_forward"
-    )
-    return Periods(unit, starts.tz_convert("UTC"), list(periods.strftime(label)))
+    edges = pd.period_range(periods[0], periods[-1] + 1).start_time
+    first_of_two = np.ones(len(edges), dtype=bool)  # where summer time ends at midnight
+    edges = edges.tz_localize(zone, ambiguous=first_of_two, nonexistent="shift_forward")
+    return Periods(unit, edges.tz_convert("UTC"), list(periods.strftime(label)))
 
 
 @dataclass(frozen=True)
@@ -2914,6 +2915,64 @@ def _error(values: np.ndarray, observations: float) -> float:
 
 def _ratio(value: float, base: float) -> float:
     return float(value / base) if base > 0 else float("nan")
+
+
+def left_out(windows: Windows, recorded: int) -> dict[str, int]:
+    """Why some of the signals a run ``recorded`` are not measured, and how many for each reason.
+
+    ``crosses``: a contract change falls within the window. ``ended``: the run has too few bars
+    after it. ``unlisted``: it is not in ``windows``, which have one row per bar from the run's
+    first decision on. The three add up to all that are not measured.
+    """
+    missing, crosses = ~windows.measured, windows.rows["crosses"].to_numpy(bool)
+    return {
+        "crosses": int((missing & crosses).sum()),
+        "ended": int((missing & ~crosses).sum()),
+        "unlisted": recorded - len(windows.rows),
+    }
+
+
+def distribution(signals: np.ndarray, usual: np.ndarray) -> pd.DataFrame:
+    """The share of the price changes after the ``signals``, and of the ``usual`` ones, in each of
+    the same ranges, from ``low`` to ``high``. ``usual`` may be empty, and its shares are then NaN.
+
+    The ranges are of one round width, one of them around zero, as a price that did not change is
+    neither up nor down. They stop a little past the middle 98% of either, and the outermost then
+    hold what lies ``beyond`` them, so each column adds up to 1.
+    """
+    limits = []
+    for moves in (signals, usual):
+        if len(moves):
+            low, high = np.quantile(moves, [0.01, 0.99])
+            spare = (high - low) / 4
+            limits.append((max(moves.min(), low - spare), min(moves.max(), high + spare)))
+            limits.append((moves.mean(), moves.mean()))  # drawn too, so always within
+    low, high = min(0.0, *(each[0] for each in limits)), max(0.0, *(each[1] for each in limits))
+    # More signals fill narrower ranges.
+    raw = (high - low) / min(40, max(10, round(math.sqrt(len(signals))))) or 0.001
+    size = 10.0 ** math.floor(math.log10(raw))
+    width = next(size * step for step in (1, 2, 5, 10) if size * step >= raw * (1 - 1e-9))
+    first, last = math.floor(low / width + 0.5), math.ceil(high / width - 0.5)
+    edges = width * (np.arange(first, last + 2) - 0.5)
+
+    def share(moves: np.ndarray) -> np.ndarray:
+        if not len(moves):
+            return np.full(len(edges) - 1, np.nan)
+        return np.histogram(np.clip(moves, edges[0], edges[-1]), edges)[0] / len(moves)
+
+    everything = np.r_[signals, usual]
+    beyond = np.zeros(len(edges) - 1, dtype=bool)
+    beyond[0] = everything.min() < edges[0] - width / 1e6
+    beyond[-1] = everything.max() > edges[-1] + width / 1e6
+    return pd.DataFrame(
+        {
+            "low": edges[:-1],
+            "high": edges[1:],
+            "signals": share(signals),
+            "usual": share(usual),
+            "beyond": beyond,
+        }
+    )
 
 
 def average_until(windows: Windows, fired: pd.DatetimeIndex) -> pd.DataFrame:

@@ -506,7 +506,8 @@ says nothing about whether they work.
   A long run's list starts with what became of the newest, and the rest follows.
 
 **Averages** measures every signal of the chosen kind once it is opened, and says how many of
-them it could and over which dates.
+them it could and over which dates; why the others are left out is on hover, with a count for each
+reason. The page itself says little: how each figure is worked out is on hover too.
 
 - **Average price change after a signal**, against the average bar: every bar of the run
   since its first decision, with a signal or without. The line under the title reads the
@@ -518,6 +519,11 @@ them it could and over which dates.
   Strategy page's MAE / MFE, over a fixed number of bars here and over the time a trade was held
   there. Busy hours move more both ways, so the reading compares the ratio, which that leaves
   alone, with the average bar's, not the sizes.
+- **Distribution of price changes after a signal**: the share of signals in each range of change at
+  the last bar followed, against the share of all bars, as Lo, Mamaysky and Wang (2000,
+  *Foundations of Technical Analysis*) compare the two. An average far from the median says that
+  a few large moves pull it. The outermost ranges hold all that lies beyond them, and are marked
+  where any does.
 
 The dashed lines are the average over all bars, those with a signal among them. The two charts
 follow the averages bar by bar (**Time after signal**), for whether a difference builds up or
@@ -532,13 +538,14 @@ fades. **Over time** is for whether the change was there all along, or only for 
   steep stretch says it came from that stretch. The sign is of price: for sell signals a falling
   line is what they want.
 - The line is not a profit: windows of nearby signals overlap, and nothing is traded or paid.
-- The table has the average difference by calendar year in the console's time zone, by quarter for a
-  run shorter than three years and by month for one shorter than nine months. Periods with too few
-  signals only say how many.
+- The bars below it, on the same time axis, and the table have the average difference by calendar
+  year in the console's time zone, by quarter for a run shorter than three years and by month for
+  one shorter than nine months. The line under the title counts the periods above the average bar.
+  One with too few signals has no bar, is not counted, and only says how many it has.
 
-The line under a chart's title reads the 95% interval at the chosen number of bars alone, 1.96 standard
-errors either side of the signals' average; the shorter lengths in the table do not
-change it. Signals closer together than a length share most of its bars, so the standard
+Every ± on the page, the shade and the bars' whiskers are half a 95% confidence interval, 1.96
+standard errors. The line under a chart's title reads it at the chosen number of bars alone; the
+shorter lengths in the table do not change it. Signals closer together than a length share most of its bars, so the standard
 error divides by the signals that do not overlap: taken in order, each window starting
 after the last one counted has ended. Where one of those stands for a streak of signals and
 others for one each, the average is mostly the streak's, and it divides by fewer: by as
@@ -560,7 +567,7 @@ storing are not told apart and count.
 
 A TAIFEX index futures series jumps where it goes over to its next contract, and
 stored bars do not name theirs. A signal whose bars after it cross the change is left out, as
-is a bar it is compared with, and the page says how many signals that was. The run's newest
+is a bar it is compared with. The run's newest
 bar counts as ending one bar after it starts. The time comes from the exchange calendar: the
 start of the roll session for a series librae rolls, which its fills show by naming their contract, and the
 expiring month's last trade for a venue's alias. A rolled series that has not
@@ -571,11 +578,11 @@ The console holds a run of up to `queries.MOST_BARS` bars whole and measures it 
 memory. A longer one stays in the database: `queries.SIGNAL_WINDOWS` reads the prices of
 each window through the index, `queries.AVERAGE_BAR` passes over the bars once, and the
 console works out the same figures from their rows. Two of them are then samples, which
-the page says:
+the page says on hover:
 
 - The average bar counts one bar in so many, by the run's length.
-- Its MFE and MAE, which take every price on the way, are of the bars trading at
-  `queries.EXCURSION_TIMES` random times.
+- Its MFE and MAE, which take every price on the way, and its distribution are of the bars trading
+  at `queries.EXCURSION_TIMES` random times.
 
 What each of them can be off by for being a sample is added to the intervals of **Time after
 signal**. For the average change that counts where many signals are followed for a few bars, and hardly over many bars.
