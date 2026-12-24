@@ -135,6 +135,7 @@ from librae.core.trading_calendar import (
     decision_time_problem,
     decision_times,
     execution_session_label,
+    first_close_after,
     next_segment_open_after,
     period_start,
     session_bounds,
@@ -1241,8 +1242,13 @@ class LiveTrader:
         # unjudged group nor re-judge a started one.
         self._unstarted_groups: set[str] = set()
         # Queued groups that have sent an entry, whose other entries hedge it,
-        # so a restart still sends them. Checkpointed.
+        # so they are sent however late. Checkpointed.
         self._entered_groups: set[str] = set()
+        # When this process planned the queue, and when a checkpoint write last
+        # failed since, until ``_drop_outage_held_entries`` has judged it. Not
+        # checkpointed: a restart drops every unsent entry.
+        self._queued_at: datetime | None = None
+        self._store_failed_at: datetime | None = None
         # Set only while a flatten submits its exits, before it halts the account.
         self._flatten_at: datetime | None = None
         # The last order an entry fill was booked for, until the risk limits are checked.
@@ -2019,6 +2025,7 @@ class LiveTrader:
                     raise
                 self._write_rows_one_by_one(snapshot)
         except Exception as exc:
+            self._store_failed_at = self._utc_now()
             if self._unrecorded is None or not _is_outage(exc, (StateStoreUnavailableError,)):
                 raise
             self._unrecorded.append(exc)
@@ -4040,7 +4047,10 @@ class LiveTrader:
                 f"{', '.join(sorted(self._positions)) or 'no position'} open; {outcome}",
             )
         if not self._executor.simulation:
-            self._drop_entries_planned_before_restart()
+            self._drop_queued_entries(
+                "planned_before_restart",
+                "queued before the restart, so decided on bars before it",
+            )
         try:
             self._reconcile_cash()
         except BrokerUnavailableError:
@@ -4052,19 +4062,58 @@ class LiveTrader:
         if not self._executor.simulation:
             self._last_reconciliation_at = self._utc_now()
 
-    def _drop_entries_planned_before_restart(self) -> None:
-        """Drop the unsent entries a previous process queued, before any goes out.
+    def _drop_outage_held_entries(self, failed_at: datetime) -> None:
+        """Drop the entries a state store outage held back until a newer bar had closed.
 
-        They were decided and sized on bars from before the restart, however
-        long ago that was. The strategy's next decision, or a target
-        rebalance's next replan, plans again from fresh bars. Exits are never
-        dropped, nor a roll's open, which no decision made: dropped, it would
-        leave the strategy flat without deciding to be. A group whose entry
-        already went out keeps its other
-        entries, which hedge it; any other group keeps only its exits. The
-        drop is written before it is recorded or alerted; a failed write puts
-        the queue back and fails the start, so the next start drops and
-        reports them once.
+        Called by the first poll whose store answers again, before it sends
+        anything, with the last time a write failed. That failure held the
+        queue back if its next order was due by then and is still unsent.
+        The strategy has a newer bar to decide on once one has closed, so
+        what a restart would drop is dropped here. An entry whose symbol
+        completed no bar since it was queued, by its calendar, still goes
+        out. So does every entry the store did not hold back, however long
+        it waits: over a closed market, behind an order still working, for a
+        contract switch or between slow polls.
+        """
+        if not self._active_orders or self._queued_at is None:
+            # A queue restored from a checkpoint had its entries dropped by the start.
+            return
+        head = self._active_orders[0]
+        if head.placement_attempted or (head.not_before and failed_at < head.not_before):
+            return
+        now = self._utc_now()
+        outdated = set()
+        for symbol in {tracked.request.symbol for tracked in self._active_orders}:
+            subscription = self._market_data_subscriptions[symbol]
+            newer_close = first_close_after(
+                self._queued_at,
+                subscription.timeframe,
+                subscription.calendar_id,
+                session_mode=subscription.session_mode,
+            )
+            if newer_close <= now:
+                outdated.add(symbol)
+        self._drop_queued_entries(
+            "held_by_store_outage",
+            "held back by a state store outage until a newer bar had closed",
+            symbols=outdated,
+        )
+
+    def _drop_queued_entries(
+        self, reason: str, why: str, *, symbols: Container[str] | None = None
+    ) -> None:
+        """Drop the queued entries that have not gone out, for ``reason``.
+
+        They were decided and sized on bars since outdated. The strategy's
+        next decision, or a target rebalance's next replan, plans again from
+        fresh bars. Exits are never dropped, nor a roll's open, which no
+        decision made: dropped, it would leave the strategy flat without
+        deciding to be. A group whose entry already went out keeps its other
+        entries, which hedge it; any other group keeps only its exits. Given
+        ``symbols``, drops only their entries, each with the others of its
+        group. The drop is written before it is recorded or alerted; a failed
+        write puts the queue back and raises, so the next start or poll drops
+        and reports them once.
         """
         legs = [
             tracked
@@ -4074,6 +4123,14 @@ class LiveTrader:
             and tracked.request.position_effect in ("open", "add")
             and tracked.request.group_id not in self._entered_groups
         ]
+        if symbols is not None:
+            groups = {leg.request.group_id for leg in legs if leg.request.symbol in symbols}
+            groups.discard(None)
+            legs = [
+                leg
+                for leg in legs
+                if leg.request.symbol in symbols or leg.request.group_id in groups
+            ]
         if not legs:
             return
         queue, unstarted = list(self._active_orders), set(self._unstarted_groups)
@@ -4097,13 +4154,13 @@ class LiveTrader:
             f"{leg.request.position_effect}"
             for leg in legs
         )
-        logger.warning("Dropped entries queued before the restart: %s", summary)
+        logger.warning("Dropped queued entries (%s): %s", reason, summary)
         for leg in legs:
             request = leg.request
             self._record_runtime_event(
                 "decision_skipped",
                 {
-                    "reason": "planned_before_restart",
+                    "reason": reason,
                     "client_order_id": request.client_order_id,
                     "group_id": request.group_id,
                     "position_effect": request.position_effect,
@@ -4113,9 +4170,8 @@ class LiveTrader:
             )
         self._alerts.fire(
             "decision_skipped",
-            f"{summary} not submitted: queued before the restart, so decided on bars before "
-            "it; the next decision plans again from fresh bars.",
-            key="entry dropped at restart",
+            f"{summary} not submitted: {why}; the next decision plans again from fresh bars.",
+            key="queued entry dropped",
         )
 
     def _halt_order_reconciliation(self, error: Exception, *, halted: bool) -> None:
@@ -4821,6 +4877,17 @@ class LiveTrader:
         # and never ahead of a requested halt.
         self._offer_held_runtime_events()
         self._flush_pending_position_events(count_attempt=True)
+        # A requested flatten drops the queue itself, and nothing goes ahead of it.
+        if (
+            self._store_failed_at is not None
+            and self._held_store_outage is None
+            and not self._flatten_cancels_this_cycle()
+        ):
+            try:
+                self._drop_outage_held_entries(self._store_failed_at)
+                self._store_failed_at = None
+            except Exception as exc:
+                self._hold_store_outage(exc)
         if not self._executor.simulation and self._active_orders and not cancelled:
             try:
                 if self._flatten_owns_halt():
@@ -7629,6 +7696,7 @@ class LiveTrader:
             not_before = max(switch.at for switch in switches.values())
             for tracked in queued:
                 tracked.not_before = not_before
+        self._queued_at, self._store_failed_at = self._utc_now(), None
         self._active_orders.extend(queued)
         # Marked before the write, so legs a failed write leaves queued are still
         # judged. Assigned, not added: the queue was empty, so any older id is stale.
@@ -7948,6 +8016,7 @@ class LiveTrader:
 
         tracked = TrackedOrder(request=requests[0])
         batch.next_sequence += 1
+        self._queued_at, self._store_failed_at = self._utc_now(), None
         self._active_orders.append(tracked)
         self._persist_state(tracked)
         return True

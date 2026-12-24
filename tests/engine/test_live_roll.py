@@ -33,6 +33,7 @@ from librae.live.state import (
     LiveRuntimeState,
     MemoryLiveStateStore,
     OwedRollOpen,
+    StateStoreUnavailableError,
     TrackedOrder,
 )
 
@@ -481,6 +482,44 @@ def test_an_entry_into_the_new_contract_is_marked_at_its_fill() -> None:
     live.poll(AT_SWITCH)
 
     assert live.trader._last_prices[SYMBOL] == DEC_PRICE
+
+
+class _DownStore(MemoryLiveStateStore):
+    """Loses its connection while ``down``."""
+
+    down = False
+
+    def save(self, state, orders=()):
+        if self.down:
+            raise StateStoreUnavailableError("save")
+        super().save(state, orders)
+
+
+@pytest.mark.parametrize(
+    ("back_after", "sent"),
+    [
+        (pd.Timedelta(hours=12), [*ROLL, ("TXF202612", "buy", "add", 1.0)]),
+        (pd.Timedelta(days=1), ROLL),
+    ],
+    ids=["within a bar", "after a bar"],
+)
+def test_an_outage_past_the_switch_keeps_the_roll_and_drops_an_entry_a_bar_late(
+    back_after, sent
+) -> None:
+    """The first bar to close after the decision is the switch bar the entry waits for."""
+    store = _DownStore(restart_durable_for_tests=True)
+    live = _holding({BEFORE: [_long(1.0)]}, store=store)
+    store.down = True
+    with pytest.raises(StateStoreUnavailableError):
+        live.poll(AT_SWITCH)
+    assert len(live.placed()) == 1
+    store.down = False
+
+    live.poll(SWITCH + back_after)
+
+    assert live.placed()[1:] == sent
+    assert live.held() == ("long", 2.0 if sent == ROLL else 3.0, "TX202612")
+    assert live.halts == []
 
 
 def test_an_intent_carrying_a_price_is_skipped_before_the_switch() -> None:

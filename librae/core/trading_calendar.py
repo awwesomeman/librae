@@ -1375,6 +1375,23 @@ def period_close(
     return _segments_in_mode(calendar_id, final_label, session_mode)[-1][1]
 
 
+def first_close_after(
+    value: object, timeframe: str, calendar_id: str, *, session_mode: str = "extended"
+) -> pd.Timestamp:
+    """When the first bar to complete after ``value``, any instant, does."""
+    try:
+        start = period_start(value, timeframe, calendar_id, session_mode=session_mode)
+        close = period_close(start, timeframe, calendar_id, session_mode=session_mode)
+        if close > _timestamp(value):
+            return close
+        # In a segment the mode does not read: the overnight bar of a TAIFEX
+        # session has closed by its day segment.
+    except ValueError:  # between sessions
+        pass
+    start = next_segment_open_after(value, calendar_id, session_mode=session_mode)
+    return period_close(start, timeframe, calendar_id, session_mode=session_mode)
+
+
 def _final_period_label(label: date, canonical: str, calendar_id: str) -> date:
     """The last session of the calendar-sized period ``label`` is in."""
     if canonical.startswith("D"):

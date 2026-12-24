@@ -23,6 +23,7 @@ from librae.core.trading_calendar import (
     bar_close,
     bar_start_problem,
     execution_session_label,
+    first_close_after,
     intraday_lookback_start,
     next_segment_open_after,
     period_close,
@@ -1072,3 +1073,57 @@ def test_sessions_in_range_refuses_a_reversed_range_or_a_timestamp() -> None:
         sessions_in_range(date(2026, 1, 2), date(2026, 1, 1), "XNYS")
     with pytest.raises(TypeError):
         sessions_in_range(pd.Timestamp("2026-01-02"), date(2026, 1, 5), "XNYS")
+
+
+@cache
+def _closes(calendar_id: str, session_mode: str, timeframe: str) -> list[pd.Timestamp]:
+    """Every bar close of the autumn of 2026, laid out from the sessions' segments."""
+    ends: dict[object, pd.Timestamp] = {}
+    for label in sessions_in_range(date(2026, 9, 1), date(2026, 12, 31), calendar_id):
+        for opened, closed in _session_segments(calendar_id, label, session_mode):
+            if timeframe.startswith("H"):
+                step = pd.Timedelta(hours=int(timeframe[1:]))
+                bars = pd.date_range(opened, closed, freq=step, inclusive="left")
+                ends.update((start, min(start + step, closed)) for start in bars)
+            else:
+                frequency = {"D1": "D", "W1": "W-SUN", "MN1": "M"}[timeframe]
+                ends[pd.Period(label, freq=frequency)] = closed
+    return sorted(ends.values())
+
+
+@pytest.mark.parametrize("timeframe", ["H1", "H4", "D1", "W1", "MN1"])
+@pytest.mark.parametrize(
+    ("calendar_id", "session_mode"),
+    [
+        ("24/7", "extended"),
+        ("XNYS", "regular"),
+        ("XNYS", "extended"),
+        ("XHKG", "regular"),
+        ("CMES", "extended"),
+        (SIFMA_US_CALENDAR, "extended"),
+        *(
+            (calendar_id, mode)
+            for calendar_id in (TAIFEX_INDEX_CALENDAR, TAIFEX_LATE_OPEN_CALENDAR)
+            for mode in ("extended", "regular", "overnight")
+        ),
+    ],
+)
+def test_the_first_close_after_an_instant_is_the_next_one_of_any_bar(
+    calendar_id: str, session_mode: str, timeframe: str
+) -> None:
+    """Within a bar, on its boundary, in a segment the mode does not read, over a holiday."""
+    closes = _closes(calendar_id, session_mode, timeframe)
+    start, end = pd.Timestamp("2026-09-22", tz="UTC"), pd.Timestamp("2026-10-06", tz="UTC")
+    instants = [
+        *pd.date_range(start, end, freq="97min"),
+        *(close for close in closes if start <= close <= end),
+    ]
+
+    wrong = {
+        instant: (found, expected)
+        for instant in instants
+        if (found := first_close_after(instant, timeframe, calendar_id, session_mode=session_mode))
+        != (expected := min(close for close in closes if close > instant))
+    }
+
+    assert wrong == {}
