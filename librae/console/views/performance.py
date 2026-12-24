@@ -98,7 +98,7 @@ _PNL_PARTS_HELP = ui.help_tip(
     "Deployment net P&L by what produced it, after costs and financing",
     "Closed: all runs' closed trades (partial exits and legs as each closes)",
     "Open: positions the newest run holds (price P&L − entry costs + financing)",
-    "Left open at redeploys: open when a run was replaced, at its last price, never closed",
+    "Left open at redeploys: held by a replaced run, not taken over by another, at its last price",
 )
 _DEPLOYMENT_DRAWDOWN = ui.tip(
     "Largest fall in the deployment's equity from a previous high",

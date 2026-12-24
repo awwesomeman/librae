@@ -9,16 +9,19 @@ It writes its rows in one transaction and rolls it back.
 
 from __future__ import annotations
 
+import json
 import os
 
 import pandas as pd
 import psycopg2
 from librae.console import queries
 
-OLD, MID, NEW, ALONE = RUNS = tuple(
-    f"continued-sql-check-{name}" for name in ("old", "mid", "new", "alone")
+OLD, MID, NEW, ALONE, ITSELF, LEFT, RIGHT = RUNS = tuple(
+    f"continued-sql-check-{name}"
+    for name in ("old", "mid", "new", "alone", "itself", "left", "right")
 )
-CONTINUES = {MID: OLD, NEW: MID}
+# No engine writes the last three: a query has to end on them all the same.
+CONTINUES = {MID: OLD, NEW: MID, ITSELF: ITSELF, LEFT: RIGHT, RIGHT: LEFT}
 
 
 def _hour(number: float) -> pd.Timestamp:
@@ -37,6 +40,9 @@ FILLS = [
     (MID, "main", 4, "A", "reduce", 2.0, 1),
     (MID, "main", 4, "C", "close", 0.0, 1),
     (ALONE, "main", 1, "A", "open", 9.0, 1),
+    (ITSELF, "main", 1, "A", "open", 7.0, 1),
+    (LEFT, "main", 1, "A", "open", 6.0, 1),
+    (RIGHT, "main", 2, "B", "open", 4.0, 2),
 ]
 # run, account, hour, symbol, hour of entry
 PAYMENTS = [
@@ -45,17 +51,32 @@ PAYMENTS = [
     (OLD, "side", 3, "A", 2),
     (MID, "main", 5, "A", 1),
 ]
-EQUITY = {OLD: (1, 3), MID: (4, 6), NEW: (7, 7), ALONE: (1, 3)}
-# The new run has stored no bar yet.
-BARS = {OLD: ("A", 3), MID: ("A", 6), ALONE: ("A", 3)}
+EQUITY = {OLD: (1, 3), MID: (4, 6), NEW: (7, 7)} | dict.fromkeys(RUNS[3:], (1, 3))
+SYMBOLS = ("A", "B")
+# The hour of the last bar of each symbol. The new run has stored none yet, nor has the middle one
+# of B, whose market is closed.
+BARS = {
+    OLD: {"A": 3, "B": 2},
+    MID: {"A": 6},
+    ALONE: {"A": 3},
+    ITSELF: {"A": 3},
+    LEFT: {"A": 3},
+    RIGHT: {"B": 4},
+}
+MARKS = BARS | {
+    MID: {"A": 6, "B": 2},
+    NEW: {"A": 6, "B": 2},
+    LEFT: {"A": 3, "B": 4},
+    RIGHT: {"A": 3, "B": 4},
+}
 
 
 def _store(cursor: object) -> None:
     for number, run in enumerate(RUNS):
         cursor.execute(
             "INSERT INTO backtest_runs (run_id, strategy_name, symbols, timeframe, mode,"
-            " primary_subscriptions, started_at) VALUES (%s, %s, '[]', 'H1', 'sim', '[]', %s)",
-            (run, run, _hour(number)),
+            " primary_subscriptions, started_at) VALUES (%s, %s, %s, 'H1', 'sim', '[{}, {}]', %s)",
+            (run, run, json.dumps(SYMBOLS), _hour(number)),
         )
         # A restart of its own records a recovery too, and continues nothing.
         cursor.execute(
@@ -81,8 +102,7 @@ def _store(cursor: object) -> None:
                     " strategy_name) VALUES (%s, %s, %s, 'USD', 1000, %s)",
                     (_hour(hour), run, account, run),
                 )
-        if run in BARS:
-            symbol, last = BARS[run]
+        for symbol, last in BARS.get(run, {}).items():
             cursor.executemany(
                 "INSERT INTO run_bars (run_id, symbol, ts, available_at, open, high, low, close,"
                 " timeframe, calendar_id, session_mode, data_source, instrument_type)"
@@ -126,6 +146,8 @@ def check(cursor: object) -> None:
     assert held(NEW, before=4) == {"A": 3, "B": 1, "C": 2}
     assert held(NEW, "side") == {"A": 5}
     assert held(ALONE) == {"A": 9} and held(ALONE, "side") == {}
+    assert held(ITSELF) == {"A": 7}
+    assert held(LEFT) == held(RIGHT) == {"A": 6, "B": 4}
 
     def carried(sql: str, run: str, account: str = "main") -> list[tuple]:
         return read(sql, (run, account, account), "symbol", "ts")
@@ -137,17 +159,19 @@ def check(cursor: object) -> None:
     assert carried(queries.CARRIED_FINANCING, MID) == [("A", _hour(2)), ("C", _hour(2))]
     assert carried(queries.CARRIED_FINANCING, NEW) == [("A", _hour(2)), ("A", _hour(5))]
     assert carried(queries.CARRIED_EVENTS, NEW, "side") == [("A", _hour(2))]
-    for run in (OLD, ALONE):
+    assert carried(queries.CARRIED_EVENTS, LEFT) == [("B", _hour(2))]
+    for run in (OLD, ALONE, ITSELF):
         for sql in (queries.CARRIED_EVENTS, queries.CARRIED_FINANCING):
             assert carried(sql, run) == []
 
-    marks = {run: BARS.get(run, BARS[MID]) for run in RUNS}
     recent = read(queries.RECENT_MARKS, (queries.RECENT_RUNS,), "run_id", "symbol", "ts")
     recent = [row for row in recent if row[0] in RUNS]
-    assert sorted(recent) == sorted((run, sym, _hour(at)) for run, (sym, at) in marks.items())
-    for run, (symbol, at) in marks.items():
+    assert sorted(recent) == sorted(
+        (run, symbol, _hour(at)) for run, marks in MARKS.items() for symbol, at in marks.items()
+    )
+    for run, marks in MARKS.items():
         assert read(queries.LATEST_MARKS, (run,), "symbol", "ts", "close") == [
-            (symbol, _hour(at), at)
+            (symbol, _hour(at), at) for symbol, at in marks.items()
         ]
 
     counts = {
@@ -169,6 +193,7 @@ def main() -> None:
     try:
         with connection.cursor() as cursor:
             cursor.execute("SET TIME ZONE 'UTC'")
+            cursor.execute("SET statement_timeout = '10s'")
             _store(cursor)
             check(cursor)
             print("the queries over continued runs agree")

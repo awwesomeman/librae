@@ -244,8 +244,10 @@ same account under a new run ID: it is always in that run's deployment, a
 position it took over is held on and not left open, and a trade held across the
 two counts once, with its original entry and all of its costs and financing. A
 run listed on its own, under Overview's **All** or in Settings, counts its own
-P&L and exits only. Where the run it continues is no longer stored, the trades
-cannot explain the P&L, so the parts line below is left out with its reason.
+P&L and exits only. Where the run it continues is no longer stored, what it took
+over is unknown: the parts line below is left out with its reason, the other
+results count from the equity it took over, and a trade it took over lacks the
+earlier run's costs and financing.
 
 The group is a five-tile results row (Total Return, Net P&L, Max Drawdown,
 Sharpe (ann.), Sortino (ann.)) and a cumulative P&L chart sampled at each UTC day's
@@ -413,8 +415,9 @@ stays; zooming in brings the markers back. Position Events reads the symbol's
 fills from the database one page at a time, newest first, with a choice of page
 size and the total count, so every fill of a run is reachable.
 In a run that continues another, Open Positions and Closed Trades include what it
-took over, and its latest prices are the earlier run's until it stores a bar of
-its own. Its price chart draws its own bars, and Position Events lists its own fills.
+took over, and a symbol's latest price is the earlier run's until it stores a bar
+of that symbol. Its price chart draws its own bars, and Position Events lists its own
+fills.
 Performance shows a bankrupt account, and Runtime Events spell out each margin call.
 
 Time-series charts use TradingView Lightweight Charts, bundled in the package

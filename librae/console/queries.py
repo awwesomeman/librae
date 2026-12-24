@@ -195,26 +195,40 @@ _CONTINUED = """
           ORDER BY ts
           LIMIT 1"""
 
-# The run given and, ``back`` one by one, those it continues.
+# The run given and, ``back`` one by one, those it continues. No clock orders the runs of an
+# account for certain, so links that led back to a run would be followed for ever: the steps are
+# limited, and a run counts once, where it is met first.
 _LINEAGE = f"""
-    WITH RECURSIVE lineage AS (
+    WITH RECURSIVE steps AS (
       SELECT %s::text AS run_id, 0 AS back
       UNION ALL
-      SELECT earlier.run_id, l.back + 1
-      FROM lineage l
-      CROSS JOIN LATERAL ({_CONTINUED.format(run="l.run_id")}
+      SELECT earlier.run_id, s.back + 1
+      FROM steps s
+      CROSS JOIN LATERAL ({_CONTINUED.format(run="s.run_id")}
       ) earlier
-    )"""
+      WHERE s.back < {DEPLOYMENT_RUNS}
+    ),
+    lineage AS (SELECT run_id, MIN(back) AS back FROM steps GROUP BY run_id)"""
 
-# The recursion of ``bars_of (shown, run_id)``: the bars that stand for run ``shown`` are its own or,
-# while it has stored none, those of the run it continues. MIN looks for one on the
-# (run_id, symbol, ts) index; the planner turns NOT EXISTS into a join over every run's bars.
-_BARS_OF = f"""UNION ALL
+# The recursion of ``bars_of (shown, run_id)``: the bars that stand for run ``shown`` are its own
+# and, while it lacks one of a symbol it trades, those of the run it continues. UNION drops a run
+# met before, which ends it. The look for a bar starts at the newest, where a run's bars are:
+# MIN(ts) would try every chunk from the oldest.
+_BARS_OF = f"""UNION
       SELECT b.shown, earlier.run_id
       FROM bars_of b
       CROSS JOIN LATERAL ({_CONTINUED.format(run="b.run_id")}
       ) earlier
-      WHERE (SELECT MIN(symbol) FROM run_bars WHERE run_id = b.run_id) IS NULL"""
+      WHERE (
+        SELECT bool_or((
+          SELECT ts FROM run_bars
+          WHERE run_id = b.run_id AND symbol = traded.symbol
+          ORDER BY ts DESC
+          LIMIT 1
+        ) IS NULL)
+        FROM backtest_runs r, jsonb_array_elements_text(r.symbols) traded (symbol)
+        WHERE r.run_id = b.run_id
+      )"""
 
 # Seek on (run_id, account_id, ts) for each UTC day's last equity, over each run's latest
 # 365 days; a longer run keeps its first point and the P&L between stays chained.
@@ -341,6 +355,17 @@ NOT_IN_HISTORY = (
 UNCHAINED = "the deployment's runs cannot be chained"
 
 
+def _took_over_unread(runs: pd.DataFrame) -> pd.Series:
+    """Which of ``runs``, each with its first ``equity``, took over from a run not among them.
+
+    A run without equity is not among them either, but left nothing: the one that continues it
+    starts from the configured cash.
+    """
+    earlier = runs["continued_from"]
+    moved = runs["equity"].astype(float) != runs["initial_cash"].astype(float)
+    return earlier.notna() & ~earlier.isin(runs.index) & moved
+
+
 def deployment_segment(rows: pd.DataFrame, run_id: object) -> DeploymentSegment:
     """The runs of ``rows`` that form the deployment holding ``run_id``.
 
@@ -350,12 +375,14 @@ def deployment_segment(rows: pd.DataFrame, run_id: object) -> DeploymentSegment:
     order, as ``deployment_history`` chains them. A run not among the rows has no
     deployment here (``NOT_IN_HISTORY``): its rows are empty rather than another
     deployment's. So are those of the oldest deployment when ``rows`` holds more than
-    ``DEPLOYMENT_RUNS`` runs, as its first runs may not have been read.
+    ``DEPLOYMENT_RUNS`` runs, as its first runs may not have been read, and of one that took
+    over from a run not read.
     """
     if rows.empty or run_id not in set(rows["run_id"]):
         return DeploymentSegment(rows.iloc[:0], None, False)
-    runs = rows.drop_duplicates("run_id").sort_values(["started_at", "run_id"])
-    cash = runs.set_index("run_id")["initial_cash"].astype(float)
+    runs = rows.sort_values(["started_at", "run_id", "ts"]).drop_duplicates("run_id")
+    runs = runs.set_index("run_id")
+    cash = runs["initial_cash"].astype(float)
     # Each run's deployment by its first run.
     starts: dict[object, object] = {}
     previous = None
@@ -368,7 +395,8 @@ def deployment_segment(rows: pd.DataFrame, run_id: object) -> DeploymentSegment:
         previous = run
     segment = pd.Series(starts)
     chosen = segment[run_id]
-    if len(runs) > DEPLOYMENT_RUNS and chosen == segment.iloc[0]:
+    cut = chosen == segment.iloc[0] or _took_over_unread(runs)[segment == chosen].any()
+    if len(runs) > DEPLOYMENT_RUNS and cut:
         return DeploymentSegment(rows.iloc[:0], None, False)
     before = cash.shift()[chosen]
     return DeploymentSegment(
@@ -541,15 +569,11 @@ def split_net_pnl(
 
     An account that held nothing must be explained by its closed trades alone. Raises
     ``ValueError`` where it is not, such as when a fill was not stored: the parts would be a guess.
-    So they would where the fills show a position taken over from a run that is not in ``runs``.
+    So they would where a run took over from one that is not in ``runs``, with positions unknown.
     """
+    if _took_over_unread(runs).any():
+        raise ValueError("a run continues one that is not stored")
     origin = runs["origin"]
-    lost = runs["continued_from"].notna() & ~runs["continued_from"].isin(runs.index)
-    if lost.any():
-        fills = events[events["run_id"].map(origin).isin(runs.index[lost])]
-        positions = pd.MultiIndex.from_frame(fills[["symbol", "entry_at"]])
-        if not positions.isin(positions[fills["event_type"] == "open"]).all():
-            raise ValueError("a position was opened by an earlier run that is not stored")
     made = runs["net_pnl"].astype(float).groupby(origin, sort=False).sum()
     closed = trades["net_pnl"].astype(float).groupby(trades["run_id"].map(origin)).sum()
     rest = made - closed.reindex(made.index).fillna(0.0)
@@ -993,13 +1017,17 @@ ACCOUNT_OVERVIEW = f"""
         LIMIT 1
       ) fe ON true
     ),
-    lineage AS (
+    steps AS (
       SELECT run_id, run_id AS held_by, 0 AS back FROM recent_runs
       UNION ALL
-      SELECT l.run_id, earlier.run_id, l.back + 1
-      FROM lineage l
-      CROSS JOIN LATERAL ({_CONTINUED.format(run="l.held_by")}
+      SELECT s.run_id, earlier.run_id, s.back + 1
+      FROM steps s
+      CROSS JOIN LATERAL ({_CONTINUED.format(run="s.held_by")}
       ) earlier
+      WHERE s.back < {DEPLOYMENT_RUNS}
+    ),
+    lineage AS (
+      SELECT run_id, held_by, MIN(back) AS back FROM steps GROUP BY run_id, held_by
     ),
     continued_fills AS MATERIALIZED (
       SELECT c.held_by, p.*
@@ -1080,8 +1108,8 @@ RECENT_DRAWDOWNS = """
 # steps through each run's symbols on the (run_id, symbol, ts) index, finds the newest bar's
 # time there, and only then picks its newest version: that order is not the index's, so
 # sorting by both at once would sort every bar of the run. A run that continues another stores no
-# bar before the first it decides on, which can be days later: until then its newest bars are
-# those of the run it continues (``_BARS_OF``).
+# bar before the first it decides on, which can be days later, and later still for a symbol whose
+# market is closed: until then a symbol's newest bar is that of the run it continues (``_BARS_OF``).
 RECENT_MARKS = f"""
     WITH RECURSIVE recent AS (
       SELECT run_id, mode
@@ -1103,7 +1131,8 @@ RECENT_MARKS = f"""
       FROM run_symbols s
       WHERE s.symbol IS NOT NULL
     )
-    SELECT s.shown AS run_id, s.symbol, b.ts, b.calendar_id, b.session_mode
+    SELECT DISTINCT ON (s.shown, s.symbol)
+           s.shown AS run_id, s.symbol, b.ts, b.calendar_id, b.session_mode
     FROM run_symbols s
     JOIN LATERAL (
       SELECT ts, calendar_id, session_mode
@@ -1118,6 +1147,7 @@ RECENT_MARKS = f"""
       LIMIT 1
     ) b ON true
     WHERE s.symbol IS NOT NULL
+    ORDER BY s.shown, s.symbol, b.ts DESC
 """
 
 _RECENT_WINDOW = """
@@ -1337,7 +1367,7 @@ LATEST_MARKS = f"""
       FROM run_symbols s
       WHERE s.symbol IS NOT NULL
     )
-    SELECT s.symbol, b.ts, b.close, b.calendar_id, b.session_mode
+    SELECT DISTINCT ON (s.symbol) s.symbol, b.ts, b.close, b.calendar_id, b.session_mode
     FROM run_symbols s
     JOIN LATERAL (
       SELECT ts, close, calendar_id, session_mode
@@ -1352,7 +1382,7 @@ LATEST_MARKS = f"""
       LIMIT 1
     ) b ON true
     WHERE s.symbol IS NOT NULL
-    ORDER BY s.symbol
+    ORDER BY s.symbol, b.ts DESC
 """
 
 # The last equity point of each bucket from the second to the third parameter, a bucket

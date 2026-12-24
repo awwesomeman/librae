@@ -1804,11 +1804,11 @@ def test_a_margin_call_reads_as_a_sentence() -> None:
 
 def test_the_header_and_the_run_directory_read_marks_for_the_same_symbols() -> None:
     # Both step through the symbols run_bars holds, so one run cannot be judged on
-    # different symbols in its header and in the directory.
+    # different symbols in its header and in the directory. The symbols a run names only
+    # decide whether the bars of the run it continues are looked at too.
     for sql in (queries.LATEST_MARKS, queries.RECENT_MARKS):
-        assert "MIN(symbol) FROM run_bars" in sql and "symbols" not in sql.replace(
-            "run_symbols", ""
-        )
+        own = sql.replace(queries._BARS_OF, "").replace("run_symbols", "")
+        assert "MIN(symbol) FROM run_bars" in own and "symbols" not in own
 
 
 def test_marks_find_the_newest_bar_on_the_index_before_choosing_its_version() -> None:

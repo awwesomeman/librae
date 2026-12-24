@@ -248,7 +248,7 @@ def test_a_reset_run_starts_over_and_leaves_the_position_behind() -> None:
     assert figures["left_open_pnl"] == pytest.approx(runs.loc[[first, second], "net_pnl"].sum())
 
 
-def test_a_run_with_other_capital_in_between_is_not_the_accounts() -> None:
+def test_a_run_with_other_capital_in_between_is_not_the_accounts(monkeypatch) -> None:
     options, polls = _ALL[_LONG]
     unbroken = _play(polls, **options)
     sim = _play(polls[:3], **options)
@@ -272,14 +272,37 @@ def test_a_run_with_other_capital_in_between_is_not_the_accounts() -> None:
     assert _account(sim.db, history, other)[0].index.tolist() == [other]
     assert queries.deployment_segment(history, other).earlier_cash == 100_000.0
 
+    # With the first run past the limit on those read, the last does not begin a deployment.
+    monkeypatch.setattr(queries, "DEPLOYMENT_RUNS", 1)
+    assert queries.deployment_segment(history[history["run_id"] != first], last).rows.empty
 
-def test_a_position_from_a_run_no_longer_stored_is_refused_not_guessed() -> None:
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_what_a_run_took_over_from_one_no_longer_stored_is_refused_not_guessed(reset) -> None:
+    """Also where no fill shows it: the second run opens ALT and leaves PERP as it was."""
+    options = {"strategy": _targets(PERP={1: 3}, ALT={5: 1})}
+    sim = _play(_EVERY_HOUR[:-1], replaced_after=(3,), **options)
+    first, second = sim.db.runs
+    if reset:
+        sim.store = _JsonStore()
+        sim.replace_image()
+        sim.poll(_EVERY_HOUR[-1][0])
+    history = _history(sim.db)
+    assert _account(sim.db, history, second)[3]["left_open"] == (2 if reset else 0)
+    with pytest.raises(ValueError, match="continues one that is not stored"):
+        _account(sim.db, history[history["run_id"] != first], second)
+
+
+def test_runs_that_name_themselves_or_each_other_are_worked_out_all_the_same() -> None:
+    """No engine writes such a link."""
     options, polls = _ALL[_LONG]
     sim = _play(polls, replaced_after=(3,), **options)
-    _, second = sim.db.runs
+    first, second = sim.db.runs
     history = _history(sim.db)
-    with pytest.raises(ValueError, match="earlier run that is not stored"):
-        _account(sim.db, history[history["run_id"] == second])
+    expected = _account(sim.db, history)[3]
+    for link in (first, second):
+        history.loc[history["run_id"] == first, "continued_from"] = link
+        assert _account(sim.db, history)[3] == pytest.approx(expected, nan_ok=True)
 
 
 def test_a_run_replaced_before_its_first_point_leaves_nothing_to_miss() -> None:
