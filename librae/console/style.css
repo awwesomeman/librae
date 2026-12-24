@@ -205,15 +205,11 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 /* The Signal page. A note after a control, and the page's sections. */
 .st-key-librae_signal_controls { gap: var(--space-3) var(--space-6); }
 .st-key-librae_signal_controls .field-note { display: inline-flex; align-items: center; min-height: var(--control-height); }
-/* Its two parts, one signal and all of them, each open with a rule and a heading between the
-   page's title and a section's in size. */
-:is(.st-key-librae_signal_one_head, .st-key-librae_signal_all_head, .st-key-librae_signal_pick) { gap: var(--space-2) var(--space-3); }
-:is(.st-key-librae_signal_one_head, .st-key-librae_signal_all_head) { margin-top: var(--space-6); padding-top: var(--space-6); border-top: 1px solid var(--border-strong); }
-.st-key-librae_signal_one_head { margin-top: var(--space-2); }
-:is(.st-key-librae_signal_one_head, .st-key-librae_signal_all_head) > *:first-child { margin-right: auto; }
+/* The rows above the price chart, above a list of several pages and above the averages. */
+:is(.st-key-librae_signal_pick, .st-key-librae_signal_pages, .st-key-librae_signal_all_head) { gap: var(--space-2) var(--space-3); }
+.st-key-librae_signal_pages > *:first-child { margin-right: auto; }
+:is(.st-key-librae_signal_pick, .st-key-librae_signal_all_head) button { min-height: var(--control-height); padding: 0 var(--control-pad); }
 .st-key-librae_signal_date :is([data-baseweb="input"], [data-baseweb="base-input"], input) { box-sizing: border-box; height: var(--control-height); padding-block: 0; }
-.region-heading { margin: 0; color: var(--text-primary); font-size: var(--fs-figure) !important; line-height: var(--lh-figure) !important; }
-:is(.st-key-librae_signal_one_head, .st-key-librae_signal_all_head) button { min-height: var(--control-height); padding: 0 var(--control-pad); }
 .signal-note { margin: 0; color: var(--text-secondary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
 .signal-note.small { color: var(--text-muted); font-size: var(--fs-label); }
 .st-key-librae_signal_chart { min-height: 340px; }
@@ -225,16 +221,16 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .st-key-librae_signal_answers [data-testid="stColumn"] > [data-testid="stVerticalBlock"] { display: grid; grid-row: 1 / -1; grid-template: subgrid / minmax(0, 1fr); min-width: 0; }
 .st-key-librae_signal_answers [data-testid="stPlotlyChart"] { position: relative; }
 .st-key-librae_signal_answers [data-testid="stPlotlyChart"]::after { content: ""; position: absolute; inset: 0; border: 1px solid var(--border); border-radius: var(--radius-card); pointer-events: none; }
-.st-key-librae_strategy_section { width: 100%; margin-top: var(--space-3); }
-.st-key-librae_strategy_section [role="radiogroup"] { gap: 0 24px; border-bottom: 1px solid var(--border); }
-.st-key-librae_strategy_section [role="radiogroup"] label { margin: 0; padding: 10px 0 12px; border-bottom: 2px solid transparent; }
-.st-key-librae_strategy_section [data-baseweb="radio"] > div:first-child { display: none; }
-.st-key-librae_strategy_section [data-baseweb="radio"] > div:last-child { padding-left: 0; }
-.st-key-librae_strategy_section [data-testid="stRadioOption"] > div > div:first-child { display: none; }
-.st-key-librae_strategy_section [role="radiogroup"] p { color: var(--text-secondary); font-size: var(--fs-section); font-weight: var(--fw-section); line-height: var(--lh-section); }
-.st-key-librae_strategy_section label:has(input:checked) { border-bottom-color: var(--accent); }
-.st-key-librae_strategy_section label:has(input:checked) p { color: var(--text-primary); }
-.st-key-librae_strategy_section label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) { width: 100%; margin-top: var(--space-3); }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] { gap: 0 24px; border-bottom: 1px solid var(--border); }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] label { margin: 0; padding: 10px 0 12px; border-bottom: 2px solid transparent; }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [data-baseweb="radio"] > div:first-child { display: none; }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [data-baseweb="radio"] > div:last-child { padding-left: 0; }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [data-testid="stRadioOption"] > div > div:first-child { display: none; }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] p { color: var(--text-secondary); font-size: var(--fs-section); font-weight: var(--fw-section); line-height: var(--lh-section); }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) label:has(input:checked) { border-bottom-color: var(--accent); }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) label:has(input:checked) p { color: var(--text-primary); }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
 [data-testid="stSidebar"] [data-testid="stCaptionContainer"], [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p { color: var(--side-muted); }
 [data-testid="stMetric"] { box-sizing: border-box; height: 100%; padding: var(--tile-pad); border-radius: var(--radius-card); background: var(--fill); }
 [data-testid="stMetricLabel"], [data-testid="stMetricLabel"] p { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
@@ -289,13 +285,13 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
   [data-testid="stMainBlockContainer"] { padding-left: 1.7rem; padding-right: 1.7rem; }
     }
 @media (max-width: 640px) {
-  .st-key-librae_strategy_section [role="radiogroup"] { flex-wrap: nowrap; gap: 0 18px; overflow-x: auto; }
-  .st-key-librae_strategy_section [role="radiogroup"] > * { flex: 0 0 auto; }
+  :is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] { flex-wrap: nowrap; gap: 0 18px; overflow-x: auto; }
+  :is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] > * { flex: 0 0 auto; }
   [data-testid="stMainBlockContainer"] { padding: 2.5rem 1rem 2rem; }
   .strategy-head-meta .sep { display: none; }
   .strategy-head-meta { gap: 0 var(--space-3); }
   .st-key-librae_detail { padding: var(--space-4) var(--space-4) var(--space-6); }
-  .st-key-librae_strategy_section [role="radiogroup"] p { font-size: var(--fs-body); }
+  :is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] p { font-size: var(--fs-body); }
   [data-testid="stMetric"] > div { grid-template-columns: minmax(0, 1fr); }
   .figures th, .figures td { padding-left: var(--space-1); padding-right: var(--space-1); }
   .settings-grid { grid-template-columns: 1fr; }

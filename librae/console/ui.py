@@ -72,19 +72,13 @@ def few_note(finding: str, detail: str) -> None:
     st.html(f'<p class="few-note"><strong>{escape(finding)}</strong> {escape(detail)}</p>')
 
 
-def region_header(title: str) -> None:
-    """The heading of one large part of a page, above that part's sections; it shares a row with
-    the part's controls."""
-    st.html(f'<h2 class="region-heading">{escape(title)}</h2>', width="content")
-
-
 def section_header(
     title: str, note: str = "", *, inline: bool = False, level: int = 2, under: str = ""
 ) -> None:
     """A section's heading and, muted beside it, what it covers.
 
     ``inline`` sizes it to its text, for a heading that shares a row with a control. ``level`` is
-    3 for a section under a ``region_header``. ``under`` is a line below the heading, in the same
+    3 for a section within another. ``under`` is a line below the heading, in the same
     element.
     """
     st.html(

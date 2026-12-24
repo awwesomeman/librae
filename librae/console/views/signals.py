@@ -13,7 +13,6 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 import streamlit as st
-from streamlit.delta_generator import DeltaGenerator
 
 from librae.console import charts, common, db, queries, tz, ui
 from librae.core.trading_calendar import ALWAYS_OPEN_CALENDAR
@@ -31,6 +30,9 @@ _OPENED_KEY = "librae_signal_opened"
 _HELD_KEY = common.SIGNAL_HELD_KEY
 # Set when the page draws again only to show what it has measured.
 _MEASURED_KEY = "librae_signal_measured"
+# The ``_Reading.key`` the page last drew, and the page of the list of signals it shows.
+_DRAWN_KEY = "librae_signal_reading"
+_PAGE_KEY = "librae_signal_page"
 # How long, in seconds, a page waits for a measurement before it draws without it, and how often
 # it then looks for it.
 PATIENCE = 0.3
@@ -38,7 +40,10 @@ _LOOKS_EVERY = 0.5
 # How old, in seconds, what a live run's page holds can be when a part of it draws again. Less
 # than the time between two refreshes, so that each one reads anew.
 _STALE_SECONDS = common.HISTORY_REFRESH_SECONDS / 2
-_LATEST_ROWS = 5
+_SIGNALS, _AVERAGES = "Signals", "Averages"
+# The rows of a page of the list of signals, and its height, for eight of them and the header.
+LIST_ROWS = 5_000
+_LIST_HEIGHT = 9 * 35 + 2
 # How many of the newest signals are measured first, for the parts of the page that show one.
 _NEWEST = 50
 # How many blocks of candles are held of a resolution, the farthest from the view going first.
@@ -49,29 +54,6 @@ _SIGNAL_HELP = (
     "Entry: to open a position",
     "Exit: to close one",
 )
-
-
-@dataclass(frozen=True)
-class Areas:
-    """Where each part of the page is drawn, from the top down."""
-
-    controls: DeltaGenerator
-    results: DeltaGenerator
-
-
-def lay_out() -> Areas:
-    """Reserve the page's areas, emptying the one that shows figures.
-
-    Streamlit leaves what a page drew last in place until something is drawn over it, so the
-    figures of the last strategy or signal would stand under the new one's name while its bars
-    are read.
-    """
-    return Areas(
-        controls=st.container(
-            horizontal=True, vertical_alignment="bottom", key="librae_signal_controls"
-        ),
-        results=st.empty(),
-    )
 
 
 @dataclass(frozen=True)
@@ -242,21 +224,26 @@ def _look_again(pending: list[Future]) -> None:
         st.rerun()
 
 
-def render(selected: common.Selection, areas: Areas) -> None:
+def render(selected: common.Selection) -> None:
     run = selected.run
     held = _held(run["run_id"], run["mode"])
     if held.recorded().empty:
-        areas.results.info("This run recorded no signals.")
+        st.info("This run recorded no signals.")
         return
-    with areas.controls:
+    with st.container(horizontal=True, vertical_alignment="bottom", key="librae_signal_controls"):
         reading = _controls(run, held)
-    with areas.results.container():
-        if reading is None:
-            st.info(
-                "This run stored no bars for this symbol, so there is nothing to measure signals "
-                f"against. {common.missing_bars(run['mode'])}"
-            )
-            return
+    if reading is None:
+        st.info(
+            "This run stored no bars for this symbol, so there is nothing to measure signals "
+            f"against. {common.missing_bars(run['mode'])}"
+        )
+        return
+    # Streamlit leaves what a page drew last in place until something is drawn over it, so the
+    # figures of the last signal would stand under this one's name while it is read.
+    drawn = st.session_state.get(_DRAWN_KEY)
+    st.session_state[_DRAWN_KEY] = reading.key
+    results = st.container() if drawn == reading.key else st.empty().container()
+    with results:
         _results(reading)
 
 
@@ -337,8 +324,18 @@ def _results(reading: _Reading) -> None:
         last = _fired(reading)[-1]
         db.read_ahead(lambda: _newest(reading), lambda: _opening(reading, last))
         _newest(reading)
-    _one(reading)
-    _all(reading)
+    common.keep_valid(common.SIGNAL_SECTION_KEY, [_SIGNALS, _AVERAGES])
+    section = st.radio(
+        "Signal Sections",
+        [_SIGNALS, _AVERAGES],
+        key=common.SIGNAL_SECTION_KEY,
+        horizontal=True,
+        label_visibility="collapsed",
+    )
+    if section == _SIGNALS:
+        _one(reading)
+    else:
+        _all(reading)
 
 
 def _spans(reading: _Reading) -> tuple[pd.Timestamp | None, pd.DatetimeIndex]:
@@ -454,15 +451,13 @@ def _stamp(ts: pd.Timestamp) -> str:
     return f"{tz.local(ts):%Y-%m-%d %H:%M}"
 
 
-def _price_texts(prices: list[float]) -> list[str]:
-    """Prices of one table, all at the fewest decimals that show them as the price chart does."""
-    known = [price for price in prices if math.isfinite(price)]
-    smallest = min(map(abs, known), default=0)
+def _price_decimals(prices: pd.Series) -> int:
+    """The fewest decimals that show every price of a table as the price chart does."""
+    known = prices.dropna().astype(float)
+    smallest = known.abs().min() if len(known) else 0
     most = 2 if smallest >= 10 else 4 if smallest >= 0.1 else 8
-    decimals = next(
-        (n for n in range(most) if all(round(p, n) == round(p, most) for p in known)), most
-    )
-    return [f"{price:,.{decimals}f}" if math.isfinite(price) else _NONE for price in prices]
+    exact = known.round(most)
+    return next((n for n in range(most) if (known.round(n) == exact).all()), most)
 
 
 def _count(bars: int) -> str:
@@ -482,7 +477,7 @@ def _choose_date(key: str, times: pd.DatetimeIndex) -> None:
     _choose_signal(key, times[int(times.searchsorted(midnight))])
 
 
-def _pick_signal(key: str, times: pd.DatetimeIndex, at: int) -> None:
+def _pick_signal(key: str, times: pd.DatetimeIndex, at: int, opens_on: str) -> None:
     """Which signal is shown, and the ways to another: the ones beside it, or a date's."""
 
     def beside(label: str, place: int, icon: str, side: Literal["left", "right"]) -> None:
@@ -497,17 +492,14 @@ def _pick_signal(key: str, times: pd.DatetimeIndex, at: int) -> None:
             args=(key, times[place] if exists else None),
         )
 
-    # In a container of their own, so that a narrow page moves them to the next line together.
-    with st.container(
-        horizontal=True, vertical_alignment="center", width="content", key="librae_signal_pick"
-    ):
+    with st.container(horizontal=True, vertical_alignment="center", key="librae_signal_pick"):
         beside("Previous", at - 1, "chevron_left", "left")
         ui.control_label(
             "Date",
             ui.tip(
                 "Pick a date to see its first signal",
                 "If it has none, the next signal after it",
-                f"Dates are in {tz.NAME}",
+                f"The chart opens on {opens_on}",
             ),
         )
         first, shown, last = (tz.local(times[place]).date() for place in (0, at, -1))
@@ -529,9 +521,9 @@ def _pick_signal(key: str, times: pd.DatetimeIndex, at: int) -> None:
 
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
 def _one(reading: _Reading) -> None:
-    """Price with the signals on it, and what became of the latest ones."""
+    """Price with the signals on it, and what became of each."""
     reading.held.renew(_STALE_SECONDS)
-    _latest(reading, _price(reading))
+    _list(reading, _price(reading))
 
 
 @common.says_when_unread("The prices around the signals")
@@ -559,15 +551,10 @@ def _price(reading: _Reading) -> pd.Timestamp:
     if opened != chart:
         around = signal
         st.session_state[_OPENED_KEY] = (chart, around)
-    with st.container(horizontal=True, vertical_alignment="center", key="librae_signal_one_head"):
-        ui.region_header("Price and signals")
-        _pick_signal(reading.key, times, at)
-    opens_on = f"the latest one with all {_count(reading.horizon)} after it"
-    st.html(
-        '<p class="signal-note">Where the signals appear, and what price did around the chosen one. '
-        f"Opens on {opens_on if len(measured) else 'the latest one'}. "
-        "One example cannot show whether signals work.</p>"
+    opens_on = (
+        f"the latest with {_count(reading.horizon)} after it" if len(measured) else "the latest"
     )
+    _pick_signal(reading.key, times, at, opens_on)
     candles, resolution, view = _candles(reading, around, request)
     step = interval_to_timedelta(resolution)
     drawn = (candles["ts"].iloc[0], candles["ts"].iloc[-1] + step)
@@ -602,7 +589,7 @@ def _price(reading: _Reading) -> pd.Timestamp:
     hints.append("Drag to pan, scroll to zoom: a closer view loads finer bars.")
     if len(spec["markers"]) < len(shown):
         hints.append("Some marks stand for several signals: zoom in to tell them apart.")
-    hints.append("Click a mark to choose its signal.")
+    hints.append("Click a mark, or a row below, to choose its signal.")
     st.caption(" ".join(hints))
     return signal
 
@@ -778,9 +765,6 @@ def _all(reading: _Reading) -> None:
     """Every signal on average, against the average bar and the same time of day."""
     held = reading.held
     held.renew(_STALE_SECONDS)
-    head = st.container(horizontal=True, vertical_alignment="center", key="librae_signal_all_head")
-    with head:
-        ui.region_header("All signals on average")
     asked = {("later", work.__name__, reading): work for work in (_moves, _average_bar)}
     pending = [
         held.get(key, lambda work=work: db.later(lambda: work(reading)))
@@ -801,7 +785,9 @@ def _all(reading: _Reading) -> None:
     starts = [] if few else queries.signal_groups(moves)
     view = _BY_TIME
     if starts:
-        with head:
+        with st.container(
+            horizontal=True, vertical_alignment="center", key="librae_signal_all_head"
+        ):
             ui.control_label(
                 "Show by",
                 ui.tip(
@@ -1196,55 +1182,148 @@ def _volatility(
     )
 
 
-@common.says_when_unread("The latest signals")
-def _latest(reading: _Reading, shown: pd.Timestamp | None) -> None:
-    """What became of the last few signals, with the one ``shown`` in the chart marked."""
-    windows = _newest(reading)
-    running = reading.mode != "backtest"
-    rows = []
-    newest = windows.rows.iloc[: -_LATEST_ROWS - 1 : -1]
-    prices = [*newest["start_price"], *newest["end_price"]]
-    texts = _price_texts(prices)
-    for row, (at, signal) in enumerate(newest.iterrows()):
-        whole, crosses = bool(windows.measured[at]), signal["crosses"]
-        if whole or (running and not crosses and pd.notna(signal["start_price"])):
-            change = signal["end_price"] / signal["start_price"] - 1
-            price = ui.Figure(texts[len(newest) + row], "" if whole else "so far")
-            moved = _percent(change, 2)  # without a sign where it reads as zero
-            figures = [
-                price,
-                ui.Figure(moved, tone={"+": "gain", "−": "loss"}.get(moved[0], "")),
-                _percent(signal["end_range"], 2, signed=False),
-            ]
-        else:
-            why = (
-                "Contract changed first"
-                if crosses
-                else "Waiting for the next bar"
-                if running
-                else "Run ended first"
-            )
-            figures = [why, _NONE, _NONE]
-        age = ""
-        if running and row == 0:
-            age = f"{queries.format_age(common.now() - signal['ts'])} ago"
-        rows.append(
-            [
-                ui.Figure(_stamp(signal["ts"]), age),
-                texts[row],
-                *figures,
-            ]
+def _choose_row(key: str, table: str, listed: pd.DatetimeIndex) -> None:
+    """Take the chart to the row clicked. A click on the chosen row would leave none chosen, so
+    ``_list`` then marks it again."""
+    rows = st.session_state[table]["selection"]["rows"]
+    if rows and rows[0] < len(listed):
+        _choose_signal(key, listed[rows[0]])
+
+
+def _list_page(reading: _Reading, total: int) -> int:
+    """The heading of the list, with the choice of its page where it has several."""
+    if total <= LIST_ROWS:
+        ui.section_header("All signals", f"{total:,}, newest first", level=3)
+        return 1
+    pages = -(-total // LIST_ROWS)
+    kept, page = st.session_state.get(_PAGE_KEY, (None, 1))
+    widget = f"librae_signal_page_{reading.key}"
+    # The field's own state goes when the other section is shown.
+    page = st.session_state.get(widget, page if kept == reading.key else 1)
+    st.session_state[widget] = min(page, pages)
+    with st.container(horizontal=True, vertical_alignment="center", key="librae_signal_pages"):
+        ui.section_header("All signals", "newest first", inline=True, level=3)
+        ui.control_label("Page")
+        page = st.number_input(
+            "Page",
+            min_value=1,
+            max_value=pages,
+            step=1,
+            key=widget,
+            label_visibility="collapsed",
+            width=120,
         )
-    ui.section_header("Latest signals", level=3)
-    ui.figure_table(
-        [
-            "Signal",
-            "Next bar’s open",
-            f"Price {_count(reading.horizon)} later",
-            "Change",
-            "Highest − lowest",
-        ],
+        first = (page - 1) * LIST_ROWS
+        ui.control_note(
+            f"{first + 1:,}–{min(first + LIST_ROWS, total):,} of {total:,}. "
+            "A click on a column’s name sorts this page."
+        )
+    st.session_state[_PAGE_KEY] = (reading.key, page)
+    return page
+
+
+@_keeps(_of_windows)
+def _listed(reading: _Reading, first: int, last: int) -> queries.Windows:
+    """The windows of a page of the list, which are the signals from one place to another."""
+    return _windows(reading, _fired(reading)[first:last], with_volatility=False)
+
+
+@common.says_when_unread("The list of signals")
+def _list(reading: _Reading, shown: pd.Timestamp | None) -> None:
+    """Every signal and what became of it, with the one ``shown`` in the chart marked."""
+    times = _fired(reading)
+    page = _list_page(reading, len(times))
+    last = len(times) - (page - 1) * LIST_ROWS
+    first = max(0, last - LIST_ROWS)
+    windows, pending = _newest(reading), []
+    if len(windows.rows) < last - first or page > 1:
+        if _bars(reading) is None:
+            # The newest are known already; the others follow, and the reader goes on meanwhile.
+            key = ("later", _listed.__name__, reading, first, last)
+            pending = [
+                reading.held.get(key, lambda: db.later(lambda: _listed(reading, first, last)))
+            ]
+        if not pending or _done(*pending):
+            try:
+                windows, pending = _listed(reading, first, last), []
+            except Exception:
+                reading.held.let_go(key)
+                raise
+    listed = times[first:last][::-1]
+    chosen = None if shown is None else listed.get_indexer([shown])[0]
+    # The same table through every change of its rows, so that it keeps its scroll and its sort.
+    table = f"librae_signal_list_{reading.key}_{reading.horizon}_{page}"
+    marked = [] if chosen is None or chosen < 0 else [int(chosen)]
+    if st.session_state.get(table, {}).get("selection", {}).get("rows") != marked:
+        st.session_state[table] = {"selection": {"rows": marked}}
+    rows = _list_rows(reading, windows, listed, last)
+    st.dataframe(
         rows,
-        answer=3,
-        chosen=next((row for row, ts in enumerate(newest["ts"]) if ts == shown), None),
+        column_config=_list_columns(reading, windows),
+        height=min(_LIST_HEIGHT, (len(rows) + 1) * 35 + 2),
+        hide_index=True,
+        placeholder="",
+        key=table,
+        on_select=lambda: _choose_row(reading.key, table, listed),
+        selection_mode="single-row",
     )
+    if not marked and shown is not None:
+        at = times.get_loc(shown) + 1
+        elsewhere = (len(times) - at) // LIST_ROWS + 1
+        st.caption(f"The chosen signal, number {at:,}, is on page {elsewhere}.")
+    if pending:
+        _look_again(pending)
+
+
+def _list_rows(
+    reading: _Reading, windows: queries.Windows, listed: pd.DatetimeIndex, last: int
+) -> pd.DataFrame:
+    """A row per signal of a page, newest first, whose prices are of ``windows`` as far as those go."""
+    running = reading.mode != "backtest"
+    rows = windows.rows.assign(whole=windows.measured).set_index("ts").reindex(listed)
+    known = rows["crosses"].notna()
+    crosses = rows["crosses"].eq(True)
+    begun = rows["start_price"].notna()
+    # A window that is still open says how far price has come; one that never closes says nothing.
+    told = rows["whole"].eq(True) | (running & ~crosses & begun)
+    note = np.select(
+        [~known, rows["whole"].eq(True), crosses, begun & running, np.full(len(rows), running)],
+        ["Measuring…", "", "Contract change", "So far", "No next bar yet"],
+        "Run ended first",
+    )
+    table = pd.DataFrame(
+        {
+            "number": np.arange(last, last - len(rows), -1),
+            "ts": listed,
+            "start_price": rows["start_price"].to_numpy(float),
+            "end_price": rows["end_price"].where(told).to_numpy(float),
+            "change": 100
+            * (rows["end_price"] / rows["start_price"] - 1).where(told).to_numpy(float),
+            "range": 100 * rows["end_range"].where(told).to_numpy(float),
+            "note": note,
+        }
+    )
+    return table if (table["note"] != "").any() else table.drop(columns="note")
+
+
+def _list_columns(reading: _Reading, windows: queries.Windows) -> dict[str, object]:
+    prices = pd.concat([windows.rows["start_price"], windows.rows["end_price"]])
+    price = f"%,.{_price_decimals(prices)}f"
+    column = st.column_config
+    return {
+        "number": column.NumberColumn("No.", width=70, format="%,d", help="1 is the oldest signal"),
+        "ts": column.DatetimeColumn(
+            "Signal", width=tz.TABLE_WIDTH, format=tz.TABLE_FORMAT, timezone=tz.NAME
+        ),
+        "start_price": column.NumberColumn(
+            "Next bar’s open", format=price, help="The earliest price a trade could get"
+        ),
+        "end_price": column.NumberColumn(f"Price {_count(reading.horizon)} later", format=price),
+        "change": column.NumberColumn("Change", format="%+.2f%%"),
+        "range": column.NumberColumn(
+            "Highest − lowest",
+            format="%.2f%%",
+            help="How far apart the highest and lowest price on the way were",
+        ),
+        "note": column.TextColumn("Note", width=130),
+    }

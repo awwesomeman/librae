@@ -37,6 +37,7 @@ ACCOUNT_KEY = "librae_account_id"
 STRATEGY_KEY = "librae_strategy_name"
 SECTION_KEY = "librae_strategy_section"
 SIGNAL_NAME_KEY = "librae_signal_analysis"
+SIGNAL_SECTION_KEY = "librae_signal_section"
 # The chosen mode is shared by the strategy and signal pages, and by each page's list
 # filter and run header; every control has its own key, as the modes each can offer differ.
 MODE_KEY = "librae_mode"
@@ -74,6 +75,7 @@ def sidebar() -> None:
         ACCOUNT_KEY,
         SECTION_KEY,
         SIGNAL_NAME_KEY,
+        SIGNAL_SECTION_KEY,
         MODE_KEY,
         STRATEGY_FILTER_KEY,
         SIGNAL_FILTER_KEY,

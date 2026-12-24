@@ -14,9 +14,6 @@ def render() -> None:
     if selected is None or header is None:
         return
     run = selected.run
-    with header.panel:
-        # Before the title changes to the chosen strategy's, this clears the last one's figures.
-        areas = signals.lay_out()
     with header.title:
         common.title_line(
             run["run_id"],
@@ -29,4 +26,5 @@ def render() -> None:
     with header.facts:
         common.freshness_line(run["run_id"], run["mode"])
         common.refresh_button("signal")
-    signals.render(selected, areas)
+    with header.panel:
+        signals.render(selected)

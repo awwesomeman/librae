@@ -479,10 +479,11 @@ without a run ID are not selectable in the console.
 **Bars after signal** is how many bars after a signal the page follows price for. It starts at
 the median holding time of the run's closed trades, or `queries.DEFAULT_BARS_AFTER` where
 there are none, and the page says which. A change counts from the open of the bar after the
-signal, the earliest price a trade could get. The rest of the page is in two parts.
+signal, the earliest price a trade could get. The rest of the page is in two sections, chosen
+as the Strategy page's are.
 
-**Price and signals** is for checking that signals appear where the strategy means them to.
-One example says nothing about whether they work.
+**Signals** is for checking that signals appear where the strategy means them to. One example
+says nothing about whether they work.
 
 - The run's bars with a mark on every candle that has a signal: an arrow up for a buy and down
   for a sell, or a dot where the two are mixed. One signal is chosen: its mark is larger and
@@ -498,11 +499,14 @@ One example says nothing about whether they work.
   A view holds up to `queries.VIEW_CANDLES` candles, of a length to match, and at most
   `queries.MAX_SOURCE_BARS` of the run's bars. The signals are those the page has already
   read, one mark per candle.
-- **Latest signals**: the last five and what became of each, with the one in the chart
-  marked. In a sim or live run, one without all of its bars yet shows the price so far.
+- Under the chart, the list has every signal, newest first, with what became of it. It sorts
+  by any column, and a click on a row takes the chart to that signal; the one in the chart is
+  marked. A signal without all of its bars says why: the run ended, or a futures contract
+  changed. In a sim or live run it shows the price so far. A page holds `signals.LIST_ROWS`.
+  A long run's list starts with what became of the newest, and the rest follows.
 
-**All signals on average** measures every signal of the chosen kind and says how many of them
-it could and over which dates.
+**Averages** measures every signal of the chosen kind once it is opened, and says how many of
+them it could and over which dates.
 
 - **Average price change after a signal**, against the average bar: every bar of the run
   since its first decision, with a signal or without. The line under the title reads the
@@ -581,9 +585,9 @@ the page says:
 What each average can be off by for being a sample is added to the interval. For the average
 bar that counts where many signals are followed for a few bars, and hardly over many bars.
 
-The newest signals are measured first, so the part about one signal is drawn before a long
-run's averages. Those are measured on a thread of their own: Streamlit draws one part of a
-page at a time for a reader, so measured by the page itself they would keep a drag waiting.
+The newest signals are measured first, so a long run's chart is drawn before the rest of the
+list or the averages. Those are measured on a thread of their own: Streamlit draws one part of
+a page at a time for a reader, so measured by the page itself they would keep a drag waiting.
 The more signals and the more bars after each, the longer they take; at the statement timeout
 the page says that they are missing.
 
