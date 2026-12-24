@@ -73,17 +73,24 @@ def few_note(finding: str, detail: str) -> None:
 
 
 def section_header(
-    title: str, note: str = "", *, inline: bool = False, level: int = 2, under: str = ""
+    title: str,
+    note: str = "",
+    *,
+    inline: bool = False,
+    level: int = 2,
+    under: str = "",
+    explanation: str = "",
 ) -> None:
     """A section's heading and, muted beside it, what it covers.
 
     ``inline`` sizes it to its text, for a heading that shares a row with a control. ``level`` is
     3 for a section within another. ``under`` is a line below the heading, in the same
-    element.
+    element, and ``explanation`` its hover text.
     """
+    heading = hint(title, explanation) if explanation else escape(title)
     st.html(
         f'<div class="section-heading{" inline" if inline else ""}">'
-        f"<h{level}>{escape(title)}</h{level}>"
+        f"<h{level}>{heading}</h{level}>"
         f"<span>{escape(note)}</span></div>"
         + (f'<p class="section-line">{escape(under)}</p>' if under else ""),
         width="content" if inline else "stretch",

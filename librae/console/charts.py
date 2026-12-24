@@ -701,30 +701,25 @@ def _name_at_end(fig: go.Figure, name: str, y: float, color: str, *, shift: int 
     )
 
 
-def signal_path(
-    steps: list[int],
-    signal: pd.Series,
-    error: pd.Series,
-    usual: pd.Series,
-    *,
-    usual_name: str,
-    decimals: int,
-    from_zero: bool = False,
-) -> go.Figure:
-    """An average after the signals bar by bar, with its interval shaded, against ``usual``.
+_ALL_BARS = "Avg, all bars"
+_ALL_BARS_HOVER = "Average of all bars, with a signal or without"
 
-    The series are indexed by bars ahead; ``usual`` may have fewer points, or none, and is then
+
+def signal_path(
+    signal: pd.Series, error: pd.Series, average: pd.Series, *, decimals: int
+) -> go.Figure:
+    """An average after the signals bar by bar, with its interval shaded, against all bars'.
+
+    The series are indexed by bars ahead; ``average`` may have fewer points, or none, and is then
     drawn straight between those it has.
     """
-    error = error.fillna(0.0)
-    usual = usual.dropna()
-    edges = pd.concat([signal - error, signal + error, usual])
-    fig = _signal_figure(min(edges.min(), 0.0) if from_zero else edges.min(), edges.max(), ".2~%")
-    band = [*(signal + error), *(signal - error)[::-1]]
+    error, average = error.fillna(0.0), average.dropna()
+    edges = pd.concat([signal - error, signal + error, average])
+    fig = _signal_figure(edges.min(), edges.max(), f".{decimals}~%")
     fig.add_trace(
         go.Scatter(
-            x=[*steps, *steps[::-1]],
-            y=band,
+            x=[*signal.index, *signal.index[::-1]],
+            y=[*(signal + error), *(signal - error)[::-1]],
             fill="toself",
             fillcolor="rgba(8, 127, 140, 0.13)",
             line={"width": 0},
@@ -732,86 +727,97 @@ def signal_path(
             hoverinfo="skip",
         )
     )
-    mode = "lines+markers" if len(steps) == 1 else "lines"
-    for name, line, style in (
-        (usual_name, usual, {"color": _USUAL, "width": 2, "dash": "dash"}),
-        ("With signal", signal, {"color": _ACCENT, "width": 2.5}),
-    ):
-        fig.add_trace(
-            go.Scatter(
-                x=line.index,
-                y=line,
-                mode=mode,
-                name=name,
-                line=style,
-                hovertemplate=f"{name}<br>%{{x}} bars later: %{{y:.{decimals}%}}<extra></extra>",
-            )
+    _signal_line(fig, average, _ALL_BARS_HOVER, decimals, dashed=True)
+    _signal_line(fig, signal, "With signal", decimals)
+    _name_lines(fig, [("With signal", signal, _ACCENT), (_ALL_BARS, average, _USUAL)])
+    _bars_after(fig, signal.index)
+    return fig
+
+
+def signal_excursions(signal: pd.DataFrame, average: pd.DataFrame, *, decimals: int) -> go.Figure:
+    """The average ``mfe`` and ``mae`` bar by bar, against all bars'.
+
+    The two are often close to alike, so the adverse one is drawn below zero, away from the other.
+    """
+    edges = pd.concat([side * rows[name] for rows in (signal, average) for name, side in _SIDES])
+    fig = _signal_figure(min(edges.min(), 0.0), max(edges.max(), 0.0), f".{decimals}~%")
+    for name, side in _SIDES:
+        ours, theirs = side * signal[name], side * average[name].dropna()
+        label = name.upper()
+        _signal_line(fig, theirs, f"{label}, {_ALL_BARS_HOVER.lower()}", decimals, dashed=True)
+        _signal_line(fig, ours, f"{label} with signal", decimals)
+        _name_lines(fig, [(label, ours, _ACCENT), (_ALL_BARS, theirs, _USUAL)])
+    _bars_after(fig, signal.index)
+    return fig
+
+
+_SIDES = (("mfe", 1), ("mae", -1))
+
+
+def _signal_line(
+    fig: go.Figure, line: pd.Series, name: str, decimals: int, *, dashed: bool = False
+) -> None:
+    """One average by bars ahead; hovering gives its size."""
+    fig.add_trace(
+        go.Scatter(
+            x=line.index,
+            y=line,
+            mode="lines+markers" if len(line) == 1 else "lines",
+            name=name,
+            line={"color": _USUAL, "width": 2, "dash": "dash"}
+            if dashed
+            else {"color": _ACCENT, "width": 2.5},
+            hovertemplate=f"{name}<br>%{{x}} bars later: %{{y:.{decimals}%}}<extra></extra>",
         )
+    )
+
+
+def _name_lines(fig: go.Figure, lines: list[tuple[str, pd.Series, str]]) -> None:
+    """Name the signals' line and the average's, if there is one, where they end: moved apart
+    where they are closer than a line of text."""
+    (name, line, color), (other, usual, grey) = lines
     if usual.empty:
-        _name_at_end(fig, "With signal", signal.iloc[-1], _ACCENT)
-    else:
-        low, high = fig.layout.yaxis.range
-        apart = (signal.iloc[-1] - usual.iloc[-1]) / (high - low) * (_SIGNAL_HEIGHT - 56)
-        # Two names closer than a line of text are moved apart until they are not.
-        shift = max(0, round((16 - abs(apart)) / 2))
-        above = shift if apart >= 0 else -shift
-        _name_at_end(fig, "With signal", signal.iloc[-1], _ACCENT, shift=above)
-        _name_at_end(fig, usual_name, usual.iloc[-1], _USUAL, shift=-above)
+        _name_at_end(fig, name, line.iloc[-1], color)
+        return
+    low, high = fig.layout.yaxis.range
+    apart = (line.iloc[-1] - usual.iloc[-1]) / (high - low) * (_SIGNAL_HEIGHT - 56)
+    shift = max(0, round((16 - abs(apart)) / 2)) * (1 if apart >= 0 else -1)
+    _name_at_end(fig, name, line.iloc[-1], color, shift=shift)
+    _name_at_end(fig, other, usual.iloc[-1], grey, shift=-shift)
+
+
+def _bars_after(fig: go.Figure, steps: pd.Index) -> None:
     last = steps[-1]
     fig.update_xaxes(
         title_text="Bars after the signal",
         tickvals=sorted({1, *(max(1, round(last * part / 4)) for part in (1, 2, 3, 4))}),
         range=[min(1, last - 1), last],
     )
-    return fig
 
 
-def signal_groups(
-    starts: list[pd.Timestamp],
-    values: pd.Series,
-    error: pd.Series,
-    *,
-    reference: float,
-    reference_name: str,
-    percent: bool,
-    decimals: int,
-) -> go.Figure:
-    """One dot and its interval per group of signals, oldest first, against a reference line."""
-    edges = pd.concat([values - error, values + error, pd.Series([reference])])
-    fig = _signal_figure(edges.min(), edges.max(), ".2~%" if percent else ".2~f")
-    if not percent:
-        fig.update_yaxes(ticksuffix="×")
-    fig.add_hline(y=reference, line={"color": _USUAL, "width": 1.5})
-    _name_at_end(fig, reference_name, reference, _USUAL)
-    dates = [f"{tz.local(ts):%Y-%m}" for ts in starts]
-    if len(set(dates)) < len(dates):  # several groups start in one month
-        dates = [f"{tz.local(ts):%Y-%m-%d}" for ts in starts]
-    figures = f"%{{y:+.{decimals}%}}" if percent else f"%{{y:.{decimals}f}}×"
-    spread = f"%{{error_y.array:.{decimals}{'%' if percent else 'f'}}}"
+# The most points the line of a run's signals is drawn through: more would lie on one another.
+_MOST_POINTS = 2_000
+
+
+def signal_over_time(ts: pd.DatetimeIndex, total: pd.Series, *, decimals: int) -> go.Figure:
+    """The signals' differences from the average bar added up, one step up or down per signal."""
+    fig = _signal_figure(min(total.min(), 0.0), max(total.max(), 0.0), f".{decimals}~%")
+    fig.add_hline(y=0.0, line={"color": _USUAL, "width": 1.5})
+    shown = np.unique(np.linspace(0, len(total) - 1, _MOST_POINTS).round().astype(int))
     fig.add_trace(
         go.Scatter(
-            x=list(range(len(starts))),
-            y=values,
-            mode="markers",
-            marker={"color": _ACCENT, "size": 8},
-            error_y={
-                "type": "data",
-                "array": error,
-                "color": "rgba(8, 127, 140, 0.45)",
-                "thickness": 2,
-                "width": 0,
-            },
-            customdata=dates,
-            hovertemplate=f"From %{{customdata}}<br>{figures} ± {spread}<extra></extra>",
+            x=[tz.local(each).tz_localize(None) for each in ts[shown]],
+            y=total.iloc[shown],
+            mode="lines+markers" if len(total) == 1 else "lines",
+            line={"color": _ACCENT, "width": 2.5, "shape": "hv"},
+            customdata=shown + 1,
+            hovertemplate=(
+                "%{x|%Y-%m-%d %H:%M}<br>"
+                f"%{{y:+.{decimals}%}} after %{{customdata:,}} signals<extra></extra>"
+            ),
         )
     )
-    shown = list(range(0, len(starts), max(1, -(-len(starts) // 4))))
-    fig.update_xaxes(
-        title_text="First signal of each group",
-        tickvals=shown,
-        ticktext=[dates[at] for at in shown],
-        range=[-0.5, len(starts) - 0.5],
-    )
+    _name_at_end(fig, "Average bar", 0.0, _USUAL)
     return fig
 
 

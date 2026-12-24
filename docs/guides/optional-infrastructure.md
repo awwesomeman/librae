@@ -512,32 +512,29 @@ them it could and over which dates.
   since its first decision, with a signal or without. The line under the title reads the
   difference at the last bar followed: price can rise after a signal and still be lower than after
   the average bar.
-- **Average price range after a signal**: the average distance between the highest and lowest
-  price on the way, against every bar at the same time of day, with a signal or
-  without, in the time zone of the symbol's calendar. Each time of day is averaged by
-  itself and counts as often as signals fired at it. The note under the chart repeats
-  the ratio over only those bars whose average range before was in the same fifth, over
-  as many bars as are followed within `queries.VOLATILITY_BARS`, so a signal that
-  merely follows recent volatility falls back toward 1.00×. The match is coarse and
-  leaves some of it.
+- **Average MFE and MAE after a signal**: how far price went at most the signals' way (maximum
+  favorable excursion) and against it (maximum adverse excursion), from the next bar's open, and
+  the one over the other. For a sell signal a fall is favorable. The definitions are those of the
+  Strategy page's MAE / MFE, over a fixed number of bars here and over the time a trade was held
+  there. Busy hours move more both ways, so the reading compares the ratio, which that leaves
+  alone, with the average bar's, not the sizes.
 
-Its charts and tables show the same signals in one of two ways:
+The dashed lines are the average over all bars, those with a signal among them. The two charts
+follow the averages bar by bar (**Time after signal**), for whether a difference builds up or
+fades. **Over time** is for whether the change was there all along, or only for a while:
 
-- **Time after signal**: the averages bar by bar, for whether a
-  difference builds up or fades.
-- **Signal date**: the signals in equal groups, oldest first, for whether the difference is
-  there all along or only in some periods. Each group has its difference from the average bar
-  and its ratio to the same time of day in its own period. The ratio is not split, and the
-  page says why, where what is usual comes from a sample, which is too small to share out over
-  the groups, or where every bar at that time of day has a signal.
-
-Two things can make the price range differ from usual without the signal telling anything:
-
-- Signals that come in streaks, while volatility lasts too, are easily called more or less
-  than usual: the interval counts streaks close to each other as separate observations.
-- Where trading hours change partway through the run, as when a night session starts, the same
-  time of day before and after the change is not alike. Judge such a run by signal date, or
-  with a run over a shorter period.
+- Each signal's change over the bars followed, less the average bar's until then, is added up in
+  the order the signals came. Until then means the windows that had ended with the signal's own
+  bar, so nothing that came later moves an earlier point. A signal is left out until as much of
+  the run has passed as `queries.FEW_SIGNALS` windows that do not overlap.
+- The line plots a forecast's gain over the average so far, as studies of
+  return prediction do. It keeps going one way where the difference was there all along, and one
+  steep stretch says it came from that stretch. The sign is of price: for sell signals a falling
+  line is what they want.
+- The line is not a profit: windows of nearby signals overlap, and nothing is traded or paid.
+- The table has the average difference by calendar year in the console's time zone, by quarter for a
+  run shorter than three years and by month for one shorter than nine months. Periods with too few
+  signals only say how many.
 
 The line under a chart's title reads the 95% interval at the chosen number of bars alone, 1.96 standard
 errors either side of the signals' average; the shorter lengths in the table do not
@@ -558,7 +555,7 @@ change in price: for a sell signal, a fall is what it wants.
 
 Bars from before the run's first decision, `since` in `queries.SIGNAL_SYMBOLS`, are left out: a
 sim or live run stores the history it warms up on, where no signal was looked for.
-That history still says how volatile it was before a signal. Bars a halted run went on
+Bars a halted run went on
 storing are not told apart and count.
 
 A TAIFEX index futures series jumps where it goes over to its next contract, and
@@ -577,13 +574,11 @@ console works out the same figures from their rows. Two of them are then samples
 the page says:
 
 - The average bar counts one bar in so many, by the run's length.
-- Signals at many times of day have too many other bars at those times to read each. Up
-  to `queries.MOST_OTHERS` are drawn at random, each time of day as often as signals fired
-  at it. A time with fewer than `queries.FEW_SIGNALS` draws shares an average with the ones
-  beside it. The comparison over bars that were as volatile before is left out.
+- Its MFE and MAE, which take every price on the way, are of the bars trading at
+  `queries.EXCURSION_TIMES` random times.
 
-What each average can be off by for being a sample is added to the interval. For the average
-bar that counts where many signals are followed for a few bars, and hardly over many bars.
+What each of them can be off by for being a sample is added to the intervals of **Time after
+signal**. For the average change that counts where many signals are followed for a few bars, and hardly over many bars.
 
 The newest signals are measured first, so a long run's chart is drawn before the rest of the
 list or the averages. Those are measured on a thread of their own: Streamlit draws one part of

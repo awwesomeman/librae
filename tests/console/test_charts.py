@@ -708,3 +708,22 @@ def test_a_candle_with_several_signals_gets_one_mark() -> None:
         (mark,) = spec["markers"]
         assert (mark["shape"], mark["placement"]) == (shape, place)
         assert mark["time"] == _second("2026-03-03") and mark["pick"] == fired[1].timestamp()
+
+
+def test_the_adverse_excursion_is_drawn_below_zero_and_all_bars_dashed() -> None:
+    signal = pd.DataFrame({"mfe": [0.01, 0.03], "mae": [0.01, 0.02]}, index=[1, 2])
+    traces = charts.signal_excursions(signal, signal / 2, decimals=2).data
+    drawn = {each.name: (list(each.y), each.line.dash) for each in traces}
+    assert drawn == {
+        "MFE with signal": ([0.01, 0.03], None),
+        "MAE with signal": ([-0.01, -0.02], None),
+        "MFE, average of all bars, with a signal or without": ([0.005, 0.015], "dash"),
+        "MAE, average of all bars, with a signal or without": ([-0.005, -0.01], "dash"),
+    }
+
+
+def test_a_line_over_many_signals_keeps_its_ends_and_says_how_many_it_adds_up() -> None:
+    ts = pd.date_range(NOW, periods=5_000, freq="h")
+    (line,) = charts.signal_over_time(ts, pd.Series(np.arange(5_000.0)), decimals=2).data
+    assert len(line.y) == 2_000 and (line.y[0], line.y[-1]) == (0, 4_999)
+    assert (np.asarray(line.y) + 1 == line.customdata).all()

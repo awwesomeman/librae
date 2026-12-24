@@ -84,14 +84,13 @@ def _workers() -> ThreadPoolExecutor:
     return ThreadPoolExecutor(2, thread_name_prefix="console-worker")
 
 
-def at_once(*work: Callable[[], object]) -> None:
-    """Do reads that do not wait for one another at once, each then found in its cache.
+def at_once(*work: Callable[[], object]) -> list[object]:
+    """What reads that do not wait for one another give, done at once.
 
     A page otherwise waits for a round trip to the database per query.
     """
     with ThreadPoolExecutor(len(work), thread_name_prefix="console-reader") as readers:
-        for done in [readers.submit(each) for each in work]:
-            done.result()
+        return [done.result() for done in [readers.submit(each) for each in work]]
 
 
 def read_ahead(*work: Callable[[], object]) -> None:

@@ -11,7 +11,7 @@ It writes its rows in one transaction and rolls it back.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -35,7 +35,6 @@ class Case:
     rolled: bool = False
     side: int = 0
     decided_at: int | None = None
-    periods_at: tuple[int, ...] = field(default_factory=tuple)
     every: int = 1
     timeframe: str = "H1"
 
@@ -59,7 +58,6 @@ CASES = [
     Case("buys only", _clock("2026-03-01", 500, "h"), 10, side=1, fires=0.3),
     Case("sells only", _clock("2026-03-01", 500, "h"), 10, side=-1, fires=0.3),
     Case("after a warm-up", _clock("2026-03-01", 500, "h"), 10, decided_at=200),
-    Case("by period", _clock("2026-03-01", 900, "h"), 10, fires=0.3, periods_at=(300, 600)),
     Case("a signal on every bar", _clock("2026-03-01", 200, "h"), 10, fires=1.0),
     Case("fewer bars than the window", _clock("2026-03-01", 20, "h"), 40, fires=0.5),
     Case("a daylight saving change", _clock("2026-03-05", 400, "h"), 6, calendar_id="XNYS"),
@@ -126,9 +124,9 @@ def _read(cursor: object, sql: str, params: tuple) -> pd.DataFrame:
     return pd.DataFrame(cursor.fetchall(), columns=[column.name for column in cursor.description])
 
 
-def compare(found: pd.DataFrame, expected: pd.DataFrame, key: str, what: str) -> None:
+def compare(found: pd.DataFrame, expected: pd.DataFrame, key: str | list[str], what: str) -> None:
     """Fail unless both hold the same rows with the same figures."""
-    found = found.sort_values(key).reset_index(drop=True)
+    found, expected = (rows.sort_values(key, ignore_index=True) for rows in (found, expected))
     assert list(found.columns) == list(expected.columns), f"{what}: columns"
     for column in expected.columns:
         ours, theirs = found[column], expected[column]
@@ -152,7 +150,7 @@ def check(cursor: object, case: Case, seed: int) -> int:
     assert len(changes) or case.calendar_id != "XTAIFEX"
     how = (case.horizon, case.timeframe)
 
-    def read(sql: str, params: tuple, key: str = "ts") -> pd.DataFrame:
+    def read(sql: str, params: tuple, key: str | list[str] = "ts") -> pd.DataFrame:
         """The rows the database gives, once they are the reference's."""
         found = _read(cursor, sql, params)
         expected = signal_reference.answers(sql, params, bars, signals)
@@ -171,34 +169,35 @@ def check(cursor: object, case: Case, seed: int) -> int:
     held = read(queries.RUN_BARS, (RUN, SYMBOL))
     known = read(queries.RUN_SIGNALS, (RUN, SYMBOL, "entry"))
     fired = queries.signal_bars(held, known, case.side, since)
-    at = queries.bars_at_times_of(pd.DatetimeIndex(held["ts"]), fired, case.calendar_id, since)
-    short = queries.measure_windows(held, at, changes, *how)
+    short = queries.measure_windows(held, fired, changes, *how)
 
     # And as it reads a longer one.
     rows = read(queries.SIGNAL_BARS, (RUN, SYMBOL, "entry", case.side, case.side, since))
     assert rows["ts"].tolist() == fired.tolist()
-    first, last = bars["ts"].iloc[0] if since is None else since, bars["ts"].iloc[-1]
-    times, sampled = queries.times_like(fired, case.calendar_id, first, last)
-    assert not sampled
-    params = queries.signal_window_params(RUN, SYMBOL, fired.union(times), *how)
+    params = queries.signal_window_params(RUN, SYMBOL, fired, *how)
     windows = queries.read_windows(read(queries.SIGNAL_WINDOWS, params), changes, case.horizon)
     signal_reference.assert_same_windows(windows, short)
-    periods = tuple(case.ts[at] for at in case.periods_at)
-    one, other = (
-        queries.signal_group_summary(
-            queries.signal_moves(each, fired, case.calendar_id, case.horizon, periods=periods)
-        )
-        for each in (windows, short)
-    )
-    pd.testing.assert_frame_equal(one, other)
+    first, last = bars["ts"].iloc[0] if since is None else since, bars["ts"].iloc[-1]
+    drawn = read(queries.BARS_AT, queries.bars_at_params(RUN, SYMBOL, first, last, case.timeframe))
+    drawn = queries.measure_windows(held, pd.DatetimeIndex(drawn["ts"]), changes, *how)
 
-    params = queries.average_bar_params(RUN, SYMBOL, since, changes, *how, case.every)
-    average = queries.read_average_bar(
-        read(queries.AVERAGE_BAR, params, "length"), case.horizon, case.every
+    params = queries.average_bar_params(RUN, SYMBOL, since, changes, *how, fired, case.every)
+    ahead, until = queries.read_average_bar(
+        read(queries.AVERAGE_BAR, params, ["length", "before"]),
+        drawn,
+        fired,
+        case.horizon,
+        case.every,
     )
+    ahead = ahead.loc[queries.signal_lengths(case.horizon)]
     if case.every == 1:
-        expected = queries.average_bar(held, since, changes, *how)
-        pd.testing.assert_frame_equal(average, expected, check_names=False)
+        decided = pd.DatetimeIndex(held["ts"][held["ts"] >= first])
+        every = queries.measure_windows(held, decided, changes, *how)
+        columns = ["count", "change", "rises"]
+        expected = queries.signal_summary(every, whole=True).loc[ahead.index, columns]
+        same = {"check_dtype": False, "check_names": False}
+        pd.testing.assert_frame_equal(ahead[columns], expected, **same)
+        pd.testing.assert_frame_equal(until, queries.average_until(every, fired), **same)
     middle = case.ts[len(case.ts) // 2]
     around = read(queries.BARS_AROUND, (RUN, SYMBOL, middle, 7, RUN, SYMBOL, middle, 9))
     compare(around, queries.around(held, middle, 7, 9), "ts", f"{case.name}, around")
@@ -254,10 +253,10 @@ def check_choices(cursor: object) -> None:
     )
     cursor.executemany(
         """
-        INSERT INTO equity_curve (run_id, account_id, currency, ts, equity)
-        VALUES (%s, 'a', 'USD', %s, 1)
+        INSERT INTO equity_curve (run_id, strategy_name, account_id, currency, ts, equity)
+        VALUES (%s, %s, 'a', 'USD', %s, 1)
         """,
-        [(RUN, "2026-03-04 05:00+00"), (RUN, "2026-03-04 04:00+00")],
+        [(RUN, RUN, "2026-03-04 05:00+00"), (RUN, RUN, "2026-03-04 04:00+00")],
     )
     trades = found()
     assert trades["median_held"] == 7 and trades["short"] and not trades["long"]
