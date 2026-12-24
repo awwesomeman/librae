@@ -1241,8 +1241,11 @@ class LiveTrader:
         # unjudged group nor re-judge a started one.
         self._unstarted_groups: set[str] = set()
         # Queued groups that have sent an entry, whose other entries hedge it,
-        # so a restart still sends them. Checkpointed.
+        # so they are sent however late. Checkpointed.
         self._entered_groups: set[str] = set()
+        # When the queued entries are overdue (``_drop_overdue_entries``). Not
+        # checkpointed: a restart drops them all.
+        self._entries_due_by = datetime.max.replace(tzinfo=UTC)
         # Set only while a flatten submits its exits, before it halts the account.
         self._flatten_at: datetime | None = None
         # The last order an entry fill was booked for, until the risk limits are checked.
@@ -4040,7 +4043,10 @@ class LiveTrader:
                 f"{', '.join(sorted(self._positions)) or 'no position'} open; {outcome}",
             )
         if not self._executor.simulation:
-            self._drop_entries_planned_before_restart()
+            self._drop_queued_entries(
+                "planned_before_restart",
+                "queued before the restart, so decided on bars before it",
+            )
         try:
             self._reconcile_cash()
         except BrokerUnavailableError:
@@ -4052,18 +4058,31 @@ class LiveTrader:
         if not self._executor.simulation:
             self._last_reconciliation_at = self._utc_now()
 
-    def _drop_entries_planned_before_restart(self) -> None:
-        """Drop the unsent entries a previous process queued, before any goes out.
+    def _drop_overdue_entries(self) -> None:
+        """Drop the entries still unsent a bar after they were queued.
 
-        They were decided and sized on bars from before the restart, however
-        long ago that was. The strategy's next decision, or a target
-        rebalance's next replan, plans again from fresh bars. Exits are never
-        dropped, nor a roll's open, which no decision made: dropped, it would
-        leave the strategy flat without deciding to be. A group whose entry
-        already went out keeps its other
+        A state store outage holds a queue back for as long as it lasts, and
+        an order working ahead for as long as it rests. A bar later the
+        strategy has a newer one to decide on, so what a restart then would
+        drop is dropped here. An order planned in a cycle goes out in it
+        without this check, however late its bar came.
+        """
+        if self._active_orders and self._utc_now() >= self._entries_due_by:
+            self._drop_queued_entries(
+                "unsent_for_a_bar", f"still unsent a {self._timeframe} bar after the decision"
+            )
+
+    def _drop_queued_entries(self, reason: str, why: str) -> None:
+        """Drop the queued entries that have not gone out, for ``reason``.
+
+        They were decided and sized on bars since outdated. The strategy's
+        next decision, or a target rebalance's next replan, plans again from
+        fresh bars. Exits are never dropped, nor a roll's open, which no
+        decision made: dropped, it would leave the strategy flat without
+        deciding to be. A group whose entry already went out keeps its other
         entries, which hedge it; any other group keeps only its exits. The
         drop is written before it is recorded or alerted; a failed write puts
-        the queue back and fails the start, so the next start drops and
+        the queue back and raises, so the next start or poll drops and
         reports them once.
         """
         legs = [
@@ -4097,13 +4116,13 @@ class LiveTrader:
             f"{leg.request.position_effect}"
             for leg in legs
         )
-        logger.warning("Dropped entries queued before the restart: %s", summary)
+        logger.warning("Dropped queued entries (%s): %s", reason, summary)
         for leg in legs:
             request = leg.request
             self._record_runtime_event(
                 "decision_skipped",
                 {
-                    "reason": "planned_before_restart",
+                    "reason": reason,
                     "client_order_id": request.client_order_id,
                     "group_id": request.group_id,
                     "position_effect": request.position_effect,
@@ -4113,9 +4132,8 @@ class LiveTrader:
             )
         self._alerts.fire(
             "decision_skipped",
-            f"{summary} not submitted: queued before the restart, so decided on bars before "
-            "it; the next decision plans again from fresh bars.",
-            key="entry dropped at restart",
+            f"{summary} not submitted: {why}; the next decision plans again from fresh bars.",
+            key="queued entry dropped",
         )
 
     def _halt_order_reconciliation(self, error: Exception, *, halted: bool) -> None:
@@ -4821,6 +4839,11 @@ class LiveTrader:
         # and never ahead of a requested halt.
         self._offer_held_runtime_events()
         self._flush_pending_position_events(count_attempt=True)
+        if self._held_store_outage is None:
+            try:
+                self._drop_overdue_entries()
+            except Exception as exc:
+                self._hold_store_outage(exc)
         if not self._executor.simulation and self._active_orders and not cancelled:
             try:
                 if self._flatten_owns_halt():
@@ -7625,10 +7648,13 @@ class LiveTrader:
             return True
         if self._active_orders:
             raise RuntimeError("cannot enqueue a new intent while broker orders are active")
+        sendable_at = self._utc_now()
         if switches:
             not_before = max(switch.at for switch in switches.values())
             for tracked in queued:
                 tracked.not_before = not_before
+            sendable_at = max(sendable_at, not_before)
+        self._entries_due_by = sendable_at + self._interval_delta
         self._active_orders.extend(queued)
         # Marked before the write, so legs a failed write leaves queued are still
         # judged. Assigned, not added: the queue was empty, so any older id is stale.
@@ -7948,6 +7974,7 @@ class LiveTrader:
 
         tracked = TrackedOrder(request=requests[0])
         batch.next_sequence += 1
+        self._entries_due_by = self._utc_now() + self._interval_delta
         self._active_orders.append(tracked)
         self._persist_state(tracked)
         return True

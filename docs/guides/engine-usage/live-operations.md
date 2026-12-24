@@ -142,7 +142,16 @@ from fresh bars. Exits are never dropped, nor the legs of a roll
 ([live roll](instruments-and-futures.md#rolling-a-position-on-the-schedule)). A group whose entry already went
 out keeps its other entries, which hedge it; any other group keeps only its
 exits. The groups that have sent an entry are checkpointed at placement. A
-drop the store does not take fails the start, recording nothing. The row's `error` keeps what a
+drop the store does not take fails the start, recording nothing.
+
+A running process drops the same entries (reason `unsent_for_a_bar`) once they
+have been queued for the length of a bar without going out, held back by a
+state store outage or by an order working ahead of them: by then the strategy
+has a newer bar to decide on. Entries that wait for a contract switch count
+from it. The first poll whose store answers drops them before it sends
+anything, and one whose drop the store does not take sends nothing.
+
+The `broker_orders` row's `error` keeps what a
 failed placement raised: the venue's reason for a definite refusal, which is
 `rejected`, or the error of an unknown outcome, whose status stays unresolved
 because the order may still rest at the venue; an unknown outcome's error is

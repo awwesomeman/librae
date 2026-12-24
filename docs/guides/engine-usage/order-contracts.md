@@ -39,7 +39,8 @@ same fill point; live sends the entry only after the close has filled.
   expired, timed out, partly filled), for a grouped position too, halts the
   account and drops the entry; so does any halt before the entry is sent. A
   failed entry halts as any failed ungrouped order does. A restart before
-  the entry is sent drops it, since it was decided before the restart
+  the entry is sent drops it, and so does a bar's length in the queue, since
+  the bar it was decided on is then outdated
   ([restart](live-operations.md#reconciliation-live-only)); the position
   ends flat once the close fills.
 - An entry refused because the opposite position is still open, whether no

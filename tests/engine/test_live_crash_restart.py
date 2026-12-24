@@ -78,7 +78,8 @@ class _World:
     """What outlives a process: the clock, the market, the broker and the store.
 
     The process dies at the ``dies_at``-th point it reaches, or gets an outage
-    at ``fails_for`` points from the ``fails_at``-th on. With ``slow`` an order
+    at ``fails_for`` points from the ``fails_at``-th on, the store's lasting
+    until the poll ``back_at`` if given. With ``slow`` an order
     fills 1 one poll after it is placed and whole one poll later, as do those
     placed on the polls in ``rests``; else at once. ``polls`` gives the bars
     closed by each poll, ``late`` those that have arrived for BBB, and
@@ -98,6 +99,7 @@ class _World:
         dies_at: int | None = None,
         fails_at: int | None = None,
         fails_for: int = 1,
+        back_at: int = 0,
         risk: RiskPolicy | None = None,
         fill_price: float = _PRICE,
         between: dict[int, Callable[[_World], object]] | None = None,
@@ -108,6 +110,7 @@ class _World:
         self._arrived = {"AAA": self._polls, "BBB": late or self._polls}
         self._dies_at = dies_at
         self._fails = range(fails_at, fails_at + fails_for) if fails_at else range(0)
+        self._back_at = back_at
         self._risk, self._fill_price, self._between = risk, fill_price, between or {}
         # Each point passed, with the bar it was passed on.
         self.points: list[tuple[int, str]] = []
@@ -116,6 +119,8 @@ class _World:
         self.positions: Counter[str] = Counter()
         # Every order the broker took, by the bar it was sent on.
         self.sent: list[tuple[int, str, str, float]] = []
+        # The bar each of them was planned on.
+        self.planned_on: list[int] = []
         # The ids of orders that came without a saved record of their sending.
         self.unsaved: list[str] = []
         self.calls: list[int] = []
@@ -160,7 +165,8 @@ class _World:
         self.points.append((self.bars, point))
         if len(self.points) == self._dies_at:
             raise _Dies(point)
-        if len(self.points) in self._fails:
+        down = self._fails and len(self.points) >= self._fails.start and self.poll < self._back_at
+        if len(self.points) in self._fails or (down and outage is StateStoreUnavailableError):
             raise outage(point)
 
     # ── the broker ──
@@ -191,6 +197,7 @@ class _World:
         self.orders[order["id"]] = order
         effect = "entry" if signal["position_effect"] in ("open", "add") else "exit"
         self.sent.append((self.bars, order["symbol"], effect, order["amount"]))
+        self.planned_on.append(self.trader._active_orders[0].request.submitted_at.hour + 1)
         report = self._report(order)
         self.reach("placed", ConnectionError)
         return report
@@ -338,12 +345,12 @@ class _World:
     # ── what came of it ──
 
     def dropped(self) -> set[tuple[str, str]]:
-        """The entries a start dropped unsent, each named by an event and in an alert."""
+        """The entries dropped unsent as too old, each named by an event and in an alert."""
         dropped = {
             (event.symbol, "entry")
             for event in self.events
             if event.event_type == "decision_skipped"
-            and event.detail["reason"] == "planned_before_restart"
+            and event.detail["reason"] in ("planned_before_restart", "unsent_for_a_bar")
         }
         told = " ".join(
             alert["text"] for alert in self.alerts if alert["kind"] == "decision_skipped"
@@ -493,6 +500,123 @@ def test_a_bar_is_sent_once_when_the_poll_that_sends_it_fails(decision, run) -> 
             wrong[point] = ("not recorded", world.audited)
 
     assert wrong == {}
+
+
+# The store is back on bar 8, two after the decision: a bar and more has passed.
+_LONG_OUTAGE = {"polls": [5, 6, 6, 7, 8, 8, 9, 9], "back_at": 4}
+
+
+@pytest.mark.parametrize("decision", [name for name in _DECISIONS if name != "nothing"])
+def test_an_entry_a_store_outage_held_for_a_bar_is_dropped_as_at_a_restart(decision) -> None:
+    """Exits still go out then, and so does the entry of a pair whose other one had."""
+    script = _DECISIONS[decision]
+    everything = _clean(script).sent_on(_DECISION)
+    # The same bars, with nothing decided on the one under test.
+    idle = _clean({_SETUP: script.get(_SETUP, [])}, polls=[5, 6, 6, 6, 8, 8, 9, 9])
+    wrong: dict[str, object] = {}
+    dropped = 0
+
+    for point, world in _sweep("fails_at", script, **_LONG_OUTAGE):
+        late = world.sent_on(8) | world.sent_on(9)
+        if world.halts():
+            # Only for a placement the broker never got.
+            if not point.endswith(" place"):
+                wrong[point] = ("halted", world.halts())
+        elif world.calls != [bar for bar in (5, 6, 8, 9) if bar != 6 or 6 in world.calls]:
+            wrong[point] = ("decided again", world.calls)
+        elif _DECISION not in world.calls:
+            continue
+        elif everything - world.sent_on(_DECISION) - late != world.dropped():
+            wrong[point] = ("not as told", world.sent, world.dropped())
+        elif any(effect == "entry" for _, effect in late) != (
+            decision == "pair" and len(world.sent_on(_DECISION)) == 1
+        ):
+            wrong[point] = ("sent late, or a pair left at half", world.sent)
+        elif world.sent_twice() or world.off_the_book() or world.trader._active_orders:
+            wrong[point] = ("sent twice", world.sent)
+        elif world.store.saved != world.trader._snapshot_state():
+            wrong[point] = ("not saved", world.store.saved)
+        elif not world.sent_on(_DECISION) and (
+            not world.held[9].items() <= idle.held[9].items()
+            or world.trader._period_index != idle.trader._period_index
+        ):
+            wrong[point] = ("counted twice", world.held, world.trader._period_index)
+        dropped += len(world.dropped())
+
+    assert wrong == {}
+    assert dropped or decision == "reduce"
+
+
+def test_a_target_a_store_outage_held_for_a_bar_is_replanned_from_the_newest() -> None:
+    """Its exit goes out as queued; each entry is sized on the bar it goes out on."""
+    script = {
+        _SETUP: PortfolioWeights({"AAA": 0.2}),
+        _DECISION: PortfolioWeights({"AAA": -0.1, "BBB": 0.2}),
+    }
+    wrong: dict[str, object] = {}
+    dropped = 0
+
+    for point, world in _sweep("fails_at", script, **_LONG_OUTAGE):
+        entries = [
+            (sent, planned)
+            for (sent, _, effect, _), planned in zip(world.sent, world.planned_on, strict=True)
+            if effect == "entry"
+        ]
+        if world.halts():
+            if not point.endswith(" place"):
+                wrong[point] = ("halted", world.halts())
+        elif any(sent != planned for sent, planned in entries):
+            wrong[point] = ("sent late", world.sent, world.planned_on)
+        elif world.calls.count(_DECISION) > 1 or world.sent_twice() or world.off_the_book():
+            wrong[point] = ("sent twice", world.sent)
+        elif _DECISION in world.calls and world.positions != {"AAA": -100.0, "BBB": 200.0}:
+            wrong[point] = ("not reached", world.positions)
+        dropped += len(world.dropped())
+
+    assert wrong == {}
+    assert dropped
+
+
+def test_an_entry_behind_an_order_working_for_a_bar_is_dropped() -> None:
+    """The one working is the broker's: it is followed until it fills."""
+    script = {_DECISION: [_long("AAA", 5.0), _short("BBB", 6.0)]}
+
+    world = _clean(script, slow=True, polls=[5, 6, 7, 8, 9])
+
+    assert world.sent == [(_DECISION, "AAA", "entry", 5.0)]
+    assert world.dropped() == {("BBB", "entry")}
+    assert world.positions == {"AAA": 5.0} and not world.off_the_book()
+    assert world.calls == [_SETUP, _DECISION, 8, 9]
+
+
+def test_a_drop_the_store_fails_is_made_and_told_once_by_the_next_poll() -> None:
+    script = _DECISIONS["reversal"]
+    first_save = next(
+        at for at, passed in enumerate(_clean(script).points, 1) if passed == (_DECISION, "save")
+    )
+    refused = []
+
+    def refuse_a_drop(world: _World) -> None:
+        save = world.store.save
+
+        def refuse_once(state, orders=()) -> None:
+            if any(row.status == "cancelled" for row in orders) and not refused:
+                refused.append(world.poll)
+                raise StateStoreUnavailableError("save")
+            save(state, orders)
+
+        world.store.save = refuse_once
+
+    # The bar's own save comes first, then the one that queues its decision.
+    world = _World(
+        script, fails_at=first_save + 2, **_LONG_OUTAGE, between={4: refuse_a_drop}
+    ).run()
+
+    assert refused == [4]
+    assert [order[:3] for order in world.sent] == [(5, "AAA", "entry"), (8, "AAA", "exit")]
+    told = [alert for alert in world.alerts if alert["kind"] == "decision_skipped"]
+    assert world.dropped() == {("AAA", "entry")} and len(told) == 1
+    assert world.calls == [5, 6, 8, 9]
 
 
 @pytest.mark.parametrize(
