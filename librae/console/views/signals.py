@@ -104,7 +104,9 @@ class _Held:
     """What a reader's page has read and worked out of the run it shows.
 
     Kept with the reader's session, so that drawing again for a drag or a click asks the
-    database for nothing it has given before. A live run's is let go when the page refreshes.
+    database for nothing it has given before. A live run's is let go when the page refreshes, but
+    not while a measurement is under way, and its age counts from when the last one ended: one that
+    takes longer than the page keeps what it reads would otherwise start over at every click.
     """
 
     def __init__(self, run_id: str, mode: str) -> None:
@@ -126,16 +128,35 @@ class _Held:
         for key in keys:
             self._found.pop(key, None)
 
+    def later(self, key: object, work: Callable[[], object]) -> Future:
+        """What ``work`` gives, measured on another thread and held as it is."""
+
+        def begin() -> Future:
+            measured = db.later(work)
+            measured.add_done_callback(lambda _: self._touch())
+            return measured
+
+        return self.get(key, begin)
+
+    def _touch(self) -> None:
+        self._since = time.monotonic()
+
+    def _measurements(self) -> list[Future]:
+        # A copy, as a measurement under way adds what it finds from its own thread.
+        return [each for each in list(self._found.values()) if isinstance(each, Future)]
+
     def renew(self, after: float) -> None:
         """Let everything go once it is this many seconds old, unless it can never change."""
-        if self.mode != "backtest" and time.monotonic() - self._since >= after:
+        if self.mode == "backtest" or not all(each.done() for each in self._measurements()):
+            return
+        if time.monotonic() - self._since >= after:
             self.drop()
 
     def drop(self) -> None:
-        for each in self._found.values():
-            if isinstance(each, Future):
-                each.cancel()  # one that waits its turn measures what nobody looks at any more
-        self._found, self._since = {}, time.monotonic()
+        for each in self._measurements():
+            each.cancel()  # one that waits its turn measures what nobody looks at any more
+        self._found = {}
+        self._touch()
 
     def recorded(self) -> pd.DataFrame:
         """The signals the run recorded, and what the page needs to know of each symbol."""
@@ -216,7 +237,7 @@ def _of_windows(reading: _Reading) -> tuple[str, int]:
 def _later(reading: _Reading, work: Callable, *args: object) -> Future:
     """What ``work`` gives for a reading, measured on another thread and held as it is."""
     key = ("later", work.__name__, reading, *args)
-    return reading.held.get(key, lambda: db.later(lambda: work(reading, *args)))
+    return reading.held.later(key, lambda: work(reading, *args))
 
 
 def _let_go(reading: _Reading, work: Callable, *args: object) -> None:

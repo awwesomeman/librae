@@ -596,7 +596,7 @@ the page says that they are missing.
 
 The page keeps what it has read of the run shown with the reader's session, so a drag or a
 click on what is loaded asks the database for nothing. A sim or live run's is read again when
-the page refreshes. Reads that do not need one another's answer go out together
+the page refreshes, except while a measurement is under way, which then goes on. Reads that do not need one another's answer go out together
 (`db.at_once`), as every one that waits its turn adds a round trip to the database.
 
 Do not collect a run's bars into an array in the database: the planner can copy it for

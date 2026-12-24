@@ -1373,7 +1373,8 @@ def test_a_long_runs_newest_signals_are_drawn_before_all_are_measured(monkeypatc
     assert not app.exception and len(slow()) == 2
 
 
-def test_the_page_can_be_used_while_its_signals_are_measured(monkeypatch) -> None:
+def _measured_by_hand(monkeypatch) -> list[tuple]:
+    """The measurements the Signal page begins, each a future and the work that ends it."""
     from concurrent.futures import Future
 
     from librae.console.views import signals
@@ -1384,19 +1385,25 @@ def test_the_page_can_be_used_while_its_signals_are_measured(monkeypatch) -> Non
         begun.append((Future(), work))
         return begun[-1][0]
 
-    def measure() -> None:
-        for measured, work in begun:
-            if not measured.done():
-                measured.set_result(work())
-        app.run()
-        assert not app.exception
-
     monkeypatch.setattr(signals, "PATIENCE", 0)
     monkeypatch.setattr(db, "later", later)
     monkeypatch.setattr(queries, "MOST_BARS", 1_000)
-    app = _signal_page(
-        monkeypatch, "run-signal-direction", SIGNAL_RUNS=lambda rows: rows.assign(mode="sim")
-    )
+    return begun
+
+
+def _measure(begun: list[tuple]) -> None:
+    for measured, work in begun:
+        if not measured.done():
+            measured.set_result(work())
+
+
+def _a_sim(rows: pd.DataFrame) -> pd.DataFrame:
+    return rows.assign(mode="sim")
+
+
+def test_the_page_can_be_used_while_its_signals_are_measured(monkeypatch) -> None:
+    begun = _measured_by_hand(monkeypatch)
+    app = _signal_page(monkeypatch, "run-signal-direction", SIGNAL_RUNS=_a_sim)
     # The list has every signal at once, and what became of the newest.
     first = _listed(app)
     assert len(first) == 200 and (first["note"][50:] == "Measuring…").all()
@@ -1406,15 +1413,40 @@ def test_the_page_can_be_used_while_its_signals_are_measured(monkeypatch) -> Non
     assert _send(app, asked)["lazy"]["request"] == asked and len(begun) == 1
     app.button(key="librae_signal_previous").click().run()
     chosen = _shown(app)
-    measure()
+    _measure(begun)
+    app.run()
     assert _listed(app)["change"].notna().all() and _shown(app) == chosen and len(begun) == 1
 
     app.radio(key="librae_signal_section").set_value("Averages").run()
     assert "Measuring 200 signals…" in _page_text(app) and not app.get("plotly_chart")
-    measure()
-    assert "Measuring" not in _page_text(app)
+    _measure(begun)
+    app.run()
+    assert not app.exception and "Measuring" not in _page_text(app)
     # The signals were measured for the list, so only the average bar was left.
     assert app.get("plotly_chart") and len(begun) == 2
+
+
+def test_a_live_runs_measurement_is_not_begun_again_however_long_it_takes(
+    monkeypatch, clock
+) -> None:
+    begun = _measured_by_hand(monkeypatch)
+    app = _averages_page(monkeypatch, "run-signal-direction", SIGNAL_RUNS=_a_sim)
+    assert len(begun) == 2
+    # Slower than the page otherwise keeps what it has read, with the reader going about it.
+    section = app.radio(key="librae_signal_section")
+    for name in ("Signals", "Averages"):
+        clock.now += 2 * db.CACHE_SECONDS
+        section.set_value(name).run()
+        assert not app.exception and len(begun) == 2
+    assert "Measuring" in _page_text(app)
+    _measure(begun)
+    clock.now += db.CACHE_SECONDS / 2  # it is seen a moment after it ends
+    app.run()
+    assert "Measuring" not in _page_text(app) and app.get("plotly_chart") and len(begun) == 2
+    # From then on it grows old as anything else read of a run that goes on.
+    clock.now += db.CACHE_SECONDS
+    app.run()
+    assert "Measuring" in _page_text(app) and len(begun) == 4
 
 
 def test_the_newest_measured_signal_is_found_behind_many_that_are_not(monkeypatch) -> None:
