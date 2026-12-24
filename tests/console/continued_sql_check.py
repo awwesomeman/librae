@@ -1,0 +1,181 @@
+"""Hold the console's queries that walk from a run to those it continues to a real TimescaleDB.
+
+Run with ``TIMESCALE_DSN`` set to a database holding the librae schema::
+
+    python -m tests.console.continued_sql_check
+
+It writes its rows in one transaction and rolls it back.
+"""
+
+from __future__ import annotations
+
+import os
+
+import pandas as pd
+import psycopg2
+from librae.console import queries
+
+OLD, MID, NEW, ALONE = RUNS = tuple(
+    f"continued-sql-check-{name}" for name in ("old", "mid", "new", "alone")
+)
+CONTINUES = {MID: OLD, NEW: MID}
+
+
+def _hour(number: float) -> pd.Timestamp:
+    return pd.Timestamp("2026-08-01", tz="UTC") + pd.Timedelta(hours=number)
+
+
+# run, account, hour, symbol, event, quantity held after it, hour of entry. The new run has made
+# no fill yet: it holds B from the old run and A as the middle one left it. The middle run closed
+# C on the bar the old one had reduced it.
+FILLS = [
+    (OLD, "main", 1, "A", "open", 3.0, 1),
+    (OLD, "main", 1, "B", "open", 1.0, 1),
+    (OLD, "main", 1, "C", "open", 2.0, 1),
+    (OLD, "main", 4, "C", "reduce", 1.0, 1),
+    (OLD, "side", 2, "A", "open", 5.0, 2),
+    (MID, "main", 4, "A", "reduce", 2.0, 1),
+    (MID, "main", 4, "C", "close", 0.0, 1),
+    (ALONE, "main", 1, "A", "open", 9.0, 1),
+]
+# run, account, hour, symbol, hour of entry
+PAYMENTS = [
+    (OLD, "main", 2, "A", 1),
+    (OLD, "main", 2, "C", 1),
+    (OLD, "side", 3, "A", 2),
+    (MID, "main", 5, "A", 1),
+]
+EQUITY = {OLD: (1, 3), MID: (4, 6), NEW: (7, 7), ALONE: (1, 3)}
+# The new run has stored no bar yet.
+BARS = {OLD: ("A", 3), MID: ("A", 6), ALONE: ("A", 3)}
+
+
+def _store(cursor: object) -> None:
+    for number, run in enumerate(RUNS):
+        cursor.execute(
+            "INSERT INTO backtest_runs (run_id, strategy_name, symbols, timeframe, mode,"
+            " primary_subscriptions, started_at) VALUES (%s, %s, '[]', 'H1', 'sim', '[]', %s)",
+            (run, run, _hour(number)),
+        )
+        # A restart of its own records a recovery too, and continues nothing.
+        cursor.execute(
+            "INSERT INTO runtime_events (run_id, ts, event_type, detail)"
+            " VALUES (%s, %s, 'state_recovered', '{\"halted\": false}')",
+            (run, _hour(EQUITY[run][1])),
+        )
+        if run in CONTINUES:
+            cursor.execute(
+                "INSERT INTO runtime_events (run_id, ts, event_type, detail)"
+                " VALUES (%s, %s, 'state_recovered', jsonb_build_object('continued_from', %s))",
+                (run, _hour(EQUITY[run][0] - 0.5), CONTINUES[run]),
+            )
+        for account in ("main", "side"):
+            cursor.execute(
+                "INSERT INTO strategy_performance (run_id, account_id, currency, initial_cash,"
+                " final_equity, net_pnl, total_return) VALUES (%s, %s, 'USD', 1000, 1000, 0, 0)",
+                (run, account),
+            )
+            for hour in sorted(set(EQUITY[run])):
+                cursor.execute(
+                    "INSERT INTO equity_curve (ts, run_id, account_id, currency, equity,"
+                    " strategy_name) VALUES (%s, %s, %s, 'USD', 1000, %s)",
+                    (_hour(hour), run, account, run),
+                )
+        if run in BARS:
+            symbol, last = BARS[run]
+            cursor.executemany(
+                "INSERT INTO run_bars (run_id, symbol, ts, available_at, open, high, low, close,"
+                " timeframe, calendar_id, session_mode, data_source, instrument_type)"
+                " VALUES (%s, %s, %s, %s, 1, 1, 1, %s, 'H1', '24/7', 'extended', 'x', 'spot')",
+                [(run, symbol, _hour(at), _hour(at + 1), at) for at in (last - 1, last)],
+            )
+    cursor.executemany(
+        "INSERT INTO position_events (event_id, run_id, strategy_name, mode, timeframe, account_id,"
+        " currency, ts, symbol, side, event_type, remaining_quantity, entry_at)"
+        " VALUES (%s, %s, 'x', 'sim', 'H1', %s, 'USD', %s, %s, 'long', %s, %s, %s)",
+        [
+            (f"{run}-e{number:04d}", run, account, _hour(at), symbol, event, held, _hour(entry))
+            for number, (run, account, at, symbol, event, held, entry) in enumerate(FILLS)
+        ],
+    )
+    cursor.executemany(
+        "INSERT INTO financing_cash_flows (run_id, account_id, currency, ts, symbol, kind, side,"
+        " quantity, mark_price, multiplier, rate, cash_flow, entry_at)"
+        " VALUES (%s, %s, 'USD', %s, %s, 'funding', 'long', 1, 1, 1, 0, -1, %s)",
+        [(run, account, _hour(at), sym, _hour(entry)) for run, account, at, sym, entry in PAYMENTS],
+    )
+
+
+def check(cursor: object) -> None:
+    def read(sql: str, params: tuple, *columns: str) -> list[tuple]:
+        cursor.execute(sql, params)
+        names = [column.name for column in cursor.description]
+        rows = pd.DataFrame(cursor.fetchall(), columns=names)
+        return list(rows[list(columns)].itertuples(index=False, name=None))
+
+    def held(run: str, account: str = "main", before: float | None = None) -> dict[str, float]:
+        if before is None:
+            rows = read(queries.OPEN_POSITIONS, (run, account), "symbol", "remaining_quantity")
+        else:
+            params = (run, account, _hour(before))
+            rows = read(queries.OPEN_POSITIONS_BEFORE, params, "symbol", "remaining_quantity")
+        return dict(rows)
+
+    assert held(OLD) == {"A": 3, "B": 1, "C": 1}
+    assert held(MID) == held(NEW) == {"A": 2, "B": 1}
+    assert held(NEW, before=4) == {"A": 3, "B": 1, "C": 2}
+    assert held(NEW, "side") == {"A": 5}
+    assert held(ALONE) == {"A": 9} and held(ALONE, "side") == {}
+
+    def carried(sql: str, run: str, account: str = "main") -> list[tuple]:
+        return read(sql, (run, account, account), "symbol", "ts")
+
+    first = [("A", _hour(1)), ("B", _hour(1)), ("C", _hour(1)), ("C", _hour(4))]
+    assert carried(queries.CARRIED_EVENTS, MID) == first
+    # C is closed since, so nothing of it is carried further.
+    assert carried(queries.CARRIED_EVENTS, NEW) == [*first[:2], ("A", _hour(4))]
+    assert carried(queries.CARRIED_FINANCING, MID) == [("A", _hour(2)), ("C", _hour(2))]
+    assert carried(queries.CARRIED_FINANCING, NEW) == [("A", _hour(2)), ("A", _hour(5))]
+    assert carried(queries.CARRIED_EVENTS, NEW, "side") == [("A", _hour(2))]
+    for run in (OLD, ALONE):
+        for sql in (queries.CARRIED_EVENTS, queries.CARRIED_FINANCING):
+            assert carried(sql, run) == []
+
+    marks = {run: BARS.get(run, BARS[MID]) for run in RUNS}
+    recent = read(queries.RECENT_MARKS, (queries.RECENT_RUNS,), "run_id", "symbol", "ts")
+    recent = [row for row in recent if row[0] in RUNS]
+    assert sorted(recent) == sorted((run, sym, _hour(at)) for run, (sym, at) in marks.items())
+    for run, (symbol, at) in marks.items():
+        assert read(queries.LATEST_MARKS, (run,), "symbol", "ts", "close") == [
+            (symbol, _hour(at), at)
+        ]
+
+    counts = {
+        (run, account): len(held(run, account)) for run in RUNS for account in ("main", "side")
+    }
+    columns = ("run_id", "account_id", "open_positions")
+    for sql in (queries.ACCOUNT_OVERVIEW, queries.ACCOUNT_OVERVIEW_LATEST):
+        rows = read(sql, (queries.RECENT_RUNS,), *columns)
+        assert {row[:2]: row[2] for row in rows if row[0] in RUNS} == counts
+
+    for account in ("main", "side"):
+        params = (account, "sim", queries.DEPLOYMENT_RUNS)
+        links = dict(read(queries.DEPLOYMENT_HISTORY, params, "run_id", "continued_from"))
+        assert {run: links[run] for run in RUNS if pd.notna(links[run])} == CONTINUES
+
+
+def main() -> None:
+    connection = psycopg2.connect(os.environ["TIMESCALE_DSN"])
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SET TIME ZONE 'UTC'")
+            _store(cursor)
+            check(cursor)
+            print("the queries over continued runs agree")
+    finally:
+        connection.rollback()
+        connection.close()
+
+
+if __name__ == "__main__":
+    main()

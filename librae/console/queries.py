@@ -184,6 +184,38 @@ RUN_ACCOUNT_CASH = """
     ORDER BY account_id
 """
 
+# The run that ``run`` continues; no row where it started an account of its own. A sim deployed on
+# another image takes over the old run's cash and positions under a new run id, and its first
+# runtime event names that run. A position it took over has its earlier fills and financing there.
+_CONTINUED = """
+          SELECT detail->>'continued_from' AS run_id
+          FROM runtime_events
+          WHERE run_id = {run} AND event_type = 'state_recovered'
+            AND detail->>'continued_from' IS NOT NULL
+          ORDER BY ts
+          LIMIT 1"""
+
+# The run given and, ``back`` one by one, those it continues.
+_LINEAGE = f"""
+    WITH RECURSIVE lineage AS (
+      SELECT %s::text AS run_id, 0 AS back
+      UNION ALL
+      SELECT earlier.run_id, l.back + 1
+      FROM lineage l
+      CROSS JOIN LATERAL ({_CONTINUED.format(run="l.run_id")}
+      ) earlier
+    )"""
+
+# The recursion of ``bars_of (shown, run_id)``: the bars that stand for run ``shown`` are its own or,
+# while it has stored none, those of the run it continues. MIN looks for one on the
+# (run_id, symbol, ts) index; the planner turns NOT EXISTS into a join over every run's bars.
+_BARS_OF = f"""UNION ALL
+      SELECT b.shown, earlier.run_id
+      FROM bars_of b
+      CROSS JOIN LATERAL ({_CONTINUED.format(run="b.run_id")}
+      ) earlier
+      WHERE (SELECT MIN(symbol) FROM run_bars WHERE run_id = b.run_id) IS NULL"""
+
 # Seek on (run_id, account_id, ts) for each UTC day's last equity, over each run's latest
 # 365 days; a longer run keeps its first point and the P&L between stays chained.
 # UNION keeps the first point and collapses repeated samples over market closures.
@@ -192,7 +224,7 @@ RUN_ACCOUNT_CASH = """
 # bar when it started, so its seek starts a year before the start, which covers bars up to a
 # month long and a market closure: in chunks that one long backtest of the account fills,
 # the planner takes the ts index and would otherwise scan each of them for every run.
-DEPLOYMENT_HISTORY = """
+DEPLOYMENT_HISTORY = f"""
     WITH deployment_runs AS MATERIALIZED (
       SELECT r.run_id, r.config_hash, r.strategy_version, r.code_revision, r.timeframe,
              sp.account_id, sp.initial_cash, COALESCE(r.started_at, r.run_at) AS started_at,
@@ -203,7 +235,9 @@ DEPLOYMENT_HISTORY = """
       WHERE sp.account_id = %s AND r.mode = %s
     ),
     matching AS (
-      SELECT d.*, first_point.ts AS first_ts, first_point.equity AS first_equity
+      SELECT d.*, first_point.ts AS first_ts, first_point.equity AS first_equity,
+        ({_CONTINUED.format(run="d.run_id")}
+        ) AS continued_from
       FROM deployment_runs d
       JOIN LATERAL (
         SELECT ts, equity FROM equity_curve e
@@ -214,7 +248,7 @@ DEPLOYMENT_HISTORY = """
       ORDER BY d.started_at DESC, d.run_id DESC LIMIT %s + 1
     )
     SELECT m.run_id, m.config_hash, m.strategy_version, m.code_revision, m.timeframe,
-           m.initial_cash, m.started_at, m.ended_at, points.ts, points.equity
+           m.initial_cash, m.started_at, m.ended_at, m.continued_from, points.ts, points.equity
     FROM matching m
     JOIN LATERAL (
       SELECT ts FROM equity_curve e
@@ -311,7 +345,8 @@ def deployment_segment(rows: pd.DataFrame, run_id: object) -> DeploymentSegment:
     """The runs of ``rows`` that form the deployment holding ``run_id``.
 
     A run whose configured initial cash differs from the previous run's starts a new
-    deployment, as a track record starts over after a change in capital. Runs are in start
+    deployment, as a track record starts over after a change in capital. One that continues
+    another is in that one's deployment, whatever ran in between. Runs are in start
     order, as ``deployment_history`` chains them. A run not among the rows has no
     deployment here (``NOT_IN_HISTORY``): its rows are empty rather than another
     deployment's. So are those of the oldest deployment when ``rows`` holds more than
@@ -321,16 +356,25 @@ def deployment_segment(rows: pd.DataFrame, run_id: object) -> DeploymentSegment:
         return DeploymentSegment(rows.iloc[:0], None, False)
     runs = rows.drop_duplicates("run_id").sort_values(["started_at", "run_id"])
     cash = runs.set_index("run_id")["initial_cash"].astype(float)
-    segment = cash.ne(cash.shift()).cumsum()
+    # Each run's deployment by its first run.
+    starts: dict[object, object] = {}
+    previous = None
+    for run, earlier in zip(cash.index, runs["continued_from"], strict=True):
+        if earlier in starts:
+            starts[run] = starts[earlier]
+        else:
+            same = previous is not None and cash[run] == cash[previous]
+            starts[run] = starts[previous] if same else run
+        previous = run
+    segment = pd.Series(starts)
     chosen = segment[run_id]
     if len(runs) > DEPLOYMENT_RUNS and chosen == segment.iloc[0]:
         return DeploymentSegment(rows.iloc[:0], None, False)
-    first = segment.index[segment == chosen][0]
-    earlier = cash.shift().get(first)
+    before = cash.shift()[chosen]
     return DeploymentSegment(
         rows[rows["run_id"].map(segment) == chosen],
-        None if pd.isna(earlier) else float(earlier),
-        bool(chosen < segment.iloc[-1]),
+        None if pd.isna(before) else float(before),
+        bool(chosen != segment.iloc[-1]),
     )
 
 
@@ -345,6 +389,7 @@ def deployment_history(rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
 
     Each run also keeps ``net_pnl``, its last equity minus its first, and those two points' own
     times, ``first_equity_at`` and ``last_equity_at``, where the chart's points may have moved.
+    ``origin`` is the first run of its account: itself, or that of the run it continues.
     """
     ordered = rows.sort_values(["started_at", "run_id", "ts"])
     if not np.isfinite(ordered["equity"].astype(float)).all():
@@ -363,6 +408,10 @@ def deployment_history(rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     runs["last_equity_at"] = last_bar
     runs["net_pnl"] = by_run["equity"].last() - runs["equity"]
     runs["total_return"] = by_run["equity"].last() / runs["equity"].where(runs["equity"] > 0) - 1
+    origins: dict[object, object] = {}
+    for run_id, earlier in runs["continued_from"].items():
+        origins[run_id] = origins.get(earlier, run_id)
+    runs["origin"] = pd.Series(origins)
     # Points sharing a time keep the last cumulative P&L, which includes all of them.
     curve = ordered[["ts"]].assign(pnl=by_run["equity"].diff().fillna(0).cumsum())
     return curve.drop_duplicates("ts", keep="last"), runs
@@ -445,16 +494,25 @@ def recorded_before(last_equity_at: object, timeframe: str) -> pd.Timestamp:
 
 
 def recorded_rows(rows: pd.DataFrame, runs: pd.DataFrame) -> pd.DataFrame:
-    """``TRADE_EVENTS`` or ``TRADE_FINANCING`` rows that are part of their run's last equity.
+    """``TRADE_EVENTS`` or ``TRADE_FINANCING`` rows that are part of their account's last equity.
 
-    ``runs`` is ``deployment_history``'s; see ``recorded_before``.
+    ``runs`` is ``deployment_history``'s; see ``recorded_before``. The account's last equity is
+    its newest run's: a fill the old run made for a bar still open is in the new run's point.
     """
     if rows.empty:
         return rows
+    latest = runs.groupby("origin")["last_equity_at"].transform("max")
     ends = {
-        run.Index: recorded_before(run.last_equity_at, run.timeframe) for run in runs.itertuples()
+        run_id: recorded_before(latest[run_id], timeframe)
+        for run_id, timeframe in runs["timeframe"].items()
     }
     return rows[pd.to_datetime(rows["ts"], utc=True) < rows["run_id"].map(ends)]
+
+
+def _in_run_order(rows: pd.DataFrame, run_ids: pd.Index) -> pd.DataFrame:
+    """``rows`` by run in the order of ``run_ids``, each run's rows in the order they have."""
+    place = {run_id: number for number, run_id in enumerate(run_ids)}
+    return rows.iloc[rows["run_id"].map(place).to_numpy().argsort(kind="stable")]
 
 
 # The share of capital by which a run without a position may differ from its closed trades:
@@ -471,35 +529,48 @@ def split_net_pnl(
     ``trades`` their ``pooled_trades``, both limited by ``recorded_rows``. ``replaced`` says a
     newer deployment follows, so its last run was replaced too.
 
-    The engine's equity is cash plus positions at their last price, so the part of a run's P&L
-    its closed trades do not explain is that of the quantity it still held: price P&L from the
+    The parts are worked out by account (``origin``): a run that continues another keeps its
+    positions, so the two are one, and only a run that starts over leaves positions behind.
+    The engine's equity is cash plus positions at their last price, so the part of an account's
+    P&L its closed trades do not explain is that of the quantity it still held: price P&L from the
     average entry, minus the entry costs of that quantity, plus the financing accrued on it. An
-    exit takes its share of both (``closed_trades``). For the newest run this is ``open_pnl``;
-    for a run that a later one replaced, ``left_open_pnl``: valued at the run's last price and
-    never closed. The three add up to the net P&L. ``left_open`` counts the positions behind the
-    last of them, the legs of one order as one, as the closed trades count.
+    exit takes its share of both (``closed_trades``). For the newest run's account this is
+    ``open_pnl``; for one that a later run replaced, ``left_open_pnl``: valued at its last price
+    and never closed. The three add up to the net P&L. ``left_open`` counts the positions behind
+    the last of them, the legs of one order as one, as the closed trades count.
 
-    A run that held nothing must be explained by its closed trades alone. Raises ``ValueError``
-    where it is not, such as when a fill was not stored: the parts would be a guess.
+    An account that held nothing must be explained by its closed trades alone. Raises
+    ``ValueError`` where it is not, such as when a fill was not stored: the parts would be a guess.
+    So they would where the fills show a position taken over from a run that is not in ``runs``.
     """
-    closed = trades.groupby("run_id")["net_pnl"].sum().reindex(runs.index).fillna(0.0)
-    rest = runs["net_pnl"].astype(float) - closed.astype(float)
-    last = events.drop_duplicates(["run_id", "symbol"], keep="last")
+    origin = runs["origin"]
+    lost = runs["continued_from"].notna() & ~runs["continued_from"].isin(runs.index)
+    if lost.any():
+        fills = events[events["run_id"].map(origin).isin(runs.index[lost])]
+        positions = pd.MultiIndex.from_frame(fills[["symbol", "entry_at"]])
+        if not positions.isin(positions[fills["event_type"] == "open"]).all():
+            raise ValueError("a position was opened by an earlier run that is not stored")
+    made = runs["net_pnl"].astype(float).groupby(origin, sort=False).sum()
+    closed = trades["net_pnl"].astype(float).groupby(trades["run_id"].map(origin)).sum()
+    rest = made - closed.reindex(made.index).fillna(0.0)
+    last = _in_run_order(events, runs.index).assign(origin=lambda rows: rows["run_id"].map(origin))
+    last = last.drop_duplicates(["origin", "symbol"], keep="last")
     last = last[last["remaining_quantity"].astype(float) > 0]
-    holding = runs.index.isin(last["run_id"])
-    unexplained = ~holding & (rest.abs() > _UNEXPLAINED * runs["equity"].abs()).to_numpy()
+    holding = made.index.isin(last["origin"])
+    capital = runs["equity"].reindex(made.index).abs()
+    unexplained = ~holding & (rest.abs() > _UNEXPLAINED * capital).to_numpy()
     if unexplained.any():
         raise ValueError("a run without a position has P&L that its closed trades do not explain")
     held = rest.where(holding, 0.0)
-    now = 0.0 if replaced else float(held.iloc[-1])
+    now = 0.0 if replaced else float(held[origin.iloc[-1]])
     left = float(held.sum()) - now
-    dropped = last if replaced else last[last["run_id"] != runs.index[-1]]
+    dropped = last if replaced else last[last["origin"] != origin.iloc[-1]]
     orders = dropped["group_id"].where(dropped["group_id"].notna(), dropped["symbol"])
     return {
         "closed_pnl": float(runs["net_pnl"].sum()) - now - left,
         "open_pnl": now,
         "left_open_pnl": left,
-        "left_open": int(orders.groupby(dropped["run_id"]).nunique().sum()),
+        "left_open": int(orders.groupby(dropped["origin"]).nunique().sum()),
     }
 
 
@@ -602,25 +673,42 @@ def with_deployment_returns(
     return out
 
 
-def pooled_trades(events: pd.DataFrame, financing: pd.DataFrame) -> pd.DataFrame:
+def pooled_trades(
+    events: pd.DataFrame, financing: pd.DataFrame, runs: pd.DataFrame | None = None
+) -> pd.DataFrame:
     """The closed trades of every run in ``TRADE_EVENTS`` rows, with their ``run_id``.
 
-    Financing is attributed and legs grouped within each run, as ``closed_trades`` does for
-    one, before the runs are pooled. ``opening_price`` is that of the fill that opened the
-    trade, NaN when no run in ``events`` recorded it.
+    ``runs`` is ``deployment_history``'s, where the rows are a deployment's. Financing is
+    attributed and legs grouped within each account (``origin``), as ``closed_trades`` does for
+    one run, before they are pooled: a position that a run took over from the one it continues
+    is one trade with its original entry. ``run_id`` is the run that closed it, for a multi-leg
+    trade the account's last with a fill, and ``held_by`` the runs that held it, oldest first.
+    ``opening_price`` is that of the fill that opened the trade, NaN when no run in ``events``
+    recorded it.
     """
-    flows = {key: rows for key, rows in financing.groupby("run_id")} if not financing.empty else {}
-    parts = [
-        _with_fill_prices(closed_trades(rows, flows.get(run_id, pd.DataFrame())), rows).assign(
-            run_id=run_id
+    parts = []
+    if not events.empty:
+        names = events["run_id"].unique()
+        origin = pd.Series(names, index=names) if runs is None else runs["origin"]
+        flows = (
+            {key: rows for key, rows in financing.groupby(financing["run_id"].map(origin))}
+            if not financing.empty
+            else {}
         )
-        for run_id, rows in (events.groupby("run_id", sort=False) if not events.empty else [])
-    ]
-    parts = [part for part in parts if not part.empty]
+        for key, rows in events.groupby(events["run_id"].map(origin), sort=False):
+            rows = _in_run_order(rows, origin.index)
+            trades = closed_trades(rows, flows.get(key, pd.DataFrame()))
+            if not trades.empty:
+                parts.append(_with_fills(trades, rows, origin.index[origin == key]))
     if not parts:
         empty = closed_trades(events.iloc[:0], financing.iloc[:0])
         return empty.assign(
-            entry_price=np.nan, exit_price=np.nan, contract=None, run_id=None, opening_price=np.nan
+            entry_price=np.nan,
+            exit_price=np.nan,
+            contract=None,
+            run_id=None,
+            held_by=None,
+            opening_price=np.nan,
         )
     trades = pd.concat(parts, ignore_index=True)
     opened = events[events["event_type"] == "open"].drop_duplicates(["symbol", "ts"], keep="last")
@@ -632,16 +720,17 @@ def pooled_trades(events: pd.DataFrame, financing: pd.DataFrame) -> pd.DataFrame
     return trades.assign(opening_price=prices.reindex(pd.MultiIndex.from_arrays(keys)).to_numpy())
 
 
-def _with_fill_prices(trades: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
-    """``trades`` with each single-leg trade's average entry and exit fill price and contract.
+def _with_fills(trades: pd.DataFrame, events: pd.DataFrame, runs: pd.Index) -> pd.DataFrame:
+    """One account's ``trades`` with the runs that closed and held each, and a single-leg trade's
+    average entry and exit fill price and contract. ``runs`` are the account's, in order.
 
-    ``closed_trades`` keeps exits in event order, so a run's single-leg trades are its exits
+    ``closed_trades`` keeps exits in event order, so an account's single-leg trades are its exits
     without a group, one for one. A multi-leg trade has no one price and keeps NaN. ``contract``
     is missing, None or NaN, where the symbol is not a rolled series.
     """
-    out = trades.assign(entry_price=np.nan, exit_price=np.nan, contract=None)
-    if out.empty:
-        return out
+    out = trades.assign(
+        entry_price=np.nan, exit_price=np.nan, contract=None, run_id=events["run_id"].iloc[-1]
+    )
     exits = events[events["event_type"].isin(("reduce", "close")) & events["group_id"].isna()]
     single = out["group_id"].isna().to_numpy()
     if single.sum() != len(exits):
@@ -649,6 +738,18 @@ def _with_fill_prices(trades: pd.DataFrame, events: pd.DataFrame) -> pd.DataFram
     out.loc[single, "entry_price"] = exits["entry_price"].astype(float).to_numpy()
     out.loc[single, "exit_price"] = exits["price"].astype(float).to_numpy()
     out.loc[single, "contract"] = exits["contract"].to_numpy()
+    out.loc[single, "run_id"] = exits["run_id"].to_numpy()
+    opened = events[events["event_type"] == "open"]
+    openers = dict(
+        zip(zip(opened["symbol"], opened["ts"], strict=True), opened["run_id"], strict=True)
+    )
+    place = {run_id: number for number, run_id in enumerate(runs)}
+    out["held_by"] = [
+        list(runs[place[openers.get((symbol, entry_at), closer)] : place[closer] + 1])
+        for symbol, entry_at, closer in zip(
+            out["symbol"], out["entry_at"], out["run_id"], strict=True
+        )
+    ]
     return out
 
 
@@ -760,16 +861,18 @@ def excursion_params(trades: pd.DataFrame, timeframes: pd.DataFrame) -> tuple[tu
     length in seconds. Thousands of trades share a few series and are sent to the server on every
     first read, so each names its own by number.
 
+    A trade held by several runs has an entry for each, as each stored the bars of its own time.
     ``timeframes`` is ``RUN_TIMEFRAMES``. Also returns how many bar lengths the trades are held
     for, to hold against ``MAX_EXCURSION_BARS``; the parameters are None with no trade to read.
     """
     steps = {
         row.run_id: bucket_seconds(row.timeframe) for row in timeframes.itertuples(index=False)
     }
-    single = trades[trades["entry_price"].notna() & trades["run_id"].isin(steps)]
+    single = trades[trades["entry_price"].notna()].explode("held_by")
+    single = single[single["held_by"].isin(steps)]
     if single.empty:
         return None, 0
-    step = single["run_id"].map(steps).astype(int)
+    step = single["held_by"].map(steps).astype(int)
     entry_at = pd.to_datetime(single["entry_at"], utc=True)
     exit_at = pd.to_datetime(single["exit_at"], utc=True)
     switch = pd.Series(
@@ -781,8 +884,9 @@ def excursion_params(trades: pd.DataFrame, timeframes: pd.DataFrame) -> tuple[tu
         dtype=entry_at.dtype,
     )
     exit_at = switch.fillna(exit_at)
-    bars = int(((exit_at - entry_at).dt.total_seconds() / step + 2).sum())
-    names = pd.MultiIndex.from_arrays([single["run_id"].astype(str), single["symbol"].astype(str)])
+    lengths = (exit_at - entry_at).dt.total_seconds() / step + 2
+    bars = int(lengths[~single.index.duplicated()].sum())
+    names = pd.MultiIndex.from_arrays([single["held_by"].astype(str), single["symbol"].astype(str)])
     series, distinct = names.factorize()
     return (
         [int(i) for i in single.index],
@@ -805,14 +909,15 @@ def with_excursions(trades: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     short's up. A trade without stored bars, or not in ``rows``, has neither.
     """
     out = trades.assign(mae=np.nan, mfe=np.nan)
-    seen = rows[rows["bars"] > 0].set_index("trade")
+    seen = rows[rows["bars"] > 0].astype({"low": float, "high": float})
     if seen.empty:
         return out
+    seen = seen.groupby("trade").agg({"low": "min", "high": "max"})
     at = out.index.intersection(seen.index)
     entry = out.loc[at, "entry_price"].astype(float)
     fills = out.loc[at, ["entry_price", "exit_price"]].astype(float)
-    low = pd.concat([seen.loc[at, "low"].astype(float), fills], axis=1).min(axis=1)
-    high = pd.concat([seen.loc[at, "high"].astype(float), fills], axis=1).max(axis=1)
+    low = pd.concat([seen.loc[at, "low"], fills], axis=1).min(axis=1)
+    high = pd.concat([seen.loc[at, "high"], fills], axis=1).max(axis=1)
     long = out.loc[at, "side"] != "short"
     base = entry.where(entry > 0)
     out.loc[at, "mae"] = (entry - low).where(long, high - entry) / base
@@ -849,8 +954,10 @@ def excursion_stats(trades: pd.DataFrame) -> dict[str, float]:
 # equity_curve. The first is asked for as the first of this account and those after it: with
 # the account fixed, the planner may walk the time index over every other run's older points
 # instead. Here and in OPEN_POSITIONS, event order on one timestamp is
-# (length, text) of event_id, whose numeric suffix makes "-10" follow "-9".
-ACCOUNT_OVERVIEW = """
+# (length, text) of event_id, whose numeric suffix makes "-10" follow "-9", and a symbol's position
+# is that of the run's own last fill in it, else of the run it continues (``_LINEAGE``). The last
+# fills of the runs that others continue are read once, not again for each of those others.
+ACCOUNT_OVERVIEW = f"""
     WITH RECURSIVE recent_runs AS (
       SELECT run_id, strategy_name, mode, timeframe, poll_seconds, last_heartbeat_at,
              run_at, started_at, stopped_at, strategy_version, code_revision
@@ -886,19 +993,49 @@ ACCOUNT_OVERVIEW = """
         LIMIT 1
       ) fe ON true
     ),
+    lineage AS (
+      SELECT run_id, run_id AS held_by, 0 AS back FROM recent_runs
+      UNION ALL
+      SELECT l.run_id, earlier.run_id, l.back + 1
+      FROM lineage l
+      CROSS JOIN LATERAL ({_CONTINUED.format(run="l.held_by")}
+      ) earlier
+    ),
+    continued_fills AS MATERIALIZED (
+      SELECT c.held_by, p.*
+      FROM (SELECT DISTINCT held_by FROM lineage WHERE back > 0) c
+      CROSS JOIN LATERAL (
+        SELECT DISTINCT ON (account_id, symbol) account_id, symbol, remaining_quantity
+        FROM position_events
+        WHERE run_id = c.held_by
+        ORDER BY account_id, symbol, ts DESC, length(event_id) DESC, event_id DESC
+      ) p
+    ),
     position_counts AS (
-      SELECT le.run_id, le.account_id,
-        COUNT(*) FILTER (WHERE p.remaining_quantity > 0) AS open_positions
-      FROM latest_equity le
-      LEFT JOIN LATERAL (
-        SELECT DISTINCT ON (pe.symbol) pe.remaining_quantity
-        FROM position_events pe
-        WHERE pe.run_id = le.run_id
-          AND pe.account_id = le.account_id
-          AND pe.ts <= le.ts
-        ORDER BY pe.symbol, pe.ts DESC, length(pe.event_id) DESC, pe.event_id DESC
-      ) p ON true
-      GROUP BY le.run_id, le.account_id
+      SELECT run_id, account_id,
+        COUNT(*) FILTER (WHERE remaining_quantity > 0) AS open_positions
+      FROM (
+        SELECT DISTINCT ON (run_id, account_id, symbol) *
+        FROM (
+          SELECT le.run_id, le.account_id, p.symbol, p.remaining_quantity, 0 AS back
+          FROM latest_equity le
+          LEFT JOIN LATERAL (
+            SELECT DISTINCT ON (pe.symbol) pe.symbol, pe.remaining_quantity
+            FROM position_events pe
+            WHERE pe.run_id = le.run_id
+              AND pe.account_id = le.account_id
+              AND pe.ts <= le.ts
+            ORDER BY pe.symbol, pe.ts DESC, length(pe.event_id) DESC, pe.event_id DESC
+          ) p ON true
+          UNION ALL
+          SELECT l.run_id, c.account_id, c.symbol, c.remaining_quantity, l.back
+          FROM lineage l
+          JOIN continued_fills c USING (held_by)
+          WHERE l.back > 0
+        ) fills
+        ORDER BY run_id, account_id, symbol, back
+      ) latest
+      GROUP BY run_id, account_id
     )
     SELECT r.strategy_name, r.mode, r.timeframe, r.run_id, le.account_id, le.currency,
            le.ts AS last_equity_at, le.equity, le.first_equity, le.gross_exposure,
@@ -942,26 +1079,31 @@ RECENT_DRAWDOWNS = """
 # that says when the next one is due. Like LATEST_MARKS, whose symbols they share, it
 # steps through each run's symbols on the (run_id, symbol, ts) index, finds the newest bar's
 # time there, and only then picks its newest version: that order is not the index's, so
-# sorting by both at once would sort every bar of the run.
-RECENT_MARKS = """
+# sorting by both at once would sort every bar of the run. A run that continues another stores no
+# bar before the first it decides on, which can be days later: until then its newest bars are
+# those of the run it continues (``_BARS_OF``).
+RECENT_MARKS = f"""
     WITH RECURSIVE recent AS (
       SELECT run_id, mode
       FROM backtest_runs
       ORDER BY run_at DESC, run_id
       LIMIT %s
     ),
+    bars_of AS (
+      SELECT run_id AS shown, run_id FROM recent WHERE mode <> 'backtest'
+      {_BARS_OF}
+    ),
     run_symbols AS (
-      SELECT r.run_id,
+      SELECT r.shown, r.run_id,
         (SELECT MIN(symbol) FROM run_bars WHERE run_id = r.run_id) AS symbol
-      FROM recent r
-      WHERE r.mode <> 'backtest'
+      FROM bars_of r
       UNION ALL
-      SELECT s.run_id,
+      SELECT s.shown, s.run_id,
         (SELECT MIN(symbol) FROM run_bars WHERE run_id = s.run_id AND symbol > s.symbol)
       FROM run_symbols s
       WHERE s.symbol IS NOT NULL
     )
-    SELECT s.run_id, s.symbol, b.ts, b.calendar_id, b.session_mode
+    SELECT s.shown AS run_id, s.symbol, b.ts, b.calendar_id, b.session_mode
     FROM run_symbols s
     JOIN LATERAL (
       SELECT ts, calendar_id, session_mode
@@ -1065,18 +1207,21 @@ LATEST_EQUITY = """
     LIMIT 1
 """
 
-_OPEN_POSITIONS = """
+_OPEN_POSITIONS = (
+    _LINEAGE
+    + """
     SELECT *
     FROM (
       SELECT DISTINCT ON (symbol)
         symbol, side, remaining_quantity, entry_price, entry_at, price, fill_quantity,
         notional, initial_margin, leverage
-      FROM position_events
-      WHERE run_id = %s AND account_id = %s{before}
-      ORDER BY symbol, ts DESC, length(event_id) DESC, event_id DESC
+      FROM lineage JOIN position_events USING (run_id)
+      WHERE account_id = %s{before}
+      ORDER BY symbol, back, ts DESC, length(event_id) DESC, event_id DESC
     ) latest
     WHERE remaining_quantity > 0
 """
+)
 OPEN_POSITIONS = _OPEN_POSITIONS.format(before="")
 # The same up to a time, ``recorded_before`` an equity point.
 OPEN_POSITIONS_BEFORE = _OPEN_POSITIONS.format(before=" AND ts < %s")
@@ -1145,13 +1290,47 @@ TRADE_FINANCING = f"""
     LIMIT %s
 """
 
+# The fills and the financing, in the runs that a run continues, of the positions it took over
+# from them: what its exits of those need besides its own rows (``trade_list``).
+_CARRIED = (
+    _LINEAGE
+    + """,
+    taken_over AS (
+      SELECT symbol, entry_at
+      FROM (
+        SELECT DISTINCT ON (symbol) symbol, entry_at, remaining_quantity
+        FROM lineage JOIN position_events USING (run_id)
+        WHERE back > 0 AND account_id = %s
+        ORDER BY symbol, back, ts DESC, length(event_id) DESC, event_id DESC
+      ) latest
+      WHERE remaining_quantity > 0
+    )
+"""
+)
+CARRIED_EVENTS = f"""{_CARRIED}
+    SELECT {_EVENT_FIELDS}
+    FROM lineage JOIN position_events USING (run_id) JOIN taken_over USING (symbol, entry_at)
+    WHERE back > 0 AND account_id = %s
+    ORDER BY back DESC, ts, length(event_id), event_id
+"""
+CARRIED_FINANCING = f"""{_CARRIED}
+    SELECT {_FINANCING_FIELDS}
+    FROM lineage JOIN financing_cash_flows USING (run_id) JOIN taken_over USING (symbol, entry_at)
+    WHERE back > 0 AND account_id = %s
+    ORDER BY back DESC, ts, symbol, kind
+"""
+
 # run_bars keeps every version of a bar it received; a run used the last one.
 # Bars a backtest stored have no observed_at and fall back to available_at. The
 # calendar and session mode say when the symbol's next bar is due.
-LATEST_MARKS = """
-    WITH RECURSIVE run_symbols AS (
+LATEST_MARKS = f"""
+    WITH RECURSIVE bars_of AS (
+      SELECT r.run_id AS shown, r.run_id FROM (SELECT %s::text AS run_id) r
+      {_BARS_OF}
+    ),
+    run_symbols AS (
       SELECT (SELECT MIN(symbol) FROM run_bars WHERE run_id = r.run_id) AS symbol, r.run_id
-      FROM (SELECT %s::text AS run_id) r
+      FROM bars_of r
       UNION ALL
       SELECT (SELECT MIN(symbol) FROM run_bars WHERE run_id = s.run_id AND symbol > s.symbol),
              s.run_id
@@ -1758,18 +1937,36 @@ def trades_refused(error: ValueError) -> str:
     return f"{TRADES_UNREADABLE}: {error}"
 
 
-def trade_list(events: pd.DataFrame, financing: pd.DataFrame) -> pd.DataFrame:
+def with_carried(carried: pd.DataFrame, own: pd.DataFrame) -> pd.DataFrame:
+    """A run's ``own`` rows after those ``carried`` from the runs it continues."""
+    if carried.empty or own.empty:
+        return own if carried.empty else carried
+    return pd.concat([carried, own], ignore_index=True)
+
+
+def trade_list(
+    events: pd.DataFrame,
+    financing: pd.DataFrame,
+    carried: tuple[pd.DataFrame, pd.DataFrame] | None = None,
+) -> pd.DataFrame:
     """Closed trades, financing included, as ``strategy_performance`` counts them.
 
     ``events`` and ``financing`` are a run's newest rows in time order; the
     trades come back in exit order with ``cumulative_pnl`` running over them.
+    ``carried`` is ``CARRIED_EVENTS`` and ``CARRIED_FINANCING``: with them a position
+    the run took over is whole in the trades that closed it.
     When the events were cut at ``HISTORY_ROWS``, financing from before the
     oldest event shown is left out: it accrued on quantity whose earlier
-    events are missing, so it cannot be attributed against them.
+    events are missing, so it cannot be attributed against them. So is what was carried.
     """
-    if len(events) == HISTORY_ROWS and not financing.empty:
-        financing = financing[financing["ts"] > events["ts"].min()]
-    trades = closed_trades(events, financing)
+    before = 0
+    if len(events) == HISTORY_ROWS:
+        if not financing.empty:
+            financing = financing[financing["ts"] > events["ts"].min()]
+    elif carried is not None:
+        before = len(carried[0])
+        events, financing = with_carried(carried[0], events), with_carried(carried[1], financing)
+    trades = closed_trades(events, financing, carried_events=before)
     return trades.assign(cumulative_pnl=trades["net_pnl"].astype(float).cumsum())
 
 

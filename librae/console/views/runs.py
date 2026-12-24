@@ -140,7 +140,7 @@ _RUN_COLUMNS = _COLUMNS | {
         help=ui.help_tip(
             "This run's own latest equity, in the account's currency",
             "Cash plus open positions at the latest close",
-            _RUN_ALONE,
+            "Sim and live: can start over at a redeployment, unlike the Strategy page's",
         ),
     ),
 }

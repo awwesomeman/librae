@@ -208,12 +208,12 @@ def _trades(
     rows, why = _trade_rows(run_ids, account_id, scope)
     if rows is not None and runs is not None:
         rows = tuple(queries.recorded_rows(frame, runs) for frame in rows)
-    return (None if rows is None else queries.pooled_trades(*rows)), why
+    return (None if rows is None else queries.pooled_trades(*rows, runs)), why
 
 
 def _excursions(trades: pd.DataFrame) -> tuple[pd.DataFrame, str]:
     """``trades`` with their MAE and MFE where they can be read, and why not where they cannot."""
-    runs = trades["run_id"].dropna().unique().tolist()
+    runs = trades["held_by"].explode().dropna().unique().tolist()
     timeframes = db.query(queries.RUN_TIMEFRAMES, (runs,))
     params, bars = queries.excursion_params(trades, timeframes)
     if params is None:
@@ -250,10 +250,11 @@ def _trade_figures(
     """
     try:
         rows, why = _trade_rows(run_ids, account_id, scope)
-        if rows is not None and deployment is not None:
-            events, financing = (queries.recorded_rows(frame, deployment[0]) for frame in rows)
+        runs = None if deployment is None else deployment[0]
+        if rows is not None and runs is not None:
+            events, financing = (queries.recorded_rows(frame, runs) for frame in rows)
             rows = events, financing
-        trades = None if rows is None else queries.pooled_trades(*rows)
+        trades = None if rows is None else queries.pooled_trades(*rows, runs)
     except ValueError as exc:
         st.error(queries.trades_refused(exc))
         kpi["trades_unread"] = "its closed trades cannot be built from the stored events"
@@ -265,9 +266,8 @@ def _trade_figures(
         return None
     kpi.update(queries.trade_stats(trades))
     if deployment is not None:
-        runs, replaced = deployment
         try:
-            kpi.update(queries.split_net_pnl(runs, rows[0], trades, replaced=replaced))
+            kpi.update(queries.split_net_pnl(runs, rows[0], trades, replaced=deployment[1]))
         except ValueError as exc:
             kpi["pnl_parts_note"] = f"Closed, open and left-open P&L are not shown: {exc}."
     return trades

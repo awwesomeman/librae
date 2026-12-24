@@ -242,8 +242,14 @@ def _fills(selected: common.Selection) -> None:
     run_id, account_id = selected.run["run_id"], selected.account_id
     events = common.history(queries.POSITION_EVENTS, (run_id, account_id))
     financing = common.history(queries.FINANCING_CASH_FLOWS, (run_id, account_id))
+    # Of the positions taken over from the run this one continues.
+    account = (run_id, account_id, account_id)
+    carried = (
+        db.query(queries.CARRIED_EVENTS, account),
+        db.query(queries.CARRIED_FINANCING, account),
+    )
     try:
-        trades, refused = queries.trade_list(events, financing), None
+        trades, refused = queries.trade_list(events, financing, carried), None
     except ValueError as exc:
         trades, refused = queries.trade_list(events.iloc[:0], financing.iloc[:0]), exc
 
@@ -341,7 +347,8 @@ def _fills(selected: common.Selection) -> None:
             st.info(f"No stored bars for {symbol} in this window.")
         else:
             step = interval_to_timedelta(resolution)
-            markers = queries.fill_markers(_fills_of(events, symbol))
+            fills = queries.with_carried(carried[0], events)
+            markers = queries.fill_markers(_fills_of(fills, symbol))
             # Fills before the first bar stay: the chart drops their markers but needs them
             # to know what was held when the window opens.
             markers = markers[markers["ts"] < bars["ts"].max() + step]
