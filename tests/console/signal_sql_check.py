@@ -161,9 +161,13 @@ def check(cursor: object, case: Case, seed: int) -> int:
 
     # As the page reads a run it can hold.
     stored = len(bars) + 2 * len(bars[::5])  # with the earlier versions
+    *run, symbols_most, first, last = queries.signal_symbols_params(RUN)
+    assert symbols_most == queries.MOST_BARS + 1
     for most in (stored - 1, stored + 1):
-        size = _read(cursor, queries.RUN_SIZE, (RUN, SYMBOL, most))["bars"][0]
-        assert size == min(most, stored)
+        found = _read(cursor, queries.SIGNAL_SYMBOLS, (*run, most, first, last)).iloc[0]
+        assert found["bars"] == min(most, stored)
+        assert (found["first_bar"], found["last_bar"]) == (bars["ts"].iloc[0], bars["ts"].iloc[-1])
+        assert found["calendar_id"] == case.calendar_id
     held = read(queries.RUN_BARS, (RUN, SYMBOL))
     known = read(queries.RUN_SIGNALS, (RUN, SYMBOL, "entry"))
     fired = queries.signal_bars(held, known, case.side, since)
@@ -205,7 +209,8 @@ def check(cursor: object, case: Case, seed: int) -> int:
     inside = held[held["ts"].between(*span)].reset_index(drop=True)
     compare(queries.oldest_first(rows), inside, "ts", f"{case.name}, between")
     for resolution in ("H4", "D1"):
-        start, end = queries.candle_span(case.timeframe, resolution, span, span[1] - span[0])
+        step = queries.interval_to_timedelta(resolution)
+        start, end = queries.bucket_start(span[0], resolution), span[1].floor("D") + step
         bucket = (queries.bucket_seconds(resolution), queries.BUCKET_ORIGIN)
         rows = read(queries.RUN_BARS_BUCKETS, (*bucket, RUN, SYMBOL, start, end))
         inside = held[held["ts"].between(start, end)]
@@ -214,29 +219,49 @@ def check(cursor: object, case: Case, seed: int) -> int:
 
 
 def check_choices(cursor: object) -> None:
-    """The reads that pick a run's buttons and its look-ahead, over the last case's signals."""
+    """What picks a run's buttons and the bars after its signals, over the last case's signals."""
+
+    def found() -> dict:
+        rows = _read(cursor, queries.SIGNAL_SYMBOLS, queries.signal_symbols_params(RUN))
+        (row,) = rows.to_dict("records")
+        return row
+
     values = _read(cursor, "SELECT signal_value AS v FROM signal_events WHERE run_id = %s", (RUN,))[
         "v"
     ]
-    (row,) = _read(cursor, queries.SIGNAL_SYMBOLS, (RUN,)).itertuples(index=False)
-    assert (row.positive, row.negative) == ((values > 0).sum(), (values < 0).sum())
-    none = _read(cursor, queries.SIGNAL_TRADES, (RUN, SYMBOL)).iloc[0]
-    assert pd.isna(none["median_held"]) and not none["long"] and not none["short"]
+    none = found()
+    assert (none["positive"], none["negative"]) == ((values > 0).sum(), (values < 0).sum())
+    assert pd.isna(none["median_held"]) and pd.isna(none["since"])
+    assert not (none["long"] or none["short"] or none["rolled"])
     cursor.executemany(
         """
-        INSERT INTO position_events (event_id, run_id, strategy_name, mode, timeframe, ts,
+        INSERT INTO position_events (event_id, run_id, strategy_name, mode, timeframe, ts, contract,
                                      account_id, currency, symbol, side, event_type, periods_held)
-        VALUES (%s, %s, %s, 'backtest', 'H1', '2026-03-01', 'a', 'USD', %s, 'short', %s, %s)
+        VALUES (%s, %s, %s, 'backtest', 'H1', '2026-03-01', %s, 'a', 'USD', %s, 'short', %s, %s)
         """,
         [
-            (f"{RUN}-{n}", RUN, RUN, SYMBOL, event, held)
-            for n, (event, held) in enumerate(
-                [("open", None), ("reduce", 90), ("close", 3), ("close", 7), ("close", 80)]
+            (f"{RUN}-{n}", RUN, RUN, contract, SYMBOL, event, held)
+            for n, (contract, event, held) in enumerate(
+                [
+                    ("202603", "open", None),
+                    (None, "reduce", 90),
+                    (None, "close", 3),
+                    (None, "close", 7),
+                    (None, "close", 80),
+                ]
             )
         ],
     )
-    trades = _read(cursor, queries.SIGNAL_TRADES, (RUN, SYMBOL)).iloc[0]
+    cursor.executemany(
+        """
+        INSERT INTO equity_curve (run_id, account_id, currency, ts, equity)
+        VALUES (%s, 'a', 'USD', %s, 1)
+        """,
+        [(RUN, "2026-03-04 05:00+00"), (RUN, "2026-03-04 04:00+00")],
+    )
+    trades = found()
     assert trades["median_held"] == 7 and trades["short"] and not trades["long"]
+    assert trades["rolled"] and trades["since"] == pd.Timestamp("2026-03-04 04:00", tz="UTC")
 
 
 def main() -> None:

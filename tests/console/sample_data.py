@@ -1154,11 +1154,17 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
                 "symbol": ["BTCUSDT"],
                 "positive": [len(times[10::3])],
                 "negative": [0],
-                "rolled": [False],
+                **signal_reference.symbol_facts(
+                    bars, None if params[0] == "run-signals" else times[0]
+                ),
             }
         )
-    if sql == queries.SIGNAL_TRADES:
-        return pd.DataFrame({"median_held": [None], "long": [False], "short": [False]})
+    # The other runs' candles come from their own bars, below.
+    if "run-signals" in params or sql not in (queries.RUN_BARS_BUCKETS, queries.RUN_BARS_BETWEEN):
+        fired = pd.DataFrame({"ts": times[10::3], "signal_value": 1.0})
+        read = signal_reference.answers(sql, params, bars, fired)
+        if read is not None:
+            return read
     if sql == queries.RUN_BARS_BUCKETS:
         series = eth_bars if params[3] == "ETHUSDT" else long_bars
         return bar_buckets(series, params)
@@ -1170,12 +1176,6 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
         series = eth_bars if params[1] == "ETHUSDT" else long_bars
         window = series[(series["ts"] >= start) & (series["ts"] <= end)]
         return window.iloc[::-1].reset_index(drop=True)
-    fired = pd.DataFrame({"ts": times[10::3], "signal_value": 1.0})
-    read = signal_reference.answers(sql, params, bars, fired)
-    if read is not None:
-        return read
-    if sql == queries.FIRST_DECISION:
-        return pd.DataFrame({"ts": [pd.NaT if params[0] == "run-signals" else times[0]]})
     if sql == queries.RUNTIME_EVENTS:
         called = {
             "equity": 9400.0,

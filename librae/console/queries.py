@@ -1600,44 +1600,68 @@ RUN_BARS_BETWEEN = """
     LIMIT %s
 """
 
-# Which symbols a run recorded signals for, from which feature column, and how many stored a
-# positive and a negative value, which is the side of the position each opens or closes.
-# ``rolled``: librae rolls the symbol's series, as its fills then name their contract.
+# What the Signal page needs to know of a run before it reads any bar, one row per symbol and type
+# of signal, all NULL or zero where the run has nothing to say.
+#
+# ``positive`` and ``negative`` count the values stored, which are the side of the position each
+# opens or closes. ``rolled``: librae rolls the symbol's series, as its fills then name their
+# contract. ``median_held`` is how many bars the run's closed trades were held, ``long`` and
+# ``short`` which sides it traded. ``bars`` counts what it stored, every version of a
+# bar, up to a limit.
+#
+# ``since`` is the first bar the run decided on. An engine values the account on every bar it
+# decides and on none it only warms up on, whatever its mode, so the first equity point is that
+# bar. Its start time cannot tell: a source that lags at the start leaves the first decision on
+# an older bar. NULL for signals saved without an account, worked out over all of their bars.
+#
+# ``signal_symbols_params`` binds it, giving the run to every part: joined to one another they
+# would be planned without knowing which run it is, and read the bars of others.
 SIGNAL_SYMBOLS = """
-    SELECT signal_type, symbol, positive, negative, EXISTS (
-      SELECT 1 FROM position_events e
-      WHERE e.run_id = s.run_id AND e.symbol = s.symbol AND e.contract IS NOT NULL
-    ) AS rolled
-    FROM (
-      SELECT run_id, signal_type, symbol, COUNT(*) FILTER (WHERE signal_value > 0) AS positive,
+    WITH counted AS (
+      SELECT signal_type, symbol, COUNT(*) FILTER (WHERE signal_value > 0) AS positive,
              COUNT(*) FILTER (WHERE signal_value < 0) AS negative
       FROM signal_events
       WHERE run_id = %s
-      GROUP BY run_id, signal_type, symbol
-    ) s
-    ORDER BY signal_type, symbol
-"""
-
-# How long a run's closed trades of one symbol were held, in bars, and which sides it traded.
-SIGNAL_TRADES = """
-    SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY periods_held)
-             FILTER (WHERE event_type = 'close') AS median_held,
-           COALESCE(bool_or(side = 'long'), false) AS long,
-           COALESCE(bool_or(side = 'short'), false) AS short
-    FROM position_events
-    WHERE run_id = %s AND symbol = %s
+      GROUP BY signal_type, symbol
+    )
+    SELECT c.signal_type, c.symbol, c.positive, c.negative, of_symbol.*,
+           (SELECT MIN(ts) FROM equity_curve WHERE run_id = %s) AS since
+    FROM (SELECT DISTINCT symbol FROM counted) s
+    CROSS JOIN LATERAL (
+      SELECT traded.*, oldest.ts AS first_bar, newest.ts AS last_bar, newest.calendar_id,
+             newest.session_mode, stored.bars
+      FROM (
+        SELECT COALESCE(bool_or(contract IS NOT NULL), false) AS rolled,
+               percentile_cont(0.5) WITHIN GROUP (ORDER BY periods_held)
+                 FILTER (WHERE event_type = 'close') AS median_held,
+               COALESCE(bool_or(side = 'long'), false) AS long,
+               COALESCE(bool_or(side = 'short'), false) AS short
+        FROM position_events
+        WHERE run_id = %s AND symbol = s.symbol
+      ) traded
+      CROSS JOIN (
+        SELECT COUNT(*) AS bars
+        FROM (SELECT FROM run_bars WHERE run_id = %s AND symbol = s.symbol LIMIT %s) counted
+      ) stored
+      LEFT JOIN LATERAL (
+        SELECT ts FROM run_bars WHERE run_id = %s AND symbol = s.symbol ORDER BY ts LIMIT 1
+      ) oldest ON true
+      LEFT JOIN LATERAL (
+        SELECT ts, calendar_id, session_mode
+        FROM run_bars
+        WHERE run_id = %s AND symbol = s.symbol
+        ORDER BY ts DESC
+        LIMIT 1
+      ) newest ON true
+    ) of_symbol
+    JOIN counted c ON c.symbol = s.symbol
+    ORDER BY c.signal_type, c.symbol
 """
 
 # The most bars of one symbol that the Signal page reads whole and measures in memory: a few
 # megabytes, and every window at once. A longer run stays in the database, which measures its
-# windows one by one, so there the signals' own number and the look-ahead set how long it takes.
+# windows one by one, so there the number of signals and of bars after each set how long it takes.
 MOST_BARS = 100_000
-
-# How many bars a run stored of one symbol, each version of one counted, up to a limit.
-RUN_SIZE = """
-    SELECT COUNT(*) AS bars
-    FROM (SELECT FROM run_bars WHERE run_id = %s AND symbol = %s LIMIT %s) stored
-"""
 
 # Every bar a run stored of one symbol, at its last stored version. For at most MOST_BARS.
 RUN_BARS = """
@@ -1646,6 +1670,12 @@ RUN_BARS = """
     WHERE run_id = %s AND symbol = %s
     ORDER BY ts, observed_at DESC NULLS LAST, available_at DESC
 """
+
+
+def signal_symbols_params(run_id: str) -> tuple:
+    """``SIGNAL_SYMBOLS``'s parameters: bars are counted to just past what the page holds."""
+    return (run_id, run_id, run_id, run_id, MOST_BARS + 1, run_id, run_id)
+
 
 # A run's signals of one symbol and type.
 RUN_SIGNALS = """
@@ -1786,16 +1816,6 @@ BARS_AROUND = """
       )
     ) around
     ORDER BY ts
-"""
-
-# The first bar a run decided on. An engine values the account on every bar it decides and on
-# none it only warms up on, whatever its mode, so the first equity point is that bar. Its start
-# time cannot tell: a source that lags at the start leaves the first decision on an older bar.
-# NULL for signals saved without an account, which were worked out over all of their bars.
-FIRST_DECISION = """
-    SELECT MIN(ts) AS ts
-    FROM equity_curve
-    WHERE run_id = %s
 """
 
 RUNTIME_EVENTS = """
@@ -2461,8 +2481,9 @@ def fill_markers(events: pd.DataFrame) -> pd.DataFrame:
 
 # Below this many non-overlapping signals an average says little, and the page says so.
 FEW_SIGNALS = 30
-# How far ahead the Signal page looks when no closed trade says how long the run holds.
-DEFAULT_LOOK_AHEAD = 24
+# How many bars after a signal the Signal page follows price for when no closed trade says how
+# long the run holds.
+DEFAULT_BARS_AFTER = 24
 # The most points a path chart is drawn through.
 PATH_POINTS = 24
 # The fewest and the most bars averaged for how volatile it was before a signal: one or two are too
@@ -2545,10 +2566,10 @@ def non_overlapping(starts: np.ndarray, ends: np.ndarray) -> np.ndarray:
     return keep
 
 
-def look_ahead(trades: pd.DataFrame) -> int:
-    """How many bars to look ahead unless the reader says: as long as the run typically holds."""
-    held = trades["median_held"].iloc[0] if len(trades) else None
-    return DEFAULT_LOOK_AHEAD if pd.isna(held) else max(1, round(float(held)))
+def bars_after(median_held: float | None) -> int:
+    """How many bars after a signal price is followed for unless the reader says: as long as the
+    run typically holds a trade, where it closed any."""
+    return DEFAULT_BARS_AFTER if pd.isna(median_held) else max(1, round(float(median_held)))
 
 
 def signal_lengths(horizon: int) -> list[int]:
@@ -2578,7 +2599,7 @@ def signal_bars(
     """The bars the signals were known on: the last one to start by each signal's time.
 
     ``side`` picks the signals of one sign, 0 all of them. ``since`` is the run's
-    ``FIRST_DECISION``: no signal was looked for on the bars before it.
+    first decision (``SIGNAL_SYMBOLS``): no signal was looked for on the bars before it.
     """
     if side:
         signals = signals[np.sign(signals["signal_value"]) == side]
@@ -3143,28 +3164,28 @@ def candles_below(timeframe: str, resolution: str) -> int | None:
     return SIGNAL_CANDLES * bucket_seconds(options[at - 1]) if at else None
 
 
-def candle_span(
-    timeframe: str,
-    resolution: str,
-    view: tuple[pd.Timestamp, pd.Timestamp],
-    length: pd.Timedelta,
-) -> tuple[pd.Timestamp, pd.Timestamp]:
-    """The span to read for a ``view`` that runs between two bars and holds ``length`` of them.
+# How many views of candles the signal chart is given on either side of the one in sight, for a
+# reader to drag on through while the next are read. chart.js asks once two are left.
+SPARE_VIEWS = 4
 
-    As much again is added either side, so that a reader can drag before the next read. Of more
-    than ``MAX_SOURCE_BARS`` it keeps the middle. It runs from the start of one candle to the
-    last instant of another.
+
+def block_length(timeframe: str, resolution: str) -> pd.Timedelta:
+    """How long a stretch of a long run's candles is read, and kept, at a time.
+
+    A thousand candles, but at least a week, so that one has candles from both sides of a
+    weekend, and at most a quarter of ``MAX_SOURCE_BARS``.
     """
-    first, last = view
-    most = MAX_SOURCE_BARS * interval_to_timedelta(timeframe)
-    if length > most:
-        middle = first + (last - first) / 2
-        first, last = middle - most / 2, middle + most / 2
-    else:
-        pad = min(length, (most - length) / 2)
-        first, last = first - pad, last + pad
-    end = bucket_start(last, resolution) + interval_to_timedelta(resolution)
-    return bucket_start(first, resolution), end - pd.Timedelta(microseconds=1)
+    step = interval_to_timedelta(resolution)
+    most = MAX_SOURCE_BARS // 4 * interval_to_timedelta(timeframe)
+    return max(1, min(max(1_000 * step, pd.Timedelta(days=7)), most) // step) * step
+
+
+def candles_around(
+    candles: pd.DataFrame, view: tuple[pd.Timestamp, pd.Timestamp], spare: int
+) -> pd.DataFrame:
+    """The candles of a view, with up to ``spare`` more on either side of it."""
+    first, last = pd.DatetimeIndex(candles["ts"]).searchsorted(list(view), side="right")
+    return candles.iloc[max(0, first - 1 - spare) : last + spare].reset_index(drop=True)
 
 
 def candles(bars: pd.DataFrame, resolution: str) -> pd.DataFrame:

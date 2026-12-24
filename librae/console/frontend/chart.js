@@ -6,10 +6,12 @@
 // who panned or zoomed keeps the view through an automatic refresh.
 //
 // A zoomable chart (spec.lazy) works as a TradingView datafeed does: when the
-// reader's view runs past the bars loaded, or is too narrow for their
+// reader's view nears the end of the bars loaded, or is too narrow for their
 // resolution, it sends the span in view as its component value; Python reads
-// that span at a resolution that fits and sends new bars, which replace the old
-// ones with the view kept on the same times.
+// that span and more on either side at a resolution that fits and sends new bars,
+// which replace the old ones with the view kept on the same times. Bars that
+// arrive while the reader drags wait until the drag ends, as replacing them
+// under the pointer would move the view.
 //
 // The chart of a run's signals (lazy.opens) counts what is in view in bars, as a
 // datafeed's countBack does: a drag past the first bar loaded asks for that many
@@ -51,6 +53,11 @@
   // answer to a button's request arrives; set while the chart moves its own view.
   let lastSent = null;
   let asked = null;
+  // The key of the span on its way with when it was sent, as an answer can fail to come, and
+  // whether the pointer is down, with the spec that waits for it.
+  let flying = null;
+  let pressed = false;
+  let held = null;
   let picked;
   let followUps = 0;
   let pendingView = null;
@@ -60,8 +67,14 @@
   // opens on all its data fits it again whenever the plot is resized, as it is when the frame
   // first gets its width.
   let touched = false;
-  // A view's ask waits this long after the last pan or zoom step.
-  const ASK_DELAY_MS = 400;
+  // An ask for another resolution waits this long after the last zoom step, and one for more
+  // bars after an answer until the view has settled.
+  const ASK_DELAY_MS = 150;
+  // An ask not answered for this long no longer keeps the chart from asking again.
+  const ANSWER_MS = 10_000;
+  // How many views of bars are left on a side when the chart asks for more there. Python gives
+  // queries.SPARE_VIEWS to a chart that counts in bars and one to the others.
+  const spare = () => (countsBars() ? 2 : 0.5);
 
   function post(type, fields) {
     window.parent.postMessage({ isStreamlitMessage: true, type, ...fields }, "*");
@@ -660,27 +673,48 @@
     const key = JSON.stringify(span);
     if (key === lastSent) return;
     lastSent = key;
+    flying = { key, at: Date.now() };
     pendingView = view ? { key, view } : null;
     send({ from: span[0], to: span[1], ...(countsBars() && { length: Math.round(barsInView()) }) });
   }
 
-  // Ask for the span in view when the bars loaded no longer serve it: it runs past their ends
-  // (where the series goes on), or it is short enough that Python would read it at a finer
-  // resolution (lazy.finer_below seconds, which Python sets from the same rule it reads by).
+  // Whether the view is short enough that Python would read it at a finer resolution
+  // (lazy.finer_below seconds, which Python sets from the same rule it reads by).
+  function isCoarse(view) {
+    const finer = current.lazy.finer_below;
+    return finer !== null && (countsBars() ? barsInView() : view[1] - view[0]) < finer;
+  }
+
+  // Whether few bars are left past an end of the view where the series goes on. Python limits
+  // what it reads at a time, so a view it could not give as many is not asked for again until
+  // it has moved, unless it shows no bars at an end.
+  function runsShort(view) {
+    const data = handles[0].data;
+    const { from, to } = chart.timeScale().getVisibleLogicalRange();
+    const [first, last] = [data[0].time, data[data.length - 1].time];
+    const [start, end] = current.lazy.bounds;
+    const length = view[1] - view[0];
+    const [earlier, later] = countsBars()
+      ? [from / (to - from), (data.length - 1 - to) / (to - from)]
+      : [(view[0] - first) / length, (last - view[1]) / length];
+    const left = Math.min(
+      start === null || first > start ? earlier : Infinity,
+      end === null || last < end ? later : Infinity,
+    );
+    if (left >= spare()) return false;
+    return left < -0.02 || !asked || Math.abs(view[0] - asked.from) > length / 4;
+  }
+
+  function isWaiting() {
+    return flying !== null && Date.now() - flying.at < ANSWER_MS;
+  }
+
+  // Ask for the span in view when the bars loaded no longer serve it. What is on its way may
+  // bring the bars it runs short of, so the chart looks again once that is here.
   function askIfNeeded() {
     if (!current.lazy || moving || !handles[0].data.length) return;
     const view = viewTimes();
-    if (!view) return;
-    const data = handles[0].data;
-    const [first, last] = [data[0].time, data[data.length - 1].time];
-    const [start, end] = current.lazy.bounds;
-    const margin = (view[1] - view[0]) * 0.02;
-    const before = view[0] < first - margin && (start === null || first > start);
-    const after = view[1] > last + margin && (end === null || last < end);
-    const finer = current.lazy.finer_below;
-    const length = countsBars() ? barsInView() : view[1] - view[0];
-    const coarse = finer !== null && length < finer;
-    if (before || after || coarse) ask(view);
+    if (view && (isCoarse(view) || (!isWaiting() && runsShort(view)))) ask(view);
   }
 
   // Only the reader's own pan or zoom asks: the view a chart opens on keeps the bars it opened
@@ -689,19 +723,15 @@
     if (!current || !current.lazy || moving || !touched) return;
     followUps = 0;
     clearTimeout(askTimer);
-    askTimer = setTimeout(askIfNeeded, ASK_DELAY_MS);
+    const view = handles[0].data.length && viewTimes();
+    if (view && countsBars() && !isCoarse(view)) askIfNeeded();
+    else askTimer = setTimeout(askIfNeeded, ASK_DELAY_MS);
   }
 
-  // Few of the bars a drag asked for exist where the market was closed for most of that time,
-  // so the chart asks on, as long as each answer adds some at the end the view runs past.
-  function followUp(before) {
-    const data = handles[0].data;
-    if (!data.length || !touched || followUps >= 5) return;
-    const [start, end] = viewTimes();
-    const last = data.length - 1;
-    const earlier = start < data[0].time && data[0].time < before[0];
-    const later = end > data[last].time && data[last].time > before[1];
-    if (!earlier && !later) return;
+  // The view may have moved on while an answer was on its way, and few of the bars it asked for
+  // exist where the market was closed for most of that time.
+  function followUp() {
+    if (!touched || followUps >= 5) return;
     followUps += 1;
     clearTimeout(askTimer);
     askTimer = setTimeout(askIfNeeded, ASK_DELAY_MS);
@@ -790,8 +820,8 @@
     // kept by its times: the reader's own, or the one a button asked for.
     const lazy = !fresh && spec.lazy && current.lazy;
     const ends = lazy && countsBars() ? viewEnds() : null;
-    const before = ends && [handles[0].data[0].time, handles[0].data.at(-1).time];
     const answered = spec.lazy && spec.lazy.request && JSON.stringify([spec.lazy.request.from, spec.lazy.request.to]);
+    if (flying && flying.key === answered) flying = null;
     let view = lazy ? viewTimes() : null;
     if (pendingView && pendingView.key === answered) {
       view = pendingView.view;
@@ -815,10 +845,13 @@
     });
     if (ends && handles[0].data.length) {
       showEnds(ends);
-      followUp(before);
+      followUp();
       return;
     }
-    if (view && handles[0].data.length) showTimes(view);
+    if (view && handles[0].data.length) {
+      showTimes(view);
+      followUp();
+    }
   }
 
   function render(spec) {
@@ -836,6 +869,7 @@
       build(spec);
       lastSent = null;
       asked = null;
+      flying = null;
       picked = undefined;
       pendingView = null;
       touched = false;
@@ -863,6 +897,15 @@
       if (chart && countsBars()) limitZoom();
     }, { passive: true, capture: true });
   }
+  plot.addEventListener("pointerdown", () => { pressed = true; }, { passive: true, capture: true });
+  for (const kind of ["pointerup", "pointercancel", "blur"]) {
+    window.addEventListener(kind, () => {
+      pressed = false;
+      const spec = held;
+      held = null;
+      if (spec) render(spec);
+    });
+  }
   // A zoomable chart's buttons ask for bars it has not loaded: the series' end, or all of it.
   document.getElementById("latest").addEventListener("click", () => {
     if (!chart) return;
@@ -884,7 +927,9 @@
   });
   window.addEventListener("message", (event) => {
     if (event.source !== window.parent || !event.data) return;
-    if (event.data.type === "streamlit:render") render(event.data.args.spec);
+    if (event.data.type !== "streamlit:render") return;
+    if (pressed && chart) held = event.data.args.spec;
+    else render(event.data.args.spec);
   });
   post("streamlit:componentReady", { apiVersion: 1 });
 })();

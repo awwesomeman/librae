@@ -428,11 +428,11 @@ range, and **Latest** returns to the newest bars.
 
 Account Equity and Price And Fills load their bars as the reader moves, as a
 TradingView chart's datafeed does (`getBars` for the visible range): when the
-view runs past the bars loaded, or is short enough to draw at finer bars, the
+view nears the end of the bars loaded, or is short enough to draw at finer bars, the
 chart sends the span in view back as the component's value, and the page reads
 it with `queries.view_window`, the view and as much again either side, at the
 finest resolution whose buckets fit `queries.MAX_POINTS`. The new bars replace
-the old with the view kept on the same times, and **Latest** and **All** read
+the old with the view kept on the same times, once a drag has ended, and **Latest** and **All** read
 the newest bars or the whole series where they are not loaded. A view in
 Account Equity measures its drawdown from the highest daily close before it.
 Choosing bars under **Bars** fixes the resolution and opens the chart afresh;
@@ -476,47 +476,50 @@ they can label a standalone analysis without a portfolio backtest.
 `store_bars=True` for charts and forward outcomes. Ad-hoc signals saved
 without a run ID are not selectable in the console.
 
-**Look ahead** is how many bars after a signal the page follows price for. It starts at the
-median holding time of the run's closed trades, or 24 bars where there are none. A change
-counts from the open of the bar after the signal, the earliest price a trade could get. The
-rest of the page is in two parts.
+**Bars after signal** is how many bars after a signal the page follows price for. It starts at
+the median holding time of the run's closed trades, or `queries.DEFAULT_BARS_AFTER` where
+there are none, and the page says which. A change counts from the open of the bar after the
+signal, the earliest price a trade could get. The rest of the page is in two parts.
 
 **Price and signals** is for checking that signals appear where the strategy means them to.
 One example says nothing about whether they work.
 
 - The run's bars with a mark on every candle that has a signal: an arrow up for a buy and down
   for a sell, or a dot where the two are mixed. One signal is chosen: its mark is larger and
-  its look-ahead shaded. Dashed lines mark closures and contract changes, and only the longer
+  the bars after it shaded. Dashed lines mark closures and contract changes, and only the longer
   closures where they would crowd.
-- It opens on the latest signal whose whole look-ahead is known. A click on a mark chooses
+- It opens on the latest signal with that many bars after it. A click on a mark chooses
   that signal where it is; Previous and Next, or a date's first signal, move the chart to it.
 - Dragging and zooming load bars and signals as in Price And Fills, but a view is measured in
   bars, as `countBack` does in TradingView's `getBars`, so a drag across a weekend is filled.
+  It comes with `queries.SPARE_VIEWS` more on either side, and the chart asks for the next
+  while two are left. A long run's candles are read in blocks at fixed times
+  (`queries.block_length`), each once.
   A view holds up to `queries.VIEW_CANDLES` candles, of a length to match, and at most
   `queries.MAX_SOURCE_BARS` of the run's bars. The signals are those the page has already
   read, one mark per candle.
 - **Latest signals**: the last five and what became of each, with the one in the chart
-  marked. In a sim or live run, one whose look-ahead has not passed shows the price so far.
+  marked. In a sim or live run, one without all of its bars yet shows the price so far.
 
 **All signals on average** measures every signal of the chosen kind and says how many of them
 it could and over which dates.
 
 - **Average price change after a signal**, against the average bar: every bar of the run
   since its first decision, with a signal or without. The line under the title reads the
-  difference at the look-ahead: price can rise after a signal and still be lower than after
+  difference at the last bar followed: price can rise after a signal and still be lower than after
   the average bar.
 - **Average price range after a signal**: the average distance between the highest and lowest
   price on the way, against every bar at the same time of day, with a signal or
   without, in the time zone of the symbol's calendar. Each time of day is averaged by
   itself and counts as often as signals fired at it. The note under the chart repeats
   the ratio over only those bars whose average range before was in the same fifth, over
-  as many bars as the look-ahead within `queries.VOLATILITY_BARS`, so a signal that
+  as many bars as are followed within `queries.VOLATILITY_BARS`, so a signal that
   merely follows recent volatility falls back toward 1.00×. The match is coarse and
   leaves some of it.
 
 Its charts and tables show the same signals in one of two ways:
 
-- **Time after signal**: the averages bar by bar up to the look-ahead, for whether a
+- **Time after signal**: the averages bar by bar, for whether a
   difference builds up or fades.
 - **Signal date**: the signals in equal groups, oldest first, for whether the difference is
   there all along or only in some periods. Each group has its difference from the average bar
@@ -532,7 +535,7 @@ Two things can make the price range differ from usual without the signal telling
   time of day before and after the change is not alike. Judge such a run by signal date, or
   with a run over a shorter period.
 
-The line under a chart's title reads the 95% interval at the chosen look-ahead alone, 1.96 standard
+The line under a chart's title reads the 95% interval at the chosen number of bars alone, 1.96 standard
 errors either side of the signals' average; the shorter lengths in the table do not
 change it. Signals closer together than a length share most of its bars, so the standard
 error divides by the signals that do not overlap: taken in order, each window starting
@@ -549,16 +552,16 @@ stores only 1.0 is named after the side it traded, and one that traded both side
 way says that its long and short signals are mixed. Charts and tables always show the
 change in price: for a sell signal, a fall is what it wants.
 
-Bars from before the run's first decision, `queries.FIRST_DECISION`, are left out: a
+Bars from before the run's first decision, `since` in `queries.SIGNAL_SYMBOLS`, are left out: a
 sim or live run stores the history it warms up on, where no signal was looked for.
 That history still says how volatile it was before a signal. Bars a halted run went on
 storing are not told apart and count.
 
 A TAIFEX index futures series jumps where it goes over to its next contract, and
-stored bars do not name theirs. A look-ahead that crosses the change is left out, for
-signals and for the bars they are compared with, and the page says how many signals
-that was. The run's newest bar counts as ending one bar after it starts. The time comes from the exchange calendar: the start of the roll session for a
-series librae rolls, which its fills show by naming their contract, and the
+stored bars do not name theirs. A signal whose bars after it cross the change is left out, as
+is a bar it is compared with, and the page says how many signals that was. The run's newest
+bar counts as ending one bar after it starts. The time comes from the exchange calendar: the
+start of the roll session for a series librae rolls, which its fills show by naming their contract, and the
 expiring month's last trade for a venue's alias. A rolled series that has not
 filled yet is read as an alias, and other markets' futures are not checked, nor
 are bars from before the calendar starts in 2000.
@@ -576,11 +579,18 @@ the page says:
   beside it. The comparison over bars that were as volatile before is left out.
 
 What each average can be off by for being a sample is added to the interval. For the average
-bar that counts where many signals look a few bars ahead, and hardly at a long look-ahead.
+bar that counts where many signals are followed for a few bars, and hardly over many bars.
 
-The newest signals are measured first, so the part about one signal is drawn before a
-long run's averages. The more signals and the longer the look-ahead,
-the longer those take; at the statement timeout the page says that they are missing.
+The newest signals are measured first, so the part about one signal is drawn before a long
+run's averages. Those are measured on a thread of their own: Streamlit draws one part of a
+page at a time for a reader, so measured by the page itself they would keep a drag waiting.
+The more signals and the more bars after each, the longer they take; at the statement timeout
+the page says that they are missing.
+
+The page keeps what it has read of the run shown with the reader's session, so a drag or a
+click on what is loaded asks the database for nothing. A sim or live run's is read again when
+the page refreshes. Reads that do not need one another's answer go out together
+(`db.at_once`), as every one that waits its turn adds a round trip to the database.
 
 Do not collect a run's bars into an array in the database: the planner can copy it for
 every signal, and a long run then exhausts the server's memory.

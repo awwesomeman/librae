@@ -1248,8 +1248,8 @@ def test_nothing_is_averaged_over_a_run_with_no_whole_window() -> None:
 
 
 @pytest.mark.parametrize(("held", "bars"), [(840.0, 840), (7.5, 8), (0.0, 1), (None, 24)])
-def test_the_look_ahead_starts_at_how_long_the_run_holds(held, bars) -> None:
-    assert queries.look_ahead(pd.DataFrame({"median_held": [held]})) == bars
+def test_price_is_followed_for_as_long_as_the_run_holds(held, bars) -> None:
+    assert queries.bars_after(held) == bars
 
 
 def test_a_table_lists_parts_of_the_horizon_and_its_chart_passes_through_them() -> None:
@@ -1295,22 +1295,30 @@ def test_dragging_never_changes_the_candles_and_zooming_in_far_enough_does() -> 
             assert queries.candle_resolution(timeframe, longer * length, 300) == opened
 
 
-@pytest.mark.parametrize("bars", [300, 90_000, 200_000, 500_000])
-def test_a_view_reads_as_much_again_either_side_within_the_most_bars(bars) -> None:
-    minute, middle = pd.Timedelta(minutes=1), pd.Timestamp("2026-03-02", tz="UTC")
-    length = bars * minute
-    view = (middle - length / 2, middle + length / 2)
-    resolution = queries.candle_resolution("M1", length, queries.VIEW_CANDLES)
-    start, end = queries.candle_span("M1", resolution, view, length)
-    step = queries.bucket_seconds(resolution) * pd.Timedelta(seconds=1)
-    assert end - start <= queries.MAX_SOURCE_BARS * minute + 2 * step
-    if bars <= queries.MAX_SOURCE_BARS:
-        assert start <= view[0] and end >= view[1]
-    if bars == 300:
-        assert (start, end + pd.Timedelta(microseconds=1)) == (
-            view[0] - length,
-            view[1] + length + minute,
-        )
+@pytest.mark.parametrize("timeframe", ["M1", "H1", "D1"])
+def test_a_long_runs_candles_are_read_in_blocks_of_whole_candles(timeframe) -> None:
+    source = pd.Timedelta(seconds=queries.bucket_seconds(timeframe))
+    for resolution in queries.resolution_options(timeframe):
+        step = pd.Timedelta(seconds=queries.bucket_seconds(resolution))
+        block = queries.block_length(timeframe, resolution)
+        assert block % step == pd.Timedelta(0) and block >= step
+        assert block == step or block <= queries.MAX_SOURCE_BARS / 4 * source
+    assert queries.block_length("M1", "M1") == pd.Timedelta(days=7)
+    assert queries.block_length("M1", "M15") == 1_000 * pd.Timedelta(minutes=15)
+
+
+def test_a_view_comes_with_as_many_candles_either_side_as_asked_where_they_exist() -> None:
+    ts = pd.date_range("2026-03-02", periods=100, freq="h", tz="UTC")
+    candles = pd.DataFrame({"ts": ts})
+    half = pd.Timedelta(minutes=30)
+
+    def around(first: int, last: int, spare: int) -> list[int]:
+        # A view starts within a candle, which is then in it.
+        found = queries.candles_around(candles, (ts[first] + half, ts[last]), spare)["ts"]
+        return [ts.get_loc(found.iloc[0]), ts.get_loc(found.iloc[-1])]
+
+    assert around(40, 50, 10) == [30, 60]
+    assert around(5, 95, 10) == [0, 99]
 
 
 def test_closures_are_the_hours_the_market_was_shut_not_missing_bars() -> None:
@@ -2682,6 +2690,46 @@ def test_buckets_are_fixed_lengths_in_seconds_whatever_the_session_time_zone() -
         assert "::interval" not in sql and sql.count("make_interval(secs => %s)") == steps
 
 
+def test_reads_made_at_once_do_not_wait_for_one_another(monkeypatch) -> None:
+    import threading
+
+    import psycopg2
+    from librae.console import db
+
+    class Connection:
+        closed = False
+
+    opened, dropped = [], []
+    together = threading.Barrier(3, timeout=10)
+
+    def fetch(conn, sql, params):
+        if conn in dropped:
+            conn.closed = True
+            raise psycopg2.OperationalError("server closed the connection")
+        if sql == "together":
+            together.wait()  # passes only once three reads are running
+        return pd.DataFrame({"read": [sql]})
+
+    monkeypatch.setenv(db.DSN_ENV, "dbname=at-once")
+    monkeypatch.setattr(db, "_connect", lambda dsn: opened.append(Connection()) or opened[-1])
+    monkeypatch.setattr(db, "_fetch", fetch)
+    db.query.clear()
+    db.at_once(*(lambda n=n: db.query("together", (n,)) for n in range(3)))
+    assert len(opened) == 3
+    # Their connections serve the reads after them, and one that dropped meanwhile is replaced.
+    db.query("next")
+    assert len(opened) == 3
+    dropped.extend(opened)
+    assert db.query("later")["read"].tolist() == ["later"] and len(opened) == 4
+    # A failure is the reader's to tell of; a page that only reads ahead leaves it to its parts.
+    dropped.append(opened[-1])
+    monkeypatch.setattr(db, "_connect", lambda dsn: opened[-1])
+    with pytest.raises(psycopg2.OperationalError):
+        db.at_once(lambda: db.query("fails"))
+    db.read_ahead(lambda: db.query("fails"))
+    db.query.clear()
+
+
 def test_the_console_session_reads_in_utc(monkeypatch) -> None:
     import psycopg2
     from librae.console import db
@@ -2708,9 +2756,5 @@ def test_the_console_session_reads_in_utc(monkeypatch) -> None:
             return Cursor()
 
     monkeypatch.setattr(psycopg2, "connect", lambda dsn: Connection())
-    db._connection.clear()
-    try:
-        db._connection("dbname=fake")
-    finally:
-        db._connection.clear()
+    db._connect("dbname=fake")
     assert "SET TIME ZONE 'UTC'" in executed

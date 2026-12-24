@@ -111,13 +111,27 @@ def buckets(bars: pd.DataFrame, seconds: int) -> pd.DataFrame:
     return pd.DataFrame([(ts, *row) for ts, row in rows.items()], columns=columns)
 
 
+def symbol_facts(bars: pd.DataFrame, since: pd.Timestamp | None) -> dict[str, object]:
+    """What ``SIGNAL_SYMBOLS`` tells of a symbol whose run closed no trades, by column."""
+    return {
+        "rolled": False,
+        "median_held": None,
+        "long": False,
+        "short": False,
+        "first_bar": bars["ts"].iloc[0],
+        "last_bar": bars["ts"].iloc[-1],
+        "calendar_id": "24/7",
+        "session_mode": "regular",
+        "bars": min(len(bars), queries.MOST_BARS + 1),
+        "since": pd.NaT if since is None else since,
+    }
+
+
 def answers(
     sql: str, params: tuple, bars: pd.DataFrame, signals: pd.DataFrame
 ) -> pd.DataFrame | None:
     """What the page's reads of one symbol's bars and one type's signals return, else None."""
     bars = bars[["ts", "open", "high", "low", "close"]]
-    if sql == queries.RUN_SIZE:
-        return pd.DataFrame({"bars": [min(len(bars), params[2])]})
     if sql == queries.RUN_BARS:
         return bars
     if sql == queries.RUN_SIGNALS:

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import pandas as pd
@@ -19,8 +22,7 @@ CACHE_SECONDS = 10
 STATEMENT_TIMEOUT = "30s"
 
 
-@st.cache_resource(show_spinner=False)
-def _connection(dsn: str) -> psycopg2.extensions.connection:
+def _connect(dsn: str) -> psycopg2.extensions.connection:
     conn = psycopg2.connect(dsn)
     # The role should already be read-only; this makes the session refuse
     # writes too, so a misconfigured DSN still cannot change anything.
@@ -33,18 +35,15 @@ def _connection(dsn: str) -> psycopg2.extensions.connection:
     return conn
 
 
-def _discard(conn: psycopg2.extensions.connection) -> None:
-    conn.close()
-    _connection.clear()
+# How many open connections wait for the next query. A connection runs one query at a time, so
+# reads made at once each take their own.
+IDLE_CONNECTIONS = 4
 
 
-def _open_connection() -> psycopg2.extensions.connection:
-    dsn = os.environ[DSN_ENV]  # the entry point stops before any page runs without it
-    conn = _connection(dsn)
-    if conn.closed:
-        _discard(conn)
-        conn = _connection(dsn)
-    return conn
+@st.cache_resource(show_spinner=False)
+def _idle(dsn: str) -> list[psycopg2.extensions.connection]:
+    """The open connections no query is using; adding and taking one are atomic."""
+    return []
 
 
 def _fetch(conn: psycopg2.extensions.connection, sql: str, params: tuple[Any, ...]) -> pd.DataFrame:
@@ -58,16 +57,57 @@ def _fetch(conn: psycopg2.extensions.connection, sql: str, params: tuple[Any, ..
 @st.cache_data(ttl=CACHE_SECONDS, show_spinner=False)
 def query(sql: str, params: tuple[Any, ...] = ()) -> pd.DataFrame:
     """Run one SELECT and return its rows; results are cached for ``CACHE_SECONDS``."""
-    conn = _open_connection()
-    try:
-        return _fetch(conn, sql, params)
-    except psycopg2.OperationalError:
-        # Only a connection that dropped while idle is reopened, once; a
-        # cancelled or failing query on a live connection surfaces as is.
-        if not conn.closed:
-            raise
-        _discard(conn)
-        return _fetch(_open_connection(), sql, params)
+    dsn = os.environ[DSN_ENV]  # the entry point stops before any page runs without it
+    idle = _idle(dsn)
+    while True:
+        try:
+            conn, waited = idle.pop(), True
+        except IndexError:
+            conn, waited = _connect(dsn), False
+        try:
+            return _fetch(conn, sql, params)
+        except psycopg2.OperationalError:
+            # Only a connection that dropped while idle is replaced; a cancelled or failing
+            # query on a live connection surfaces as is.
+            if not (waited and conn.closed):
+                raise
+        finally:
+            if not conn.closed:
+                if len(idle) < IDLE_CONNECTIONS:
+                    idle.append(conn)
+                else:
+                    conn.close()
+
+
+@st.cache_resource(show_spinner=False)
+def _workers() -> ThreadPoolExecutor:
+    return ThreadPoolExecutor(2, thread_name_prefix="console-worker")
+
+
+def at_once(*work: Callable[[], object]) -> None:
+    """Do reads that do not wait for one another at once, each then found in its cache.
+
+    A page otherwise waits for a round trip to the database per query.
+    """
+    with ThreadPoolExecutor(len(work), thread_name_prefix="console-reader") as readers:
+        for done in [readers.submit(each) for each in work]:
+            done.result()
+
+
+def read_ahead(*work: Callable[[], object]) -> None:
+    """``at_once`` for a page about to draw the parts that need these reads. A part whose read
+    failed reads it itself, and says so where it fails again."""
+    with contextlib.suppress(psycopg2.Error):
+        at_once(*work)
+
+
+def later[T](work: Callable[[], T]) -> Future[T]:
+    """Start a slow measurement away from the page, which answers its reader meanwhile.
+
+    Streamlit runs one script at a time for a reader, and a part of a page that is asked to
+    draw again waits for the one that is running. ``work`` must not draw.
+    """
+    return _workers().submit(work)
 
 
 SETTLED_SECONDS = 3600

@@ -3,7 +3,7 @@
 //   node chart_harness.js chart.js < steps.json
 //
 // Each step is [name, value]: "render" a spec, "view" a logical range as the reader's own pan or
-// zoom does, "click" on the object with an id. Prints the component values sent and, after each
+// zoom does, "press" and "release" the pointer, "click" on the object with an id. Prints the component values sent and, after each
 // step, the logical range in view.
 const fs = require("fs");
 const vm = require("vm");
@@ -52,7 +52,7 @@ const element = (id) => ({
 const elements = {};
 const window = {
   LightweightCharts: { createChart: () => chart, createSeriesMarkers: () => quiet, CrosshairMode: {}, LineStyle: {} },
-  addEventListener: (_, call) => { listeners.message = call; },
+  addEventListener: (kind, call) => { listeners[kind] = call; },
   parent: {
     postMessage: ({ type, value }) => {
       if (type === "streamlit:setComponentValue") sent.push(value);
@@ -76,6 +76,10 @@ for (const [name, value] of JSON.parse(fs.readFileSync(0, "utf8"))) {
   } else if (name === "view") {
     listeners["plot:mousedown"]();
     set({ from: value[0], to: value[1] });
+  } else if (name === "press") {
+    listeners["plot:pointerdown"]();
+  } else if (name === "release") {
+    listeners.pointerup();
   } else {
     clicked({ hoveredObjectId: value ?? undefined });
   }

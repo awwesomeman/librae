@@ -92,18 +92,8 @@ def with_signal_runs(query: Callable[..., pd.DataFrame]) -> Callable[..., pd.Dat
                     "symbol": SYMBOL,
                     "positive": [len(signals[name]) for name in sorted(signals)],
                     "negative": 0,
-                    "rolled": False,
+                    **signal_reference.symbol_facts(bars, bars["ts"].iloc[0]),
                 }
-            )
-        if sql == queries.SIGNAL_TRADES:
-            return pd.DataFrame({"median_held": [None], "long": False, "short": False})
-        if sql in (queries.FIRST_DECISION, queries.FIRST_BAR):
-            return bars[["ts"]].head(1).reset_index(drop=True)
-        if sql == queries.LATEST_MARKS:
-            return (
-                bars[["ts", "close"]]
-                .tail(1)
-                .assign(symbol=SYMBOL, calendar_id="24/7", session_mode="regular")
             )
         fired = signals[params[2]] if sql in (queries.RUN_SIGNALS, queries.SIGNAL_BARS) else ()
         read = signal_reference.answers(

@@ -21,6 +21,14 @@ def _app_test_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _signals_measured_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Signal page waits for its slow measurements instead of looking for them again."""
+    from librae.console.views import signals
+
+    monkeypatch.setattr(signals, "PATIENCE", APP_TEST_TIMEOUT)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_settled_cache() -> None:
     """Tests swap ``db.query`` for their own rows; a settled read must not outlive one."""
     from librae.console import db
