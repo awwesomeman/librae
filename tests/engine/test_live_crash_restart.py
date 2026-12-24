@@ -5,7 +5,8 @@ repeated with the process dying at every point it reads or writes one of
 them, then started again on the same bar, and the broker's own record says
 what was sent. No order is sent twice, whatever the strategy decides without
 looking at its position; one that never went out is named in an alert; and
-one whose outcome nobody knows halts the account.
+one whose outcome nobody knows halts the account. The table of position
+events, written after the checkpoint, ends with each fill once.
 
 An error the process survives is held to the same: the next poll finds the
 orders of the failed one already out.
@@ -21,9 +22,11 @@ import pandas as pd
 import pytest
 from librae import Backtest
 from librae.core.cost_model import CostModel
+from librae.core.executor import PositionEvent
 from librae.core.market_data import FeatureBatch
 from librae.core.run_config import ExecutionPolicy, RiskPolicy
 from librae.core.strategy import Context, OrderIntent, PortfolioWeights, Strategy
+from librae.core.utils import make_event_id
 from librae.live.alerts import Alerts
 from librae.live.executor import BrokerUnavailableError
 from librae.live.state import (
@@ -129,6 +132,9 @@ class _World:
         self.read: dict[int, dict[str, int]] = {}
         self._available: dict[tuple[str, int], datetime] = {}
         self.audited: Counter[tuple[str, int]] = Counter()
+        # The table of position events: like the database, it keeps the first
+        # row of an event id and time, and adds one of another time.
+        self.recorded_events: dict[tuple[str, datetime], PositionEvent] = {}
         self.alerts: list[dict] = []
         self.events: list = []
         self.starts = 0
@@ -276,6 +282,14 @@ class _World:
 
         audit.durable_ohlcv_delivery = self._durable_audit
 
+        def record(event: PositionEvent, sequence: int) -> None:
+            world.reach("record", OSError)
+            event_id = make_event_id(world.trader._run_id, sequence)
+            world.recorded_events.setdefault((event_id, event.ts), event)
+            world.reach("recorded", OSError)
+
+        record.durable_position_event_delivery = True
+
         def batch_features(batch: FeatureBatch):
             read = {
                 subscription: batch.market_data.history(subscription)
@@ -311,6 +325,7 @@ class _World:
             state_store=self.store,
             clock=lambda: world.now,
             on_ohlcv=audit,
+            on_position_event=record,
             on_runtime_event=self.events.append,
             alerts=alerts,
         )
@@ -375,6 +390,22 @@ class _World:
         per_decision = Counter((bar, symbol, effect) for bar, symbol, effect, _ in self.sent)
         return any(times > 1 for times in per_decision.values())
 
+    def misrecorded(self) -> object:
+        """What is wrong with the table of position events, if anything.
+
+        Every fill the run holds is in it once, under an id of its own.
+        """
+        ids = Counter(event_id for event_id, _ in self.recorded_events)
+        filled: Counter[str] = Counter()
+        for event in self.recorded_events.values():
+            bought = (event.side == "long") == (event.event_type in ("open", "add"))
+            filled[event.symbol] += event.fill_quantity if bought else -event.fill_quantity
+        if max(ids.values(), default=1) > 1:
+            return "an id twice", ids
+        if filled != self.positions:
+            return "not the fills", filled, self.positions
+        return None
+
     def off_the_book(self) -> bool:
         """Whether the run holds other positions than its broker."""
         ledger = {
@@ -422,6 +453,32 @@ def _sweep(
     for at, (bar, point) in enumerate(_clean(script, **run).points, start=1):
         if bar == on:
             yield f"{at} {point}", _World(script, **{kind: at}, fails_for=fails_for, **run).run()
+
+
+@pytest.mark.parametrize(
+    ("decision", "slow", "kind"),
+    [
+        ("reversal", False, "dies_at"),
+        ("reversal", True, "dies_at"),
+        ("two symbols", False, "dies_at"),
+        ("reversal", False, "fails_at"),
+    ],
+)
+def test_each_fill_is_recorded_once_wherever_a_poll_stops(decision, slow, kind) -> None:
+    """The next fill, too, takes a number no other had."""
+    script = {**_DECISIONS[decision], _NEXT: [_close("AAA", 1.0)]}
+    run = {"slow": slow, "polls": [*_POLLS[slow], _NEXT, _NEXT, _NEXT]}
+    clean = _clean(script, **run)
+    assert clean.misrecorded() is None
+    wrong: dict[str, object] = {}
+
+    for point, world in _sweep(kind, script, **run):
+        if world.misrecorded():
+            wrong[point] = world.misrecorded()
+        elif kind == "fails_at" and "record" in point and world.sent != clean.sent:
+            wrong[point] = ("a refused record moved an order", world.sent)
+
+    assert wrong == {}
 
 
 @pytest.mark.parametrize(

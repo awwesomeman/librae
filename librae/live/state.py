@@ -15,6 +15,7 @@ from math import isfinite
 from typing import Literal, Protocol
 
 from librae.core import EPSILON
+from librae.core.executor import PositionEvent
 from librae.core.market_data import MarketDataSubscription
 from librae.core.run_config import LiveMode
 from librae.core.strategy import (
@@ -51,7 +52,7 @@ def _timestamps_from_dict(raw: dict, *, field: str) -> dict[str, datetime]:
 # Bump whenever this document or a persisted nested dataclass changes shape
 # or meaning. Old checkpoints are deliberately rejected instead of silently
 # defaulted.
-_STATE_SCHEMA_VERSION = 41
+_STATE_SCHEMA_VERSION = 42
 # The one exception: previous versions that lack only fields no build writing
 # them recorded, which load empty, as that build's own restart would. Each bump
 # decides afresh which of its previous versions are additive in the same way.
@@ -65,8 +66,10 @@ _STATE_SCHEMA_VERSION = 41
 # roll left flat stays flat, as their own restart leaves it. Versions 36 to 40
 # lack ``funding_bars``, which none of them recorded and only a sim has; loaded
 # empty, a settlement unpaid at the restart is charged on the first bar after
-# it, as their own restart charges it.
-_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS: tuple[int, ...] = (36, 37, 38, 39, 40)
+# it, as their own restart charges it. Versions 36 to 41 lack
+# ``pending_position_events``, which none of them recorded; loaded empty, an
+# event undelivered at the restart is lost, as their own restart loses it.
+_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS: tuple[int, ...] = (36, 37, 38, 39, 40, 41)
 
 
 def normalize_runtime_revision(
@@ -146,6 +149,17 @@ def _validate_quantities(symbol: str, raw: Mapping[str, object]) -> None:
             f"position {symbol!r} queues an exit of {queued!r}, which is not a positive "
             f"quantity up to its {held!r}"
         )
+
+
+def _position_event_to_dict(event: PositionEvent) -> dict:
+    return asdict(event) | {
+        "ts": event.ts.isoformat(),
+        "entry_at": event.entry_at.isoformat() if event.entry_at else None,
+    }
+
+
+def _position_event_from_dict(raw: dict) -> PositionEvent:
+    return PositionEvent(**raw | {"ts": _to_utc(raw["ts"]), "entry_at": _to_utc(raw["entry_at"])})
 
 
 def _pending_decision_to_dict(decision: StrategyDecision) -> dict:
@@ -541,7 +555,12 @@ class LiveRuntimeState:
     pending_traded_notional: float = 0.0
     status_window_equity: float = 0.0
     trade_count: int = 0
+    # The number of the last position event of a fill this checkpoint holds.
     event_sequence: int = 0
+    # Live only: those events a sink that takes one twice has not accepted, each
+    # with its number, oldest first. Lands with the fills themselves, so a crash
+    # before the sink has them offers them again rather than losing them.
+    pending_position_events: list[tuple[PositionEvent, int]] = field(default_factory=list)
     period_index: int = 0
     status_period_count: int = 0
     halted: bool = False
@@ -679,6 +698,10 @@ class LiveRuntimeState:
             "status_window_equity": self.status_window_equity,
             "trade_count": self.trade_count,
             "event_sequence": self.event_sequence,
+            "pending_position_events": [
+                {"sequence": sequence, "event": _position_event_to_dict(event)}
+                for event, sequence in self.pending_position_events
+            ],
             "period_index": self.period_index,
             "status_period_count": self.status_period_count,
             "halted": self.halted,
@@ -818,6 +841,14 @@ class LiveRuntimeState:
             status_window_equity=float(raw["status_window_equity"]),
             trade_count=int(raw["trade_count"]),
             event_sequence=int(raw["event_sequence"]),
+            pending_position_events=(
+                [
+                    (_position_event_from_dict(item["event"]), int(item["sequence"]))
+                    for item in raw["pending_position_events"]
+                ]
+                if schema_version > 41
+                else []
+            ),
             period_index=int(raw["period_index"]),
             status_period_count=int(raw["status_period_count"]),
             halted=bool(raw["halted"]),
