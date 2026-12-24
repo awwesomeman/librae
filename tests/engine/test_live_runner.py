@@ -359,19 +359,13 @@ class TestLiveExecutor:
         assert sent_signal["side"] == expected_order_side
         assert sent_signal["quantity"] == 2.0
         assert sent_signal["order_type"] == "market"
-        assert sent_signal["client_order_id"]  # non-empty, deterministic per event
+        assert sent_signal["client_order_id"] == request.client_order_id
 
     @pytest.mark.parametrize("event_type", ["open", "add", "reduce", "close"])
-    @pytest.mark.parametrize("symbol", ["BTCUSDT", "ETHUSDT"])
-    def test_client_order_id_stays_within_broker_length_limit(self, symbol, event_type):
-        """The readable id alone can already exceed Binance's 36-char limit
-        for ordinary symbols, regardless of strategy_name."""
-        ex = LiveExecutor(
-            _zero_cost_model(),
-            simulation=False,
-            strategy_name="a_reasonably_long_strategy_name",
-            order_adapter=MagicMock(),
-        )
+    @pytest.mark.parametrize("symbol", ["BTCUSDT", "BTC/USDT:USDT", "A" * 40])
+    def test_equal_orders_get_their_own_ids_that_a_venue_accepts(self, symbol, event_type):
+        """A long symbol gives way to the end that tells the orders apart."""
+        ex = LiveExecutor(_zero_cost_model(), simulation=False, order_adapter=MagicMock())
         event = PositionEvent(
             ts=datetime(2025, 1, 1, tzinfo=UTC),
             symbol=symbol,
@@ -386,9 +380,9 @@ class TestLiveExecutor:
             slippage=0.0,
             tax=0.0,
         )
-        request = ex.request_from_event(event, sequence=3)
-        assert 1 <= len(request.client_order_id) <= 36
-        assert re.fullmatch(r"[a-zA-Z0-9_-]+", request.client_order_id)
+        ids = {ex.request_from_event(event, sequence=3).client_order_id for _ in range(100)}
+        assert len(ids) == 100
+        assert all(re.fullmatch(r"[a-zA-Z0-9_-]{1,36}", client_order_id) for client_order_id in ids)
 
     def test_submit_order_raises_a_broker_error_for_the_caller_to_resolve(self):
         mock_adapter = MagicMock()
@@ -3253,6 +3247,31 @@ class TestLiveTrader:
         # WHY: next-bar execution — buy queued at bar 0, fills at bar 1.
         # Bar 1: held=0 (just entered). Bar 2: held=1. Bar 3: held=2.
         assert periods_held_values == [0, 1, 2]
+
+    def test_a_bar_passed_while_halted_counts_as_held(self):
+        """A strategy that exits after so many bars would else exit late after a reset."""
+        held: list[int] = []
+
+        class Hold(Strategy):
+            def on_bar(self, ctx: Context) -> list[OrderIntent]:
+                if (position := ctx.positions.get(ctx.symbol)) is None:
+                    return [OrderIntent(action="long", symbol=ctx.symbol, quantity=1.0)]
+                held.append(position.periods_held)
+                return []
+
+        hours = iter(range(1, 5))
+        runner = make_live_runner(
+            strategy=Hold(),
+            fetcher=lambda *_args, **_kwargs: _make_ohlcv_df(n=5, start_hour=next(hours)),
+        )
+        runner._poll_cycle()
+        runner._poll_cycle()
+        runner.halt()
+        runner._poll_cycle()
+        runner.reset_halt()
+        runner._poll_cycle()
+
+        assert held == [0, 2]
 
     def test_entry_and_exit_are_announced_to_the_strategy_channel(self):
         call_num = 0
@@ -8544,7 +8563,6 @@ class TestMultiAdapterRouting:
             {"BTCUSDT": _zero_cost_model(), "MU": _zero_cost_model()},
             simulation=False,
             order_adapter={"BTCUSDT": crypto, "MU": ibkr},
-            strategy_name="test",
         )
 
         assert executor.get_order_adapter("BTCUSDT") is crypto
