@@ -842,8 +842,8 @@ def test_over_time_the_differences_are_added_up_and_listed_by_quarter(most, monk
     # The heading counts the quarters that have enough signals to be drawn, and only those.
     told = [row for row in table[:-1] if "±" in row[2]]
     higher = sum(row[2].startswith("+") for row in told)
-    assert told and f">Higher than the average bar in {higher} of {len(told)} quarters<" in text
-    assert "one alone seldom shows a clear difference" in text
+    assert told and f">Higher than the average bar in {higher} of {len(told)} quarters, " in text
+    assert "• Only quarters with enough signals count; clearly: by more than its ±" in text
 
     # The view stays while another signal is measured, when its control is not there.
     done = signals_view._done
@@ -858,6 +858,29 @@ def test_over_time_the_differences_are_added_up_and_listed_by_quarter(most, monk
     assert "Average price change after a signal" in _page_text(app)
 
 
+@pytest.mark.parametrize(
+    ("differences", "said"),
+    [
+        ([1.0, 2.0, -2.0], "Higher than the average bar in 2 of 3 years, clearly in none"),
+        ([1.0, 2.1, -2.0], "Higher than the average bar in 2 of 3 years, clearly in 1"),
+        (
+            [2.1, 2.1, -2.1],
+            "Higher than the average bar in 2 of 3 years, clearly in 2; clearly lower in 1",
+        ),
+        (
+            [1.0, -2.1, -2.1],
+            "Higher than the average bar in 1 of 3 years, clearly in none; clearly lower in 2",
+        ),
+        ([], "Too few signals to compare one year with another"),
+    ],
+)
+def test_the_periods_whose_difference_is_clear_are_counted_either_way(differences, said) -> None:
+    from librae.console.views import signals
+
+    periods = pd.DataFrame({"difference": differences, "error": 2.0})
+    assert signals._by_period(periods, "year") == said
+
+
 def test_a_period_with_few_signals_only_says_how_many(monkeypatch) -> None:
     bars, _ = sample("run-signal-random")
     bars = bars.head(24 * 120)  # January to April, by month
@@ -868,7 +891,7 @@ def test_a_period_with_few_signals_only_says_how_many(monkeypatch) -> None:
     (table,) = _figure_rows(app)
     _, bars = json.loads(app.get("plotly_chart")[0].proto.spec)["data"]
     assert [each[0] for each in bars["customdata"]] == ["2026-02"]
-    assert " of 1 month<" in _page_text(app)
+    assert " of 1 month, clearly in " in _page_text(app)
     assert table[0][1:] == ["0", "–"] and "±" in table[1][2]
     assert table[2][1:] == ["5", "Too few signals"] and "±" in table[-1][2]
 

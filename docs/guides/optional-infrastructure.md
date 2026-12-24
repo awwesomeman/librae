@@ -540,8 +540,9 @@ fades. **Over time** is for whether the change was there all along, or only for 
 - The line is not a profit: windows of nearby signals overlap, and nothing is traded or paid.
 - The bars below it, on the same time axis, and the table have the average difference by calendar
   year in the console's time zone, by quarter for a run shorter than three years and by month for
-  one shorter than nine months. The line under the title counts the periods above the average bar.
-  One with too few signals has no bar, is not counted, and only says how many it has.
+  one shorter than nine months. The line under the title counts the periods above the average bar
+  and those whose difference is clear, larger than its ±, either way. One with too few signals has
+  no bar, is not counted, and only says how many it has.
 
 Every ± on the page, the shade and the bars' whiskers are half a 95% confidence interval, 1.96
 standard errors. The line under a chart's title reads it at the chosen number of bars alone; the

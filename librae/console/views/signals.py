@@ -1142,6 +1142,21 @@ def _spread(
     _panel_note("Lines on top: the average solid, the median dotted.")
 
 
+def _by_period(periods: pd.DataFrame, unit: str) -> str:
+    """In how many of the periods with enough signals price did better than after the average bar,
+    and in how many the difference is clear, either way."""
+    if periods.empty:
+        return f"Too few signals to compare one {unit} with another"
+    difference, count = periods["difference"], len(periods)
+    clear = difference.abs() > periods["error"]
+    higher, lower = (int((clear & side).sum()) for side in (difference > 0, difference < 0))
+    text = (
+        f"Higher than the average bar in {(difference > 0).sum()} of {count} "
+        f"{unit}{'' if count == 1 else 's'}, clearly in {higher or 'none'}"
+    )
+    return f"{text}; clearly lower in {lower}" if lower else text
+
+
 def _over_time(reading: _Reading, windows: queries.Windows, until: pd.DataFrame, key: str) -> None:
     """Whether the signals were followed by more or less than the average bar all along."""
     horizon, facts, (since, _) = reading.horizon, reading.facts, _spans(reading)
@@ -1153,7 +1168,8 @@ def _over_time(reading: _Reading, windows: queries.Windows, until: pd.DataFrame,
         "Each signal’s price change less the average bar’s until then, added up",
         "Until then: only what had already happened when the signal came",
         "Not a profit: nearby signals share bars, and trading costs are left out",
-        f"Only {unit}s with enough signals count, and one alone seldom shows a clear difference",
+        f"Only {unit}s with enough signals count; clearly: by more than its ±, as about 1 in 20 "
+        "is by chance",
     )
     enough = queries.enough_before(until, horizon, _every(reading))
     line = queries.over_time(windows, until, enough)
@@ -1165,13 +1181,7 @@ def _over_time(reading: _Reading, windows: queries.Windows, until: pd.DataFrame,
     decimals = _decimals(rows["error"].iloc[-1])
     each = rows[:-1].assign(starts=periods.edges[:-1], ends=periods.edges[1:])
     each = each[each["apart"] >= queries.FEW_SIGNALS]
-    if each.empty:
-        result = f"Too few signals to compare one {unit} with another"
-    else:
-        result = (
-            f"Higher than the average bar in {(each['difference'] > 0).sum()} of {len(each)} "
-            f"{unit}{'' if len(each) == 1 else 's'}"
-        )
+    result = _by_period(each, unit)
     _panel_head(title, result, explanation=explanation)
     ts = pd.DatetimeIndex(line["ts"])
     first, last = periods.of(ts[[0, -1]])
