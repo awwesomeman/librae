@@ -29,6 +29,7 @@ class _PositionSink:
 
     def __init__(self) -> None:
         self.accepted: list[tuple[str, int]] = []
+        self.events: list = []
         self.fail = False
         self.refused: set[int] = set()
 
@@ -36,6 +37,7 @@ class _PositionSink:
         if self.fail or sequence in self.refused:
             raise OSError(OUTAGE)
         self.accepted.append((event.symbol, sequence))
+        self.events.append(event)
 
 
 def _fill_as_the_store_drops(adapter, outage) -> None:
@@ -347,6 +349,47 @@ class TestPositionEventBacklog:
         assert _dropped(events) == []
         assert trader.position_event_delivery_degraded is False
         assert len(_titled(alerts, "position events")) == 1
+
+    def test_a_restart_offers_what_the_sink_refused_under_the_same_numbers(self, caplog):
+        adapter = _resting_adapter()
+        sink = _PositionSink()
+        trader, _, _ = _trader(adapter, on_position_event=sink)
+        sink.fail = True
+        _fill_both(trader, adapter)
+        refused = list(trader._pending_position_events)
+        trader._close()
+        assert "kept for the next start" in caplog.text
+
+        sink.fail = False
+        restarted, _, _ = _trader(adapter, on_position_event=sink, state_store=trader._state_store)
+        restarted._poll_cycle()
+
+        assert sink.accepted == [("AAA", 1), ("BBB", 2)]
+        assert sink.events == [event for event, _ in refused]
+        assert restarted._pending_position_events == []
+
+    def test_a_sink_that_asks_for_no_retry_is_offered_no_event_or_number_twice(self):
+        """The event of the call the process died in is lost, and its number with it."""
+        adapter = _resting_adapter()
+        offered: list[tuple[str, int]] = []
+
+        def dies(event, sequence: int) -> None:
+            offered.append((event.symbol, sequence))
+            raise KeyboardInterrupt
+
+        trader, _, _ = _trader(adapter, on_position_event=dies)
+        with pytest.raises(KeyboardInterrupt):
+            _fill_both(trader, adapter)
+
+        restarted, _, _ = _trader(
+            adapter,
+            on_position_event=lambda event, sequence: offered.append((event.symbol, sequence)),
+            state_store=trader._state_store,
+        )
+        restarted._poll_cycle()
+        restarted._poll_cycle()
+
+        assert offered == [("AAA", 1), ("BBB", 2)]
 
     def test_a_backlog_under_the_bound_drops_nothing(self):
         adapter = _resting_adapter()

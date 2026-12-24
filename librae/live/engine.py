@@ -7,6 +7,7 @@ factories belong outside the engine.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import os
 import signal
@@ -1287,8 +1288,9 @@ class LiveTrader:
         self._account_lease_acquired = False
         self._restored_state = False
         self._on_runtime_event = on_runtime_event
-        # Before the restore, which refills it from the checkpoint.
+        # Before the restore, which refills them from the checkpoint.
         self._pending_ohlcv: list[PendingOhlcvDelivery] = []
+        self._pending_position_events: list[tuple[PositionEvent, int]] = []
         continued_from: str | None = None
         if self._state_store is not None:
             restored = self._state_store.load(self._state_key)
@@ -1330,7 +1332,6 @@ class LiveTrader:
         self._durable_position_event_delivery = (
             getattr(position_sink, "durable_position_event_delivery", False) is True
         )
-        self._pending_position_events: list[tuple[PositionEvent, int]] = []
         self._position_event_delivery_degraded = False
         # Poll cycles in which the head of the queue was refused in a row.
         self._head_position_event_failures = 0
@@ -1632,6 +1633,15 @@ class LiveTrader:
         ]
 
     def _snapshot_state(self) -> LiveRuntimeState:
+        # A fill waits here for the checkpoint that holds it before its events
+        # go out, so that checkpoint carries them too, numbered as
+        # ``_publish_action_results`` will. A simulation sends them first.
+        unpublished = [event for result in self._unpublished_results for event in result.events]
+        undelivered: list[tuple[PositionEvent, int]] = []
+        if not self._executor.simulation:
+            undelivered += self._pending_position_events
+            if self._durable_position_event_delivery:
+                undelivered += zip(unpublished, itertools.count(self._event_sequence + 1))
         return LiveRuntimeState(
             state_key=self._state_key,
             run_id=self._run_id,
@@ -1669,7 +1679,8 @@ class LiveTrader:
             pending_traded_notional=self._pending_traded_notional,
             status_window_equity=self._status_window_equity,
             trade_count=self._trade_count,
-            event_sequence=self._event_sequence,
+            event_sequence=self._event_sequence + len(unpublished),
+            pending_position_events=undelivered,
             period_index=self._period_index,
             status_period_count=self._status_period_count,
             halted=self._halted,
@@ -1776,6 +1787,7 @@ class LiveTrader:
             raise ValueError(f"{str(exc).rstrip('.')}. {book}") from exc
         self._run_id = state.run_id
         self._load_state(state)
+        self._pending_position_events = list(state.pending_position_events)
         for symbol, bars in self._funding_bars.items():
             if symbol in state.last_execution_bar_ts and not bars:
                 # Only a checkpoint from before they were kept has none.
@@ -2217,10 +2229,11 @@ class LiveTrader:
     # faster than the shortest default poll does.
     DECISION_RETRY_SECONDS = 5
 
-    # The retry queue is in memory, one event per fill, so this sits far above
-    # what a book trades through an outage. Reaching it means the sink keeps
-    # refusing something, and the oldest event is dropped so one it never
-    # accepts cannot hold back every later one.
+    # The retry queue, one event per fill, is in memory and in every live
+    # checkpoint, and this sits far above what a book trades through an
+    # outage. Reaching it means the sink keeps refusing something, and the
+    # oldest event is dropped so one it never accepts cannot hold back every
+    # later one.
     MAX_PENDING_POSITION_EVENTS = 1_000
 
     # Poll cycles the head event may be refused before it is dropped, so one
@@ -4410,7 +4423,11 @@ class LiveTrader:
                 logger.exception("Flushing position events at shutdown failed")
         if self._pending_position_events:
             logger.error(
-                "Dropped position events at shutdown, the sink still refusing them: %s",
+                "%s, the sink still refusing them: %s",
+                "Dropped position events at shutdown"
+                if self._executor.simulation
+                # Its checkpoint has held each since the fill was booked.
+                else "Position events kept for the next start",
                 "; ".join(
                     f"sequence {sequence} ({event.symbol} {event.event_type} at "
                     f"{event.ts.isoformat()})"

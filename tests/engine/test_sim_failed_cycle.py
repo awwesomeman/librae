@@ -174,6 +174,45 @@ _EVERY_BAR = [_hour(hour) for hour in range(1, _BARS + 1)]
 _CAUGHT_UP = [_hour(1), _hour(5), _hour(6)]
 
 
+class _Noting(_Store):
+    """Notes how far the fills each save holds had been offered, and any it holds as undelivered."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.offered: list[int] = []
+        self.noted: list[tuple[int, int, list]] = []
+
+    def save(self, state, orders=()) -> None:
+        undelivered = state.to_dict().get("pending_position_events", [])
+        self.noted.append((state.event_sequence, len(self.offered), undelivered))
+        super().save(state, orders)
+
+
+@pytest.mark.parametrize("refuses", [False, True])
+def test_a_sim_offers_its_fills_before_the_checkpoint_and_keeps_none_there(refuses) -> None:
+    """Whether or not a sink that takes an event twice has accepted them."""
+    store = _Noting()
+    sim = _Pair(grouped=False, store=store)
+
+    def offer(_event, sequence: int) -> None:
+        store.offered.append(sequence)
+        if refuses:
+            raise _Refused
+
+    sim.runner._on_position_event = offer
+    sim.runner._durable_position_event_delivery = True
+    sim.finish(_EVERY_BAR)
+
+    assert sim.failures == 0
+    fills = sim.runner._event_sequence
+    assert fills > 2
+    if not refuses:
+        assert store.offered == list(range(1, fills + 1))
+        assert all(offered == held for held, offered, _ in store.noted)
+    assert store.noted[-1][0] == fills
+    assert all(undelivered == [] for *_, undelivered in store.noted)
+
+
 @pytest.mark.parametrize(
     ("grouped", "polls"),
     [
@@ -422,6 +461,7 @@ def test_every_checkpoint_field_comes_back_from_the_last_checkpoint() -> None:
         "pending_decision": [OrderIntent(symbol="PERP", action="close")],
         "funding_bars": {symbol: {_hour(1): None} for symbol in _SYMBOLS},
         "prev_equity_base": 0.5,
+        "pending_position_events": [],  # a sim keeps none there
     }
     for number, field in enumerate(fields(LiveRuntimeState), start=1):
         had = getattr(own, field.name)
