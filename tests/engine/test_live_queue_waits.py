@@ -18,6 +18,7 @@ from librae.core.run_config import RuntimePolicy
 from librae.core.strategy import Context, OrderIntent, Strategy
 from librae.core.trading_calendar import period_close
 from librae.live.alerts import Alerts
+from librae.live.engine import _LiveSwitch
 from librae.live.state import MemoryLiveStateStore, StateStoreUnavailableError
 
 from tests.engine.live_factories import (
@@ -118,12 +119,13 @@ class _Run:
 
     def frame(self, symbol: str) -> pd.DataFrame:
         starts = [start for start in self.starts if self.closed(start, symbol) <= self.now]
+        closes = [100.0 + number for number in range(len(starts))]
         return _make_ohlcv_df(len(starts)).assign(
             ts=starts,
-            open=100.0,
-            high=100.0,
-            low=100.0,
-            close=100.0,
+            open=closes,
+            high=closes,
+            low=closes,
+            close=closes,
             available_at=[self.closed(start, symbol) for start in starts],
         )
 
@@ -382,6 +384,64 @@ def test_an_outage_that_ends_late_in_a_poll_still_outdates_the_entry() -> None:
     assert run.dropped() == ["AAA"]
 
 
+def test_an_outage_met_at_the_placement_and_over_in_the_same_poll_outdates_the_entry() -> None:
+    """The close fills at 05:01, the write before the entry's placement fails, and the
+    drawdown check on the bar that just closed writes again."""
+    decided_on = _utc(2026, 11, 11, 3)
+    run = _Run(ALWAYS, decided_on, REVERSAL)
+    run.until(decided_on)
+    save, failed = run.store.save, []
+
+    def fail_the_placement(state, orders=()) -> None:
+        if not failed and any(
+            row.request.position_effect == "open" and row.placement_attempted for row in orders
+        ):
+            failed.append(run.now)
+            raise StateStoreUnavailableError("save")
+        save(state, orders)
+
+    run.store.save = fail_the_placement  # type: ignore[method-assign]
+    run.fills = float("inf")
+    with pytest.raises(StateStoreUnavailableError):
+        run.poll(_utc(2026, 11, 11, 5, 1))
+    assert failed and not run.trader._checkpoint_failing
+
+    run.poll(_utc(2026, 11, 11, 5, 2))
+
+    assert [effect for _, effect, _ in run.sent[1:]] == ["close"]
+    assert run.dropped() == ["AAA"]
+
+
+@pytest.mark.parametrize(
+    ("down", "sent"),
+    [
+        ([_utc(2026, 11, 11, 5, 30)], ["AAA"]),
+        ([_utc(2026, 11, 11, 5, 30), _utc(2026, 11, 11, 6, 30)], []),
+    ],
+    ids=["over before the switch", "past the switch"],
+)
+def test_an_outage_holds_an_entry_that_waits_for_a_switch_only_from_the_switch(down, sent) -> None:
+    """BBB's contract switches at 06:00, and AAA's entry, queued with it at 04:01, waits for it."""
+    decided_on = _utc(2026, 11, 11, 3)
+    run = _Run(ALWAYS, decided_on, [OrderIntent(action="long", symbol="AAA", quantity=5.0)])
+    run.trader._live_switches = lambda starts: (  # type: ignore[method-assign]
+        {"BBB": _LiveSwitch("BBB202612", _utc(2026, 11, 11, 6))} if "BBB" in starts else {}
+    )
+    run.until(decided_on)
+    assert run.trader._active_orders and run.sent == []
+
+    run.store.down = True
+    for now in down:
+        with pytest.raises(StateStoreUnavailableError):
+            run.poll(now)
+    run.store.down, run.fills = False, float("inf")
+    run.poll(down[-1] + timedelta(minutes=1))
+    run.poll(_utc(2026, 11, 11, 6, 40))
+
+    assert [symbol for symbol, _, _ in run.sent] == sent
+    assert run.dropped() == ["AAA"] * (1 - len(sent))
+
+
 def test_an_outage_that_ended_does_not_outdate_an_entry_that_then_waits() -> None:
     """The store is back on Sunday; the close it held up fills on Tuesday."""
     run = _held_by_an_outage(WEEKEND, _utc(2026, 11, 6, 14, 30), REVERSAL)
@@ -451,3 +511,35 @@ def test_a_flatten_goes_ahead_of_the_drop(fails) -> None:
     assert run.trader._halted
     assert run.dropped() == []
     assert "decision_skipped" not in {alert["kind"] for alert in run.alerts}
+
+
+@pytest.mark.parametrize("stop", ["request_halt", "request_flatten"])
+def test_the_outage_is_forgotten_with_the_queue_it_held(stop) -> None:
+    """So it cannot outdate a queue planned after the account trades again."""
+    run = _held_by_an_outage(WEEKEND, _utc(2026, 11, 6, 14, 30), REVERSAL)
+    run.store.down = False
+    getattr(run.trader, stop)("drill")
+
+    run.poll(_utc(2026, 11, 9, 21, 1))
+    run.poll(_utc(2026, 11, 9, 21, 2))
+
+    assert run.trader._halted and run.trader._active_orders == []
+    assert run.trader._store_failed_at is None
+    assert run.dropped() == []
+
+
+def test_a_queue_is_not_held_back_by_a_failure_from_before_it_was_planned() -> None:
+    """With ``decide_at`` a decision can follow a failed audit write in the same poll."""
+    decided_on = _utc(2026, 11, 11, 3)
+    run = _Run(ALWAYS, decided_on, REVERSAL)
+    decide = run.trader._strategy.on_bar
+
+    def fail_then_decide(ctx: Context):
+        run.trader._store_failed_at = run.now
+        return decide(ctx)
+
+    run.trader._strategy.on_bar = fail_then_decide  # type: ignore[method-assign]
+    run.until(decided_on)
+
+    assert len(run.trader._active_orders) == 2
+    assert run.trader._store_failed_at is None

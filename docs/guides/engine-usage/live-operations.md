@@ -146,12 +146,12 @@ drop the store does not take fails the start, recording nothing.
 
 A running process drops the same entries (reason `held_by_store_outage`) when a
 state store outage held them back until their symbol, by its calendar, had
-completed a newer bar for the strategy to decide on; a group goes whole once
-one of its legs is outdated. The first poll whose store answers drops them
-before it sends anything, and one whose drop the store does not take sends
-nothing. An entry the outage did not hold back is never dropped for its age:
-over a closed market, behind an order still working or between slow polls it
-waits its turn.
+completed a newer bar for the strategy to decide on; the unsent entries of a
+group go together once one of them is outdated. The first poll whose store
+answers drops them before it sends anything, and one whose drop the store does
+not take sends nothing. An entry the outage did not hold back is never dropped
+for its age: over a closed market, behind an order still working, for a
+contract switch or between slow polls it waits its turn.
 
 The `broker_orders` row's `error` keeps what a
 failed placement raised: the venue's reason for a definite refusal, which is
