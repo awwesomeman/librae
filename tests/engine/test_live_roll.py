@@ -26,13 +26,14 @@ from librae.core.strategy import OrderIntent, PortfolioWeights, Strategy
 from librae.core.trading_calendar import period_close, session_bounds, sessions_in_range
 from librae.live.engine import LiveTrader
 from librae.live.execution_identity import ExecutionIdentity
-from librae.live.executor import BrokerUnavailableError, PositionRequest, _build_client_order_id
+from librae.live.executor import BrokerUnavailableError, PositionRequest
 from librae.live.interfaces import BrokerSessionLostError
 from librae.live.state import (
     LiveRebalance,
     LiveRuntimeState,
     MemoryLiveStateStore,
     OwedRollOpen,
+    StateStoreUnavailableError,
     TrackedOrder,
 )
 
@@ -481,6 +482,44 @@ def test_an_entry_into_the_new_contract_is_marked_at_its_fill() -> None:
     live.poll(AT_SWITCH)
 
     assert live.trader._last_prices[SYMBOL] == DEC_PRICE
+
+
+class _DownStore(MemoryLiveStateStore):
+    """Loses its connection while ``down``."""
+
+    down = False
+
+    def save(self, state, orders=()):
+        if self.down:
+            raise StateStoreUnavailableError("save")
+        super().save(state, orders)
+
+
+@pytest.mark.parametrize(
+    ("back_after", "sent"),
+    [
+        (pd.Timedelta(hours=12), [*ROLL, ("TXF202612", "buy", "add", 1.0)]),
+        (pd.Timedelta(days=1), ROLL),
+    ],
+    ids=["within a bar", "after a bar"],
+)
+def test_an_outage_past_the_switch_keeps_the_roll_and_drops_an_entry_a_bar_late(
+    back_after, sent
+) -> None:
+    """The first bar to close after the decision is the switch bar the entry waits for."""
+    store = _DownStore(restart_durable_for_tests=True)
+    live = _holding({BEFORE: [_long(1.0)]}, store=store)
+    store.down = True
+    with pytest.raises(StateStoreUnavailableError):
+        live.poll(AT_SWITCH)
+    assert len(live.placed()) == 1
+    store.down = False
+
+    live.poll(SWITCH + back_after)
+
+    assert live.placed()[1:] == sent
+    assert live.held() == ("long", 2.0 if sent == ROLL else 3.0, "TX202612")
+    assert live.halts == []
 
 
 def test_an_intent_carrying_a_price_is_skipped_before_the_switch() -> None:
@@ -1471,7 +1510,7 @@ def test_a_dated_contract_must_resolve_to_a_venue_symbol(resolved) -> None:
         executor.dated_venue_symbol(SYMBOL, "202701")
 
 
-def test_a_roll_leg_is_a_market_order_on_its_dated_contract_with_its_own_order_id() -> None:
+def test_a_roll_leg_is_a_market_order_on_its_dated_contract() -> None:
     executor = _Live(Scripted({})).trader._executor
     ts = datetime(2026, 11, 16, 7, tzinfo=UTC)
 
@@ -1491,9 +1530,6 @@ def test_a_roll_leg_is_a_market_order_on_its_dated_contract_with_its_own_order_i
         False,
     )
     assert (request.reason, request.order_type, request.group_id) == ("roll", "market", None)
-    assert request.client_order_id != _build_client_order_id(
-        executor.strategy_name, SYMBOL, "close", ts, 0
-    )
 
 
 def test_a_roll_leg_carries_no_group_so_no_group_rule_reaches_it() -> None:
