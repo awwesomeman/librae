@@ -1,9 +1,11 @@
 """What price did after a signal against after every bar of the run, at some numbers of bars later.
 
 ``measure_signal_effect`` works from a run's bars in memory. A window of ``k`` bars
-starts at the open of the bar after a signal's and ends at the close of the ``k``-th bar from
-there, that first one included. It is left out where the run has too few bars, and where it holds a
-contract change: prices on either side are two contracts'.
+starts at the open of the bar after a signal's and ends at the open ``k`` bars on, the prices that
+market orders after the closes before them fill at. So it holds ``k`` bars and every gap between
+them, the last one's to the next open included, and how far price went either way within it is over
+the ``k`` bars and that last open. It is left out where the run has no such bar to end on, and
+where its two opens are of two contracts.
 
 Windows that share bars are not separate observations, so the intervals are Newey-West's
 (``_half_width``). Each average, and a ratio of two (by the delta method), is to first order a sum
@@ -13,7 +15,8 @@ those of the bars around them, are among every bar's.
 
 A bar whose window is left out keeps its place in that sum with a term of zero. Two windows either
 side of a gap are then as far apart as their bars are, and closing the gap would count windows that
-share no bar as neighbours.
+share no bar as neighbours. Windows ``k`` bars apart share none: one ends at the open that the next
+starts from, and what price does in between any two opens is in one of them only.
 """
 
 from __future__ import annotations
@@ -61,20 +64,21 @@ class EffectAt:
     """The windows of a signal effect at one number of bars later, one by one or added up.
 
     ``first`` and ``last`` are the times of the first and the last signal that are measured, None
-    without one. ``crosses`` and ``ended`` are how many signals are not, because a contract change
-    falls within the window, as far as the run goes, or else because it has too few bars.
+    without one. ``crosses`` and ``ended`` are how many signals are not, because the next contract
+    opens within the window, as far as the run goes, or else because it has too few bars.
 
     ``median`` and ``all_median`` are of the change after the signals and after every bar, and
     ``middle`` is how far apart the middle tenth of the signals' changes reaches.
     ``shares`` is their ``distribution``.
 
     ``over_time`` compares each signal with what was known at its time: its change less the average
-    over the windows of every bar that had ended with the signal's own bar or before. The ``early``
-    signals, with less than ``WINDOWS_BEFORE`` windows' bars before them, are left out. It has a row
-    per quarter of an hour with a signal, by its start, which ``differences_between`` adds up: the
-    ``count`` of signals, and the ``total`` and the sum of the ``squares`` of their differences.
-    ``bar`` is the place of the first of them among the bars, and ``places`` has a bit set for each,
-    the lowest for that first one and the next ones for the bars after it.
+    over the windows of every bar that had ended with the open of the signal's own bar or before, as
+    the next open is not known when that bar closes. The ``early`` signals, with less than
+    ``WINDOWS_BEFORE`` windows' bars before them, are left out. It has a row per quarter of an hour
+    with a signal, by its start, which ``differences_between`` adds up: the ``count`` of signals,
+    and the ``total`` and the sum of the ``squares`` of their differences. ``bar`` is the place of
+    the first of them among the bars, and ``places`` has a bit set for each, the lowest for that
+    first one and the next ones for the bars after it.
     """
 
     first: pd.Timestamp | None
@@ -141,7 +145,7 @@ def lengths_after(median_held: float | None, bars: int) -> tuple[list[int], list
     longest = max(_TIMES_HELD * usual, DEFAULT_BARS_AFTER)
     step = longest // 8
     detailed = sorted({1, *range(usual % step or step, longest + 1, step)})
-    detailed = [each for each in detailed if each < bars] or [1]
+    detailed = [each for each in detailed if each < bars - 1] or [1]
     if detailed[-1] <= _MOST_LENGTHS:
         return list(range(1, detailed[-1] + 1)), detailed
     even = np.linspace(1, detailed[-1], _MOST_LENGTHS).round().astype(int)
@@ -164,9 +168,9 @@ def measure_signal_effect(
     Beside the bars it needs about 50 bytes for each of them, and 55 more for each signal.
 
     Args:
-        bars: ``ts``, the start of each bar, ``open``, ``high``, ``low`` and ``close``, oldest
-            first. From the run's first decision on: every one of them counts as a bar on which a
-            signal could have fired.
+        bars: ``ts``, the start of each bar, ``open``, ``high`` and ``low``, oldest first.
+            From the run's first decision on: every one of them counts as a bar on which a signal
+            could have fired.
         fired: The start of the bar each signal was known on, oldest first, each once.
         contract_changes: When the series goes over to its next contract.
         lengths: The numbers of bars later, from the smallest on, each once.
@@ -191,25 +195,29 @@ def measure_signal_effect(
     if len(fired) and (starts[-1] == len(ts) or (ts[starts] != fired).any()):
         raise ValueError("every signal must be on one of the bars")
     starts += 1  # a window starts at the bar after the signal's
-    price, high, low, close = (bars[c].to_numpy(float) for c in ("open", "high", "low", "close"))
-    if not all((each > 0).all() and np.isfinite(each).all() for each in (price, high, low, close)):
+    price, high, low = (bars[column].to_numpy(float) for column in ("open", "high", "low"))
+    if not all((each > 0).all() and np.isfinite(each).all() for each in (price, high, low)):
         raise ValueError("prices must be positive")
 
     count = len(bars)
-    gaps = _gaps(ts, contract_changes, timeframe)
+    # The first bar to open on each next contract, the one after the last where the run stops just
+    # there. A window that starts before one and ends on it or later is on two contracts.
+    ended = ts[-1:] + interval_to_timedelta(timeframe)
+    rolls = ts.searchsorted(contract_changes[contract_changes <= ended.max()]).tolist()
     # The bars at which a window may start, and those of them that no signal came before.
     kept, others = np.ones(count, dtype=bool), np.ones(count, dtype=bool)
     others[starts[starts < count]] = False
     # The highest and the lowest price so far of the window that starts at each bar.
-    windows = _Windows(price, close, high.copy(), low.copy(), kept, sells=sells)
+    windows = _Windows(price, high.copy(), low.copy(), kept, sells=sells)
     space = np.empty((2, count + 1))
     rows, found = [], {}
     for before, k in zip([1, *lengths], lengths, strict=False):
         windows.reach(before, k)
-        # Every array is by the bar its window starts at, up to the last one the run has whole.
-        size = max(count - k + 1, 0)
+        # Every array is by the bar its window starts at, up to the last one the run has whole: it
+        # ends on the last bar's open.
+        size = max(count - k, 0)
         # No signal is known before the first bar, so no window starts there.
-        for out in (slice(0, 1), *(slice(max(first - k + 1, 0), last + 1) for first, last in gaps)):
+        for out in (slice(0, 1), *(slice(max(first - k, 0), first) for first in rolls)):
             kept[out] = others[out] = False
         at = starts[: starts.searchsorted(size)]
         at = at[kept[at]]
@@ -235,7 +243,7 @@ def measure_signal_effect(
         )
         if k in detailed:
             crosses = int(np.count_nonzero(~kept[starts[starts < count]]))
-            moved = np.divide(close[k - 1 :], price[:size], out=space[0, :size])
+            moved = np.divide(price[count - size :], price[:size], out=space[0, :size])
             moved -= 1
             found[k] = _effect_at(ts, starts, at, moved, kept[:size], crosses, space[1])
     return SignalEffect(pd.DataFrame(rows, index=pd.Index(lengths)), found)
@@ -245,11 +253,11 @@ def measure_signal_effect(
 class _Windows:
     """The windows of ``bars`` bars that start at each bar of a run, worked on a block at a time.
 
-    ``highest`` and ``lowest`` are of each window, and ``kept`` says which are not left out.
+    ``highest`` and ``lowest`` are of each window's bars, without the open it ends at, and ``kept``
+    says which are not left out.
     """
 
     price: np.ndarray
-    close: np.ndarray
     highest: np.ndarray
     lowest: np.ndarray
     kept: np.ndarray
@@ -272,18 +280,17 @@ class _Windows:
     def _blocks(self) -> Iterator[tuple[slice, tuple[np.ndarray, np.ndarray, np.ndarray]]]:
         """Each block of windows with their change and how far price went their way and against
         them, all zero where left out. The next block is written over the last."""
-        size = max(len(self.price) - self.bars + 1, 0)
+        size = max(len(self.price) - self.bars, 0)
         space = np.empty((3, min(size, _BLOCK)))
         for i in range(0, size, _BLOCK):
             block = slice(i, min(i + _BLOCK, size))
             price, out = self.price[block], ~self.kept[block]
             moves = space[:, : len(price)]
-            ends = self.close[i + self.bars - 1 :][: len(price)]
-            for move, to in zip(
-                moves, (ends, self.highest[block], self.lowest[block]), strict=True
-            ):
-                np.divide(to, price, out=move)
             moved, up, down = moves
+            moved[:] = self.price[i + self.bars :][: len(price)]
+            np.maximum(self.highest[block], moved, out=up)
+            np.minimum(self.lowest[block], moved, out=down)
+            moves /= price
             moved -= 1
             up -= 1
             np.subtract(1, down, out=down)
@@ -299,7 +306,7 @@ class _Windows:
             for sums, among in ((ours, here), (every, slice(None))):
                 moved, mfe, mae = (move[among] for move in moves)
                 sums += moved.sum(), np.count_nonzero(moved > 0), mfe.sum(), mae.sum()
-        size = max(len(self.price) - self.bars + 1, 0)
+        size = max(len(self.price) - self.bars, 0)
         return _averages(ours, len(at)), _averages(every, int(np.count_nonzero(self.kept[:size])))
 
     def add_influences(
@@ -339,23 +346,6 @@ def _averages(sums: np.ndarray, count: int) -> dict[str, float]:
     change, rises, mfe, mae = (sums / count).tolist()
     edge = mfe / mae if mae > 0 else np.nan
     return {"count": count, "change": change, "rises": rises, "mfe": mfe, "mae": mae, "edge": edge}
-
-
-def _gaps(
-    ts: pd.DatetimeIndex, contract_changes: pd.DatetimeIndex, timeframe: str
-) -> list[tuple[int, int]]:
-    """For each contract change, the first bar to end after it and the last to start before it.
-
-    A window crosses it that ends with the first or a later bar and starts at the last or an
-    earlier one. A bar ends where the next starts, so one with a change inside it is both.
-    """
-    if ts.empty:
-        return []
-    ends = ts[1:].append(ts[-1:] + interval_to_timedelta(timeframe))
-    first = ends.searchsorted(contract_changes, side="right")
-    last = ts.searchsorted(contract_changes, side="left") - 1
-    inside = (first < len(ts)) & (last >= 0)
-    return list(zip(first[inside].tolist(), last[inside].tolist(), strict=True))
 
 
 def _effective_of_both(at: np.ndarray, others: np.ndarray, lengths: tuple[int, ...]) -> list[float]:
@@ -454,17 +444,17 @@ def _effect_at(
     """What ``EffectAt`` tells of the windows that start at each bar: how far price ``moved`` in it
     and whether it is ``whole``. ``at`` are the starts of the signals' whole windows. ``moved`` and
     ``space``, room for as many, are written over."""
-    k = len(ts) - len(moved) + 1
+    k = len(ts) - len(moved)
     change = moved[at]
     every = np.compress(whole, moved, out=space[: np.count_nonzero(whole)])
     middle = np.subtract(*np.quantile(change, [0.55, 0.45])) if len(at) else np.nan
     shares = distribution(change, every)
     medians = [np.median(each) if len(each) else np.nan for each in (change, every)]
 
-    # The window of the bar ``k`` before a signal's ends with the signal's own bar. It is before the
-    # first bar for some signals, which are early.
+    # The last window known at a signal ends at the open of the signal's own bar: it starts ``k``
+    # bars before that one, which is before the first bar for some signals, and these are early.
     moved[~whole] = 0
-    before = at - k
+    before = at - 1 - k
     average = np.cumsum(moved, out=moved).take(before, mode="clip")
     known = before + 1 - np.flatnonzero(~whole).searchsorted(before, side="right")
     late = known >= WINDOWS_BEFORE * k

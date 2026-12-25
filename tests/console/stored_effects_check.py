@@ -23,6 +23,7 @@ from librae.backtest.schema import (
 from librae.console import queries
 from librae.core.market_data import MarketDataSubscription
 from librae.core.signal_effect import SignalEffect, differences_between
+from librae.core.utils import interval_to_timedelta
 from librae.db import timescale_writer
 from librae.db.signal_effects import load_signal_effect
 
@@ -108,6 +109,47 @@ def a_run(
     )
 
 
+def windows(
+    bars: pd.DataFrame,
+    at: pd.DatetimeIndex,
+    changes: pd.DatetimeIndex,
+    horizon: int,
+    timeframe: str,
+) -> queries.Windows:
+    """What the page has of the windows after the bars that start ``at`` these times: from the next
+    bar's open to the open so many bars on, with that open among the prices within."""
+    ts, count = pd.DatetimeIndex(bars["ts"]), len(bars)
+    # Each has one more, for where the run ends: a time and a contract, but no price.
+    price, high, low = (np.r_[bars[name], np.nan] for name in ("open", "high", "low"))
+    ts = ts.append(ts[-1:] + interval_to_timedelta(timeframe))
+    contract = pd.DatetimeIndex(changes).searchsorted(ts, side="right")
+    steps, start = queries.signal_steps(horizon), ts.get_indexer(at) + 1
+    found = {name: np.full((len(at), len(steps)), np.nan) for name in ("changes", "highs", "lows")}
+    ends = np.full((len(at), len(steps)), np.datetime64("NaT"), "datetime64[us]")
+    for n, step in enumerate(steps):
+        end = np.minimum(start + step, count)
+        out = np.where(contract[start] == contract[end], price[end], np.nan)
+        highest = pd.Series(high).rolling(step).max().to_numpy()[end - 1]
+        lowest = pd.Series(low).rolling(step).min().to_numpy()[end - 1]
+        found["changes"][:, n] = out / price[start] - 1
+        found["highs"][:, n] = np.maximum(highest, out) / price[start] - 1
+        found["lows"][:, n] = np.minimum(lowest, out) / price[start] - 1
+        ends[:, n] = ts.tz_localize(None)[end]
+    crosses = contract[start] != contract[np.minimum(start + horizon, count)]
+    rows = {"ts": at, "starts": ts[start].tz_localize(None), "start_price": price[start]}
+    return queries.Windows(steps, pd.DataFrame({**rows, "crosses": crosses}), **found, ends=ends)
+
+
+def average_until(every: queries.Windows, fired: pd.DatetimeIndex) -> pd.DataFrame:
+    """The average change of the windows that ended by the open of each signal's own bar."""
+    ts, change = pd.DatetimeIndex(every.rows["ts"]), pd.Series(every.changes[:, -1])
+    ended = ts.get_indexer(fired) - every.steps[-1] - 1
+    known = change.expanding().agg(["mean", "count"]).reindex(ended)
+    return pd.DataFrame(
+        {"average": known["mean"].to_numpy(), "count": known["count"].fillna(0).to_numpy()}, fired
+    )
+
+
 def agrees_with_the_page(
     effect: SignalEffect,
     bars: pd.DataFrame,
@@ -119,7 +161,7 @@ def agrees_with_the_page(
     sells: bool,
     zone: str = "Asia/Taipei",
 ) -> None:
-    """Fail unless each figure of ``effect`` is the one the page has of the same bars.
+    """Fail unless each figure of ``effect`` is the one the page's functions have of ``windows``.
 
     It differs by design in the intervals, Newey-West's in place of the page's.
     """
@@ -129,8 +171,8 @@ def agrees_with_the_page(
     figures = ["count", "change", "rises", "mfe", "mae", "edge"]
     assert effect.at
     for later, found in effect.at.items():
-        ours = queries.measure_windows(held, fired, changes, later, timeframe)
-        every = queries.measure_windows(held, decided, changes, later, timeframe)
+        ours = windows(held, fired, changes, later, timeframe)
+        every = windows(held, decided, changes, later, timeframe)
         summary = queries.signal_summary(ours, sells=sells)
         # The page's table lists some lengths, and its charts draw others on the way.
         assert set(queries.signal_lengths(later)) <= set(effect.by_bars.index)
@@ -156,7 +198,7 @@ def agrees_with_the_page(
             found.shares, queries.distribution(signals, everywhere), **same
         )
 
-        until = queries.average_until(every, fired)
+        until = average_until(every, fired)
         enough = queries.enough_before(until, later)
         assert found.early == (ours.measured & ~enough).sum()
         line = queries.over_time(ours, until, enough)

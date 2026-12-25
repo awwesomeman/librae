@@ -23,19 +23,17 @@ LATER = (1, 5, 20, 60)
 def random_bars(
     rng: np.random.Generator, count: int, size: float | np.ndarray = 0.001
 ) -> pd.DataFrame:
-    """Hourly bars of a random walk, each made of a few steps so that it has a high and a low.
-    ``size`` is how far price typically goes in a bar, or in each."""
+    """Hourly bars of a random walk, each made of a few steps so that it has a high and a low, the
+    first of them the gap from the last close to its open. ``size`` is how far price typically goes
+    from a close to the next, or in each bar."""
     size = np.reshape(size, (-1, 1)) / np.sqrt(6)
     # Less half the variance, so that price, and not its logarithm, is expected to stay.
     steps = rng.normal(0, 1, (count, 6)) * size - size**2 / 2
-    within = np.cumsum(steps, axis=1)
-    last = np.cumsum(within[:, -1])
-    opens = np.r_[0.0, last[:-1]]
-    path = np.c_[opens, opens[:, None] + within]
+    path = np.cumsum(steps).reshape(count, 6)
     return pd.DataFrame(
         {
             "ts": pd.date_range("2024-01-01", periods=count, freq="h", tz="UTC"),
-            "open": np.exp(opens),
+            "open": np.exp(path[:, 0]),
             "high": np.exp(path.max(axis=1)),
             "low": np.exp(path.min(axis=1)),
             "close": np.exp(path[:, -1]),

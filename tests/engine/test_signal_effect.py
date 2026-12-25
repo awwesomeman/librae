@@ -24,18 +24,16 @@ NO_CHANGES = pd.DatetimeIndex([], tz="UTC")
 
 def window(bars: pd.DataFrame, place: int, k: int, changes: pd.DatetimeIndex):
     """The change, MFE and MAE of a buy signal on the bar at ``place``, or None if left out."""
-    path = bars.iloc[place + 1 : place + k + 1]
-    if len(path) < k:
+    if place + 1 + k >= len(bars):
         return None
-    after = bars["ts"][place + k + 1 :]
-    end = after.iloc[0] if len(after) else path["ts"].iloc[-1] + pd.Timedelta(hours=1)
-    if any(path["ts"].iloc[0] < change < end for change in changes):
+    path, out = bars.iloc[place + 1 : place + 1 + k], bars.iloc[place + 1 + k]
+    if any(path["ts"].iloc[0] < change <= out["ts"] for change in changes):
         return None
     paid = path["open"].iloc[0]
     return (
-        path["close"].iloc[-1] / paid - 1,
-        path["high"].max() / paid - 1,
-        1 - path["low"].min() / paid,
+        out["open"] / paid - 1,
+        max(path["high"].max(), out["open"]) / paid - 1,
+        1 - min(path["low"].min(), out["open"]) / paid,
     )
 
 
@@ -137,10 +135,13 @@ def test_every_figure_is_that_of_a_loop_over_windows(
     )
     found, ours = effect.at[24], changed[list(places)]
     measured = [place for place in places if np.isfinite(changed[place])]
-    # Those that the run goes on after, to its end, without a contract change.
-    left = {place: len(bars) - 1 - place for place in places if place not in measured}
-    ended = sum(not bar or window(bars, at, bar, changes) is not None for at, bar in left.items())
-    assert (found.crosses, found.ended) == (len(left) - ended, ended)
+    # Those that the contract changes after, before the window or else the last bar ends.
+    end = bars["ts"].iloc[-1] + pd.Timedelta(hours=1)
+    left = [place for place in places if place not in measured and place + 1 < len(bars)]
+    opens = [bars["ts"][place + 1] for place in left]
+    ends = [bars["ts"].get(place + 25, end) for place in left]
+    crosses = sum(((changes > a) & (changes <= b)).any() for a, b in zip(opens, ends, strict=True))
+    assert (found.crosses, found.ended) == (crosses, len(places) - len(measured) - crosses)
     ends = [bars["ts"][measured[each]] if measured else None for each in (0, -1)]
     assert [found.first, found.last] == ends
     np.testing.assert_allclose(found.median, np.nanmedian(ours) if measured else np.nan)
@@ -151,8 +152,8 @@ def test_every_figure_is_that_of_a_loop_over_windows(
     )
     differences, early = {}, 0
     for place in measured:
-        # The window of the bar 24 before the signal's ends with the signal's own.
-        known = changed[: max(place - 23, 0)]
+        # The window of the bar 25 before the signal's ends at the open of the signal's own.
+        known = changed[: max(place - 24, 0)]
         known = known[np.isfinite(known)]
         if len(known) < 3 * 24:
             early += 1
@@ -213,19 +214,39 @@ def test_what_a_signal_could_have_known_does_not_change_with_later_bars() -> Non
         measure_signal_effect(each, fired, NO_CHANGES, [5], "H1", detailed=[5]).at[5].over_time
         for each in (bars, later)
     )
-    # Those whose window has ended by then too.
-    known = before.index <= bars["ts"][295]
+    # Those whose window has ended by the last open that is the same too.
+    known = before.index <= bars["ts"][294]
     assert 10 < known.sum() < len(before)
     pd.testing.assert_frame_equal(before[known], after[known])
     assert not np.allclose(before["total"][~known], after["total"][~known])
+
+
+def test_a_window_holds_the_gap_after_its_last_bar_and_ends_at_that_open() -> None:
+    """The gaps overnight are all that price moves by, and one bar on is one of them."""
+    opens = 100 * 1.01 ** np.arange(50)
+    bars = pd.DataFrame(
+        {"open": opens, "high": opens * 1.002, "low": opens * 0.999, "close": opens}
+    )
+    bars.insert(0, "ts", pd.date_range("2026-01-01", periods=50, tz="UTC"))
+    fired = pd.DatetimeIndex(bars["ts"][[5, 9]])
+    # It goes from the open of the bar at 6 to that of the next: the two are of one contract where
+    # the change is at the first of them or after the second.
+    for days, whole in ((6, 1), (6.4, 0), (7, 0), (7.4, 1)):
+        rolls = pd.DatetimeIndex([bars["ts"][0] + pd.Timedelta(days=days)])
+        effect = measure_signal_effect(bars, fired[:1], rolls, [1], "H1", detailed=[1])
+        assert (effect.by_bars["count"][1], effect.at[1].crosses) == (whole, 1 - whole)
+    rows = measure_signal_effect(bars, fired, NO_CHANGES, [1, 3], "H1").by_bars
+    np.testing.assert_allclose(rows["change"], [0.01, 1.01**3 - 1])
+    np.testing.assert_allclose(rows["mfe"], [0.01, 1.01**3 - 1])
+    np.testing.assert_allclose(rows["mae"], 0.001)
 
 
 def test_a_run_too_short_for_any_window_has_none() -> None:
     bars = random_bars(np.random.default_rng(4), 5)
     fired, lengths = pd.DatetimeIndex(bars["ts"][1:2]), range(1, 9)
     effect = measure_signal_effect(bars, fired, NO_CHANGES, lengths, "H1", detailed=[8])
-    assert effect.by_bars["all_count"].tolist() == [4, 3, 2, 1, 0, 0, 0, 0]
-    assert effect.by_bars["count"].tolist() == [1, 1, 1, 0, 0, 0, 0, 0]
+    assert effect.by_bars["all_count"].tolist() == [3, 2, 1, 0, 0, 0, 0, 0]
+    assert effect.by_bars["count"].tolist() == [1, 1, 0, 0, 0, 0, 0, 0]
     assert effect.by_bars["change_error"].isna().all()
     found = effect.at[8]
     assert (found.first, found.last, found.crosses, found.ended) == (None, None, 0, 1)
@@ -278,6 +299,9 @@ def test_the_lengths_of_a_run_go_to_twice_what_it_holds(median_held) -> None:
 
 def test_no_length_is_longer_than_the_run() -> None:
     assert lengths_after(20, 13) == (list(range(1, 11)), [1, 5, 10])
+    # Two bars after the one a signal could be on: one to open a window at and one to end it at.
+    assert lengths_after(20, 12) == lengths_after(20, 13)
+    assert lengths_after(20, 11) == ([1, 2, 3, 4, 5], [1, 5])
     assert lengths_after(20, 1) == lengths_after(20, 0) == ([1], [1])
 
 
@@ -300,7 +324,7 @@ def test_a_run_is_measured_from_its_first_decision_on() -> None:
     how = {"sells": None, "contract_changes": NO_CHANGES, "median_held": 6, "timeframe": "H1"}
     effect = measure_run_signals(bars, signals, 0, since=since, **how)
     rows = effect.by_bars
-    assert (rows["count"][1], rows["all_count"][1]) == (2, 199)
+    assert (rows["count"][1], rows["all_count"][1]) == (2, 198)
     assert (effect.at[6].first, effect.at[6].last) == (bars["ts"][120], bars["ts"][160])
 
 

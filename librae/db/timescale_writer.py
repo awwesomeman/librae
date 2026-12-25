@@ -945,7 +945,7 @@ def _measure_signals(
         order = ts.argsort()
         ts, bars = ts[order], bars.iloc[order]
     since = _first_decided(subscription, ts, bars, started_at, first_valued_at)
-    prices = {name: bars[name].to_numpy(float) for name in ("open", "high", "low", "close")}
+    prices = {name: bars[name].to_numpy(float) for name in ("open", "high", "low")}
     bars = pd.DataFrame({"ts": ts, **prices}, copy=False)
     held = [event.periods_held for event in events if event.event_type == "close"]
     held = pd.Series([each for each in held if each is not None], dtype=float)

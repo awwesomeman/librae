@@ -164,6 +164,9 @@ What price did after a backtest's signals and after every one of its bars, worke
 every bar needs every bar, which on millions of them takes a minute rather than a page's second
 or two, and a stored backtest does not change, so it is worked out once.
 
+A change over N bars goes from the open of the bar after the signal's to the open N bars on, where
+market orders after the closes before them fill, so it holds the gap after the last of the N.
+
 - **When.** The backtest savers measure a run saved with its bars once its own rows are
   committed. A failure is logged and leaves the run whole without these rows. A sim or live
   run goes on, so nothing is stored for it. Those, and any run small enough for the console to
