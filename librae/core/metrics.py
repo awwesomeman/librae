@@ -968,8 +968,8 @@ def compute_signal_outcomes(
 ) -> pd.DataFrame:
     """Per-signal, per-offset forward-return/MFE/MAE curve.
 
-    Computed on demand (nothing persisted). Signal and trade callers, the
-    console's Signals page included, share ``_walk_forward_matrices``.
+    Computed on demand (nothing persisted). Signal and trade callers share
+    ``_walk_forward_matrices``.
 
     Each signal's reference price is the *next* bar's ``price_col``
     (default "open"), not the
@@ -977,8 +977,11 @@ def compute_signal_outcomes(
     reference bar, two after the signal's, so an offset ends at the same close
     whichever price is the reference. From an "open" reference, MFE and MAE
     include the reference bar's own high and low, as the return includes its
-    move; from any other only its close. Results are gross hypothetical outcomes,
-    not executable fills, and are returned in percentage points.
+    move; from any other only its close. The console's Signal page counts the
+    reference bar as the first: its N bars after a signal are offset N - 1 here from
+    an "open" reference, and its 1, that bar alone, has none. Results are gross
+    hypothetical outcomes, not executable fills, and are returned in percentage
+    points.
 
     Args:
         signal_timestamps: Raw signal timestamps (``signal_events.ts``).

@@ -479,8 +479,10 @@ without a run ID are not selectable in the console.
 **Bars after signal** is how many bars after a signal the page follows price for. It starts at
 the median holding time of the run's closed trades, or `queries.DEFAULT_BARS_AFTER` where
 there are none, and the page says which. A change counts from the open of the bar after the
-signal, the earliest price a trade could get. The rest of the page is in two sections, chosen
-as the Strategy page's are.
+signal, the earliest price a trade could get, to the close of the last bar followed: N bars are
+the N after the signal's own, and 1 is the next bar from its open to its close. A trade's
+`periods_held` counts bars the same way, from the one it was filled in. The rest of the page is
+in two sections, chosen as the Strategy page's are.
 
 **Signals** is for checking that signals appear where the strategy means them to. One example
 says nothing about whether they work.
@@ -668,9 +670,11 @@ the two ways of measuring a run to each other.
   a backtest only when saved with `store_bars=True`, so one saved without it
   has no price chart, no mark for its open positions, and no signal
   measurements.
-- Signal returns and ranges follow `librae.compute_signal_outcomes()`, so the
-  console and an offline report measure the same thing; the range is its MFE
-  plus its MAE.
+- Signal returns and ranges are those of `librae.compute_signal_outcomes()` from the next
+  bar's open, so the console and an offline report measure the same thing: N bars after a
+  signal are its offset N − 1, which
+  [counts from the bar after](signal-outcome-analysis.md#interpretation). The range is its
+  MFE plus its MAE.
 
 To look at the pages before running a real strategy, load the bundled fake
 rows into a development database:

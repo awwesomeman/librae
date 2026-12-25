@@ -369,7 +369,8 @@ def _controls(run: pd.Series, held: _Held) -> _Reading | None:
             step=max(1, default // 4),
             help=ui.help_tip(
                 "How many bars after a signal price is followed for",
-                "Counted from the open of the next bar, the earliest price a trade could get",
+                "From the open of the next bar, the earliest price a trade could get, to the "
+                "close of the last of them; 1 is that next bar alone",
                 "Applies to everything on this page",
             ),
             key=f"librae_signal_after_{run_id}_{symbol}",
@@ -825,12 +826,12 @@ def _window(
     after = ts[ts > signal].reset_index(drop=True)
     if after.empty:
         return None
-    ahead = min(reading.horizon, len(after) - 1)
-    if after[ahead] < drawn[0] or after[0] >= drawn[1]:
+    ahead = min(reading.horizon, len(after))
+    if after[ahead - 1] < drawn[0] or after[0] >= drawn[1]:
         return None
     whole = _count(reading.horizon)
     text = whole if ahead == reading.horizon else f"{ahead:,} of {whole}"
-    return after[0], after[ahead], f"{text} after the signal"
+    return after[0], after[ahead - 1], f"{text} after the signal"
 
 
 def _breaks(
@@ -1105,7 +1106,10 @@ def _change(
     _panel_head(
         "Average price change after a signal",
         result,
-        explanation=ui.tip("From the next bar’s open to the close that many bars later", *notes),
+        explanation=ui.tip(
+            "From the next bar’s open to the close of the last bar counted; 1 bar is that next bar",
+            *notes,
+        ),
     )
     if few:
         _no_chart(_FEW_CHART)

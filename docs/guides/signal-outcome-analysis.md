@@ -38,7 +38,10 @@ pattern.
   on. Offset N counts from the reference bar and ends at the close N observed
   bars after it, which is N + 1 bars after the signal's. That close is the same
   whichever field is selected: from `open` an offset spans the reference bar and
-  N more, from `close` N bars. The console's horizons count the same way.
+  N more, from `close` N bars.
+- The console's **Bars after signal** counts the reference bar as the first, so its N is
+  offset N − 1 from `open`. Its 1 is the reference bar alone, open to close, which has no
+  offset here.
 - `direction` is explicit and independent of whether the source event is
   labeled entry or exit.
 - Returns, MFE, and MAE are gross hypothetical percentage outcomes. They do

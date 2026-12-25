@@ -965,14 +965,14 @@ def test_the_added_up_line_is_read_without_its_size(difference, apart, said) -> 
 
 def test_a_run_too_short_to_know_its_average_bar_says_so(monkeypatch) -> None:
     bars, _ = sample("run-signal-random")
-    # Forty signals that do not overlap, of which 21 come once thirty windows' bars have passed.
+    # Forty signals that do not overlap, of which 24 come once thirty windows' bars have passed.
     _sampled(monkeypatch, bars, entry=bars["ts"].iloc[:400:10])
     app = _over_time(monkeypatch, "run-signal-random", 5)
     text = _page_text(app)
     assert "Too few signals to compare one period with another." in text
     assert "Price change vs average bar, by period" in text and "Thin lines" not in text
-    assert "Over 21 signals: too few to judge" in text and len(app.get("plotly_chart")) == 1
-    assert _figure_rows(app) == [[["All", "21", "Too few signals"]]]
+    assert "Over 24 signals: too few to judge" in text and len(app.get("plotly_chart")) == 1
+    assert _figure_rows(app) == [[["All", "24", "Too few signals"]]]
     monkeypatch.setattr(queries, "enough_before", lambda until, *_: until["count"] < 0)
     app = _over_time(monkeypatch, "run-signal-random", 5)
     assert not app.get("plotly_chart") and not _figure_rows(app)
@@ -1116,7 +1116,8 @@ def test_the_price_chart_opens_on_the_latest_signal_it_can_measure(monkeypatch) 
     assert chart["window"]["label"] == "24 bars after the signal"
     hour = 3600
     assert chart["window"]["from"] - _named(chart)["time"] == hour
-    assert chart["window"]["to"] - chart["window"]["from"] == 24 * hour
+    # From the start of the first of the 24 bars to the start of the last.
+    assert chart["window"]["to"] - chart["window"]["from"] == 23 * hour
     # It opens on the bars around the signal, with more either side to drag to.
     first, last = chart["lazy"]["opens"]
     assert last - first < sum(queries.bars_around(24)) * hour
@@ -1763,7 +1764,7 @@ def test_too_few_signals_get_no_answer_interval_or_chart(mode, monkeypatch) -> N
     ("fired", "why"),
     [
         (slice(500, 540), "only 2 of 40 signals are more than 24 bars apart"),
-        (slice(-40, None), "15 of 40 signals can be measured over 24 bars"),
+        (slice(-40, None), "16 of 40 signals can be measured over 24 bars"),
     ],
 )
 def test_enough_signals_can_still_be_too_few_to_judge(fired, why, monkeypatch) -> None:
@@ -1788,7 +1789,7 @@ def test_a_sims_warmup_is_not_what_its_signals_are_compared_with(monkeypatch) ->
     assert all(row[4] == "–" and row[1] != "–" for row in excursions)
     text = _page_text(app)
     assert "Every bar of this run has a signal, so there is no other bar to compare with." in text
-    assert f"975 of 1,000 signals, {tz.local(decided.iloc[0]):%Y-%m-%d} to " in text
+    assert f"976 of 1,000 signals, {tz.local(decided.iloc[0]):%Y-%m-%d} to " in text
 
 
 def _left_out(app: AppTest) -> tuple[int, int, int, list[int]]:
@@ -1858,9 +1859,9 @@ def test_the_list_says_what_became_of_every_signal(monkeypatch) -> None:
     assert "note" not in done
     bars, signals = sample("run-signal-direction")
     start = bars["ts"].searchsorted(signals["entry"][-1]) + 1
-    first, last = bars["open"][start], bars["close"][start + 24]
+    first, last = bars["open"][start], bars["close"][start + 23]
     assert done["change"][0] == pytest.approx(100 * (last / first - 1))
-    after = bars.iloc[start : start + 25]
+    after = bars.iloc[start : start + 24]
     assert done["range"][0] == pytest.approx(
         100 * (after["high"].max() - after["low"].min()) / first
     )
