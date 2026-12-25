@@ -73,13 +73,17 @@ def expected_rows(bars, places, changes, horizon, sells):
             ratio = (moves[:, 1] - mfe / mae * moves[:, 2]) / mae
             influence["edge"] += sign * np.where(among, ratio, 0) / count
         reach = signal_effect._WINDOWS_WEIGHED * k
-        observed = effective(np.flatnonzero(ours), reach)
+        sides = [np.flatnonzero(each) for each in (ours, measured & ~ours) if each.any()]
+        sides = sides if ours.any() else [[]]
+        observed = min(effective(side, reach) for side in sides)
         for name, terms in influence.items():
-            if observed > 1:
+            if len(sides) == 1 and ours.any():
+                row[f"{name}_error"] = 0.0
+            elif observed >= 4:
                 terms = np.where(np.isfinite(terms), terms, 0)
                 variance = newey_west(terms, reach) * observed / (observed - 1)
                 row[f"{name}_error"] = signal_effect._student(observed - 1) * variance**0.5
-        rows.append({**row, "effective": effective(np.flatnonzero(ours), k)})
+        rows.append({**row, "effective": min(effective(side, k) for side in sides)})
     return pd.DataFrame(rows, index=range(1, horizon + 1)), moves[:, 0]
 
 
@@ -96,6 +100,8 @@ CHANGES = pd.DatetimeIndex(
         ([0, 1, 2, 30, 31, 47, 52, 53, 80, 81, 100, 112, 118, 119], CHANGES),
         (range(0, 120, 2), CHANGES[1:3]),
         ([5, 60, 61], NO_CHANGES),
+        ([place for place in range(120) if place % 25 > 2], CHANGES[1:3]),
+        (range(120), CHANGES),
         ([119], NO_CHANGES),
     ],
 )
@@ -133,6 +139,22 @@ def test_a_long_run_of_signals_is_worth_little_more_than_one() -> None:
     at = np.r_[np.arange(29) * 100, 5_000 + np.arange(100)]
     assert signal_effect._effective(at, 100) == pytest.approx(129**2 / (29 + 100**2))
     assert signal_effect._effective(np.arange(0, 3_000, 100), 100) == 30
+
+
+def test_a_signal_on_nearly_every_bar_is_worth_the_bars_without_one() -> None:
+    bars = random_bars(np.random.default_rng(7), 2_000)
+    quiet = [300, 301, 900, 1_500]
+    fired = pd.DatetimeIndex(bars["ts"].drop(quiet))
+    rows = measure_signal_effect(bars, fired, NO_CHANGES, 10, "H1").by_bars
+    assert rows["effective"].tolist() == [4, *[pytest.approx(16 / 6)] * 9]
+    assert np.isfinite(rows["change_error"]).tolist() == [False] * 10
+
+
+def test_too_few_observations_get_no_interval() -> None:
+    terms = np.random.default_rng(8).normal(0, 1, 40)
+    for observed, given in ((1.0, False), (3.99, False), (4.0, True)):
+        half = signal_effect._half_width(terms.copy(), 3, observed, np.empty(41))
+        assert np.isfinite(half) == given
 
 
 def test_the_t_quantile_is_the_tables() -> None:
@@ -188,6 +210,10 @@ def test_input_it_cannot_measure_is_refused() -> None:
 
 @pytest.mark.parametrize("kind", signal_effect_null.KINDS)
 def test_a_signal_without_effect_is_seldom_called_clear(kind) -> None:
-    found = signal_effect_null.rates(kind, 40)[["change", "edge"]].to_numpy().mean()
-    # Seldom at all where a few signals are most of them, as their interval is then wide.
-    assert 0.005 < found < 0.09
+    found = signal_effect_null.rates(kind, 40)
+    # Fewer than so many are not to be judged, and may have no interval.
+    found = found[found["effective"] >= 20]
+    assert len(found) and not found["none"].any()
+    # Of 40 at 5%, more than 7 are as rare as one in a thousand.
+    assert (found[["change", "edge"]] <= 7 / 40).all(axis=None)
+    assert found[["change", "edge"]].any(axis=None)

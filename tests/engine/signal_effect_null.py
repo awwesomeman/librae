@@ -1,7 +1,8 @@
 """How often the signal effect's 95% intervals call a signal that has none a clear one.
 
 ``uv run python -m tests.engine.signal_effect_null`` prints the rates, which are 5% where the
-intervals are right, for each kind of signal and number of bars later.
+intervals are right, for each kind of signal and number of bars later. A run without an interval
+counts as called clear, so that it cannot pass for a right one; ``none`` is the share of those.
 """
 
 from __future__ import annotations
@@ -24,7 +25,9 @@ def random_bars(
 ) -> pd.DataFrame:
     """Hourly bars of a random walk, each made of a few steps so that it has a high and a low.
     ``size`` is how far price typically goes in a bar, or in each."""
-    steps = rng.normal(0, 1, (count, 6)) * np.reshape(size, (-1, 1)) / np.sqrt(6)
+    size = np.reshape(size, (-1, 1)) / np.sqrt(6)
+    # Less half the variance, so that price, and not its logarithm, is expected to stay.
+    steps = rng.normal(0, 1, (count, 6)) * size - size**2 / 2
     within = np.cumsum(steps, axis=1)
     last = np.cumsum(within[:, -1])
     opens = np.r_[0.0, last[:-1]]
@@ -42,6 +45,11 @@ def random_bars(
 
 def _dense(rng: np.random.Generator) -> tuple[pd.DataFrame, np.ndarray]:
     return random_bars(rng, BARS), np.flatnonzero(rng.random(BARS) < 0.3)
+
+
+def _mostly(rng: np.random.Generator) -> tuple[pd.DataFrame, np.ndarray]:
+    quiet = rng.choice(BARS // 50, BARS // 500, replace=False)
+    return random_bars(rng, BARS), np.flatnonzero(~np.isin(np.arange(BARS) // 50, quiet))
 
 
 def _some(rng: np.random.Generator, count: int) -> tuple[pd.DataFrame, np.ndarray]:
@@ -82,6 +90,7 @@ def _volatile(rng: np.random.Generator) -> tuple[pd.DataFrame, np.ndarray]:
 
 KINDS = {
     "dense, 3 in 10 bars": _dense,
+    "on 9 in 10 bars, off 50 at once": _mostly,
     "sparse, 200": _sparse,
     "bursts, 60 of 10 bars": _bursts,
     "few, 30": _few,
@@ -91,7 +100,7 @@ KINDS = {
 
 
 def one_run(kind: str, seed: int) -> pd.DataFrame:
-    """Whether each interval leaves out zero, and how many signals they count as."""
+    """Whether each interval leaves out zero or is missing, and how many observations it is of."""
     rng = np.random.default_rng([list(KINDS).index(kind), seed])
     bars, places = KINDS[kind](rng)
     none = pd.DatetimeIndex([], tz="UTC")
@@ -99,8 +108,9 @@ def one_run(kind: str, seed: int) -> pd.DataFrame:
     found = measure_signal_effect(bars, fired, none, max(LATER), "H1").by_bars.loc[list(LATER)]
     return pd.DataFrame(
         {
-            "change": (found["change"] - found["all_change"]).abs() > found["change_error"],
-            "edge": (found["edge"] - found["all_edge"]).abs() > found["edge_error"],
+            "change": ~((found["change"] - found["all_change"]).abs() <= found["change_error"]),
+            "edge": ~((found["edge"] - found["all_edge"]).abs() <= found["edge_error"]),
+            "none": found[["change_error", "edge_error"]].isna().any(axis=1),
             "effective": found["effective"],
         }
     )
@@ -118,15 +128,8 @@ def main() -> int:
     runs = parser.parse_args().runs
     with ProcessPoolExecutor(4) as pool:
         table = pd.concat({kind: rates(kind, runs, pool) for kind in KINDS})
-    print(
-        table.to_string(
-            formatters={
-                "change": "{:.1%}".format,
-                "edge": "{:.1%}".format,
-                "effective": "{:,.0f}".format,
-            }
-        )
-    )
+    shares = dict.fromkeys(("change", "edge", "none"), "{:.1%}".format)
+    print(table.to_string(formatters={**shares, "effective": "{:,.1f}".format}))
     return 0
 
 

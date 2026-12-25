@@ -18,6 +18,7 @@ share no bar as neighbours.
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass
 
 import numpy as np
@@ -27,8 +28,11 @@ from librae.core.utils import interval_to_timedelta
 
 # The bars the Bartlett weights reach over, in windows. Over one window alone they would take in
 # every lag at which windows share bars but count the variance as little as two thirds of what it
-# is; over so many windows, as little as 1 - 1 / (3 * windows) of it.
+# is; over so many windows, as little as 1 - 1 / (3 * windows) of it. With three, an interval called
+# 95% then misses up to about 6.5% of the time, however long the run is.
 _WINDOWS_WEIGHED = 3
+# The fewest observations that get an interval: ``_student`` is too narrow for fewer.
+_FEWEST = 4
 
 
 @dataclass(frozen=True)
@@ -40,8 +44,9 @@ class SignalEffect:
     ``change``, the share that ``rises``, the average maximum favorable and adverse excursion
     ``mfe`` and ``mae``, and ``edge``, the one over the other. ``change_error`` and ``edge_error``
     are half the 95% interval of the signals' ``change`` and ``edge`` less every bar's. ``effective``
-    is how many signals whose windows share no bar their average is as sure as (``_effective``):
-    with few, neither interval is to be relied on.
+    is how many windows that share no bar the averages are as sure as, of those with a signal or of
+    those without, whichever are fewer (``_effective``): with few, neither interval is to be relied
+    on. Where every bar has a signal there is no difference, and both errors are zero.
 
     The other two are at the largest number of bars only. ``signals`` has a row per signal, by its
     bar's time: its ``change``, NaN where its window is left out, and the ``average`` over the
@@ -95,6 +100,9 @@ def measure_signal_effect(
     count = len(bars)
     gaps = _gaps(ts, contract_changes, timeframe)
     kept = np.ones(count, dtype=bool)
+    # Of those, the ones that no signal came before.
+    others = np.ones(count + 1, dtype=bool)
+    others[places + 1] = False
     # The highest and the lowest price so far of the window that starts at each bar.
     highest, lowest = high.copy(), low.copy()
     space = np.empty((5, count + 1))
@@ -105,7 +113,7 @@ def measure_signal_effect(
         # No signal is known before the first bar, so no window starts there.
         out = [slice(0, 1), *(slice(max(first - k + 1, 0), last + 1) for first, last in gaps)]
         for each in out:
-            kept[each] = False
+            kept[each] = others[each] = False
         whole = kept[:size]
         np.maximum(highest[:size], high[k - 1 :], out=highest[:size])
         np.minimum(lowest[:size], low[k - 1 :], out=lowest[:size])
@@ -124,22 +132,25 @@ def measure_signal_effect(
         at = at[whole[at]]
         ours = _averages(moved[at], mfe[at], mae[at], len(at))
         every = _averages(moved, mfe, mae, int(np.count_nonzero(whole)))
-        row = {**ours, "change_error": np.nan, "edge_error": np.nan, "effective": _effective(at, k)}
         reach = _WINDOWS_WEIGHED * k
-        observed = _effective(at, reach)
+        effective, observed = _effective_of_both(at, others[:size], (k, reach))
+        row = {**ours, "change_error": np.nan, "edge_error": np.nan, "effective": effective}
         term, sums = space[3, :size], space[4, : size + 1]
-        if len(at):
+        if ours["count"] == every["count"] > 0:
+            row["change_error"] = row["edge_error"] = 0.0
+        elif len(at):
             # Each bar's influence, in units of one over the count of every bar's windows.
             np.subtract(every["change"], moved, out=term)
             _clear(term, out)
             term[at] += (moved[at] - ours["change"]) * (every["count"] / ours["count"])
             row["change_error"] = _half_width(term, reach, observed, sums) / every["count"]
-        if np.isfinite(ours["edge"]) and np.isfinite(every["edge"]):
-            np.multiply(mae, every["edge"], out=term)
-            term -= mfe
-            unit = every["count"] * every["mae"]
-            term[at] += (mfe[at] - ours["edge"] * mae[at]) * (unit / (ours["count"] * ours["mae"]))
-            row["edge_error"] = _half_width(term, reach, observed, sums) / unit
+            if np.isfinite(ours["edge"]) and np.isfinite(every["edge"]):
+                np.multiply(mae, every["edge"], out=term)
+                term -= mfe
+                unit = every["count"] * every["mae"]
+                own = unit / (ours["count"] * ours["mae"])
+                term[at] += (mfe[at] - ours["edge"] * mae[at]) * own
+                row["edge_error"] = _half_width(term, reach, observed, sums) / unit
         rows.append({**row, **{f"all_{name}": value for name, value in every.items()}})
 
     # What the last pass, at ``horizon``, left.
@@ -193,21 +204,36 @@ def _averages(moved: np.ndarray, mfe: np.ndarray, mae: np.ndarray, count: int) -
     }
 
 
+def _effective_of_both(at: np.ndarray, others: np.ndarray, lengths: tuple[int, ...]) -> list[float]:
+    """``_effective`` at each of the ``lengths``, of the signals ``at`` these bars or of the
+    ``others``, a flag for each bar, whichever is fewer.
+
+    Where nearly every bar has a signal, the few without one decide the difference.
+    """
+    ours, count = [_effective(at, length) for length in lengths], int(np.count_nonzero(others))
+    # No more than ``length`` stand behind one, so ``count`` are worth at least ``count / length``.
+    # That spares going through every bar of a long run where signals are rare.
+    if not count or all(count >= n * each for n, each in zip(lengths, ours, strict=True)):
+        return ours
+    rest = np.flatnonzero(others)
+    return [min(each, _effective(rest, n)) for n, each in zip(lengths, ours, strict=True)]
+
+
 def _effective(at: np.ndarray, length: int) -> float:
-    """How many signals ``length`` bars apart the average over the ones ``at`` these bars is as sure
+    """How many windows ``length`` bars apart the average over those ``at`` these bars is as sure
     as.
 
     Taken in order, each that is so far from the last one taken stands for itself and those up to
-    the next. Where some stand for more signals than others the average is mostly theirs, so a
-    long run of signals beside a few single ones is worth little more than one.
+    the next. Where some stand for more than others the average is mostly theirs, so a long run of
+    signals beside a few single ones is worth little more than one.
     """
     if not len(at):
         return 0.0
-    following = np.searchsorted(at, at + length).tolist()
-    first, place = [], 0
+    bars, first, place = memoryview(at), [], 0
     while place < len(at):
         first.append(place)
-        place = following[place]
+        # The bars are whole numbers, each once, so the next is no more than ``length`` places on.
+        place = bisect_left(bars, bars[place] + length, place + 1, min(place + length, len(at)))
     stands_for = np.diff(first, append=len(at))
     return len(at) ** 2 / float((stands_for**2).sum())
 
@@ -222,9 +248,10 @@ def _half_width(terms: np.ndarray, reach: int, observed: float, sums: np.ndarray
 
     A sample average is closer to its own sample than the true one is, and few observations tell
     their spread badly. So, as for clustered errors, the variance is raised by ``observed`` over
-    ``observed`` less one, and the interval is Student's t with that many degrees of freedom.
+    ``observed`` less one, and the interval is Student's t with that many degrees of freedom. NaN
+    below ``_FEWEST`` observations.
     """
-    if observed <= 1:
+    if observed < _FEWEST:
         return np.nan
     sums[0] = 0
     np.cumsum(terms, out=sums[1:])
@@ -242,8 +269,8 @@ def _half_width(terms: np.ndarray, reach: int, observed: float, sums: np.ndarray
 
 
 def _student(freedom: float) -> float:
-    """The 97.5% quantile of Student's t: Abramowitz and Stegun 26.7.5, which is within 0.1% from
-    three degrees of freedom on and too narrow below."""
+    """The 97.5% quantile of Student's t: Abramowitz and Stegun 26.7.5, which is within 0.2% from
+    three degrees of freedom on, and too narrow below."""
     z = 1.959963984540054
     tail = (
         (z**3 + z) / 4,
