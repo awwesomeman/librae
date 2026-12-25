@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 from contextlib import contextmanager
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -107,6 +108,23 @@ def test_each_symbol_is_measured_from_the_first_bar_the_engine_decided_on() -> N
                 subscription, bars.index, bars, run.run_metadata.started_at, first
             )
             assert bars["open"].isin(opens).tolist() == (bars.index >= since).tolist()
+
+
+def test_signals_of_both_ways_that_do_not_say_which_are_not_stored() -> None:
+    """The page does not measure them either: a rise is good for one and bad for another."""
+    rng = np.random.default_rng(6)
+    bars = some_bars(pd.date_range("2026-03-01", periods=300, freq="h", tz="UTC"), rng)
+    signals = some_signals(bars, rng)
+    both = a_run(bars)
+    both = replace(
+        both, position_events=both.position_events + a_run(bars, side="short").position_events
+    )
+    assert not measured(both, bars, signals.abs())
+    # A sign tells them apart, and so does having traded one way only. Without any trade they are
+    # read as buys, as the page says.
+    assert [side for _, _, side in measured(both, bars, signals)] == [1, -1]
+    for run in (a_run(bars), replace(both, position_events=())):
+        assert list(measured(run, bars, signals.abs())) == [(SYMBOL, "entry", 0)]
 
 
 def test_bars_and_signals_may_mix_zones_as_the_stored_ones_may() -> None:

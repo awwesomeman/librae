@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 import psycopg2
 from librae.console import queries
+from librae.core.signal_effect import contract_changes, signal_bars
 
 from tests.console import signal_reference, stored_effects_check
 
@@ -144,7 +145,7 @@ def check(cursor: object, case: Case, seed: int) -> int:
     bars, signals = _bars(case, rng), _signals(case, rng)
     _store(cursor, case, bars, signals)
     since = None if case.decided_at is None else case.ts[case.decided_at]
-    changes = queries.contract_changes(bars["ts"], case.calendar_id, rolled=case.rolled)
+    changes = contract_changes(bars["ts"], case.calendar_id, rolled=case.rolled)
     assert len(changes) or case.calendar_id != "XTAIFEX"
     how = (case.horizon, case.timeframe)
 
@@ -166,7 +167,7 @@ def check(cursor: object, case: Case, seed: int) -> int:
         assert found["calendar_id"] == case.calendar_id
     held = read(queries.RUN_BARS, (RUN, SYMBOL))
     known = read(queries.RUN_SIGNALS, (RUN, SYMBOL, "entry"))
-    fired = queries.signal_bars(held, known, case.side, since)
+    fired = signal_bars(held, known, case.side, since)
     short = queries.measure_windows(held, fired, changes, *how)
 
     # And as it reads a longer one.

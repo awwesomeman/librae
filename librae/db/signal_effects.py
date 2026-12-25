@@ -88,10 +88,10 @@ def load_signal_effect(
     """What a backtest's signals of one type and ``side`` were measured to be followed by.
 
     None where nothing is stored: the run was saved without its bars, before such results were, or
-    is not a backtest, or they could not be measured, or are not yet. That says nothing of the
-    signals, unlike a stored ``count`` of 0. ``read`` runs a SELECT where the caller has a
-    connection of its own; one that remembers its answers must ask again after an empty one, which
-    the end of a measurement changes.
+    is not a backtest, or they could not be measured or told apart, or are not yet. That says
+    nothing of the signals, unlike a stored ``count`` of 0. ``read`` runs a SELECT where the caller
+    has a connection of its own; one that remembers its answers must ask again after an empty one,
+    which the end of a measurement changes.
     """
     which = (run_id, symbol, signal_type, side)
     read = read or _read

@@ -25,10 +25,6 @@ from librae.core.metrics import (
 from librae.core.readiness import next_expected_close
 from librae.core.rolled_series import contract_end
 from librae.core.run_config import HEARTBEAT_STALE_AFTER_POLLS, DecideAt
-from librae.core.signal_effect import bars_after as bars_after
-from librae.core.signal_effect import contract_changes as contract_changes
-from librae.core.signal_effect import signal_bars as signal_bars
-from librae.core.signal_effect import signal_lengths as signal_lengths
 from librae.core.trading_calendar import (
     ALWAYS_OPEN_CALENDAR,
     decision_clock_text,

@@ -815,7 +815,18 @@ def signal_path(
     )
     form = f"+{form}" if form.endswith("%") else form
     _signal_line(fig, average, "Average bar", form, lasts, dashed=True)
-    _signal_line(fig, signal, "With signal", form, lasts, _ranges(low, high, form))
+    signed = form if form.startswith("+") else f"+{form}"
+    apart = signal - average.reindex(signal.index)
+    said = [f"<br>95% range: {each}" for each in _ranges(low, high, form)]
+    if len(average):
+        likely = _ranges(apart - error, apart + error, signed)
+        said = [
+            f"<br>Difference: {each:{signed}}<br>95% range of the difference: {ends}"
+            if math.isfinite(each)
+            else ""
+            for each, ends in zip(apart, likely, strict=True)
+        ]
+    _signal_line(fig, signal, "With signal", form, lasts, said)
     if clear is not None:
         fig.add_trace(
             go.Scatter(
@@ -843,12 +854,11 @@ def _signal_line(
     name: str,
     form: str,
     lasts: pd.Series,
-    ranges: list[str] | None = None,
+    more: list[str] | None = None,
     *,
     dashed: bool = False,
 ) -> None:
-    """One average by bars ahead; hovering gives its size, and its 95% range where known."""
-    likely = [f"<br>95% range: {each}" for each in ranges] if ranges else [""] * len(line)
+    """One average by bars ahead; hovering gives its size and what there is ``more`` to say."""
     after = [f"{n:,} bar{'s' if n > 1 else ''} ({lasts[n]})" for n in line.index]
     fig.add_trace(
         go.Scatter(
@@ -859,7 +869,7 @@ def _signal_line(
             line={"color": _USUAL, "width": 2, "dash": "dash"}
             if dashed
             else {"color": _ACCENT, "width": 2.5},
-            customdata=np.column_stack([after, likely]),
+            customdata=np.column_stack([after, more or [""] * len(line)]),
             hovertemplate=(
                 f"%{{customdata[0]}} after<br>{name}: %{{y:{form}}}%{{customdata[1]}}"
                 "<extra></extra>"

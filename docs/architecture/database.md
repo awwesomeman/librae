@@ -183,7 +183,9 @@ market orders after the closes before them fill, so it holds the gap after the l
   bar was available, and that symbol's first decided bar is the first to be available by then.
 - **Missing is not zero.** `load_signal_effect()` gives None where a run has no rows: it was
   saved without bars or before these tables were, or its signals could not be measured, or are
-  not yet. A measured run without a whole window has rows with a `count` of 0 and NULL averages.
+  not yet. Nor are those of a run that traded both ways without storing which way each signal goes:
+  their price changes cancel out, and the page says so instead. A measured run without a whole
+  window has rows with a `count` of 0 and NULL averages.
 - **Consistency.** The rows go with the run (`ON DELETE CASCADE`). A save that writes the run
   again clears them in the transaction that clears the bars they came from, and a measurement is
   stored only while the run is still of the save it was made from, so they are never those of

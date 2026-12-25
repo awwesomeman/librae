@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from librae.console import common, db, queries, tz
-from librae.core.signal_effect import SignalEffect, measure_signal_effect
+from librae.core.signal_effect import SignalEffect, contract_changes, measure_signal_effect
 from streamlit.testing.v1 import AppTest
 
 from tests.console.signal_samples import RUNS, sample, with_signal_runs
@@ -665,10 +665,13 @@ def test_the_signal_page_prints_the_figures_worked_out_from_every_bar(run_id, mo
     for moved, reached in zip(change, excursions, strict=True):
         want = rows.loc[lengths[moved[0]]]
         difference, error = want["change"] - want["all_change"], want["change_error"]
-        figures = [want["change"], want["all_change"], difference - error, difference + error]
+        ends = [difference - error, difference + error]
+        figures = [want["change"], want["all_change"], difference, *ends]
         assert numbers(moved[1:]) == pytest.approx([100 * f for f in figures], abs=0.0051)
-        ratio = [want["edge"] - want["edge_error"], want["edge"] + want["edge_error"]]
-        figures = [100 * want["mfe"], 100 * want["mae"], *ratio, want["all_edge"]]
+        difference, error = want["edge"] - want["all_edge"], want["edge_error"]
+        ends = [difference - error, difference + error]
+        figures = [100 * want["mfe"], 100 * want["mae"], want["edge"], want["all_edge"]]
+        figures += ends
         assert numbers(reached[1:]) == pytest.approx(figures, abs=0.0051)
     assert f"• Rose after {rows['rises'][24]:.0%} of the signals" in unescape(_page_text(app))
     # The charts are drawn through every number of bars there is a figure for.
@@ -805,7 +808,9 @@ def test_the_signal_page_says_what_it_finds_and_how_to_read_it_in_order(monkeypa
     app = _effectiveness_page(monkeypatch, "run-signal-direction")
     text = unescape(_page_text(app))
     # The last row of each table has what the line above its chart says.
-    (_, change, every, _), (*_, edge, usual) = (table[-1] for table in _figure_rows(app))
+    (_, *change), (*_, ratio, usual, likely) = (table[-1] for table in _figure_rows(app))
+    rows = _measured("run-signal-direction", [24]).by_bars.loc[24]
+    edge = (ratio, usual, f"{rows['edge'] - rows['all_edge']:+.2f}", likely)
     parts = [
         "strategy-title",
         "= 1 day",
@@ -813,11 +818,16 @@ def test_the_signal_page_says_what_it_finds_and_how_to_read_it_in_order(monkeypa
         ">All 200 signals, 2026-01-04 to 2026-11-27<",
         "price moves, not the strategy’s profit<",
         "Average price change after a signal",
-        f'>24 bars later: {change}<span class="more">95% range ',
-        f" · average bar {every}<",
+        "• Shaded: 95% range of the difference from the average bar, drawn around the signals’ line",
+        "• A clear difference only where the dashed line is outside the shade: ",
+        '>24 bars later: {}<span class="more">average bar {} · difference {}, 95% range {}<'.format(
+            *change
+        ),
         "Average MFE ÷ average MAE after a signal",
         "• The ratio is compared, not the sizes: ",
-        f'<span class="more">95% range {edge} · average bar {usual}<',
+        '>24 bars later: {}<span class="more">average bar {} · difference {}, 95% range {}<'.format(
+            *edge
+        ),
         "Distribution of price changes after a signal",
     ]
     assert all(part in text for part in parts), [part for part in parts if part not in text]
@@ -849,6 +859,10 @@ def test_a_range_that_leaves_out_zero_is_not_rounded_to_reach_it() -> None:
     assert signals._range(0.0003, 0.0003, 2) == "0.00% to +0.06%"
     assert signals._range(0.01, float("nan"), 2) == "–"
     assert signals._edge_range(0.5, 0.8) == "0.00 to 1.30"  # a ratio is never below zero
+    # What one ratio is above another by can be.
+    assert signals._range(0.2, 0.8, 2, signals._edge_change) == "-0.60 to +1.00"
+    assert signals._range(0.203, 0.2, 2, signals._edge_change) == "+0.003 to +0.403"
+    assert signals._edge_change(-0.004, 2) == "0.00"
 
 
 def test_a_rise_smaller_than_the_average_bars_is_not_called_a_fall(monkeypatch) -> None:
@@ -861,8 +875,8 @@ def test_a_rise_smaller_than_the_average_bars_is_not_called_a_fall(monkeypatch) 
     bars = bars.assign(**{name: bars[name] * rising for name in ("open", "high", "low", "close")})
     _sampled(monkeypatch, bars, **signals)
     app = _effectiveness_page(monkeypatch, "run-signal-random")
-    (*_, (_, after, _, difference)), _ = _figure_rows(app)
-    assert after.startswith("+") and difference.count("-") == 2
+    (*_, (_, after, _, difference, likely)), _ = _figure_rows(app)
+    assert after.startswith("+") and difference[0] == "-" and likely.count("-") == 2
     line = _finding(app, "Average price change after a signal")
     assert line.text == f"24 bars later: {after}"
 
@@ -878,13 +892,13 @@ def test_only_the_chosen_length_decides_the_answer(monkeypatch) -> None:
     direction, _ = _figure_rows(app)
     lengths = ["1 bar 1 h", "50 bars 2.1 days", "100 bars 4.2 days", "200 bars 8.3 days"]
     assert [row[0] for row in direction] == lengths
-    assert direction[0][3].count("+") == 2  # one bar ahead, on its own, would be called a rise
-    (_, change, _, _) = direction[-1]
+    assert direction[0][4].count("+") == 2  # one bar ahead, on its own, would be called a rise
+    (_, change, *_) = direction[-1]
     assert f">200 bars later: {change}<" in _page_text(app)
     # Only the lengths that differ are set heavier.
     (table, *_) = [e.proto.body for e in app.get("html") if 'class="figures"' in e.proto.body]
     clear = [" class=clear" in row for row in table.split("<tbody>")[1].split("</tr>")[:-1]]
-    assert clear == [row[3].count("+") == 2 for row in direction] and not clear[-1]
+    assert clear == [row[4].count("+") == 2 for row in direction] and not clear[-1]
 
 
 def test_the_signals_are_measured_as_far_as_the_run_holds(monkeypatch) -> None:
@@ -1060,13 +1074,16 @@ def test_a_signal_on_every_bar_has_no_average_bar_to_compare_with(monkeypatch) -
     assert "librae_signal_view" not in [each.key for each in app.segmented_control]
     assert _page_text(app).count("every bar has a signal, so there is no other") == 2
     change, excursions = _figure_rows(app)
-    assert {row[-1] for row in (*change, *excursions)} == {"–"}
+    assert {cell for row in change for cell in row[2:4]} == {"–"}
+    assert {row[4] for row in excursions} == {"–"}
     # Their own averages still have a range, in the line under each title and shaded.
     fired, none = pd.DatetimeIndex(bars["ts"]), pd.DatetimeIndex([], tz="UTC")
     rows = measure_signal_effect(bars, fired, none, range(1, 25), "H1").by_bars
     assert (rows[["change_error", "edge_error"]] > 0).all(axis=None)
     line = _finding(app, "Average MFE ÷ average MAE after a signal")
-    assert line.more.startswith(f"95% range {excursions[-1][3]} · every bar has a signal")
+    assert line.more.startswith(f"95% range {excursions[-1][-1]} · every bar has a signal")
+    assert "95% range of the average itself" in _page_text(app)
+    assert "difference" not in line.more
     *paths, spread = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
     for path, name in zip(paths, ("change", "edge"), strict=True):
         ends = [*(rows[name] + rows[f"{name}_error"]), *(rows[name] - rows[f"{name}_error"])[::-1]]
@@ -1963,7 +1980,7 @@ def test_every_signal_left_out_is_counted_under_one_reason(most, monkeypatch) ->
 def test_signals_left_out_for_a_contract_change_are_not_said_to_lack_bars(monkeypatch) -> None:
     """All of them fire within 24 bars of a change, with months of bars to come."""
     bars, _ = sample("run-signal-random")
-    changes = queries.contract_changes(bars["ts"], "XTAIFEX", rolled=False)
+    changes = contract_changes(bars["ts"], "XTAIFEX", rolled=False)
     before = bars["ts"].searchsorted(changes[2:10])
     fired = bars["ts"].iloc[np.add.outer(before, np.arange(-20, -2)).ravel()]
     _sampled(monkeypatch, bars, entry=fired)

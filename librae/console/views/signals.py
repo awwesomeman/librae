@@ -21,9 +21,13 @@ from librae.console import charts, common, db, queries, tz, ui
 from librae.core.signal_effect import (
     EffectAt,
     SignalEffect,
+    bars_after,
+    contract_changes,
     differences_between,
     length_step,
     measure_run_signals,
+    signal_bars,
+    signal_lengths,
     signal_sides,
 )
 from librae.core.trading_calendar import ALWAYS_OPEN_CALENDAR
@@ -368,7 +372,7 @@ def _controls(run: pd.Series, held: _Held) -> _Reading | None:
             ui.field("Signal", choice.label, stacked=True, explanation=ui.tip(*_SIGNAL_HELP))
     if pd.isna(facts["first_bar"]):
         return None
-    default = queries.bars_after(facts["median_held"])
+    default = bars_after(facts["median_held"])
     with st.container(
         horizontal=True,
         vertical_alignment="bottom",
@@ -477,7 +481,7 @@ def _of_controls(recorded: pd.DataFrame) -> pd.DataFrame:
 def _spans(reading: _Reading) -> tuple[pd.Timestamp | None, pd.DatetimeIndex]:
     """The first bar the run decided on, and the contract changes among its bars."""
     facts = reading.facts
-    changes = queries.contract_changes(
+    changes = contract_changes(
         pd.Series([facts["first_bar"], facts["last_bar"]]),
         facts["calendar_id"],
         rolled=bool(facts["rolled"]),
@@ -533,7 +537,7 @@ def _fired(reading: _Reading) -> pd.DatetimeIndex:
     side = reading.choice.side
     if reading.facts["bars"] <= queries.MOST_BARS:
         bars, signals = db.at_once(lambda: _bars(reading), lambda: _signals(reading))
-        return queries.signal_bars(bars, signals, side, since)
+        return signal_bars(bars, signals, side, since)
     which = (reading.run_id, reading.symbol, reading.choice.signal_type, side, side, since)
     return pd.DatetimeIndex(reading.read(queries.SIGNAL_BARS, which)["ts"])
 
@@ -1153,22 +1157,32 @@ def _edge(value: float) -> str:
     return f"{value:.2f}" if math.isfinite(value) else _NONE
 
 
-def _side(value: float, error: float, against: float = 0.0) -> int:
-    """Which side of ``against`` all of a 95% range is on: 1 above, -1 below, 0 where it holds it
-    or is not known. Only a range on one side is a clear difference."""
-    return int(value - against > error) - int(against - value > error)
+def _edge_change(value: float, decimals: int) -> str:
+    """By how much one MFE ÷ MAE is above another, or below it."""
+    if not math.isfinite(value):
+        return _NONE
+    text = f"{value:+.{decimals}f}"
+    return text.lstrip("+-") if float(text) == 0 else text
 
 
-def _range(value: float, error: float, decimals: int) -> str:
+def _side(value: float, error: float) -> int:
+    """Which side of zero all of a 95% range is on: 1 above, -1 below, 0 where it holds zero or is
+    not known. Only a range on one side is a clear difference."""
+    return int(value > error) - int(-value > error)
+
+
+def _range(
+    value: float, error: float, decimals: int, form: Callable[[float, int], str] = _percent
+) -> str:
     """A 95% range, with the decimals that show a range on one side of zero to be so."""
     if not (math.isfinite(value) and math.isfinite(error)):
         return _NONE
     ends = value - error, value + error
-    while _side(value, error) and _percent(0.0, decimals) in (
-        shown := [_percent(end, decimals) for end in ends]
+    while _side(value, error) and form(0.0, decimals) in (
+        shown := [form(end, decimals) for end in ends]
     ):
         decimals += 1
-    shown = [_percent(end, decimals) for end in ends]
+    shown = [form(end, decimals) for end in ends]
     return " to ".join(shown)
 
 
@@ -1179,21 +1193,29 @@ def _edge_range(value: float, error: float) -> str:
     return f"{_edge(max(0.0, value - error))} to {_edge(value + error)}"
 
 
-def _averaged(reading: _Reading, value: str, likely: str, usual: str) -> ui.Finding:
-    """An average at the last bar followed, with its 95% range and the average bar's own; no
-    ``usual`` where every bar has a signal."""
-    beside = f"average bar {usual}" if usual else _ALONE
-    return ui.Finding(f"{_count(reading.horizon)} later: {value}", f"95% range {likely} · {beside}")
+def _averaged(
+    reading: _Reading, value: str, usual: str, difference: str, likely: str, *, alone: bool
+) -> ui.Finding:
+    """An average at the last bar followed, with the average bar's and the difference of the two.
+
+    ``likely`` is the 95% range of that difference, or of the average itself where every bar has a
+    signal and it stands ``alone``."""
+    more = f"average bar {usual} · difference {difference}, 95% range {likely}"
+    if alone:
+        more = f"95% range {likely} · {_ALONE}"
+    return ui.Finding(f"{_count(reading.horizon)} later: {value}", more)
 
 
 _SEPARATE = "signals close together share bars and count as fewer"
 _ALONE = "every bar has a signal, so there is no other to compare with"
-_LINES = "Shaded: 95% range. Filled dot: the dashed average bar is outside it. Hollow: inside"
+_LINES = (
+    "Shaded: 95% range of the difference from the average bar, drawn around the signals’ line",
+    "A clear difference only where the dashed line is outside the shade: filled dot, else hollow",
+)
 _LINE_ALONE = "Shaded: 95% range"
 _RIGHT_END = (
     "Judge by the right end: the more lengths you compare, the likelier one differs by luck"
 )
-_AROUND = "The range is of the difference between the two, drawn around the signals’ average"
 _RANGE = (
     "The range is wider where signals share bars (Newey-West method). With few signals it is "
     "still a little too narrow"
@@ -1211,13 +1233,15 @@ def _change(reading: _Reading, rows: pd.DataFrame, alone: bool, key: str) -> Non
         _averaged(
             reading,
             _percent(chosen["change"], decimals),
-            _range(chosen["change"], error, decimals),
-            "" if alone else _percent(chosen["all_change"], decimals),
+            _percent(chosen["all_change"], decimals),
+            _percent(difference, decimals),
+            _range(chosen["change"] if alone else difference, error, decimals),
+            alone=alone,
         ),
         level=3,
         explanation=ui.tip(
             "From the next bar’s open to the open that many bars later",
-            *([_LINE_ALONE] if alone else [_LINES, _AROUND, _RIGHT_END]),
+            *([_LINE_ALONE] if alone else [*_LINES, _RIGHT_END]),
             _RANGE,
         ),
     )
@@ -1235,47 +1259,64 @@ def _change(reading: _Reading, rows: pd.DataFrame, alone: bool, key: str) -> Non
         theme=None,
     )
     table = []
-    for n in queries.signal_lengths(reading.horizon):
+    for n in signal_lengths(reading.horizon):
         ours, off = rows["change"][n], rows["change_error"][n]
         moved = ours - rows["all_change"][n]
+        clear = not alone and _side(moved, off) != 0
         table.append(
             [
                 ui.Figure(_count(n), _lasts(reading, n)),
                 _percent(ours, decimals),
                 _NONE if alone else _percent(rows["all_change"][n], decimals),
-                _NONE
-                if alone
-                else ui.Figure(_range(moved, off, decimals), clear=_side(moved, off) != 0),
+                _NONE if alone else ui.Figure(_percent(moved, decimals), clear=clear),
+                _range(ours if alone else moved, off, decimals),
             ]
         )
     with ui.folded_table(f"{key}_change_table"):
         ui.figure_table(
-            ["After signal", "With signal", "Average bar", "Difference"],
+            ["After signal", "With signal", "Average bar", _DIFFERENCE, _LIKELY],
             table,
             chosen=len(table) - 1,
             hints={
-                "Difference": ui.tip("With signal minus average bar, 95% range", _BOLD),
                 "Average bar": _AVERAGE_BAR,
+                _DIFFERENCE: ui.tip("With signal minus average bar", _BOLD),
+                _LIKELY: _likely_hint(alone),
             },
         )
 
 
-_BOLD = "Bold: zero is outside the range"
+_BOLD = "Bold: zero is outside the 95% range"
+_DIFFERENCE, _LIKELY = "Difference", "95% range"
+
+
+def _likely_hint(alone: bool, *difference: str) -> str:
+    """What the range of a table's row is of, and about the ``difference`` where that is."""
+    if alone:
+        return ui.tip("95% range of the average itself", _RANGE)
+    return ui.tip("95% range of the difference", *difference, _RANGE)
 
 
 def _excursions(reading: _Reading, rows: pd.DataFrame, alone: bool, key: str) -> None:
     """How far price went the signals' way over how far it went against it, bar by bar."""
     ours, theirs, error = rows[["edge", "all_edge", "edge_error"]].iloc[-1]
+    difference = ours - theirs
     ui.section_header(
         "Average MFE ÷ average MAE after a signal",
-        _averaged(reading, _edge(ours), _edge_range(ours, error), "" if alone else _edge(theirs))
+        _averaged(
+            reading,
+            _edge(ours),
+            _edge(theirs),
+            _edge_change(difference, 2),
+            _edge_range(ours, error) if alone else _range(difference, error, 2, _edge_change),
+            alone=alone,
+        )
         if math.isfinite(ours)
         else ui.Finding("Price never went against these signals"),
         level=3,
         explanation=ui.tip(
             "How far price went the signals’ way, over how far it went against them",
             "Maximum favorable and adverse excursion, from the next bar’s open",
-            _LINE_ALONE if alone else _LINES,
+            *([_LINE_ALONE] if alone else _LINES),
             "The ratio is compared, not the sizes: busy hours move more both ways",
         ),
     )
@@ -1287,7 +1328,7 @@ def _excursions(reading: _Reading, rows: pd.DataFrame, alone: bool, key: str) ->
                 rows["all_edge"].iloc[: 0 if alone else None],
                 form=".2f",
                 times=[_lasts(reading, n) for n in rows.index],
-                clear=None if alone else _side(ours, error, theirs) != 0,
+                clear=None if alone else _side(difference, error) != 0,
                 favorable="up" if reading.choice.sells else None,
             ),
             key=f"{key}_excursions",
@@ -1299,29 +1340,33 @@ def _excursions(reading: _Reading, rows: pd.DataFrame, alone: bool, key: str) ->
     decimals = 3 if rows[["mfe", "mae"]].iloc[0].min() < 0.001 else 2
     ratio = "MFE ÷ MAE"
     table = []
-    for n in queries.signal_lengths(reading.horizon):
+    for n in signal_lengths(reading.horizon):
         edge, off, usual = rows["edge"][n], rows["edge_error"][n], rows["all_edge"][n]
+        clear = not alone and _side(edge - usual, off) != 0
         table.append(
             [
                 ui.Figure(_count(n), _lasts(reading, n)),
                 _percent(rows["mfe"][n], decimals, signed=False),
                 _percent(rows["mae"][n], decimals, signed=False),
-                ui.Figure(_edge_range(edge, off), clear=not alone and _side(edge, off, usual) != 0),
+                _edge(edge),
                 _NONE if alone else _edge(usual),
+                _edge_range(edge, off)
+                if alone
+                else ui.Figure(_range(edge - usual, off, 2, _edge_change), clear=clear),
             ]
         )
     with ui.folded_table(f"{key}_excursions_table"):
         ui.figure_table(
-            ["After signal", "MFE", "MAE", ratio, "Average bar"],
+            # No column for the difference itself: the table is as wide as its place without one.
+            ["After signal", "MFE", "MAE", ratio, "Average bar", _LIKELY],
             table,
             chosen=len(table) - 1,
             hints={
-                ratio: ui.tip(
-                    "Average MFE ÷ average MAE, 95% range",
-                    "Bold: the average bar’s is outside the range",
-                    _RANGE,
-                ),
+                ratio: "Average MFE ÷ average MAE",
                 "Average bar": _AVERAGE_BAR,
+                _LIKELY: _likely_hint(
+                    alone, "MFE ÷ MAE with signal minus the average bar’s", _BOLD
+                ),
             },
         )
 
@@ -1500,7 +1545,7 @@ def _period_table(rows: pd.DataFrame, unit: str, decimals: int) -> None:
             f"Months and quarters are used up to {queries.MOST_PERIODS} rows",
         ),
     )
-    name, likely, table = "Difference", "95% range", []
+    table = []
     for row in rows.rename(columns={"count": "signals"}).itertuples():
         told = row.separate >= queries.FEW_SIGNALS
         table.append(
@@ -1520,14 +1565,15 @@ def _period_table(rows: pd.DataFrame, unit: str, decimals: int) -> None:
             ]
         )
     ui.figure_table(
-        [unit.title(), "Signals", name, likely],
+        [unit.title(), "Signals", _DIFFERENCE, _LIKELY],
         table,
         hints={
-            name: ui.tip(
+            _DIFFERENCE: ui.tip(
                 "Price change less the average bar’s until then, on average",
                 "Below zero: price rose less, or fell more, than after the average bar",
                 _BOLD,
-            )
+            ),
+            _LIKELY: "95% range of the difference",
         },
     )
 

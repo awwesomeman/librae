@@ -13,7 +13,13 @@ import pytest
 from librae import compute_signal_outcomes
 from librae.console import queries
 from librae.core.metrics import compute_trade_lifecycle_outcomes
-from librae.core.signal_effect import measure_signal_effect
+from librae.core.signal_effect import (
+    bars_after,
+    contract_changes,
+    measure_signal_effect,
+    signal_bars,
+    signal_lengths,
+)
 from librae.core.utils import interval_to_timedelta
 
 from tests.console import signal_reference
@@ -917,7 +923,7 @@ def test_price_moves_as_much_as_a_market_trade_of_that_length_makes(signal, held
     assert trade.periods_held == held
 
     bars = frame.droplevel("symbol").rename_axis("ts").reset_index()
-    at, horizon = pd.DatetimeIndex(bars["ts"].iloc[[signal]]), queries.bars_after(held)
+    at, horizon = pd.DatetimeIndex(bars["ts"].iloc[[signal]]), bars_after(held)
     outcome = compute_trade_lifecycle_outcomes(
         backtest.build_output().position_events, {"BTCUSDT": frame.droplevel("symbol")}
     ).iloc[0]
@@ -982,10 +988,10 @@ def test_a_signal_is_known_on_the_last_bar_to_start_by_its_time() -> None:
     fired[-1] += pd.Timedelta(hours=7)
     signals = pd.DataFrame({"ts": fired, "signal_value": [1.0, 1.0, -1.0, -2.0]})
     for side, places in ((0, [0, 1, 3]), (1, [0]), (-1, [1, 3])):
-        known = queries.signal_bars(bars, signals, side, None)
+        known = signal_bars(bars, signals, side, None)
         assert known.tolist() == bars["ts"].iloc[places].tolist()
     since = bars["ts"][1]
-    assert queries.signal_bars(bars, signals, 0, since).tolist() == bars["ts"][[1, 3]].tolist()
+    assert signal_bars(bars, signals, 0, since).tolist() == bars["ts"][[1, 3]].tolist()
 
 
 @pytest.mark.parametrize(
@@ -1101,13 +1107,13 @@ def test_windows_without_a_bar_after_the_signal_are_read_as_not_there() -> None:
 
 @pytest.mark.parametrize(("held", "bars"), [(840.0, 840), (7.5, 8), (0.0, 1), (None, 24)])
 def test_price_is_followed_for_as_long_as_the_run_holds(held, bars) -> None:
-    assert queries.bars_after(held) == bars
+    assert bars_after(held) == bars
 
 
 def test_a_table_lists_parts_of_the_horizon() -> None:
-    assert queries.signal_lengths(840) == [1, 210, 420, 840]
-    assert queries.signal_lengths(24) == [1, 6, 12, 24]
-    assert queries.signal_lengths(2) == [1, 2] and queries.signal_lengths(1) == [1]
+    assert signal_lengths(840) == [1, 210, 420, 840]
+    assert signal_lengths(24) == [1, 6, 12, 24]
+    assert signal_lengths(2) == [1, 2] and signal_lengths(1) == [1]
 
 
 def test_the_chart_around_a_signal_stays_readable_however_long_the_window() -> None:
@@ -1201,7 +1207,7 @@ def test_a_futures_contract_change_is_not_a_move(change, rolled) -> None:
     price = np.where(clock < change, 20_000.0, 19_850.0)
     bars = pd.DataFrame({"ts": clock, "open": price, "close": price})
     bars = bars.assign(high=price + 10, low=price - 10)
-    changes = queries.contract_changes(bars["ts"], "XTAIFEX", rolled=rolled)
+    changes = contract_changes(bars["ts"], "XTAIFEX", rolled=rolled)
     assert changes.tolist() == [change]
 
     # Bar 5 opens the next contract. The windows of bars 1 to 3 start before it and end at its open
@@ -1222,7 +1228,7 @@ def test_a_futures_contract_change_is_not_a_move(change, rolled) -> None:
     assert row[["change", "all_change"]].tolist() == [0, 0]
     assert row[["mfe", "mae", "all_edge"]].tolist() == pytest.approx([0.0005, 0.0005, 1.0])
     # Any other market's bars are one instrument throughout.
-    assert queries.contract_changes(bars["ts"], "24/7", rolled=rolled).empty
+    assert contract_changes(bars["ts"], "24/7", rolled=rolled).empty
 
 
 @pytest.mark.parametrize(
@@ -1243,7 +1249,7 @@ def test_a_contract_change_at_the_newest_bar_is_not_a_move_either(
     price = np.where((np.arange(6) < 5) | (not new), 20_000.0, 19_850.0)
     bars = pd.DataFrame({"ts": ts, "open": price, "high": price, "low": price, "close": price})
     bars.loc[5, ["low", "close"]] = 19_850.0
-    changes = queries.contract_changes(bars["ts"], "XTAIFEX", rolled=False)
+    changes = contract_changes(bars["ts"], "XTAIFEX", rolled=False)
     for windows in _both_ways(bars, ts, changes, 3, timeframe):
         assert windows["measured"].tolist() == [True, not new, *[False] * 4]
         assert windows["crosses"].tolist() == [False, new, True, True, not new, False]
@@ -1256,7 +1262,7 @@ def test_a_contract_change_at_the_newest_bar_is_not_a_move_either(
 @pytest.mark.parametrize("rolled", [True, False])
 def test_futures_bars_older_than_the_calendar_are_measured_without_its_changes(rolled) -> None:
     clock = pd.date_range("1999-11-01", "2000-01-31", freq="D", tz="UTC")
-    (change,) = queries.contract_changes(pd.Series(clock), "XTAIFEX", rolled=rolled)
+    (change,) = contract_changes(pd.Series(clock), "XTAIFEX", rolled=rolled)
     assert f"{change:%Y-%m}" == "2000-01"
 
 
@@ -1271,7 +1277,7 @@ def test_a_rolled_series_moves_are_the_librarys_where_bars_name_their_contract(o
     signals = bars["ts"][bars["ts"].shift(-1).isin(own.index)]
     library = compute_signal_outcomes(signals.tolist(), own, max_periods=offset)
     library = library[library["bar_offset"] == offset]
-    changes = queries.contract_changes(bars["ts"], "XTAIFEX", rolled=True)
+    changes = contract_changes(bars["ts"], "XTAIFEX", rolled=True)
     for ours in _both_ways(bars, bars["ts"], changes, offset + 1, "D1"):
         ours = ours[ours["measured"]]
         assert len(ours) and ours["ts"].tolist() == library["ts"].tolist()

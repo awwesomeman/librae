@@ -938,7 +938,8 @@ def _measure_signals(
     started_at: datetime | None,
     first_valued_at: datetime | None,
 ) -> dict[Signals, SignalEffect]:
-    """What one symbol's signals were followed by, each type and way they go apart."""
+    """What one symbol's signals were followed by, each type and way they go apart. Without those of
+    a run that traded both ways and did not store which way they go."""
     # As ``write_run_bars`` stored them: it takes only times that have a zone.
     ts = pd.DatetimeIndex(pd.to_datetime(bars.get("ts", bars.index), utc=True))
     if not ts.is_monotonic_increasing:
@@ -954,19 +955,16 @@ def _measure_signals(
         subscription.calendar_id,
         rolled=any(event.contract is not None for event in events),
     )
+    long, short = (any(event.side == side for event in events) for side in ("long", "short"))
     found = {}
     for kind, values in signals_by_type.items():
         if values is None or values.empty:
             continue
         signals = pd.DataFrame({"ts": values.index, "signal_value": values.to_numpy(float)})
-        sides = signal_sides(
-            kind,
-            int((values > 0).sum()),
-            int((values < 0).sum()),
-            long=any(event.side == "long" for event in events),
-            short=any(event.side == "short" for event in events),
-        )
-        for side, sells in sides:
+        positive, negative = int((values > 0).sum()), int((values < 0).sum())
+        for side, sells in signal_sides(kind, positive, negative, long=long, short=short):
+            if sells is None and long and short:
+                continue  # buys and sells that cannot be told apart cancel out
             found[subscription.symbol, kind, side] = measure_run_signals(
                 bars,
                 signals,

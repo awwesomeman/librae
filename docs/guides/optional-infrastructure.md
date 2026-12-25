@@ -583,7 +583,7 @@ nearest and names it. The **Signals** section follows each signal for the number
 
 - **Average price change after a signal**, against the average bar: every bar of the run
   since its first decision, with a signal or without. The line under the title has the average at
-  the last bar followed, its 95% range and the average bar's: price can rise after a signal and
+  the last bar followed, the average bar's, and the difference of the two with its 95% range: price can rise after a signal and
   still be lower than after the average bar. The shorter lengths only show the way there, as the more of them are looked at,
   the likelier one differs by chance. The 95% range widens with the length because price moves
   more over more bars.
@@ -625,9 +625,10 @@ that goes up and down names the favorable way. **Over time** is for whether the 
   Where not even years qualify, there is no chart and no table by period.
 
 Every range on the page, the shade and the bars' whiskers are a 95% confidence interval of the
-difference from the average bar. **Time after signal** draws it around the signals' own average, so
-it leaves out the average bar's exactly where the difference is clear; where every bar has a signal
-it is of that average alone. A difference is clear, and drawn dark or filled, where all of its range
+difference from the average bar. The lines and tables give the difference
+beside it, and the shade in **Time after signal** is drawn around the signals' own average, so
+the dashed line is outside it exactly where the difference is clear. Where every bar has a signal
+the range is of that average alone. A difference is clear, and drawn dark or filled, where all of its range
 is on one side of the average bar.
 The line under a chart's title has the range at the chosen number of bars alone; the
 shorter lengths in the table do not change it.
