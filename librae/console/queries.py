@@ -2628,8 +2628,8 @@ def bars_at_params(
 
 @dataclass(frozen=True)
 class Periods:
-    """The calendar periods a run covers, oldest first: their ``labels``, and the ``edges`` between
-    them, from when the first starts to when the last ends."""
+    """Calendar periods, oldest first: their ``labels``, and the ``edges`` between them, from when
+    the first starts to when the last ends."""
 
     unit: str
     edges: pd.DatetimeIndex
@@ -2640,19 +2640,45 @@ class Periods:
         return self.edges[1:-1].searchsorted(pd.DatetimeIndex(ts), side="right")
 
 
-def calendar_periods(first: pd.Timestamp, last: pd.Timestamp, zone: str) -> Periods:
-    """The years, in the time zone ``zone``, of a run from ``first`` to ``last``: its quarters
-    where it is shorter than three years, and its months where it is shorter than nine months."""
+# Months or quarters past this many are not used. The console's own choice, not a convention: a year
+# of months or three of quarters, which a table shows without being read as a long list.
+MOST_PERIODS = 12
+# How many of the periods with observations must have enough. The console's own choice too: with
+# fewer than half, most of what a table by period says is that there is too little to say.
+ENOUGH_PERIODS = 0.5
+
+
+def calendar_periods(
+    first: pd.Timestamp, last: pd.Timestamp, zone: str, observed: object, fewest: float
+) -> Periods:
+    """The periods to compare averages by, for observations made between ``first`` and ``last``.
+
+    The shortest of months, quarters and years, in the time zone ``zone``, in which at least
+    ``ENOUGH_PERIODS`` of those with any of the times ``observed``, and two or more, have ``fewest``
+    of them, and which are at most ``MOST_PERIODS``; there may be any number of years. Where not
+    even years do, all is one stretch without a ``unit`` or ``labels``.
+
+    ``observed`` has a time per observation that counts on its own, such as non-overlapping windows.
+    """
+    for unit, freq, label in (
+        ("month", "M", "%Y-%m"),
+        ("quarter", "Q", "%Y Q%q"),
+        ("year", "Y", "%Y"),
+    ):
+        periods = _calendar(first, last, zone, unit, freq, label)
+        counts = np.bincount(periods.of(observed), minlength=len(periods.labels))
+        enough = (counts >= fewest).sum()
+        few_rows = unit == "year" or len(periods.labels) <= MOST_PERIODS
+        if few_rows and enough >= max(2, ENOUGH_PERIODS * (counts > 0).sum()):
+            return periods
+    months = _calendar(first, last, zone, "month", "M", "%Y-%m")
+    return Periods("", months.edges[[0, -1]], [])
+
+
+def _calendar(
+    first: pd.Timestamp, last: pd.Timestamp, zone: str, unit: str, freq: str, label: str
+) -> Periods:
     start, end = (ts.tz_convert(zone).tz_localize(None) for ts in (first, last))
-    unit, freq, label = next(
-        (unit, freq, label)
-        for unit, freq, label, fewest in (
-            ("year", "Y", "%Y", pd.DateOffset(years=3)),
-            ("quarter", "Q", "%Y Q%q", pd.DateOffset(months=9)),
-            ("month", "M", "%Y-%m", pd.DateOffset(0)),
-        )
-        if start + fewest <= end
-    )
     periods = pd.period_range(start, end, freq=freq)
     edges = pd.period_range(periods[0], periods[-1] + 1).start_time
     first_of_two = np.ones(len(edges), dtype=bool)  # where summer time ends at midnight
@@ -2895,6 +2921,13 @@ def _averages(windows: Windows, column: int, *, sells: bool, whole: bool) -> dic
         row["change_error"] = _error(change, alike)
         row["edge_error"] = _ratio(_error(mfe - edge * mae, alike), mae.mean())
     return row
+
+
+def observations(windows: Windows, among: np.ndarray) -> pd.DatetimeIndex:
+    """The times of the ``among`` whose whole windows do not overlap, taken in order."""
+    starts = windows.rows["starts"].to_numpy()[among]
+    kept = non_overlapping(starts, windows.ends[among, -1])
+    return pd.DatetimeIndex(windows.rows["ts"])[among][kept]
 
 
 def _apart(windows: Windows, among: np.ndarray, column: int) -> tuple[int, float]:

@@ -10,7 +10,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
 import pytest
 from librae.console import charts, queries
 
@@ -726,19 +725,8 @@ def test_an_average_is_drawn_in_the_form_asked_for_without_the_steps_that_have_n
     assert list(fig.layout.xaxis.range) == [1, 3]
 
 
-def _over_time(periods: pd.DataFrame, count: int = 5_000) -> go.Figure:
-    ts = pd.date_range("2024-01-10", periods=count, freq="h", tz="UTC")
-    return charts.signal_over_time(
-        ts,
-        pd.Series(np.arange(float(count))),
-        periods,
-        (pd.Timestamp("2024-01-01", tz="UTC"), pd.Timestamp("2025-01-01", tz="UTC")),
-        unit="quarter",
-        decimals=2,
-        height=430,
-    )
-
-
+_YEAR = (pd.Timestamp("2024-01-01", tz="UTC"), pd.Timestamp("2025-01-01", tz="UTC"))
+_HOURS = pd.date_range("2024-01-10", periods=5_000, freq="h", tz="UTC")
 _QUARTERS = pd.DataFrame(
     {
         "starts": pd.to_datetime(["2024-01-01", "2024-07-01"], utc=True),
@@ -752,24 +740,26 @@ _QUARTERS = pd.DataFrame(
 
 
 def test_a_line_over_many_signals_keeps_its_ends_and_says_how_many_it_adds_up() -> None:
-    (line,) = _over_time(_QUARTERS[:0]).data
+    total = pd.Series(np.arange(5_000.0))
+    (line,) = charts.signal_total(_HOURS, total, _YEAR, decimals=2, height=200).data
     assert len(line.y) == 2_000 and (line.y[0], line.y[-1]) == (0, 4_999)
     assert (np.asarray(line.y) + 1 == line.customdata).all()
 
 
-def test_the_periods_bars_share_the_lines_time_axis_and_show_their_interval() -> None:
-    fig = _over_time(_QUARTERS)
-    line, bars = fig.data
-    assert (line.xaxis or "x") == (bars.xaxis or "x") and bars.yaxis == "y2"
+def test_the_periods_bars_show_their_interval_under_the_same_dates_as_the_line() -> None:
+    fig = charts.signal_periods(_QUARTERS, _YEAR, decimals=3, height=200)
+    (bars,) = fig.data
     assert list(bars.y) == [0.01, -0.02] and list(bars.error_y.array) == [0.03, 0.01]
-    middles = pd.DatetimeIndex(bars.x)
-    assert middles.strftime("%Y-%m").tolist() == ["2024-02", "2024-08"]
-    first, last = map(pd.Timestamp, fig.layout.xaxis.range)
-    assert first < middles[0] and middles[1] < last
-    low, high = fig.layout.yaxis2.range
+    assert pd.DatetimeIndex(bars.x).strftime("%Y-%m").tolist() == ["2024-02", "2024-08"]
+    low, high = fig.layout.yaxis.range
     assert low < -0.03 and high > 0.04
-    assert fig.layout.yaxis.domain[0] > fig.layout.yaxis2.domain[1]
-    assert "95% confidence interval" in " ".join(each.text for each in fig.layout.annotations)
+    # Wide labels, such as of a large total, do not move one chart's dates from the other's.
+    total = pd.Series(np.arange(5_000.0))
+    above = charts.signal_total(_HOURS, total, _YEAR, decimals=2, height=300)
+    for axis in ("xaxis", "yaxis"):
+        assert fig.layout[axis].automargin is above.layout[axis].automargin is False
+    assert fig.layout.xaxis.range == above.layout.xaxis.range
+    assert fig.layout.margin == above.layout.margin
 
 
 def test_a_distribution_names_its_bars_and_outline_and_marks_what_lies_beyond() -> None:

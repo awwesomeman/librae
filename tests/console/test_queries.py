@@ -986,28 +986,54 @@ def test_signals_that_stand_for_as_many_each_all_count() -> None:
         )
 
 
-def test_a_runs_periods_are_years_or_shorter_ones_where_it_has_few() -> None:
-    def periods(first: str, last: str) -> tuple[str, list[str]]:
-        found = queries.calendar_periods(
-            pd.Timestamp(first, tz="UTC"), pd.Timestamp(last, tz="UTC"), "UTC"
-        )
-        assert len(found.edges) == len(found.labels) + 1
-        return found.unit, found.labels
+def _periods(first: str, last: str, *observed: pd.DatetimeIndex) -> tuple[str, list[str]]:
+    found = queries.calendar_periods(
+        *(pd.Timestamp(ts, tz="UTC") for ts in (first, last)),
+        "UTC",
+        pd.DatetimeIndex(np.concatenate(observed), tz="UTC"),
+        30,
+    )
+    assert len(found.edges) == max(len(found.labels), 1) + 1
+    return found.unit, found.labels
 
-    assert periods("2021-06-15", "2024-06-15") == ("year", ["2021", "2022", "2023", "2024"])
-    unit, labels = periods("2021-06-15", "2024-06-14")
-    assert unit == "quarter" and len(labels) == 13
-    assert labels[0] == "2021 Q2" and labels[-1] == "2024 Q2"
-    unit, labels = periods("2026-01-31", "2026-10-30")
-    assert unit == "month" and labels[0] == "2026-01" and labels[-1] == "2026-10"
-    assert periods("2026-03-01", "2026-03-01") == ("month", ["2026-03"])
+
+def _every(freq: str, first: str, last: str) -> pd.DatetimeIndex:
+    return pd.date_range(first, last, freq=freq)
+
+
+def test_periods_are_the_shortest_in_which_most_have_enough_observations() -> None:
+    half = ("2026-01-05", "2026-06-30")
+    unit, labels = _periods(*half, _every("8h", *half))
+    assert unit == "month" and labels == [f"2026-0{n}" for n in range(1, 7)]
+    # One each weekday is some 21 a month.
+    assert _periods(*half, _every("B", *half)) == ("quarter", ["2026 Q1", "2026 Q2"])
+    # More months than fit a table, and then more quarters.
+    long = ("2025-01-01", "2026-01-31")
+    assert _periods(*long, _every("8h", *long))[0] == "quarter"
+    longer = ("2021-06-15", "2024-06-14")
+    unit, labels = _periods(*longer, _every("8h", *longer))
+    assert (unit, labels) == ("year", ["2021", "2022", "2023", "2024"])
+    # Years are not too many: nothing longer would take their place.
+    longest = ("2005-01-01", "2026-12-01")
+    assert len(_periods(*longest, _every("D", *longest))[1]) == 22
+
+
+def test_periods_need_half_of_those_with_observations_and_two_with_enough() -> None:
+    year = ("2026-01-01", "2026-12-31")
+    dense = [_every("8h", f"2026-{month}-01", f"2026-{month}-20") for month in ("03", "05")]
+    sparse = [_every("D", f"2026-{month}-01", f"2026-{month}-05") for month in ("07", "08")]
+    assert _periods(*year, *dense)[0] == "month"  # the empty months do not count against it
+    assert _periods(*year, *dense, *sparse)[0] == "month"
+    assert _periods(*year, dense[0], *sparse) == ("", [])
+    assert _periods(*year, _every("W", *year)) == ("", [])
 
 
 @pytest.mark.parametrize("zone", ["Asia/Taipei", "America/New_York", "America/Havana", "UTC"])
 def test_a_period_starts_at_midnight_where_the_reader_is(zone) -> None:
     """Havana sets its clocks back at midnight, onto the hour that ends the day before."""
     first, last = (pd.Timestamp(ts, tz="UTC") for ts in ("2026-06-10", "2026-12-20"))
-    periods = queries.calendar_periods(first, last, zone)
+    days = pd.date_range(first, last, freq="h")
+    periods = queries.calendar_periods(first, last, zone, days, 30)
     local = periods.edges.tz_convert(zone)
     assert local.strftime("%Y-%m").tolist() == [*periods.labels, "2027-01"]
     assert set(local.hour) == {0}
@@ -1065,12 +1091,14 @@ def test_each_signal_is_added_up_against_the_average_known_by_then(monkeypatch) 
 def test_a_periods_error_is_half_its_95_percent_interval() -> None:
     bars, _ = sample("run-signal-random")
     line, windows, until, enough = _differences(bars, np.arange(0, 8_000, 10), 5)
-    periods = queries.calendar_periods(bars["ts"].iloc[0], bars["ts"].iloc[-1], "UTC")
+    first, last = bars["ts"].iloc[[0, -1]]
+    periods = queries.calendar_periods(first, last, "UTC", line["ts"], queries.FEW_SIGNALS)
+    assert periods.unit == "month"
     rows = queries.period_differences(windows, until, enough, periods)
     # Six bars each, ten apart: every signal is an observation of its own.
     by_period = line["difference"].groupby(periods.of(line["ts"]))
     expected = 1.96 * by_period.std() / np.sqrt(by_period.count())
-    assert rows["error"].iloc[:-1].tolist() == pytest.approx(expected.tolist())
+    assert rows["error"].iloc[:-1].dropna().tolist() == pytest.approx(expected.tolist())
 
 
 def test_the_reasons_signals_are_left_out_add_up() -> None:

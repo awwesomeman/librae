@@ -219,8 +219,13 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .st-key-librae_signal_answers [data-testid="stHorizontalBlock"] { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: var(--space-3) var(--space-6); }
 .st-key-librae_signal_answers [data-testid="stColumn"] { display: grid; grid-row: span 4; grid-template-rows: subgrid; width: auto; min-width: 0; }
 .st-key-librae_signal_answers [data-testid="stColumn"] > [data-testid="stVerticalBlock"] { display: grid; grid-row: 1 / -1; grid-template: subgrid / minmax(0, 1fr); min-width: 0; }
-:is(.st-key-librae_signal_answers, .st-key-librae_signal_spread) [data-testid="stPlotlyChart"] { position: relative; }
-:is(.st-key-librae_signal_answers, .st-key-librae_signal_spread) [data-testid="stPlotlyChart"]::after { content: ""; position: absolute; inset: 0; border: 1px solid var(--border); border-radius: var(--radius-card); pointer-events: none; }
+/* Two charts over time, one above the other, beside or above the table of their figures. */
+.st-key-librae_signal_over_time [data-testid="stHorizontalBlock"] { flex-wrap: wrap; gap: var(--space-3) var(--space-6); }
+.st-key-librae_signal_over_time [data-testid="stColumn"] { flex: 3 1 440px; width: auto; min-width: 0; }
+.st-key-librae_signal_over_time [data-testid="stColumn"]:last-child { flex: 2 1 300px; }
+.st-key-librae_signal_over_time [data-testid="stVerticalBlock"] { gap: var(--space-3); }
+:is(.st-key-librae_signal_answers, .st-key-librae_signal_over_time, .st-key-librae_signal_spread) [data-testid="stPlotlyChart"] { position: relative; }
+:is(.st-key-librae_signal_answers, .st-key-librae_signal_over_time, .st-key-librae_signal_spread) [data-testid="stPlotlyChart"]::after { content: ""; position: absolute; inset: 0; border: 1px solid var(--border); border-radius: var(--radius-card); pointer-events: none; }
 :is(.st-key-librae_strategy_section, .st-key-librae_signal_section) { width: 100%; margin-top: var(--space-3); }
 :is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] { gap: 0 24px; border-bottom: 1px solid var(--border); }
 :is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] label { margin: 0; padding: 10px 0 12px; border-bottom: 2px solid transparent; }

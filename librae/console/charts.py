@@ -770,38 +770,21 @@ def _bars_after(fig: go.Figure, steps: pd.Index) -> None:
     )
 
 
+# From when to when a time axis goes.
+Span = tuple[pd.Timestamp, pd.Timestamp]
 # The most points the line of a run's signals is drawn through: more would lie on one another.
 _MOST_POINTS = 2_000
 
 
-def signal_over_time(
-    ts: pd.DatetimeIndex,
-    total: pd.Series,
-    periods: pd.DataFrame,
-    span: tuple[pd.Timestamp, pd.Timestamp],
-    *,
-    unit: str,
-    decimals: int,
-    height: int,
+def signal_total(
+    ts: pd.DatetimeIndex, total: pd.Series, span: Span, *, decimals: int, height: int
 ) -> go.Figure:
-    """The signals' differences from the average bar added up, one step up or down per signal, over
-    the average of each of ``periods``, on one time axis that covers ``span``.
-
-    ``periods`` has a row per bar to draw, by its label: when it ``starts`` and ``ends``, its
-    ``difference``, half its 95% interval, ``error``, and the ``count`` of its signals.
-    """
-
-    def local(times: object) -> pd.DatetimeIndex:
-        return pd.DatetimeIndex([tz.local(each).tz_localize(None) for each in times])
-
-    fig = _signal_figure(min(total.min(), 0.0), max(total.max(), 0.0), f".{decimals}~%")
-    fig.update_layout(height=height)
-    fig.update_xaxes(range=list(local(span)))
-    fig.add_hline(y=0.0, line={"color": _USUAL, "width": 1.5})
+    """The signals' differences from the average bar added up, one step up or down per signal."""
+    fig = _dated_figure(total.min(), total.max(), span, decimals=decimals, height=height)
     shown = np.unique(np.linspace(0, len(total) - 1, _MOST_POINTS).round().astype(int))
     fig.add_trace(
         go.Scatter(
-            x=local(ts[shown]),
+            x=_local(ts[shown]),
             y=total.iloc[shown],
             mode="lines+markers" if len(total) == 1 else "lines",
             line={"color": _ACCENT, "width": 2.5, "shape": "hv"},
@@ -812,23 +795,24 @@ def signal_over_time(
             ),
         )
     )
-    _name_at_end(fig, "Average bar", 0.0, _USUAL)
-    if periods.empty:
-        return fig
+    return fig
 
+
+def signal_periods(periods: pd.DataFrame, span: Span, *, decimals: int, height: int) -> go.Figure:
+    """The average difference from the average bar in each of ``periods``, under ``signal_total``.
+
+    ``periods`` has a row per bar to draw, by its label: when it ``starts`` and ``ends``, its
+    ``difference``, half its 95% interval, ``error``, and the ``count`` of its signals.
+    """
     difference, error = periods["difference"], periods["error"]
-    low, high = min((difference - error).min(), 0.0), max((difference + error).max(), 0.0)
-    pad = 0.08 * ((high - low) or 1.0)
-    below = fig.layout.yaxis.to_plotly_json()
-    below |= {"domain": [0.0, 0.4], "anchor": "x", "range": [low - pad, high + pad]}
-    fig.update_layout(yaxis_domain=[0.53, 1.0], yaxis2=below, xaxis_anchor="y2")
-    starts, ends = local(periods["starts"]), local(periods["ends"])
+    low, high = (difference - error).min(), (difference + error).max()
+    fig = _dated_figure(low, high, span, decimals=decimals, height=height)
+    starts, ends = _local(periods["starts"]), _local(periods["ends"])
     fig.add_trace(
         go.Bar(
             x=starts + (ends - starts) / 2,
             y=difference,
             width=0.6 * (ends - starts).total_seconds() * 1000,
-            yaxis="y2",
             marker_color=_ACCENT,
             error_y={"array": error, "color": _USUAL, "thickness": 1.5, "width": 4},
             customdata=np.column_stack([periods.index, error, periods["count"]]),
@@ -838,19 +822,29 @@ def signal_over_time(
             ),
         )
     )
-    fig.add_annotation(
-        text=f"Average by {unit}, with 95% confidence interval",
-        x=0,
-        xref="paper",
-        xanchor="left",
-        y=0.4,
-        yref="paper",
-        yanchor="bottom",
-        yshift=4,
-        showarrow=False,
-        font={"color": "#172b35", "size": 12, "weight": 600},
-    )
     return fig
+
+
+def _dated_figure(low: float, high: float, span: Span, *, decimals: int, height: int) -> go.Figure:
+    """An empty chart of differences from the average bar over ``span``.
+
+    Charts of one span, one above the other, have each date at the same place: the width of an
+    axis's own labels does not move its edges.
+    """
+    fig = _signal_figure(min(low, 0.0), max(high, 0.0), f".{decimals}~%")
+    fig.update_layout(height=height, margin_b=36)
+    fig.update_xaxes(
+        range=list(_local(span)), automargin=False, ticks="outside", ticklen=6, tickcolor="#c2ccd2"
+    )
+    fig.update_yaxes(automargin=False)
+    fig.add_hline(y=0.0, line={"color": _USUAL, "width": 1.5})
+    _name_at_end(fig, "Average bar", 0.0, _USUAL)
+    return fig
+
+
+def _local(times: object) -> pd.DatetimeIndex:
+    """Times as the reader's clock shows them, for Plotly, which knows no time zones."""
+    return pd.DatetimeIndex([tz.local(each).tz_localize(None) for each in times])
 
 
 def signal_distribution(shares: pd.DataFrame, *, compared: bool) -> go.Figure:

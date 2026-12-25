@@ -666,7 +666,7 @@ def test_a_long_runs_averages_say_what_they_are_taken_over(monkeypatch) -> None:
     assert text.count("no clear difference<") == 2
     app.segmented_control(key="librae_signal_view").set_value("Over time").run()
     assert not app.exception
-    assert len(app.get("plotly_chart")) == 1 and len(_figure_rows(app)[0]) == 5
+    assert len(app.get("plotly_chart")) == 2 and len(_figure_rows(app)[0]) == 5
     assert "• Average bar: worked out from one in every 7 bars" in unescape(_page_text(app))
 
 
@@ -809,7 +809,7 @@ def _over_time(monkeypatch, run_id: str, horizon: int) -> AppTest:
 
 
 def _drawn_line(app: AppTest) -> np.ndarray:
-    (chart,) = app.get("plotly_chart")
+    chart, *_ = app.get("plotly_chart")
     trace, *_ = json.loads(chart.proto.spec)["data"]
     return np.frombuffer(base64.b64decode(trace["y"]["bdata"]), trace["y"]["dtype"])
 
@@ -850,7 +850,22 @@ def test_over_time_the_differences_are_added_up_and_listed_by_quarter(most, monk
     told = [row for row in table[:-1] if "±" in row[2]]
     higher = sum(row[2].startswith("+") for row in told)
     assert told and f">Higher than the average bar in {higher} of {len(told)} quarters, " in text
-    assert "• Only quarters with enough signals count; clearly: by more than its ±" in text
+    assert (
+        "that do not overlap has no bar and is not counted\n• Clearly: by more than its ±" in text
+    )
+    assert "By quarter: the shortest period of which at least half have 30 signals" in text
+    # Each chart has its own head and note, and the table its heading.
+    parts = [
+        "Price change vs average bar, added up over time",
+        f">Over {len(line)} signals: ",
+        ">A steady slope means",
+        "Price change vs average bar, by quarter",
+        ">Higher than the average bar in ",
+        ">Thin lines: 95% confidence interval.<",
+        "Figures by quarter",
+    ]
+    assert [text.find(part) for part in parts] == sorted(text.find(part) for part in parts)
+    assert len(app.get("plotly_chart")) == 2
 
     # The view stays while another signal is measured, when its control is not there.
     done = signals_view._done
@@ -878,7 +893,6 @@ def test_over_time_the_differences_are_added_up_and_listed_by_quarter(most, monk
             [1.0, -2.1, -2.1],
             "Higher than the average bar in 1 of 3 years, clearly in none; clearly lower in 2",
         ),
-        ([], "Too few signals to compare one year with another"),
     ],
 )
 def test_the_periods_whose_difference_is_clear_are_counted_either_way(differences, said) -> None:
@@ -892,15 +906,61 @@ def test_a_period_with_few_signals_only_says_how_many(monkeypatch) -> None:
     bars, _ = sample("run-signal-random")
     bars = bars.head(24 * 120)  # January to April, by month
     month = bars["ts"].dt.month - bars["ts"].dt.month.iloc[0]
-    fired = pd.concat([bars["ts"][month == 1].iloc[::6], bars["ts"][month == 2].iloc[:100:20]])
+    dense = [bars["ts"][month == n].iloc[::6] for n in (1, 3)]
+    fired = pd.concat([dense[0], bars["ts"][month == 2].iloc[:100:20], dense[1]])
     _sampled(monkeypatch, bars, entry=fired)
     app = _over_time(monkeypatch, "run-signal-random", 1)
     (table,) = _figure_rows(app)
-    _, bars = json.loads(app.get("plotly_chart")[0].proto.spec)["data"]
-    assert [each[0] for each in bars["customdata"]] == ["2026-02"]
-    assert " of 1 month, clearly in " in _page_text(app)
+    (bars,) = json.loads(app.get("plotly_chart")[1].proto.spec)["data"]
+    assert [each[0] for each in bars["customdata"]] == ["2026-02", "2026-04"]
+    assert " of 2 months, clearly in " in _page_text(app)
     assert table[0][1:] == ["0", "–"] and "±" in table[1][2]
     assert table[2][1:] == ["5", "Too few signals"] and "±" in table[-1][2]
+
+
+def test_a_longer_window_is_compared_over_longer_periods(monkeypatch) -> None:
+    """The longer the windows of the same signals, the fewer of them stand apart."""
+    bars, _ = sample("run-signal-random")
+    bars = bars.head(24 * 180)
+    weekdays = bars["ts"][(bars["ts"].dt.hour == 0) & (bars["ts"].dt.dayofweek < 5)]
+    said = []
+    for fired, horizon in (
+        *((bars["ts"].iloc[::8], horizon) for horizon in (3, 30, 60)),
+        (weekdays, 6),  # six months of one a day
+    ):
+        _sampled(monkeypatch, bars, entry=fired)
+        app = _over_time(monkeypatch, "run-signal-random", horizon)
+        ((*periods, everything),) = _figure_rows(app)
+        assert "±" in everything[2]
+        told = sum("±" in row[2] for row in periods)
+        said.append((_unit(app), len(periods), told * 2 >= len(periods)))
+    assert said == [
+        ("Month", 6, True),
+        ("Quarter", 2, True),
+        ("Period", 0, True),
+        ("Quarter", 2, True),
+    ]
+
+
+def _unit(app: AppTest) -> str:
+    """What the rows of the table over time are."""
+    return re.findall(r'<th scope="col">(Month|Quarter|Year|Period)</th>', _page_text(app))[-1]
+
+
+@pytest.mark.parametrize(
+    ("difference", "apart", "said"),
+    [
+        (0.02, 29, "Over 1,200 signals: too few to judge"),
+        (0.01, 30, "Over 1,200 signals: no clear difference from the average bar"),
+        (0.02, 30, "Over 1,200 signals: higher than after the average bar"),
+        (-0.02, 30, "Over 1,200 signals: lower than after the average bar"),
+    ],
+)
+def test_the_added_up_line_is_read_without_its_size(difference, apart, said) -> None:
+    from librae.console.views import signals
+
+    row = pd.Series({"count": 1_200, "apart": apart, "difference": difference, "error": 0.01})
+    assert signals._in_all(row) == said
 
 
 def test_a_run_too_short_to_know_its_average_bar_says_so(monkeypatch) -> None:
@@ -908,10 +968,11 @@ def test_a_run_too_short_to_know_its_average_bar_says_so(monkeypatch) -> None:
     # Forty signals that do not overlap, of which 21 come once thirty windows' bars have passed.
     _sampled(monkeypatch, bars, entry=bars["ts"].iloc[:400:10])
     app = _over_time(monkeypatch, "run-signal-random", 5)
-    assert "Too few signals to compare one quarter with another" in _page_text(app) and app.get(
-        "plotly_chart"
-    )
-    assert _figure_rows(app)[0][-1] == ["All", "21", "Too few signals"]
+    text = _page_text(app)
+    assert "Too few signals to compare one period with another." in text
+    assert "Price change vs average bar, by period" in text and "Thin lines" not in text
+    assert "Over 21 signals: too few to judge" in text and len(app.get("plotly_chart")) == 1
+    assert _figure_rows(app) == [[["All", "21", "Too few signals"]]]
     monkeypatch.setattr(queries, "enough_before", lambda until, *_: until["count"] < 0)
     app = _over_time(monkeypatch, "run-signal-random", 5)
     assert not app.get("plotly_chart") and not _figure_rows(app)

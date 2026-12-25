@@ -541,11 +541,17 @@ fades. **Over time** is for whether the change was there all along, or only for 
   steep stretch says it came from that stretch. The sign is of price: for sell signals a falling
   line is what they want.
 - The line is not a profit: windows of nearby signals overlap, and nothing is traded or paid.
-- The bars below it, on the same time axis, and the table have the average difference by calendar
-  year in the console's time zone, by quarter for a run shorter than three years and by month for
-  one shorter than nine months. The line under the title counts the periods above the average bar
-  and those whose difference is clear, larger than its ±, either way. One with too few signals has
-  no bar, is not counted, and only says how many it has.
+  The line under the title says whether the difference is clear, and not how much it adds up to.
+- The chart below it, on the same time axis, and the table have the average difference by calendar
+  month, quarter or year, in the console's time zone. The line under the title counts the periods
+  above the average bar and those whose difference is clear, larger than its ±, either way. One
+  with too few signals has no bar, is not counted, and only says how many it has.
+- The period is the shortest of the three in which at least half of those with any signals, and two
+  or more, have `queries.FEW_SIGNALS` that do not overlap (`queries.calendar_periods`), so more
+  bars after a signal can make it longer. Months and quarters are used up to
+  `queries.MOST_PERIODS`. The half and that limit are the console's own choices, not conventions.
+  Where not even years qualify, the table has all the signals in one row and there is no chart by
+  period.
 
 Every ± on the page, the shade and the bars' whiskers are half a 95% confidence interval, 1.96
 standard errors. The line under a chart's title reads it at the chosen number of bars alone; the

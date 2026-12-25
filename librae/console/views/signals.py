@@ -56,6 +56,9 @@ LIST_ROWS = 5_000
 _LIST_HEIGHT = 9 * 35 + 2
 # The height of a row of a table of figures.
 _ROW_HEIGHT = 39
+# The fewest rows of a table by period that stand beside its charts. A shorter one goes below them,
+# where it leaves no gap under it.
+_ROWS_BESIDE = 10
 # How many of the newest signals are measured first, for the parts of the page that show one.
 _NEWEST = 50
 # How many blocks of candles are held of a resolution, the farthest from the view going first.
@@ -1269,36 +1272,41 @@ def _spread(
         key=f"{key}_spread",
         theme=None,
     )
+    _panel_note("Vertical line: no price change.")
 
 
 def _by_period(periods: pd.DataFrame, unit: str) -> str:
     """In how many of the periods with enough signals price did better than after the average bar,
     and in how many the difference is clear, either way."""
-    if periods.empty:
-        return f"Too few signals to compare one {unit} with another"
-    difference, count = periods["difference"], len(periods)
+    difference = periods["difference"]
     clear = difference.abs() > periods["error"]
     higher, lower = (int((clear & side).sum()) for side in (difference > 0, difference < 0))
     text = (
-        f"Higher than the average bar in {(difference > 0).sum()} of {count} "
-        f"{unit}{'' if count == 1 else 's'}, clearly in {higher or 'none'}"
+        f"Higher than the average bar in {(difference > 0).sum()} of {len(periods)} {unit}s, "
+        f"clearly in {higher or 'none'}"
     )
     return f"{text}; clearly lower in {lower}" if lower else text
+
+
+def _in_all(row: pd.Series) -> str:
+    """What the signals added up say. Not how much: a sum over windows that overlap reads as a
+    profit nobody could have made."""
+    count = f"Over {int(row['count']):,} signal{'' if row['count'] == 1 else 's'}"
+    if row["apart"] < queries.FEW_SIGNALS:
+        return f"{count}: too few to judge"
+    if abs(row["difference"]) <= row["error"]:
+        return f"{count}: no clear difference from the average bar"
+    return f"{count}: {'higher' if row['difference'] > 0 else 'lower'} than after the average bar"
 
 
 def _over_time(reading: _Reading, windows: queries.Windows, until: pd.DataFrame, key: str) -> None:
     """Whether the signals were followed by more or less than the average bar all along."""
     horizon, facts, (since, _) = reading.horizon, reading.facts, _spans(reading)
-    periods = queries.calendar_periods(
-        facts["first_bar"] if pd.isna(since) else since, facts["last_bar"], tz.NAME
-    )
-    unit, title = periods.unit, "Price change vs average bar, added up over time"
+    title = "Price change vs average bar, added up over time"
     explanation = ui.tip(
         "Each signal’s price change less the average bar’s until then, added up",
         "Until then: only what had already happened when the signal came",
         "Not a profit: nearby signals share bars, and trading costs are left out",
-        f"Only {unit}s with enough signals count; clearly: by more than its ±, as about 1 in 20 "
-        "is by chance",
     )
     enough = queries.enough_before(until, horizon, _every(reading))
     line = queries.over_time(windows, until, enough)
@@ -1306,27 +1314,30 @@ def _over_time(reading: _Reading, windows: queries.Windows, until: pd.DataFrame,
         _panel_head(title, "", explanation=explanation)
         _no_chart("No signal has enough of the run before it to know its average bar.")
         return
+    periods = queries.calendar_periods(
+        facts["first_bar"] if pd.isna(since) else since,
+        facts["last_bar"],
+        tz.NAME,
+        queries.observations(windows, windows.measured & enough),
+        queries.FEW_SIGNALS,
+    )
     rows = queries.period_differences(windows, until, enough, periods)
-    decimals = _decimals(rows["error"].iloc[-1])
-    each = rows[:-1].assign(starts=periods.edges[:-1], ends=periods.edges[1:])
-    each = each[each["apart"] >= queries.FEW_SIGNALS]
-    result = _by_period(each, unit)
-    _panel_head(title, result, explanation=explanation)
-    ts = pd.DatetimeIndex(line["ts"])
+    ts, decimals = pd.DatetimeIndex(line["ts"]), _decimals(rows["error"].iloc[-1])
     first, last = periods.of(ts[[0, -1]])
-    chart, table = st.columns([3, 2], gap="medium")
-    with chart:
+    span = (periods.edges[first], periods.edges[last + 1])
+    # The two charts are about as tall as the table beside them, with their own heads and notes.
+    height = min(300, max(200, (_ROW_HEIGHT * len(rows) - 140) // 2))
+    beside = len(rows) >= _ROWS_BESIDE
+    with st.container(key="librae_signal_over_time"):
+        figures, table = (
+            st.columns([3, 2])
+            if beside
+            else (st.container(key="librae_signal_dated"), st.container())
+        )
+    with figures:
+        _panel_head(title, _in_all(rows.iloc[-1]), explanation=explanation)
         st.plotly_chart(
-            charts.signal_over_time(
-                ts,
-                line["total"],
-                each,
-                (periods.edges[first], periods.edges[last + 1]),
-                unit=unit,
-                decimals=decimals,
-                # About as tall as the table beside it, whose head is a row too.
-                height=min(600, max(430, _ROW_HEIGHT * len(rows))),
-            ),
+            charts.signal_total(ts, line["total"], span, decimals=decimals, height=height),
             key=f"{key}_over_time",
             theme=None,
         )
@@ -1334,39 +1345,93 @@ def _over_time(reading: _Reading, windows: queries.Windows, until: pd.DataFrame,
             "A steady slope means the difference was there all along; one steep stretch, that it "
             "comes from that stretch alone."
         )
+        _each_period(rows[:-1], periods, span, decimals, height, key)
     with table:
-        name, signals = "Difference", "Signals"
-        early, sample = int((windows.measured & ~enough).sum()), _one_in(reading)
-        hints = {
-            name: ui.tip(
-                "Price change less the average bar’s until then, on average",
-                "Below zero: price rose less, or fell more, than after the average bar",
-                _INTERVAL,
-                *([f"Average bar: worked out from {sample}"] if sample else []),
-            )
-        }
-        if early:
-            hints[signals] = ui.tip(
-                f"Without the first {early:,}" if early > 1 else "Without the first one",
-                "Too few bars came before to know the average bar",
-            )
-        ui.figure_table(
-            [unit.title(), signals, name],
-            [
-                [
-                    row.Index,
-                    f"{row.signals:,.0f}",
-                    _difference(row.difference, row.error, decimals)
-                    if row.apart >= queries.FEW_SIGNALS
-                    else "Too few signals"
-                    if row.signals
-                    else _NONE,
-                ]
-                for row in rows.rename(columns={"count": "signals"}).itertuples()
-            ],
-            answer=2,
-            hints=hints,
+        _period_table(
+            reading, rows, periods.unit, decimals, int((windows.measured & ~enough).sum())
         )
+
+
+def _each_period(
+    rows: pd.DataFrame,
+    periods: queries.Periods,
+    span: charts.Span,
+    decimals: int,
+    height: int,
+    key: str,
+) -> None:
+    """The average difference of each period with enough signals."""
+    few, unit = queries.FEW_SIGNALS, periods.unit
+    title = f"Price change vs average bar, by {unit or 'period'}"
+    if not unit:
+        explanation = ui.tip(
+            "The same differences, averaged over each month, quarter or year",
+            f"Shown once at least half of the periods with signals, and two or more, have {few} "
+            "that do not overlap",
+        )
+        _panel_head(title, "", explanation=explanation)
+        _no_chart("Too few signals to compare one period with another.")
+        return
+    explanation = ui.tip(
+        f"The same differences, averaged over each {unit}",
+        f"A {unit} with fewer than {few} signals that do not overlap has no bar and is not counted",
+        "Clearly: by more than its ±, as about 1 in 20 is by chance",
+    )
+    each = rows.assign(starts=periods.edges[:-1], ends=periods.edges[1:])
+    each = each[each["apart"] >= few]
+    _panel_head(title, _by_period(each, unit), explanation=explanation)
+    st.plotly_chart(
+        charts.signal_periods(each, span, decimals=decimals, height=height),
+        key=f"{key}_periods",
+        theme=None,
+    )
+    _panel_note("Thin lines: 95% confidence interval.")
+
+
+def _period_table(
+    reading: _Reading, rows: pd.DataFrame, unit: str, decimals: int, early: int
+) -> None:
+    """The figures of each period and of all, without the ``early`` signals."""
+    if unit:
+        chosen = ui.tip(
+            f"By {unit}: the shortest period of which at least half have {queries.FEW_SIGNALS} "
+            "signals that do not overlap",
+            f"Months and quarters are used up to {queries.MOST_PERIODS} rows",
+        )
+        ui.section_header(f"Figures by {unit}", level=3, explanation=chosen)
+    else:
+        ui.section_header("Figures over the whole run", level=3)
+    name, signals, sample = "Difference", "Signals", _one_in(reading)
+    hints = {
+        name: ui.tip(
+            "Price change less the average bar’s until then, on average",
+            "Below zero: price rose less, or fell more, than after the average bar",
+            _INTERVAL,
+            *([f"Average bar: worked out from {sample}"] if sample else []),
+        )
+    }
+    if early:
+        hints[signals] = ui.tip(
+            f"Without the first {early:,}" if early > 1 else "Without the first one",
+            "Too few bars came before to know the average bar",
+        )
+    ui.figure_table(
+        [(unit or "period").title(), signals, name],
+        [
+            [
+                row.Index,
+                f"{row.signals:,.0f}",
+                _difference(row.difference, row.error, decimals)
+                if row.apart >= queries.FEW_SIGNALS
+                else "Too few signals"
+                if row.signals
+                else _NONE,
+            ]
+            for row in rows.rename(columns={"count": "signals"}).itertuples()
+        ],
+        answer=2,
+        hints=hints,
+    )
 
 
 def _choose_row(key: str, table: str, listed: pd.DatetimeIndex, marked: list[int]) -> None:
