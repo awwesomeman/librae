@@ -296,6 +296,15 @@ def test_specs_are_strict_json_with_missing_values_left_out() -> None:
     assert spec["series"][0]["percent"]
 
 
+def test_several_lines_leave_the_latest_values_to_the_readout() -> None:
+    frame = pd.DataFrame({"ts": [NOW], "gross": [0.5], "net": [0.5]})
+    several = charts.lines(frame, {"gross": "Gross", "net": "Net"}, percent=True)["series"]
+    assert [series["latest"] for series in several] == [False, False]
+    assert charts.lines(frame, {"net": "Net"})["series"][0]["latest"]
+    script = (FRONTEND / "chart.js").read_text(encoding="utf-8")
+    assert "lastValueVisible: series.latest !== false" in script
+
+
 def test_the_chart_library_ships_pinned_with_its_license_and_no_network_load() -> None:
     page = (FRONTEND / "index.html").read_text(encoding="utf-8")
     scripts = re.findall(r'<script src="([^"]+)"', page)
@@ -331,6 +340,11 @@ def test_chart_times_read_as_wall_clock_in_the_configured_zone(monkeypatch) -> N
     eight_hours = 8 * 3600
     assert spec["series"][0]["data"] == [[int(NOW.timestamp()) + eight_hours, 1.0]]
     assert spec["timezone"] == "Asia/Taipei"
+
+
+def test_a_curve_at_zero_is_labelled_with_two_decimals() -> None:
+    script = (FRONTEND / "chart.js").read_text(encoding="utf-8")
+    assert "if (last >= 10 || last === 0) return 2;" in script
 
 
 def test_a_repeated_clock_hour_is_drawn_once(monkeypatch) -> None:

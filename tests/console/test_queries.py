@@ -14,6 +14,7 @@ from librae.core.metrics import compute_trade_lifecycle_outcomes
 from librae.core.utils import interval_to_timedelta
 
 from tests.console import signal_reference
+from tests.console.sample_data import equity_drawdowns
 from tests.console.signal_samples import sample
 from tests.signal_outcome_contract import (
     SIGNAL_OUTCOME_LONG_FRACTIONS,
@@ -417,10 +418,7 @@ def test_excursions_count_whole_bars_and_only_what_follows_a_fill_inside_a_bar()
 
     bars = _bars("2026-03-01 00:00", [100, 101, 99, 102], [110, 104, 103, 130], [90, 95, 80, 60])
     at = pd.Timestamp("2026-03-01", tz="UTC")
-    params = (
-        [0, 1, 2, 3],
-        ["r"] * 4,
-        ["A"] * 4,
+    params = _excursion_params(
         # At a bar's open, as a next-bar market order fills: bars 0 to 2 are whole.
         # Inside bar 0 and inside bar 3: bar 0 counts its close, bars 1-2 whole, bar 3 its open.
         # Inside one bar from entry to exit: nothing but the fills is known.
@@ -433,8 +431,6 @@ def test_excursions_count_whole_bars_and_only_what_follows_a_fill_inside_a_bar()
             at + pd.Timedelta(hours=1),
         ],
         [100.0, 100.0, 100.0, 95.0],
-        [3600] * 4,
-        [False] * 4,
     )
     rows = trade_excursions(params, lambda *_: bars).set_index("trade")
     assert rows.loc[0, ["low", "high"]].tolist() == [80, 110]
@@ -443,12 +439,50 @@ def test_excursions_count_whole_bars_and_only_what_follows_a_fill_inside_a_bar()
     assert rows.loc[2, "bars"] == 1 and rows.loc[2, ["low", "high"]].isna().all()
     assert rows.loc[3, ["low", "high"]].tolist() == [101, 101]
     sql = " ".join(queries.TRADE_EXCURSIONS.split())
-    assert "DISTINCT ON (ts)" in sql and "ORDER BY ts, observed_at DESC NULLS LAST" in sql
-    assert "ts > t.entry_at - make_interval(secs => t.step) AND ts <= t.exit_at" in sql
-    assert "ts > t.entry_at OR (ts = t.entry_at AND open = t.opening_price) AS from_open" in sql
-    assert "AND NOT (t.switched AND ts = t.exit_at)" in sql
-    for branch in ("THEN b.low", "THEN b.high", "THEN b.close", "THEN b.open"):
-        assert branch in sql
+    assert "to_timestamp(entry_s) - make_interval(secs => step) AS after" in sql
+    assert "interval '1 microsecond' ELSE interval '0' END AS until" in sql
+    # Each trade's bars by the index alone, and at their last version where one has several.
+    for bars in (
+        "SELECT ts, open, high, low, close FROM run_bars WHERE run_id = t.run_id "
+        "AND symbol = t.symbol AND ts > t.after AND ts <= t.until ORDER BY ts, available_at",
+        "SELECT DISTINCT ON (ts) ts, open, high, low, close FROM run_bars WHERE run_id = t.run_id "
+        "AND symbol = t.symbol AND ts > t.after AND ts <= t.until AND once.versions > once.bars "
+        "ORDER BY ts, observed_at DESC NULLS LAST, available_at DESC",
+    ):
+        assert bars in sql
+    for price, whole in (("min", "low"), ("max", "high")):
+        assert (
+            sql.count(
+                f"{price}(CASE WHEN ts > t.entry_at OR (ts = t.entry_at AND open = t.opening_price) "
+                f"THEN CASE WHEN ts <= t.whole_to THEN {whole} ELSE open END "
+                f"WHEN ts <= t.whole_to THEN close END) AS {whole}"
+            )
+            == 2
+        )
+        assert f"WHEN once.versions > once.bars THEN last.{whole} ELSE once.{whole} END" in sql
+
+
+def _excursion_params(entry_at: list, exit_at: list, prices: list[float]) -> tuple:
+    """``excursion_params`` of trades of one run and symbol with hourly bars, none at a switch."""
+    n = len(entry_at)
+    entries, exits = ([at.timestamp() for at in times] for times in (entry_at, exit_at))
+    return [*range(n)], [1] * n, entries, exits, prices, [False] * n, ["r"], ["A"], [3600]
+
+
+def test_excursion_params_name_a_run_and_symbol_once_and_keep_times_exact() -> None:
+    at = pd.Timestamp("2026-11-10 07:00:00.123457", tz="UTC")
+    exits = [("r1", "A"), ("r2", "A"), ("r1", "A"), ("r1", "B")]
+    trades = pd.DataFrame(exits, columns=["run_id", "symbol"]).assign(
+        entry_at=at, exit_at=at + pd.Timedelta(hours=2), entry_price=1.0, opening_price=1.0
+    )
+    trades["contract"] = None
+    timeframes = pd.DataFrame({"run_id": ["r1", "r2"], "timeframe": ["M1", "H1"]})
+    params, _ = queries.excursion_params(trades, timeframes)
+
+    assert params[:2] == ([0, 1, 2, 3], [1, 2, 1, 3])
+    assert params[6:] == (["r1", "r2", "r1"], ["A", "A", "B"], [60, 3600, 60])
+    # A stored time has microseconds, which to_timestamp rounds a float's seconds to.
+    assert {round(1e6 * entry) for entry in params[2]} == {at.value // 1000}
 
 
 @pytest.mark.parametrize(("entry", "exit_", "rows", "mfe", "mae"), TRADE_EXCURSION_CASES)
@@ -457,7 +491,7 @@ def test_excursions_are_the_librarys_for_the_same_fills(entry, exit_, rows, mfe,
 
     bars = trade_excursion_bars(rows)
     at = [bars.index[0] + pd.Timedelta(minutes=minutes) for minutes, _ in (entry, exit_)]
-    params = ([0], ["r"], ["A"], [at[0]], [at[1]], [entry[1]], [3600], [False])
+    params = _excursion_params([at[0]], [at[1]], [entry[1]])
     read = trade_excursions(params, lambda *_: bars.rename_axis("ts").reset_index())
     trades = pd.DataFrame({"side": ["long"], "entry_price": [entry[1]], "exit_price": [exit_[1]]})
 
@@ -479,12 +513,45 @@ def test_a_switch_bars_prices_are_not_an_expiring_contracts() -> None:
     bars = NOV_ROLLED.rename_axis("ts").reset_index()
     out = queries.with_excursions(trades, trade_excursions(params, lambda *_: bars))
 
-    assert params[7] == [True, False]
+    assert params[5] == [True, False]
     # Held at 20,000 on bars 30 points either way; the next contract opens 150 lower.
     assert out.loc[0, ["mae", "mfe"]].tolist() == pytest.approx([0.0015, 0.0015])
     library = compute_trade_lifecycle_outcomes(records, {SYMBOL: NOV_ROLLED})
     assert (100 * out["mae"]).tolist() == pytest.approx(library["mae"].tolist())
     assert (100 * out["mfe"]).tolist() == pytest.approx(library["mfe"].tolist())
+
+
+def test_a_regular_session_bar_before_the_switch_counts_whole() -> None:
+    """The switch is the after-hours open: later than the bar's end, sooner than a day after its
+    start."""
+    from tests.console.sample_data import trade_excursions
+    from tests.engine.test_futures_roll import SYMBOL, _backtest, _long, _spliced
+
+    sessions = pd.bdate_range("2026-11-10", "2026-11-20", tz="UTC")
+    opens = sessions + pd.Timedelta(minutes=45)
+    rolled = _spliced(opens, {"TX202611": 20_000.0, "TX202612": 19_850.0})
+    last = rolled.index[rolled["contract"] == "TX202611"][-1]
+    rolled.loc[last, ["low", "high"]] = [19_900.0, 20_200.0]
+    backtest, _, _ = _backtest(rolled, {opens[0]: [_long()]}, session_mode="regular")
+    records = backtest.build_output().position_events
+    trades = queries.pooled_trades(pd.DataFrame(records).assign(run_id="r"), pd.DataFrame())
+    params, _ = queries.excursion_params(
+        trades, pd.DataFrame({"run_id": ["r"], "timeframe": ["D1"]})
+    )
+    assert params[5] == [True, False]
+    assert last < pd.Timestamp(params[3][0], unit="s", tz="UTC") < last + pd.Timedelta(days=1)
+
+    bars = rolled.rename_axis("ts").reset_index()
+    out = queries.with_excursions(trades, trade_excursions(params, lambda *_: bars))
+    assert out.loc[0, ["mae", "mfe"]].tolist() == pytest.approx([0.005, 0.01])
+    library = compute_trade_lifecycle_outcomes(records, {SYMBOL: rolled})
+    assert (100 * out["mae"]).tolist() == pytest.approx(library["mae"].tolist())
+    assert (100 * out["mfe"]).tolist() == pytest.approx(library["mfe"].tolist())
+    sql = " ".join(queries.TRADE_EXCURSIONS.split())
+    assert (
+        "to_timestamp(exit_s) - CASE WHEN switched THEN interval '1 microsecond' "
+        "ELSE make_interval(secs => step) END AS whole_to" in sql
+    )
 
 
 def test_excursions_read_fills_that_name_a_contract_beside_fills_that_do_not() -> None:
@@ -502,7 +569,7 @@ def test_excursions_read_fills_that_name_a_contract_beside_fills_that_do_not() -
     params, _ = queries.excursion_params(
         trades, pd.DataFrame({"run_id": ["alias", "rolled"], "timeframe": ["D1", "D1"]})
     )
-    assert params[7] == [False, True]
+    assert params[5] == [False, True]
 
 
 def test_mae_and_mfe_are_moves_against_and_for_the_side_in_entry_price_terms() -> None:
@@ -558,7 +625,7 @@ def test_pooled_trades_carry_the_price_of_the_fill_that_opened_them() -> None:
     params, _ = queries.excursion_params(
         trades.loc[["A"]].reset_index(), pd.DataFrame({"run_id": ["r2"], "timeframe": ["M5"]})
     )
-    assert params[5] == [9.0]
+    assert params[4] == [9.0]
 
 
 def test_excursions_read_single_leg_trades_and_stop_at_the_bar_bound(monkeypatch) -> None:
@@ -578,7 +645,7 @@ def test_excursions_read_single_leg_trades_and_stop_at_the_bar_bound(monkeypatch
         trades, pd.DataFrame({"run_id": ["r"], "timeframe": ["M5"]})
     )
     held = (NOW - pd.Timestamp(exit_row["entry_at"])) / pd.Timedelta(minutes=5)
-    assert params[0] == [0] and params[1:3] == (["r"], ["A"]) and params[6] == [300]
+    assert params[:2] == ([0], [1]) and params[6:] == (["r"], ["A"], [300])
     assert bars == int(held + 2)
     assert (
         queries.excursion_params(trades, pd.DataFrame(columns=["run_id", "timeframe"]))[0] is None
@@ -1983,6 +2050,14 @@ def test_version_differences_list_only_what_differs_with_the_code_revision_first
     ]
 
 
+def test_differing_code_revisions_are_shortened_to_be_read_side_by_side() -> None:
+    this, other = (_version_run("sha256:" + digit * 64, {}) for digit in "ab")
+
+    assert queries.version_differences(this, other) == [
+        ("Code Revision", "sha256:" + "a" * 12, "sha256:" + "b" * 12)
+    ]
+
+
 def test_a_run_without_version_settings_is_compared_by_its_code_revision_only() -> None:
     old = _version_run(None, None)
     new = _version_run("sha256:aaaa", {"params": {"lookback": 20}})
@@ -2226,7 +2301,6 @@ def test_deployment_result_measures_every_run_against_the_first_runs_capital() -
     # Run a +100, run b −300, run c has not moved: −200 on 1,000 of initial capital.
     assert result["net_pnl"] == pytest.approx(-200)
     assert result["total_return"] == pytest.approx(-0.2)
-    assert result["max_drawdown"] == pytest.approx(-0.3)
     # Each UTC day's last cumulative P&L gives daily changes of +100, −300 and 0.
     assert result["period_sharpe"] == pytest.approx(-200 / 3 / np.std([100, -300, 0], ddof=1))
     assert result["period_sortino"] == pytest.approx(-200 / 3 / np.sqrt(30000))
@@ -2268,27 +2342,45 @@ def test_a_change_in_starting_capital_starts_a_new_deployment() -> None:
     assert queries.deployment_segment(rows, "c").rows["run_id"].unique().tolist() == ["c"]
 
 
-def test_a_runs_own_drawdown_uses_the_deployments_measure_over_that_run() -> None:
-    days = pd.date_range("2026-01-01", periods=3, tz="UTC")
-    rows = pd.DataFrame(
-        {
-            "run_id": ["b"] * 2 + ["a"] * 3,
-            "ts": [days[1], days[2], *days],
-            "equity": [100.0, 95.0, 200.0, 230.0, 210.0],
-        }
+def test_a_sim_drawdown_is_a_backtests_over_every_equity_point() -> None:
+    day = pd.Timestamp("2026-01-05", tz="UTC")
+    hour = pd.Timedelta(hours=1)
+
+    def run(run_id: str, start: int, *equity: float) -> pd.DataFrame:
+        ts = [day + (start + i) * hour for i in range(len(equity))]
+        return pd.DataFrame({"run_id": run_id, "ts": ts, "equity": equity})
+
+    # Run a dips to 1,000 and recovers within the day. Run b restarts from other cash: its fall
+    # of 300 starts at the 1,150 the deployment had reached.
+    points = pd.concat(
+        [run("a", 0, 1_000, 1_250, 1_000, 1_150), run("b", 24, 500, 200, 600), run("c", 48, 700)]
     )
-    table = pd.DataFrame(
-        {
-            "run_id": ["a", "b", "gone", "b"],
-            "account_id": "acct",
-            "mode": ["sim", "sim", "sim", "backtest"],
-            "max_drawdown": [None, None, None, -0.3],
-        }
+    history = points.assign(
+        started_at=points.groupby("run_id")["ts"].transform("min"),
+        ended_at=pd.NaT,
+        initial_cash=1_000.0,
     )
-    out = queries.run_drawdowns(table, {("acct", "sim"): rows, ("other", "live"): pd.DataFrame()})
-    # 20 below the peak on 200 of starting capital, not on the peak of 230.
-    assert out.iloc[[0, 1, 3]].tolist() == pytest.approx([-0.1, -0.05, -0.3])
-    assert np.isnan(out.iloc[2])
+    closes = history.drop_duplicates(["run_id"], keep="last")
+    rows = pd.concat([history.drop_duplicates(["run_id"]), closes]).drop_duplicates()
+
+    def drawdowns(run_ids: list[str], *, by_deployment: bool) -> dict[str, float]:
+        params = queries.drawdown_params(rows, run_ids, "acct", by_deployment=by_deployment)
+        assert params[0] == "acct"
+        return equity_drawdowns(points, params).set_index("run_id")["max_drawdown"].to_dict()
+
+    chained = pd.Series([1_000, 1_250, 1_000, 1_150, 1_150, 850, 1_250, 1_250], dtype=float)
+    worst = (chained / chained.cummax() - 1).min()
+    assert worst == pytest.approx(850 / 1_250 - 1)
+    # Whichever of its runs is chosen, a deployment has one drawdown.
+    whole = drawdowns(["c", "a"], by_deployment=True)
+    assert whole == {"c": pytest.approx(worst), "a": pytest.approx(worst)}
+    # A run alone reads as a backtest of the same points.
+    alone = drawdowns(["a", "b", "c", "gone"], by_deployment=False)
+    assert alone == {"a": pytest.approx(-0.2), "b": pytest.approx(-0.6), "c": 0.0}
+
+    assert queries.drawdown_params(rows, ["gone"], "acct", by_deployment=True) is None
+    overlapping = rows.assign(started_at=day)
+    assert queries.drawdown_params(overlapping, ["c"], "acct", by_deployment=True) is None
 
 
 def test_deployment_returns_are_the_deployment_groups_total_return() -> None:
@@ -2299,38 +2391,26 @@ def test_deployment_returns_are_the_deployment_groups_total_return() -> None:
             "account_id": ["acct", "acct", "acct", None],
             "mode": ["sim", "sim", "backtest", "live"],
             "return": [0.01, -0.0125, 0.3, 0.4],
-            "max_drawdown": [-0.05, -0.02, -0.15, -0.25],
         }
     )
     out = queries.with_deployment_returns(table, {("acct", "sim"): rows})
     assert out["return"].tolist() == pytest.approx([0.02, -0.0125, 0.3, 0.4])
-    assert out["max_drawdown"].tolist() == pytest.approx([0.0, -0.0125, -0.15, -0.25])
     assert out["deployment_runs"].tolist()[:2] == [2, 1]
     assert out["deployment_start"].tolist()[:2] == [rows["started_at"][2], rows["started_at"][0]]
     assert out[["deployment_runs", "deployment_start"]].iloc[2:].isna().all().all()
     assert out["deployment_note"].isna().all()
-    # Callers without a max_drawdown column (such as strategy cards) still get deployment figures.
-    cards = queries.with_deployment_returns(
-        table.drop(columns="max_drawdown"), {("acct", "sim"): rows}
-    )
-    assert cards["return"].tolist() == pytest.approx([0.02, -0.0125, 0.3, 0.4])
-    assert cards["max_drawdown"].iloc[:2].tolist() == pytest.approx([0.0, -0.0125])
-    assert cards["max_drawdown"].iloc[2:].isna().all()
-    # Runs that cannot be chained leave both return and drawdown blank rather than the run's own.
+    # Runs that cannot be chained leave the return blank rather than the run's own.
     overlapping = rows.assign(ended_at=pd.NaT, ts=rows["ts"] + pd.Timedelta(days=5))
     out = queries.with_deployment_returns(table, {("acct", "sim"): overlapping})
-    assert np.isnan(out["return"].iloc[0]) and np.isnan(out["max_drawdown"].iloc[0])
-    assert out["return"].iloc[2] == 0.3 and out["max_drawdown"].iloc[2] == -0.15
+    assert np.isnan(out["return"].iloc[0]) and out["return"].iloc[2] == 0.3
     assert out["deployment_note"].iloc[0] == queries.UNCHAINED
     # A run the history does not hold, such as one past its latest runs, shows no figures and
-    # says why, rather than the latest deployment's return, drawdown and run count.
+    # says why, rather than the latest deployment's return and run count.
     outside = table.assign(run_id=["gone", "a", "x", "y"])
     out = queries.with_deployment_returns(outside, {("acct", "sim"): rows})
-    assert np.isnan(out["return"].iloc[0]) and np.isnan(out["max_drawdown"].iloc[0])
-    assert np.isnan(out["deployment_runs"].iloc[0])
+    assert np.isnan(out["return"].iloc[0]) and np.isnan(out["deployment_runs"].iloc[0])
     assert out["deployment_note"].iloc[0] == queries.NOT_IN_HISTORY
     assert out["return"].iloc[1] == pytest.approx(-0.0125)
-    assert out["max_drawdown"].iloc[1] == pytest.approx(-0.0125)
 
 
 def test_pooled_trades_stay_empty_before_the_first_exit() -> None:
@@ -2528,6 +2608,12 @@ def test_ratios_annualize_daily_figures_by_the_trading_days_of_the_runs_calendar
         {"sharpe": 0.1 * np.sqrt(252), "sortino": 0.2 * np.sqrt(252)}
     )
     assert all(np.isnan(v) for v in queries.annualized(daily, None).values())
+    # Under sixty days both are withheld, and one place says so.
+    assert queries.annualized(daily | {"risk_days": 60}, 252)["sharpe"] > 0
+    assert queries.too_few_days(60) is None and queries.too_few_days(None) is None
+    assert all(np.isnan(v) for v in queries.annualized(daily | {"risk_days": 59}, 252).values())
+    assert queries.too_few_days(59) == "59 days, needs 60"
+    assert queries.too_few_days(1) == "1 day, needs 60"
     # The days a ratio rests on: daily returns after the first point, or daily P&L changes.
     times = pd.date_range("2026-11-01", periods=5, freq="D", tz="UTC")
     curve = pd.DataFrame({"ts": times, "equity": [100.0, 101, 99, 102, 103]})

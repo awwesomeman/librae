@@ -13,7 +13,7 @@ _SNAPSHOT_COLUMNS = {
     "side": st.column_config.TextColumn("Side"),
     "weight": st.column_config.NumberColumn(
         "Weight",
-        format="percent",
+        format="%.2f%%",
         help=ui.help_tip(
             "Position value ÷ equity, negative when short",
             "Value: latest close × quantity × multiplier",
@@ -28,11 +28,11 @@ _SNAPSHOT_COLUMNS = {
             "Price the position is valued at", "The close of this symbol's latest bar"
         ),
     ),
-    "mtm_pnl": st.column_config.NumberColumn("Unrealized P&L", format="%.2f"),
-    "mtm_return": st.column_config.NumberColumn("Unrealized return", format="percent"),
+    "mtm_pnl": st.column_config.NumberColumn("Unrealized P&L", format="%,.2f"),
+    "mtm_return": st.column_config.NumberColumn("Unrealized return", format="%+.2f%%"),
     "initial_margin": st.column_config.NumberColumn(
         "Initial margin",
-        format="%.2f",
+        format="%,.2f",
         help=ui.help_tip(
             "Initial margin required for the open quantity",
             "Valued at the last fill price and the margin rates then",
@@ -47,7 +47,7 @@ _SNAPSHOT_COLUMNS = {
         ),
     ),
     "entry_at": st.column_config.DatetimeColumn(
-        "Entered", format=tz.TABLE_FORMAT, timezone=tz.NAME
+        "Entered", width=tz.TABLE_WIDTH, format=tz.TABLE_FORMAT, timezone=tz.NAME
     ),
 }
 
@@ -55,13 +55,17 @@ _SNAPSHOT_COLUMNS = {
 _MARGIN_COLUMNS = ("initial_margin", "leverage")
 
 _TRADE_COLUMNS = {
-    "exit_at": st.column_config.DatetimeColumn("Exit", format=tz.TABLE_FORMAT, timezone=tz.NAME),
-    "entry_at": st.column_config.DatetimeColumn("Entry", format=tz.TABLE_FORMAT, timezone=tz.NAME),
+    "exit_at": st.column_config.DatetimeColumn(
+        "Exit", width=tz.TABLE_WIDTH, format=tz.TABLE_FORMAT, timezone=tz.NAME
+    ),
+    "entry_at": st.column_config.DatetimeColumn(
+        "Entry", width=tz.TABLE_WIDTH, format=tz.TABLE_FORMAT, timezone=tz.NAME
+    ),
     "symbol": st.column_config.TextColumn("Symbol"),
     "side": st.column_config.TextColumn("Side"),
     "net_pnl": st.column_config.NumberColumn(
         "Net P&L",
-        format="%+.2f",
+        format="%+,.2f",
         help=ui.help_tip(
             "Profit or loss of the trade after costs",
             "Price P&L − commission, slippage and tax",
@@ -70,7 +74,7 @@ _TRADE_COLUMNS = {
     ),
     "net_return": st.column_config.NumberColumn(
         "Return",
-        format="percent",
+        format="%+.2f%%",
         help=ui.help_tip(
             "Net P&L ÷ entry notional",
             "Entry notional: entry price × quantity × multiplier",
@@ -79,7 +83,7 @@ _TRADE_COLUMNS = {
     ),
     "cumulative_pnl": st.column_config.NumberColumn(
         "Cumulative P&L",
-        format="%+.2f",
+        format="%+,.2f",
         help=ui.help_tip(
             "Running total of net P&L, oldest trade first", "Over the trades in this table"
         ),
@@ -87,7 +91,7 @@ _TRADE_COLUMNS = {
     "periods_held": st.column_config.NumberColumn("Bars held"),
     "costs": st.column_config.NumberColumn(
         "Costs",
-        format="%.2f",
+        format="%,.2f",
         help=ui.help_tip(
             "Commission, slippage and tax", "Entry and exit of this trade", "Financing not included"
         ),
@@ -96,16 +100,18 @@ _TRADE_COLUMNS = {
 
 # The fill, its price and what it realized lead; bookkeeping columns follow.
 _EVENT_COLUMNS = {
-    "ts": st.column_config.DatetimeColumn("Time", format=tz.TABLE_FORMAT, timezone=tz.NAME),
+    "ts": st.column_config.DatetimeColumn(
+        "Time", width=tz.TABLE_WIDTH, format=tz.TABLE_FORMAT, timezone=tz.NAME
+    ),
     "symbol": st.column_config.TextColumn("Symbol"),
     "event_type": st.column_config.TextColumn("Event"),
     "side": st.column_config.TextColumn("Side"),
     "fill_quantity": st.column_config.NumberColumn("Quantity", format="%.4f"),
     "price": st.column_config.NumberColumn("Price", format="%.4f"),
-    "realized_pnl": st.column_config.NumberColumn("P&L", format="%+.2f"),
+    "realized_pnl": st.column_config.NumberColumn("P&L", format="%+,.2f"),
     "net_return": st.column_config.NumberColumn(
         "Return",
-        format="percent",
+        format="%+.2f%%",
         help=ui.help_tip(
             "This exit's P&L ÷ entry notional of the quantity closed",
             "P&L: after commission, slippage and tax",
@@ -117,14 +123,14 @@ _EVENT_COLUMNS = {
     "entry_price": st.column_config.NumberColumn("Avg entry", format="%.4f"),
     "cash_flow": st.column_config.NumberColumn(
         "Cash flow",
-        format="%.2f",
+        format="%,.2f",
         help=ui.help_tip(
             "Cash paid (−) or received (+) for this fill",
             "Spot: trade value paid or received, minus costs",
             "Futures and other contracts: costs, plus price P&L on exit",
         ),
     ),
-    "cost": st.column_config.NumberColumn("Cost", format="%.2f"),
+    "cost": st.column_config.NumberColumn("Cost", format="%,.2f"),
     "group_id": st.column_config.TextColumn(
         "Group",
         help=ui.help_tip(
@@ -152,16 +158,24 @@ def _without_empty(table: pd.DataFrame, columns: tuple[str, ...]) -> pd.DataFram
     return table.drop(columns=[name for name in columns if table[name].isna().all()])
 
 
+def _in_percent(table: pd.DataFrame, *columns: str) -> pd.DataFrame:
+    """The table with fractions in percent points, which a two-decimal format needs.
+
+    Streamlit's own percent format drops trailing zeros, so a column's decimals differ.
+    """
+    return table.assign(**{name: table[name].astype(float) * 100 for name in columns})
+
+
 def _events_table(events: pd.DataFrame) -> pd.DataFrame:
     """Fills newest first, as the Position Events table shows them.
 
-    The engine writes the return column in percent; the table shows it as a
-    fraction, like Closed Trades. Holding time is blank on fills that open
+    Holding time is blank on fills that open
     or add, and a group column nothing fills is left out.
     """
     table = events.assign(cost=events["commission"] + events["slippage"] + events["tax"])
     table = table.sort_values("ts", ascending=False)[list(_EVENT_COLUMNS)]
-    table["net_return"] = table["net_return"].astype(float) / 100
+    # In percent points as the engine writes it, and a number even where no fill has one.
+    table["net_return"] = table["net_return"].astype(float)
     held = pd.to_numeric(table["periods_held"], errors="coerce")
     table["periods_held"] = held.where(table["event_type"].isin(_EXIT_EVENTS))
     return _without_empty(table, ("group_id",))
@@ -208,8 +222,8 @@ def _open_positions(run_id: str, account_id: str, mode: str) -> None:
     if snapshot.empty:
         st.info("Flat: no open position.")
     else:
-        shown = _without_empty(snapshot, _MARGIN_COLUMNS)
-        st.dataframe(shown, column_config=_SNAPSHOT_COLUMNS, hide_index=True)
+        shown = _in_percent(_without_empty(snapshot, _MARGIN_COLUMNS), "weight", "mtm_return")
+        st.dataframe(shown, column_config=_SNAPSHOT_COLUMNS, hide_index=True, placeholder="")
         if snapshot["market_price"].isna().any():
             st.caption(f"A position without a mark has no stored bar. {common.missing_bars(mode)}")
 
@@ -368,9 +382,10 @@ def _fills(selected: common.Selection) -> None:
         st.info("No closed trades yet.")
     else:
         st.dataframe(
-            table,
+            _in_percent(table, "net_return"),
             column_config=_TRADE_COLUMNS,
             hide_index=True,
+            placeholder="",
             key=table_key,
             on_select="rerun",
             selection_mode="single-row",
@@ -423,4 +438,4 @@ def _event_page(run_id: str, account_id: str, symbol: str) -> None:
         first = (page - 1) * size
         ui.control_note(f"{first + 1:,}–{min(first + size, total):,} of {total:,}, newest first")
     rows = db.query(queries.POSITION_EVENT_PAGE, (*params, size, first))
-    st.dataframe(_events_table(rows), column_config=_EVENT_COLUMNS, hide_index=True)
+    st.dataframe(_events_table(rows), column_config=_EVENT_COLUMNS, hide_index=True, placeholder="")

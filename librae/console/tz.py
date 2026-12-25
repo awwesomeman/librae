@@ -28,5 +28,10 @@ def label(ts: object, fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
     return f"{local(ts):{fmt}} {NAME}"
 
 
-# Table time columns, in Streamlit's moment.js format.
+# Table time columns: Streamlit's moment.js format, and the width in pixels that shows one whole.
+# A column left to size itself is measured with proportional digits, narrower than the tabular
+# ones style.css draws, so its last digit is cut where the table has no width to spare.
 TABLE_FORMAT = "YYYY-MM-DD HH:mm"
+TABLE_WIDTH = 134
+DATE_FORMAT = "YYYY-MM-DD"
+DATE_WIDTH = 96

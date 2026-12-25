@@ -223,7 +223,11 @@ def equity_and_drawdown(equity: pd.DataFrame, gaps: list[tuple[str, str]] | None
 
 
 def lines(frame: pd.DataFrame, columns: dict[str, str], *, percent: bool = False) -> dict:
-    """One line per ``{column: label}`` against ``frame["ts"]``; opens on the whole range."""
+    """One line per ``{column: label}`` against ``frame["ts"]``; opens on the whole range.
+
+    Several lines carry no latest-value labels, which would cover the axis and each other; the
+    readout above the plot gives the values.
+    """
     return _spec(
         [
             {
@@ -232,6 +236,7 @@ def lines(frame: pd.DataFrame, columns: dict[str, str], *, percent: bool = False
                 "pane": 0,
                 "color": _LINE_COLORS[index % len(_LINE_COLORS)],
                 "percent": percent,
+                "latest": len(columns) == 1,
                 "data": _points(frame["ts"], frame[column], scale=100.0 if percent else 1.0),
             }
             for index, (column, label) in enumerate(columns.items())

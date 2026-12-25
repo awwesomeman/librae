@@ -21,6 +21,15 @@ _RUN_ALONE = "Sim and live: starts over at each redeployment, unlike the Strateg
 _COLUMNS = {
     "strategy_name": st.column_config.TextColumn("Strategy"),
     "mode": st.column_config.TextColumn("Mode"),
+    "status": st.column_config.TextColumn(
+        "Status",
+        help=ui.help_tip(
+            "Run state, the same as in the strategy header",
+            "Stalled: no report for 3 check intervals, or data late",
+            "Market closed: running, waiting for the open",
+            "Not Polling: a backtest, which does not run live",
+        ),
+    ),
     # Percent figures are stored in percent points so the KPIs' signed format applies.
     "return_pct": st.column_config.NumberColumn(
         "Return",
@@ -36,16 +45,16 @@ _COLUMNS = {
         "Max Drawdown",
         format="%.2f%%",
         help=ui.help_tip(
-            "Max Drawdown, as on the Strategy page",
-            "Sim and live: whole deployment; worst drop in cumulative P&L at daily closes (UTC) "
-            "÷ starting capital",
+            "Largest fall from a previous high, as on the Strategy page",
+            "Over every equity point, unrealized P&L included",
+            f"Sim and live: {_DEPLOYMENT}, on starting capital + P&L so far",
             f"Sim and live blank: {_NO_DEPLOYMENT}",
-            "Backtest: largest fall from a previous peak, over every equity point",
         ),
     ),
     "since": st.column_config.DatetimeColumn(
         "Since",
-        format="YYYY-MM-DD",
+        width=tz.DATE_WIDTH,
+        format=tz.DATE_FORMAT,
         timezone=tz.NAME,
         help=ui.help_tip(
             "Start of what Return, Max Drawdown and Equity cover",
@@ -68,15 +77,6 @@ _COLUMNS = {
         "Positions",
         help=ui.help_tip("Open positions at the latest equity point", "flat: none open"),
     ),
-    "status": st.column_config.TextColumn(
-        "Status",
-        help=ui.help_tip(
-            "Run state, the same as in the strategy header",
-            "Stalled: no report for 3 check intervals, or data late",
-            "Market closed: running, waiting for the open",
-            "Not Polling: a backtest, which does not run live",
-        ),
-    ),
     "freshness": st.column_config.TextColumn(
         "Data",
         help=ui.help_tip(
@@ -88,6 +88,7 @@ _COLUMNS = {
     ),
     "last_heartbeat_at": st.column_config.DatetimeColumn(
         "Updated",
+        width=tz.TABLE_WIDTH,
         format=tz.TABLE_FORMAT,
         timezone=tz.NAME,
         help=ui.help_tip(
@@ -121,14 +122,18 @@ _RUN_COLUMNS = _COLUMNS | {
         "Max Drawdown",
         format="%.2f%%",
         help=ui.help_tip(
-            "This run's own max drawdown",
-            "Sim and live: worst drop in the run's P&L at daily closes (UTC) ÷ its first equity",
+            "This run's own largest fall from a previous high",
+            "Over every equity point, unrealized P&L included",
             "Sim and live blank: the run is older than the deployment history read",
-            "Backtest: largest fall from a previous peak, over every equity point",
+            _RUN_ALONE,
         ),
     ),
     "since": st.column_config.DatetimeColumn(
-        "Since", format="YYYY-MM-DD", timezone=tz.NAME, help=ui.help_tip("When this run started")
+        "Since",
+        width=tz.DATE_WIDTH,
+        format=tz.DATE_FORMAT,
+        timezone=tz.NAME,
+        help=ui.help_tip("When this run started"),
     ),
     "equity_text": st.column_config.TextColumn(
         "Equity",
@@ -171,7 +176,7 @@ def _overview() -> None:
         st.info("No runs recorded yet. Saved strategy runs and signal analyses appear here.")
         return
     counted = _LATEST_SET if latest else _ALL_SET
-    table = queries.with_health(overview, marks, common.now())
+    table = queries.with_health(overview, marks, common.read_at(overview))
     cols = st.columns(4)
     cols[0].metric(
         "Runs",
@@ -231,10 +236,12 @@ def _overview() -> None:
             required=True,
             label_visibility="collapsed",
         )
+    histories = common.deployment_histories(table)
+    polling = common.equity_drawdowns(table, histories, by_deployment=latest)
     table = directory_rows(
         queries.directory_order(table),
-        drawdowns,
-        common.deployment_histories(table),
+        pd.concat([drawdowns, polling], ignore_index=True) if len(polling) else drawdowns,
+        histories,
         by_deployment=latest,
     )
     st.session_state[_SHOWN_KEY] = table["run_id"].tolist()
@@ -249,7 +256,7 @@ def _overview() -> None:
                 "Strategy",
                 type="tertiary",
                 alignment="left",
-                width="medium",
+                width=216,
                 pinned=True,
                 help=ui.help_tip(
                     "Opens the run and account on the Strategy page",
@@ -261,6 +268,7 @@ def _overview() -> None:
             ),
         },
         hide_index=True,
+        placeholder="",
         key="librae_run_directory",
     )
     if common.run_requested():
@@ -279,9 +287,10 @@ def directory_rows(
 
     Return, Max Drawdown, Equity and Since of a row share one scope. In sim and live that is
     the deployment holding the run (``by_deployment``), as on the Strategy page, or the run
-    alone; both drawdowns come from ``histories`` (``common.deployment_histories``). A
-    backtest is one run either way, with its stored drawdown (``RECENT_DRAWDOWNS``). A run
-    with several accounts has one row each, the account after its name.
+    alone; ``histories`` is ``common.deployment_histories``. A backtest is one run either way.
+    ``drawdowns`` holds each row's in the same scope: ``RECENT_DRAWDOWNS`` for the backtests and
+    ``common.equity_drawdowns``. A run with several accounts has one row each, the account after
+    its name.
     """
     out = table.merge(
         drawdowns[["run_id", "account_id", "max_drawdown"]],
@@ -301,8 +310,6 @@ def directory_rows(
         backtest = ~out["mode"].isin(["sim", "live"])
         out["equity"] = out["equity"].where(backtest, out["deployment_equity"])
         out["since"] = out["since"].where(backtest, out["deployment_start"])
-    else:
-        out["max_drawdown"] = queries.run_drawdowns(out, histories)
     out["return_pct"] = out["return"] * 100
     out["max_drawdown_pct"] = out["max_drawdown"].astype(float) * 100
     out["equity_text"] = [

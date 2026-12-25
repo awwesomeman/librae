@@ -12,7 +12,7 @@ from librae.core.executor import Fill, apply_execution_fill, calc_equity
 from librae.core.margin import MarginSpec
 from streamlit.testing.v1 import AppTest
 
-from tests.console.sample_data import query
+from tests.console.sample_data import equity_drawdowns, query
 
 ACCOUNT, CASH = "acct", 1_000.0
 START = pd.Timestamp("2026-01-05", tz="UTC")
@@ -111,7 +111,7 @@ def _history(*runs: Run) -> pd.DataFrame:
 def _rows(runs: tuple[Run, ...], name: str) -> pd.DataFrame:
     frames = [pd.DataFrame(getattr(run, name)).assign(run_id=run.run_id) for run in runs]
     frames = [frame for frame in frames if len(frame)]
-    empty = pd.DataFrame(columns=["run_id", "ts", "symbol", "remaining_quantity"])
+    empty = pd.DataFrame(columns=["run_id", "ts", "symbol", "remaining_quantity", "group_id"])
     return pd.concat(frames, ignore_index=True) if frames else empty
 
 
@@ -225,6 +225,8 @@ def _page(
         calls.append((sql, params))
         if sql == queries.DEPLOYMENT_HISTORY:
             return _history(*runs)
+        if sql == queries.EQUITY_DRAWDOWNS:
+            return equity_drawdowns(_history(*runs), params)
         if sql == queries.TRADE_EVENTS:
             return _rows(tuple(run for run in runs if run.run_id in params[0]), "events")
         if sql == queries.TRADE_FINANCING:
@@ -346,6 +348,30 @@ def test_pnl_parts_line_omits_when_only_one_part_is_nonzero_and_shows_all_three_
     all_three, _ = _page(monkeypatch, (_closed_run(), _held_run(), newest))
     parts = next(c for c in all_three.caption if c.value.startswith("Net P&L:"))
     assert parts.value == "Net P&L: closed -106 · open +97 · left open at redeploys +197"
+
+
+def test_trades_say_how_many_positions_redeploys_left_open(monkeypatch) -> None:
+    from tests.console.test_monitoring import _note, _tips
+
+    def hedge(run_id: str, hour: int) -> Run:
+        run = Run(run_id, START + hour * HOUR).fill("buy", 1, 100, "A", "g")
+        return run.fill("buy", 1, 100, "B", "g").bar(A=101, B=99)
+
+    held, two_legs = _held_run(), hedge("c", 8)
+    newest = Run("d", START + 12 * HOUR).fill("buy", 1, 100).bar(A=110)
+    # The legs of one order count once, and what the newest run holds is open, not left open.
+    assert _parts(held, two_legs, newest)["left_open"] == 2
+    assert _parts(held)["left_open"] == 0
+    # A newer deployment replaces the last run of the one before it too.
+    larger = Run("e", START + 16 * HOUR, cash=5_000.0).bar()
+    assert _parts(held, larger, chosen=held)["left_open"] == 1
+
+    app, _ = _page(monkeypatch, (_closed_run(), held, two_legs, newest))
+    assert _note(app, "Trades") == "excludes 2 left open"
+    assert "left open at redeploys" in _tips(app)["Trades"]
+    # Without one there is nothing to say.
+    closed, _ = _page(monkeypatch, (_closed_run(), newest))
+    assert _note(closed, "Trades") is None
 
 
 def test_parts_that_cannot_be_explained_are_blank_with_the_reason(monkeypatch) -> None:

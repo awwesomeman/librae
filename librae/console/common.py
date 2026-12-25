@@ -141,11 +141,12 @@ def _cards(mode: str, *, signal: bool) -> pd.DataFrame:
         if signal
         else (queries.RUNS, queries.ACCOUNT_OVERVIEW_LATEST, queries.RECENT_MARKS_LATEST)
     )
+    states = db.query(overview, (queries.RECENT_RUNS,))
     cards = queries.strategy_cards(
         db.query(runs_sql, (queries.RECENT_RUNS,)),
-        db.query(overview, (queries.RECENT_RUNS,)),
+        states,
         db.query(marks, (queries.RECENT_RUNS,)),
-        now(),
+        read_at(states),
         mode,
     )
     if signal:
@@ -197,6 +198,14 @@ class Header:
     title: DeltaGenerator
     controls: DeltaGenerator
     facts: DeltaGenerator
+
+
+# A sim or live strategy's cards and Deployment group count its deployment's runs instead.
+_RUN_COUNT = ui.tip(
+    "Every run of this strategy in this mode that you can choose",
+    "Its deployment can count fewer: only the runs its results chain together",
+    "Not chained: runs before a change in starting capital, or without equity",
+)
 
 
 def run_selectors(*, signal: bool = False) -> Header | None:
@@ -320,7 +329,10 @@ def run_selectors(*, signal: bool = False) -> Header | None:
                         label_visibility="collapsed",
                         width=340,
                     )
-                    ui.control_note(f"{len(run_ids)} runs")
+                    ui.control_note(
+                        f"{len(run_ids)} runs",
+                        _RUN_COUNT if mode in ("sim", "live") and not signal else None,
+                    )
     return Header(panel, title, controls, facts)
 
 
@@ -337,6 +349,26 @@ def deployment_histories(table: pd.DataFrame) -> dict[tuple[str, str], pd.DataFr
         )
         for account, mode in keys
     }
+
+
+def equity_drawdowns(
+    table: pd.DataFrame, histories: dict[tuple[str, str], pd.DataFrame], *, by_deployment: bool
+) -> pd.DataFrame:
+    """The max drawdown of the sim and live runs of ``table``, over every equity point.
+
+    Of the deployment holding each run (``by_deployment``) or of the run alone, by run and
+    account as ``RECENT_DRAWDOWNS`` has a backtest's. ``histories`` is
+    ``deployment_histories(table)``; a run they have no figures for is left out.
+    """
+    found = [pd.DataFrame(columns=["run_id", "account_id", "max_drawdown"])]
+    for (account, mode), rows in histories.items():
+        chosen = table.loc[(table["account_id"] == account) & (table["mode"] == mode), "run_id"]
+        params = queries.drawdown_params(
+            rows, chosen.tolist(), account, by_deployment=by_deployment
+        )
+        if params is not None:
+            found.append(db.query(queries.EQUITY_DRAWDOWNS, params).assign(account_id=account))
+    return pd.concat(found[1:] or found, ignore_index=True)
 
 
 def _version_text(version: object) -> str:
@@ -447,6 +479,15 @@ def account_control(selected: Selection) -> Selection:
 
 def now() -> pd.Timestamp:
     return pd.Timestamp.now(tz="UTC")
+
+
+def read_at(states: pd.DataFrame) -> pd.Timestamp:
+    """The database's time when it read ``states``, the rows with each run's last report.
+
+    A report's age is judged at this time, not the page's: the rows may be a cached read, and
+    the page may have waited for its other queries since, which is no silence of the run's.
+    """
+    return now() if states.empty else pd.Timestamp(states["read_at"].iloc[0])
 
 
 def as_of(ts: object) -> None:
@@ -593,7 +634,7 @@ def title_line(
     if state is not None and not state.empty:
         row = state.iloc[0]
         marks = db.query(queries.LATEST_MARKS, (run_id,))
-        current = now()
+        current = read_at(state)
         health = queries.run_health(row, marks, current)
         halted = pd.notna(row["halted"]) and bool(row["halted"])
         halt = (
@@ -621,7 +662,7 @@ def freshness_line(run_id: str, mode: str) -> None:
         return
     row = state.iloc[0]
     marks = db.query(queries.LATEST_MARKS, (run_id,))
-    current = now()
+    current = read_at(state)
     heartbeat = row["last_heartbeat_at"]
     decision = row["last_decision_bar"]
     newest = marks["ts"].max() if not marks.empty else None
@@ -633,11 +674,20 @@ def freshness_line(run_id: str, mode: str) -> None:
     latest_bar = (
         "No bars stored" if newest is None else f"Latest bar {tz.local(newest):%m-%d %H:%M}"
     )
-    last_check = (
-        "No signal check yet"
-        if pd.isna(decision)
-        else f"Signals checked on the {tz.local(decision):%m-%d %H:%M} bar"
-    )
+    if pd.notna(decision):
+        last_check = f"Signals checked on the {tz.local(decision):%m-%d %H:%M} bar"
+        check_tip = ui.tip(
+            "Latest bar the strategy evaluated",
+            f"Bar start: {tz.label(decision)}",
+            "Resulting orders: see Positions and Runtime Events",
+        )
+    elif db.query(queries.RUN_ACCOUNTS, (run_id,)).empty:
+        last_check = "No signal check yet"
+        check_tip = "The strategy has not evaluated a bar yet"
+    else:
+        # An engine writes equity for the bars it evaluates.
+        last_check = "Last signal check not recorded"
+        check_tip = "The run evaluated bars but holds no record of the last one"
     summary, bullets = _status_tip(
         row,
         "stopped"
@@ -660,16 +710,7 @@ def freshness_line(run_id: str, mode: str) -> None:
             ),
         )
         + '<span class="sep" aria-hidden="true">\u00b7</span>'
-        + ui.hint(
-            last_check,
-            "The strategy has not evaluated a bar yet"
-            if pd.isna(decision)
-            else ui.tip(
-                "Latest bar the strategy evaluated",
-                f"Bar start: {tz.label(decision)}",
-                "Resulting orders: see Positions and Runtime Events",
-            ),
-        )
+        + ui.hint(last_check, check_tip)
     )
     st.html(f'<div class="strategy-head-meta">{meta}</div>', width="content")
 

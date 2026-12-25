@@ -206,6 +206,21 @@ def equity_buckets(points: pd.DataFrame, params: tuple) -> pd.DataFrame:
     )
 
 
+def equity_drawdowns(points: pd.DataFrame, params: tuple) -> pd.DataFrame:
+    """``EQUITY_DRAWDOWNS`` over ``points`` (run_id, ts, equity) of one account."""
+    worst = {}
+    for chain, run_id, base, first, last in zip(*params[1:], strict=True):
+        own = points[(points["run_id"] == run_id) & points["ts"].between(first, last)]
+        worst.setdefault(chain, []).append(own.sort_values("ts")["equity"].astype(float) + base)
+    return pd.DataFrame(
+        [
+            (chain, queries.with_drawdown(pd.concat(parts).to_frame("equity"))["drawdown"].min())
+            for chain, parts in worst.items()
+        ],
+        columns=["run_id", "max_drawdown"],
+    )
+
+
 def event_page(events: pd.DataFrame, sql: str, params: tuple) -> pd.DataFrame:
     """``POSITION_EVENT_COUNT`` or ``POSITION_EVENT_PAGE`` over ``events`` in time order."""
     own = events[events["symbol"] == params[2]].iloc[::-1]
@@ -223,16 +238,17 @@ def trade_excursions(params: tuple, bars_of) -> pd.DataFrame:
     a contract's last trade exits on is not one of its bars.
     """
     rows = []
-    for trade, run_id, symbol, entry_at, exit_at, price, step, switched in zip(
-        *params, strict=True
-    ):
-        step = pd.Timedelta(seconds=step)
+    named = list(zip(*params[6:], strict=True))
+    for trade, series, entry_s, exit_s, price, switched in zip(*params[:6], strict=True):
+        run_id, symbol, seconds = named[series - 1]
+        entry_at, exit_at = (pd.Timestamp(at, unit="s", tz="UTC") for at in (entry_s, exit_s))
+        step = pd.Timedelta(seconds=seconds)
         bars = bars_of(run_id, symbol, entry_at - step, exit_at)
         bars = bars[(bars["ts"] > entry_at - step) & (bars["ts"] <= exit_at)]
         bars = bars[~(switched & (bars["ts"] == exit_at))]
         ends = bars["ts"] + step
         from_open = (bars["ts"] > entry_at) | ((bars["ts"] == entry_at) & (bars["open"] == price))
-        to_close = ends <= exit_at
+        to_close = switched | (ends <= exit_at)
         whole, first, last = from_open & to_close, ~from_open & to_close, from_open & ~to_close
         lows = pd.concat([bars["low"][whole], bars["close"][first], bars["open"][last]])
         highs = pd.concat([bars["high"][whole], bars["close"][first], bars["open"][last]])
@@ -434,7 +450,7 @@ def _long_query(sql: str, params: tuple) -> pd.DataFrame | None:
         return pd.DataFrame(
             [{"run_id": LONG_RUN, "account_id": LONG_ACCOUNT, "max_drawdown": -0.2261}]
         )
-    if sql == queries.TRADE_EXCURSIONS and LONG_RUN in params[1]:
+    if sql == queries.TRADE_EXCURSIONS and LONG_RUN in params[6]:
         return _long_excursions(tuple(tuple(column) for column in params))
     run_id = params[2] if sql == queries.RUN_BARS_BUCKETS else (params[0] if params else None)
     if isinstance(run_id, list):
@@ -564,6 +580,12 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
                 + [CODE_REVISIONS["run-trend"]],
             }
         )
+    if sql == queries.EQUITY_DRAWDOWNS and params[0] == "USD-main":
+        history = [
+            preview_query(queries.DEPLOYMENT_HISTORY, (params[0], mode, queries.DEPLOYMENT_RUNS))
+            for mode in ("sim", "live")
+        ]
+        return equity_drawdowns(pd.concat(history).drop_duplicates(["run_id", "ts"]), params)
     frame = query(sql, params)
     if sql == queries.TRADE_EVENTS and params[1] == "USD-main":
         earlier = "run-trend-2" if "run-trend-2" in params[0] else "first"
@@ -823,6 +845,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
             halted=params[0] == "run-carry",
             bankrupt=params[0] == BANKRUPT_RUN,
             last_decision_bar=times[-1],
+            read_at=pd.Timestamp.now(tz="UTC"),
         )
         return pd.DataFrame([row])
     if sql == queries.LATEST_HALT:
@@ -932,6 +955,12 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
             )
             end = start - pd.Timedelta(hours=1)
         return pd.concat(history, ignore_index=True)
+    if sql == queries.EQUITY_DRAWDOWNS:
+        history = [
+            query(queries.DEPLOYMENT_HISTORY, (params[0], mode, queries.DEPLOYMENT_RUNS))
+            for mode in ("sim", "live")
+        ]
+        return equity_drawdowns(pd.concat(history), params)
     if sql == queries.STRATEGY_RUNS:
         of_strategy = runs[runs["strategy_name"] == params[0]]
         return of_strategy[
@@ -998,6 +1027,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
             halted=runs["run_id"] == "run-carry",
             bankrupt=runs["run_id"] == BANKRUPT_RUN,
             last_decision_bar=times[-1],
+            read_at=pd.Timestamp.now(tz="UTC"),
         )
         overview.loc[overview["run_id"] == "run-signals", ["account_id", "currency"]] = None
         overview.loc[overview["run_id"] == "run-signals", "last_equity_at"] = pd.NaT

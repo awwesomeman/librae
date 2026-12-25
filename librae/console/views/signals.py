@@ -764,10 +764,10 @@ def _latest(reading: _Reading) -> None:
         if shown:
             change = signal["end_price"] / signal["start_price"] - 1
             price = ui.Figure(texts[len(newest) + row], "" if whole else "so far")
-            tone = "gain" if change > 0 else "loss" if change < 0 else ""
+            moved = _percent(change, 2)  # without a sign where it reads as zero
             figures = [
                 price,
-                ui.Figure(_percent(change, 2), tone=tone),
+                ui.Figure(moved, tone={"+": "gain", "−": "loss"}.get(moved[0], "")),
                 _percent(signal["end_range"], 2, signed=False),
             ]
         else:

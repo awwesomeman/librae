@@ -185,8 +185,9 @@ its signals against the bars it stored, and its runtime events. Nothing in
 `deploy/` starts it: run it on any machine that can reach the database.
 
 Each run shows its strategy version as a short code, or *Unversioned* when no
-code revision was recorded. The Settings section lists only what differs
-between a run and another run of the strategy; see
+code revision was recorded. The Settings section puts a run's own return, max
+drawdown, Sharpe and trade count beside those of another run of the strategy, then
+lists only the settings that differ; see
 [the decision record](../decisions/2026-12-10-strategy-version.md).
 
 ```bash
@@ -230,7 +231,9 @@ changed. A run whose configured initial cash (`strategy_performance.initial_cash
 differs from the previous run's starts a new deployment, as a track record
 starts over after a change in capital; the values come from the configuration,
 not from equity, so they are compared exactly. The newest run shows the latest
-deployment, and choosing an earlier run under Run shows the one it belongs to.
+deployment, and choosing an earlier run under Run shows the one it belongs to,
+with a line saying that its results are the same for each of its runs. The Run list
+can count more runs than the deployment does; its hover says why.
 A run without a performance row, or whose deployment goes back beyond those
 runs, has no deployment figures: its card, its
 Overview row and the group leave them blank and say why, rather than show
@@ -270,10 +273,14 @@ the end of the bar of the run's last equity point (`queries.recorded_before`),
 so a fill of a bar still being processed waits for that bar's equity.
 
 Total return
-and max drawdown are measured against the first run's starting equity; Sharpe and Sortino
+is measured against the first run's starting equity. Max drawdown is a backtest's
+measure, the worst fall from the highest equity so far as a share of that high, over
+every equity point of the runs (`queries.EQUITY_DRAWDOWNS`); the chart, at daily
+closes, can miss it. Sharpe and Sortino
 use the daily changes of that cumulative P&L, daily P&L on a fixed capital (zero
 risk-free rate and target); trades, win rate, profit factor and Trade Sharpe pool every
-run's closed trades, never an open or left-open position, and are left out above `queries.TRADE_ROWS` event or
+run's closed trades, never an open or left-open position (Trades notes how many
+redeploys left open), and are left out above `queries.TRADE_ROWS` event or
 financing rows, because a cut could split a trade. Dark lines on the chart mark settings changes and faint lines mark
 version updates; hover for the old and new config hashes, image revisions and
 versions, plus the new run's period and return. A deployment that follows a
@@ -310,7 +317,8 @@ single-leg closed trade's maximum adverse and favourable excursion: MAE is the
 worst move against the trade while held and MFE the best move for it, as
 fractions of its average entry price, from the run's stored bars at their last
 version and the two fills (`queries.TRADE_EXCURSIONS`, one index range read per
-trade). Inside a bar the order of prices is unknown, so a bar holding the entry
+trade, and a second from the table only where a bar was stored in several
+versions). Inside a bar the order of prices is unknown, so a bar holding the entry
 fill counts only its close, one holding the exit fill only its open, and one
 holding both nothing but the fills; an entry at a bar's open, as a market order
 on the next bar is, leaves that bar whole. Backtest and sim stamp a limit or stop
@@ -319,7 +327,8 @@ when its fill price is the bar's open. A trade of a rolled series ends at its
 contract's last bar: an exit on the switch bar trades the expiring contract, and
 that bar's prices are the next one's. `compute_trade_lifecycle_outcomes()`
 follows the same rule. A multi-leg trade, or one with no stored bars, has
-none. Its tiles are Avg MAE, Worst MAE and Edge Ratio, average MFE over average
+none: the section is left out where every trade has several legs, and gives the reason
+where no bar is stored. Its tiles are Avg MAE, Worst MAE and Edge Ratio, average MFE over average
 MAE with both in its hover; unlike Faith's e-ratio it is not normalized by
 volatility (ATR) and runs to the exit, not over a fixed number of bars. Its
 chart plots each trade's MAE against its net return, winners and losers apart,
@@ -341,10 +350,9 @@ returns independent from one period to the next (Lo, "The Statistics of Sharpe
 Ratios", *Financial Analysts Journal* 58(4), 2002); an intraday run's per-bar
 returns are not, so scaling their ratio by bars per year misstates it. Daily
 aggregation is what makes runs of any timeframe comparable. The hover gives the
-days used and calls fewer than `queries.SMALL_SAMPLE_DAYS` a small sample. The Overview's Max Drawdown of a backtest is the stored one
+days used; under `queries.MIN_RATIO_DAYS` of them the tile says so instead of a ratio. The Overview's Max Drawdown of a backtest is the stored one
 too; a sim or live run's is its deployment's Max Drawdown, the worst drop in
-cumulative P&L over initial capital, sampled at each UTC day's close, so a
-drop recovered within the day does not show.
+equity from its highest so far, or under **All** the run's own.
 
 A backtest whose
 history source reported trading sessions without bars (`HistorySource`) saved
@@ -356,15 +364,16 @@ times of the calendar's time zone.
 The list's mode filter (Live, Sim, Backtest, each with its strategy count)
 limits one sideways-scrolled row of strategy cards to that mode, newest start
 first, and the heading counts the cards. A card shows the strategy's name in
-full (it wraps to a second line; a name or footer that still does not fit is the
-card's hover text), the run
-state of a polling run, its equity and return, and the mode and open positions;
+full (it wraps to a second line; a name that still does not fit is the
+card's hover text), its equity and return, then the run state of a polling run, or
+Backtest, and the open positions;
 in sim and live both are the Deployment group's for the card's
 run, and the hover says when that deployment started and how many runs it
 covers, which the footer also counts;
 it stands for the strategy's newest run of the chosen mode, so a strategy with
 live and sim runs has a card under each, and choosing it opens that run. The
-chosen card is marked with the accent and its panel's top edge shares it. The
+chosen card is marked with the accent and its panel's top edge shares it, and the
+row opens scrolled to it. The
 header's Mode control (the strategy's own modes) and Run list narrow to any
 other run of the strategy; a run is named by when it started, not by its last
 restart. A control with a single choice (the mode, the account, the symbol, the
@@ -374,7 +383,8 @@ The chip is Running, Market closed (with the next open), Stalled, Stopped, Halte
 Bankrupt, and its hover text says why. Stopped means the run's `stopped_at`, which a
 sim or live engine writes when it ends on a stop request, is set and no heartbeat
 followed it; silence alone is never Stopped, because a hung or
-crashed engine is silent too. A closed market comes from the trading
+crashed engine is silent too. How long a run has been silent is taken at the
+database's time when it was read, not when the page drew it. A closed market comes from the trading
 calendar of the symbols' stored bars, so a weekend or holiday is neither a stall nor a
 delayed bar; an
 engine that stopped reporting is Stalled whether the market is open or not. Positions

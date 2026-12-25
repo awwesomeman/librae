@@ -1048,6 +1048,27 @@ def test_the_latest_signals_say_what_became_of_each(monkeypatch) -> None:
     assert all(re.fullmatch(r"[+−][\d.]+%", row[3]) for row in done)
 
 
+def test_a_change_that_reads_as_zero_after_a_signal_is_neither_gain_nor_loss(monkeypatch) -> None:
+    bars, signals = sample("run-signal-random")
+    # Every window closes a hair above where it starts, and the newest well above.
+    flat = bars.assign(open=60_000.0, high=60_100.0, low=59_900.0, close=60_001.0)
+    last = flat["ts"].searchsorted(signals["entry"][-1]) + 1 + 24
+    flat.loc[last, "close"] = 60_090.0
+    _sampled(monkeypatch, flat, entry=signals["entry"])
+    app = _signal_page(monkeypatch, "run-signal-random")
+    newest, *older = _figure_rows(app)[-1]
+    assert newest[3] == "+0.15%" and [row[3] for row in older] == ["0.00%"] * 4
+    (table,) = [e.proto.body for e in app.get("html") if "Highest − lowest" in e.proto.body]
+    assert table.count("gain") == 1 and "loss" not in table
+
+
+def test_the_preview_opens_on_a_deployment(monkeypatch) -> None:
+    monkeypatch.setattr(db, "query", db.query)  # the preview puts its own rows there
+    app = AppTest.from_file(str(Path(__file__).with_name("preview.py")), default_timeout=60).run()
+    assert not app.exception
+    assert "Momentum Trend" in _page_text(app) and app.get("component_instance")
+
+
 def test_a_sims_signal_on_its_newest_bar_waits_for_the_next(monkeypatch) -> None:
     bars, signals = sample("run-signal-random")
     _sampled(monkeypatch, bars, entry=[*signals["entry"], bars["ts"].iloc[-1]])
@@ -1366,9 +1387,7 @@ def test_run_options_list_one_mode_newest_first_and_each_mode_has_its_default(mo
     )
     assert len(app.selectbox(key=common.RUN_KEY).options) == 3
     # Several runs are a labelled control and say how many there are.
-    assert '<span class="field-note">3 runs</span>' in "".join(
-        e.proto.body for e in app.get("html")
-    )
+    assert ">3 runs</button>" in "".join(e.proto.body for e in app.get("html"))
     head = app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY)
     assert head.options == ["Live", "Sim", "Backtest"]
     head.set_value("live").run()
@@ -1485,9 +1504,34 @@ def test_the_status_chip_names_the_state_of_the_run(run_id, state, label, monkey
     assert chip.group(2).startswith(label)
 
 
-def test_a_closed_market_is_not_reported_as_stalled_until_it_reopens(monkeypatch) -> None:
+def test_a_page_slow_to_draw_does_not_call_a_reporting_run_stalled(monkeypatch) -> None:
     from librae.console import common
 
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    # The page reaches the state two minutes after the database read it.
+    late = pd.Timestamp.now(tz="UTC") + pd.Timedelta(minutes=2)
+    monkeypatch.setattr(common, "now", lambda: late)
+    app = _strategy_app().run()
+    assert not app.exception
+    states = re.findall(r"state-(\w+)\"", "".join(e.proto.body for e in app.get("html")))
+    assert "running" in states and "stalled" not in states
+    updated = re.search(r"Updated (\d+) s ago", _html(app, "strategy-head-meta"))
+    assert int(updated.group(1)) < 120
+    directory = _directory(_overview_app()).set_index("run_id")
+    assert directory.loc["run-trend", "status"] == "Running"
+    # Every form of the state read carries the database's time.
+    for sql in (
+        queries.RUN_STATE,
+        queries.ACCOUNT_OVERVIEW,
+        queries.ACCOUNT_OVERVIEW_LATEST,
+        queries.ACCOUNT_OVERVIEW_SIGNALS,
+    ):
+        assert "now() AS read_at" in sql
+
+
+def test_a_closed_market_is_not_reported_as_stalled_until_it_reopens(monkeypatch) -> None:
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
@@ -1498,7 +1542,10 @@ def test_a_closed_market_is_not_reported_as_stalled_until_it_reopens(monkeypatch
         if sql == queries.LATEST_MARKS:
             return frame.assign(ts=friday_night, calendar_id="XTAIFEX", session_mode="extended")
         if sql == queries.RUN_STATE:
-            return frame.assign(last_heartbeat_at=pd.Timestamp("2026-12-05 06:00", tz="UTC"))
+            return frame.assign(
+                last_heartbeat_at=pd.Timestamp("2026-12-05 06:00", tz="UTC"),
+                read_at=pd.Timestamp("2026-12-05 06:00:30", tz="UTC"),
+            )
         return frame
 
     monkeypatch.setattr(db, "query", read)
@@ -1507,18 +1554,16 @@ def test_a_closed_market_is_not_reported_as_stalled_until_it_reopens(monkeypatch
         "common.title_line('run-trend', 'Momentum Trend', 'sim', 'H1')"
     )
     # Saturday morning in Taipei: the weekend, not a stall.
-    monkeypatch.setattr(common, "now", lambda: pd.Timestamp("2026-12-05 06:00:30", tz="UTC"))
     head = _html(AppTest.from_string(script).run(), 'class="strategy-head"')
     assert "state-closed" in head
     assert "Market closed \u00b7 next open Mon 12-07 00:45" in head  # the display zone is UTC
 
     # Monday, hours into the session with no new bar: now it is stalled.
-    monkeypatch.setattr(common, "now", lambda: pd.Timestamp("2026-12-07 03:10", tz="UTC"))
-
     def reporting(sql, params=()):
         frame = read(sql, params)
         if sql == queries.RUN_STATE:
             frame["last_heartbeat_at"] = pd.Timestamp("2026-12-07 03:09:50", tz="UTC")
+            frame["read_at"] = pd.Timestamp("2026-12-07 03:10", tz="UTC")
         return frame
 
     monkeypatch.setattr(db, "query", reporting)
@@ -1753,6 +1798,23 @@ def test_a_card_with_no_equity_or_a_long_name_keeps_its_rows() -> None:
     assert html.count("card-foot") == 1 and "Backtest" in html
 
 
+@pytest.mark.parametrize(
+    ("value", "text", "tone"),
+    [
+        (0.0123, "+1.23%", "up"),
+        (-0.0123, "-1.23%", "down"),
+        (0.0, "0.00%", ""),
+        (-0.0, "0.00%", ""),
+        (-0.00001, "0.00%", ""),
+        (10.0, "+1000.00%", "up"),
+    ],
+)
+def test_a_figure_that_reads_as_zero_has_no_sign_and_no_colour(value, text, tone) -> None:
+    from librae.console import ui
+
+    assert ui.signed(value, ".2%") == (text, tone)
+
+
 def test_a_card_counts_the_strategys_runs_of_its_mode() -> None:
     from librae.console import ui
 
@@ -1774,7 +1836,7 @@ def test_a_card_counts_the_strategys_runs_of_its_mode() -> None:
     assert backtest.loc["Momentum Trend", "runs"] == 1  # a sim run is not a backtest run
 
     def footer(frame: pd.DataFrame, name: str, **override: int) -> str:
-        """The footer's tag and note text, tags stripped: state, mode, notes."""
+        """The footer's tag and note text, tags stripped: state or mode, then notes."""
         card = frame.loc[name].copy()
         card["strategy_name"] = name
         for key, value in override.items():
@@ -1782,13 +1844,14 @@ def test_a_card_counts_the_strategys_runs_of_its_mode() -> None:
         html = ui.strategy_card(card, selected=False).split('<div class="card-foot">')[1]
         return re.sub(r"<[^>]+>", "|", html).strip("|").replace("||", "|").strip("|")
 
-    assert footer(sim, "Momentum Trend") == "Running|Sim|2 open positions · 3 runs"
-    assert footer(sim, "Opening Range") == "Market closed|Sim|No position"
+    # The notes wrap only between one and the next.
+    assert footer(sim, "Momentum Trend") == "Running|2\u00a0positions · 3\u00a0runs"
+    assert footer(sim, "Opening Range") == "Market closed|No\u00a0position"
     assert footer(sim, "Momentum Trend", accounts=2, runs=3) == (
-        "Running|Sim|2 open positions · 2 accounts · 3 runs"
+        "Running|2\u00a0positions · 2\u00a0accounts · 3\u00a0runs"
     )
     assert footer(backtest, "Pairs Rotation") == "Backtest"
-    assert footer(backtest, "Mean Reversion") == "Backtest|3 runs"
+    assert footer(backtest, "Mean Reversion") == "Backtest|3\u00a0runs"
 
 
 def test_a_strategy_with_live_and_sim_runs_has_a_card_under_each_mode() -> None:
@@ -1829,8 +1892,8 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
 
     live = cards()
     assert list(live) == ["Funding Carry", "Volatility Breakout"]
-    # The name takes the card's width and the state, a dot-and-word unit, sits under it; the
-    # mode tag sits in the footer, below the figures.
+    # The name takes the card's width; the state, a dot-and-word unit, sits in the footer,
+    # below the figures.
     halted = live["Funding Carry"]
     # The button over the card owns the hover, so a name that may be cut is its help, not a title.
     assert 'card-name">Funding Carry</div>' in halted
@@ -1840,18 +1903,19 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
         "since the deployment started"
         in next(b for b in app.button if b.label == "Funding Carry").help
     )
-    # Two labelled rows, only the return coloured; the footer holds the state and mode tags.
+    # Two labelled rows, only the return coloured; the footer holds the state tag.
     figures = halted.split('<div class="card-figures">')[1].split('<div class="card-foot">')[0]
     assert figures.index("Total Return") < figures.index('class="card-return up">+')
     assert figures.index("Equity") < figures.index("105,400 USD")
     assert figures.count('class="card-row"') == 2
     top = halted.split('<div class="card-figures">')[0]
     assert "card-name" in top and "run-state" not in top and "mode-badge" not in top
-    # The footer reads state tag, mode tag, then the notes.
+    # The footer reads state tag, then the notes; the list's filter names the mode.
     foot = halted.split('<div class="card-foot">')[1]
     assert foot.startswith(
-        '<span class="run-state state-halted">Halted</span><span class="mode-badge">'
+        '<span class="run-state state-halted">Halted</span><span class="card-notes">'
     )
+    assert "mode-badge" not in foot
     assert '"run-state state-stalled">Stalled<' in live["Volatility Breakout"]
     assert not re.search(r"run-state[^>]*></span>", halted)
     assert "is-selected" in live["Funding Carry"] and "Halted" in live["Funding Carry"]
@@ -1871,14 +1935,12 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     long_name = "funding_rate_arb_binance_btcusdt_perp"
     assert long_name in sim and f'card-name">{long_name}</div>' in sim[long_name]
     assert next(b for b in app.button if b.label == long_name).help.startswith(long_name)
-    # A polling card's hover says what its return covers, and carries footer notes that may
-    # be cut; a footer that fits adds none.
+    # A polling card's hover says what its return covers.
     trend = next(b for b in app.button if b.label == "Momentum Trend").help.split("  \n")
     assert trend[0] == "Momentum Trend" and trend[1].endswith("over 2 runs")
     assert trend[1].startswith("\u2022 Total Return: since the deployment started ")
     assert trend[2:] == [
         "\u2022 Equity: starting capital + net P&L over the same runs, unrealized included",
-        "\u2022 Notes: 2 open positions \u00b7 2 runs",
     ]
     opening = next(b for b in app.button if b.label == "Opening Range").help
     assert opening.endswith(
@@ -2113,6 +2175,34 @@ def test_open_positions_hide_a_margin_column_that_no_position_fills(monkeypatch)
     assert {"entry_at", "mtm_pnl"} <= set(shown.columns)
 
 
+def test_amounts_in_the_positions_tables_separate_thousands(monkeypatch) -> None:
+    app = _positions_page(monkeypatch)
+    amounts = (
+        ("mtm_pnl", "initial_margin"),
+        ("net_pnl", "cumulative_pnl", "costs"),
+        ("realized_pnl", "cash_flow", "cost"),
+    )
+    for table, columns in zip(app.dataframe, amounts, strict=True):
+        for column in columns:
+            assert ",.2f" in _labels(table)[column]["type_config"]["format"], column
+
+
+def test_returns_in_the_positions_tables_have_two_decimals(monkeypatch) -> None:
+    held, trades, events = _positions_page(monkeypatch).dataframe
+    for table, column in ((held, "mtm_return"), (trades, "net_return"), (events, "net_return")):
+        assert _labels(table)[column]["type_config"]["format"] == "%+.2f%%"
+    assert _labels(held)["weight"]["type_config"]["format"] == "%.2f%%"
+    # Both tables show an exit's return in percent points, before financing in the events.
+    exits = events.value[events.value["event_type"] == "close"]
+    assert trades.value["net_return"].abs().max() > 0.05
+    assert trades.value["net_return"].tolist() == pytest.approx(
+        exits["net_return"].tolist()[: len(trades.value)], abs=0.05
+    )
+    price = held.value.iloc[0]
+    move = (price["market_price"] / price["entry_price"] - 1) * 100
+    assert abs(price["mtm_return"]) == pytest.approx(abs(move))
+
+
 def test_position_events_show_returns_as_percent(monkeypatch) -> None:
     table = _positions_page(monkeypatch).dataframe[2]
     events = table.value
@@ -2120,10 +2210,9 @@ def test_position_events_show_returns_as_percent(monkeypatch) -> None:
 
     assert not {"margin_mode", "margin_roi"} & set(events.columns)
     assert labels["net_return"]["label"] == "Return"
-    assert labels["net_return"]["type_config"]["format"] == "percent"
-    # The engine writes it in percent; the table shows a fraction.
+    # The engine writes it in percent, and the table shows it so.
     closes = events[events["event_type"] == "close"]
-    assert (closes["net_return"].abs() < 0.05).all() and closes["net_return"].gt(0).any()
+    assert (closes["net_return"].abs() < 5).all() and closes["net_return"].gt(0.05).any()
     assert labels["cash_flow"]["help"]
 
 
@@ -2236,7 +2325,7 @@ def test_bars_held_is_blank_on_add_rows_and_a_missing_one_stays_blank() -> None:
         False,
         True,
     ]
-    assert table["net_return"].dropna().sort_values().tolist() == pytest.approx([-0.02, 0.0, 0.015])
+    assert table["net_return"].dropna().sort_values().tolist() == [-2.0, 0.0, 1.5]
     assert "group_id" not in table.columns
 
 
@@ -2252,7 +2341,7 @@ def test_the_event_group_column_shows_only_when_a_fill_has_a_group(monkeypatch) 
     assert "together" in _labels(table)["group_id"]["help"]
 
 
-def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> None:
+def test_the_run_directory_puts_status_before_the_results(monkeypatch) -> None:
     from librae.console.views import runs
 
     from tests.console.sample_data import FINAL_EQUITY, query
@@ -2264,12 +2353,12 @@ def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> No
     assert table.columns.tolist() == [
         "strategy_name",
         "mode",
+        "status",
         "return_pct",
         "max_drawdown_pct",
         "since",
         "equity_text",
         "positions",
-        "status",
         "freshness",
         "last_heartbeat_at",
         "version",
@@ -2279,12 +2368,12 @@ def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> No
     assert [labels[c]["label"] for c in runs._COLUMNS] == [
         "Strategy",
         "Mode",
+        "Status",
         "Return",
         "Max Drawdown",
         "Since",
         "Equity",
         "Positions",
-        "Status",
         "Data",
         "Updated",
         "Version",
@@ -2310,7 +2399,6 @@ def test_the_run_directory_puts_results_left_and_status_right(monkeypatch) -> No
     assert rows.loc["run-backtest", "positions"] == "flat"
     assert pd.isna(rows.loc["run-signals", "equity_text"])
     assert labels["return_pct"]["type_config"]["format"] == "%+.2f%%"
-    assert "cumulative P&L" in labels["max_drawdown_pct"]["help"]
     assert "every equity point" in labels["max_drawdown_pct"]["help"]
     assert "Run ID" in labels["strategy_name"]["help"]
 
@@ -2359,6 +2447,40 @@ def test_runtime_events_list_the_event_types_the_engine_writes(monkeypatch) -> N
     help_ = _labels(app.dataframe[0])["event_type"]["help"]
     for kind in ("state_recovered", "decision_skipped", "halted", "halt_reset", "group_failed"):
         assert kind in help_
+
+
+def _tables(monkeypatch) -> list:
+    """Every table of the Overview page and of the Strategy page's Positions and Runtime Events."""
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    apps = [_overview_app(), _strategy_app("Runtime Events").run()]
+    assert not any(app.exception for app in apps)
+    return [t for app in (*apps, _positions_page(monkeypatch)) for t in app.dataframe]
+
+
+def test_tables_draw_their_times_whole(monkeypatch) -> None:
+    """A table sizes a column by proportional digits and draws tabular ones, which are wider."""
+    widths = {
+        (column["label"], column["type_config"]["format"]): column.get("width")
+        for table in _tables(monkeypatch)
+        for column in _labels(table).values()
+        if column.get("type_config", {}).get("type") == "datetime"
+    }
+
+    assert set(widths) >= {
+        (label, tz.TABLE_FORMAT) for label in ("Updated", "Entered", "Exit", "Entry", "Time")
+    }
+    for (_, fmt), width in widths.items():
+        assert width == (tz.TABLE_WIDTH if fmt == tz.TABLE_FORMAT else tz.DATE_WIDTH)
+
+
+def test_tables_leave_a_missing_value_blank_as_their_help_says(monkeypatch) -> None:
+    tables = _tables(monkeypatch)
+
+    assert len(tables) == 5
+    assert [table.proto.placeholder for table in tables] == [""] * 5
+    assert all(table.proto.HasField("placeholder") for table in tables)
 
 
 def _price_chart(monkeypatch, reshape=lambda sql, frame: frame):
@@ -2558,13 +2680,24 @@ def test_cards_note_positions_only_where_they_are_monitored(monkeypatch) -> None
 
     def card(name: str) -> str:
         bodies = [e.proto.body for e in app.get("html") if 'class="strategy-card' in e.proto.body]
-        return next(c for c in bodies if f'card-name">{name}</div>' in c)
+        found = next(c for c in bodies if f'card-name">{name}</div>' in c)
+        return found.replace("\u00a0", " ")
 
-    assert "No position" in card("Opening Range") and "2 open positions" in card("Momentum Trend")
-    assert "1 open position<" in card("Basis Spread")
+    assert "No position" in card("Opening Range") and "2 positions" in card("Momentum Trend")
+    assert "1 position<" in card("Basis Spread")
     assert "· 2 runs" in card("Momentum Trend") and "runs" not in card("Opening Range")
     app.segmented_control(key=common.STRATEGY_FILTER_KEY).set_value("backtest").run()
-    assert "Flat" not in card("Mean Reversion") and " open" not in card("Mean Reversion")
+    assert "Flat" not in card("Mean Reversion") and " position" not in card("Mean Reversion")
+
+
+def test_card_notes_wrap_and_the_row_opens_on_the_chosen_card() -> None:
+    from librae.console import ui
+
+    css = (Path(ui.__file__).parent / "style.css").read_text()
+    notes = re.search(r"(?m)^\.card-notes \{([^}]*)\}", css).group(1)
+    assert "white-space: normal" in notes and "ellipsis" not in notes
+    chosen = re.search(r"(?m)^[^\n]*cardbox_\"\]:has\(\.is-selected\) \{([^}]*)\}", css).group(1)
+    assert "scroll-initial-target: nearest" in chosen
 
 
 def test_each_mode_shows_one_card_per_strategy_that_has_a_run_of_it(monkeypatch) -> None:
@@ -2887,6 +3020,9 @@ def test_the_stylesheet_surfaces_match_the_theme_the_app_sets() -> None:
         in narrow
     )
     assert "var(--surface-page)" in css and "color: var(--text-on-accent)" in css
+    # A settings card's label gives way to a long value between words, never inside one.
+    assert "anywhere" not in re.search(r"(?m)^\.kv-key \{([^}]*)\}", css).group(1)
+    assert ".kv-key .detail-hint > button { overflow-wrap: inherit; }" in css
     assert re.search(r"(?m)^\.kpi \{[^}]*var\(--tile-pad\)", css)
     assert re.search(
         r'(?m)^\[data-testid="stMetric"\] \{[^}]*var\(--tile-pad\)',
@@ -2991,6 +3127,28 @@ def test_a_stopped_strategy_shows_stopped_in_its_chip_card_and_overview(monkeypa
     assert "state-stopped" in card and "is-selected" in card
 
 
+@pytest.mark.parametrize(
+    ("traded", "told"), [(True, "Last signal check not recorded"), (False, "No signal check yet")]
+)
+def test_a_missing_signal_check_is_not_yet_only_before_the_first_equity(
+    traded, told, monkeypatch
+) -> None:
+    from tests.console.sample_data import query
+
+    def unrecorded(sql, params=()):
+        frame = query(sql, params)
+        if sql == queries.RUN_STATE:
+            return frame.assign(last_decision_bar=pd.NaT)
+        return frame.iloc[:0] if sql == queries.RUN_ACCOUNTS and not traded else frame
+
+    monkeypatch.setattr(db, "query", unrecorded)
+    app = AppTest.from_string(
+        "from librae.console import common\ncommon.freshness_line('run-carry', 'live')"
+    ).run()
+    assert not app.exception
+    assert f">{told}</button>" in _html(app, 'class="strategy-head-meta"')
+
+
 def test_a_stopped_run_is_not_called_stalled_anywhere_and_keeps_a_halt_reason(monkeypatch) -> None:
     from librae.console.views import runs
 
@@ -3021,6 +3179,23 @@ def test_a_stopped_run_is_not_called_stalled_anywhere_and_keeps_a_halt_reason(mo
     assert runs.freshness_label(row) == "Historical"
     row["stopped_at"] = pd.NaT
     assert runs.freshness_label(row) == "Current"
+
+
+def test_a_run_without_runtime_events_says_what_that_means_for_its_mode(monkeypatch) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import query
+
+    def without_events(sql, params=()):
+        frame = query(sql, params)
+        return frame.iloc[:0] if sql == queries.RUNTIME_EVENTS else frame
+
+    monkeypatch.setattr(db, "query", without_events)
+    app = _strategy_app("Runtime Events").run()
+    assert "the run has not restarted" in " ".join(i.value for i in app.info)
+    app.session_state[common.MODE_KEY] = "backtest"
+    told = " ".join(i.value for i in app.run().info)
+    assert "a backtest stores none" in told and "has not restarted" not in told
 
 
 def test_a_versioned_run_shows_its_version_code_and_an_unversioned_one_says_so(
@@ -3091,11 +3266,42 @@ def test_settings_compare_with_the_same_versions_backtest_and_show_only_differen
     # Another run of the strategy, whose image and lookback differ.
     app.selectbox(key="librae_compare_run-trend").set_value("run-trend-2").run()
     assert not app.exception
-    version = app.dataframe[0].value.set_index("Setting")
+    version = app.dataframe[1].value.set_index("Setting")
     assert list(version.index) == ["Code Revision", "params.lookback"]
     assert version.loc["params.lookback", "This Run"] == "20"
     assert version.loc["params.lookback", "Compared Run"] == "30"
     assert common.SECTION_KEY in app.session_state
+
+
+def test_the_comparison_puts_both_runs_own_results_side_by_side(monkeypatch) -> None:
+    from tests.console.sample_data import preview_query as query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _strategy_app("Settings").run()
+    assert not app.exception
+    results = app.dataframe[0].value.set_index("Result")
+    assert list(results.columns) == ["This Run", "Compared Run"]
+    assert list(results.index) == ["Total Return", "Max Drawdown", "Sharpe (ann.)", "Trades"]
+    # The sim as All on Overview has it, and the backtest as its own Performance does.
+    own = _directory(_overview_app("All")).set_index("run_id")
+    stored = {
+        run_id: query(queries.PERFORMANCE, (run_id, "USD-main")).iloc[0]
+        for run_id in ("run-trend", "run-trend-backtest")
+    }
+    drawdowns = {
+        "run-trend": own.loc["run-trend", "max_drawdown_pct"] / 100,
+        "run-trend-backtest": stored["run-trend-backtest"]["max_drawdown"],
+    }
+    for column, run_id in (("This Run", "run-trend"), ("Compared Run", "run-trend-backtest")):
+        assert results.loc["Total Return", column] == f"{own.loc[run_id, 'return_pct']:+.2f}%"
+        assert results.loc["Max Drawdown", column] == f"{drawdowns[run_id]:.2%}"
+        assert results.loc["Sharpe (ann.)", column].endswith("needs 60")
+        assert results.loc["Trades", column] == str(stored[run_id]["trades"])
+    # Another choice changes only the other column.
+    app.selectbox(key="librae_compare_run-trend").set_value("run-trend-2").run()
+    other = app.dataframe[0].value.set_index("Result")
+    assert other["This Run"].tolist() == results["This Run"].tolist()
+    assert other["Compared Run"].tolist() != results["Compared Run"].tolist()
 
 
 def test_a_strategy_with_one_run_has_nothing_to_compare_in_settings(monkeypatch) -> None:
