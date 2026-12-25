@@ -2809,24 +2809,55 @@ def test_ratios_annualize_daily_figures_by_the_trading_days_of_the_runs_calendar
     assert queries.days_per_year(["XTAIFEX", "24/7"]) == 365
     assert queries.days_per_year([]) is None
     daily = {"period_sharpe": 0.1, "period_sortino": 0.2}
-    assert queries.annualized(daily, 252) == pytest.approx(
+    exchange = queries.return_period(["H1", "M5", "D1"], ["XTAIFEX"])
+    assert (exchange.unit, exchange.per_year, exchange.fewest) == ("day", 252, 60)
+    assert queries.annualized(daily, exchange) == pytest.approx(
         {"sharpe": 0.1 * np.sqrt(252), "sortino": 0.2 * np.sqrt(252)}
     )
-    assert all(np.isnan(v) for v in queries.annualized(daily, None).values())
+    unknown = queries.return_period(["H1"], [])
+    assert unknown.per_year is None and unknown.unknown == "No trading calendar recorded"
+    assert all(np.isnan(v) for v in queries.annualized(daily, unknown).values())
     # Under sixty days both are withheld, and one place says so.
-    assert queries.annualized(daily | {"risk_days": 60}, 252)["sharpe"] > 0
-    assert queries.too_few_days(60) is None and queries.too_few_days(None) is None
-    assert all(np.isnan(v) for v in queries.annualized(daily | {"risk_days": 59}, 252).values())
-    assert queries.too_few_days(59) == "59 days, needs 60"
-    assert queries.too_few_days(1) == "1 day, needs 60"
+    assert queries.annualized(daily | {"risk_returns": 60}, exchange)["sharpe"] > 0
+    few = queries.annualized(daily | {"risk_returns": 59}, exchange)
+    assert all(np.isnan(v) for v in few.values())
+    assert queries.too_few_returns(60, exchange) is None
+    assert queries.too_few_returns(None, exchange) is None
+    assert queries.too_few_returns(59, exchange) == "59 days, needs 60"
+    assert queries.too_few_returns(1, exchange) == "1 day, needs 60"
     # The days a ratio rests on: daily returns after the first point, or daily P&L changes.
     times = pd.date_range("2026-11-01", periods=5, freq="D", tz="UTC")
     curve = pd.DataFrame({"ts": times, "equity": [100.0, 101, 99, 102, 103]})
-    assert queries.backtest_result(curve, 100.0, 103.0, None)["risk_days"] == 4
+    assert queries.backtest_result(curve, 100.0, 103.0, None)["risk_returns"] == 4
     runs = curve.assign(run_id="r", started_at=times[0], ended_at=pd.NaT, initial_cash=100.0)
     runs["continued_from"] = None
     result = queries.deployment_result(*queries.deployment_history(runs))
-    assert result["risk_days"] == 4
+    assert result["risk_returns"] == 4
+
+
+@pytest.mark.parametrize(
+    ("timeframe", "days", "per_year", "short"),
+    [("W1", 7, 52, "29 weeks, needs 30"), ("MN1", 30, 12, "29 months, needs 30")],
+)
+def test_weekly_and_monthly_returns_are_annualized_as_what_they_are(
+    timeframe, days, per_year, short
+) -> None:
+    """A run on such bars has no equity from one day to the next, whatever its market trades."""
+    moves = np.random.default_rng(0).normal(0.01, 0.02, 104)
+    ts = pd.date_range("2024-01-01", periods=105, freq=f"{days}D", tz="UTC")
+    curve = pd.DataFrame({"ts": ts, "equity": 100 * np.cumprod(np.r_[1, 1 + moves])})
+    result = queries.backtest_result(curve, 100.0, curve["equity"].iloc[-1], None)
+    period = queries.return_period([timeframe], ["24/7"])
+    assert result["risk_returns"] == 104
+    expected = moves.mean() / moves.std(ddof=1) * np.sqrt(per_year)
+    assert queries.annualized(result, period)["sharpe"] == pytest.approx(expected)
+    assert queries.too_few_returns(29, period) == short
+    assert queries.too_few_returns(30, period) is None
+    # Neither other lengths over a day nor a mix of lengths has one number of returns a year.
+    for mixed in ([timeframe, "H1"], ["W2"], ["D3"]):
+        assert np.isnan(
+            queries.annualized(result, queries.return_period(mixed, ["24/7"]))["sharpe"]
+        )
 
 
 def test_buckets_are_fixed_lengths_in_seconds_whatever_the_session_time_zone() -> None:

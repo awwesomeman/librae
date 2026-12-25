@@ -35,7 +35,7 @@ from librae.core.trading_calendar import (
     session_bounds,
     trading_days_per_year,
 )
-from librae.core.utils import interval_to_timedelta
+from librae.core.utils import interval_to_timedelta, to_canonical
 
 logger = logging.getLogger(__name__)
 
@@ -471,7 +471,7 @@ def deployment_result(curve: pd.DataFrame, runs: pd.DataFrame) -> dict[str, floa
         "total_return": pnl.iloc[-1] / capital if capital > 0 else np.nan,
         "period_sharpe": daily.mean() / volatility if volatility > 0 else np.nan,
         "period_sortino": daily.mean() / downside if downside > 0 else np.nan,
-        "risk_days": len(daily),
+        "risk_returns": len(daily),
     }
 
 
@@ -598,15 +598,57 @@ def split_net_pnl(
     }
 
 
-# With fewer daily returns than this an annualized ratio is mostly noise, so none is shown.
+# With fewer daily returns than this an annualized ratio is mostly noise, so none is shown. Weekly
+# and monthly returns need fewer, as each covers more time: 30 of them span more than 60 days do, and
+# are enough to tell their own spread. The console's own choices, not conventions.
 MIN_RATIO_DAYS = 60
+MIN_RATIO_LONGER = 30
 
 
-def too_few_days(days: object) -> str | None:
-    """Why ``days`` daily returns are too few for an annualized ratio; None when they are enough."""
-    if days is None or pd.isna(days) or days >= MIN_RATIO_DAYS:
+@dataclass(frozen=True)
+class ReturnPeriod:
+    """The time each of a run's returns covers, a ``unit``, and how to annualize a ratio of them.
+
+    ``per_year`` is how many of them a year holds, None where that is not known: ``unknown`` says
+    why. A ratio needs the ``fewest`` of them.
+    """
+
+    unit: str
+    per_year: int | None
+    fewest: int
+    unknown: str = ""
+
+
+def return_period(timeframes: object, calendars: list[str]) -> ReturnPeriod:
+    """The period of the returns of runs on bars of ``timeframes`` and on ``calendars``.
+
+    Returns are daily, from each UTC day's last equity. A run on weekly or monthly bars has an
+    equity point a week or a month, so its returns are that long: there are 52 or 12 a year, on
+    every calendar. Bars of other lengths over a day, and runs whose returns are of different
+    lengths, have no one number a year.
+    """
+    lengths = {
+        to_canonical(each) if interval_to_timedelta(each) > pd.Timedelta(days=1) else "D1"
+        for each in timeframes
+    }
+    if lengths == {"D1"}:
+        per_year = days_per_year(calendars)
+        unknown = "" if per_year else "No trading calendar recorded"
+        return ReturnPeriod("day", per_year, MIN_RATIO_DAYS, unknown)
+    if lengths == {"W1"}:
+        return ReturnPeriod("week", 52, MIN_RATIO_LONGER)
+    if lengths == {"MN1"}:
+        return ReturnPeriod("month", 12, MIN_RATIO_LONGER)
+    return ReturnPeriod(
+        "return", None, MIN_RATIO_LONGER, "Its bars have no fixed number of returns a year"
+    )
+
+
+def too_few_returns(count: object, period: ReturnPeriod) -> str | None:
+    """Why ``count`` returns are too few for an annualized ratio; None when they are enough."""
+    if count is None or pd.isna(count) or count >= period.fewest:
         return None
-    return f"{int(days)} day{'' if days == 1 else 's'}, needs {MIN_RATIO_DAYS}"
+    return f"{int(count)} {period.unit}{'' if count == 1 else 's'}, needs {period.fewest}"
 
 
 def run_calendars(info: pd.DataFrame) -> list[str]:
@@ -629,16 +671,17 @@ def days_per_year(calendars: list[str]) -> int | None:
     return max((trading_days_per_year(calendar) for calendar in calendars), default=None)
 
 
-def annualized(result: dict, per_year: int | None) -> dict[str, float]:
-    """``result``'s daily Sharpe and Sortino times the square root of ``per_year``.
+def annualized(result: dict, period: ReturnPeriod) -> dict[str, float]:
+    """``result``'s Sharpe and Sortino times the square root of the returns in a year.
 
     The square-root rule holds for returns independent from one period to the next, so it is
-    applied to daily returns only: scaling the ratio of an intraday run's per-bar returns by
-    bars per year overstates it, and daily aggregation is what makes runs of any timeframe
-    comparable. Unknown without ``per_year`` or over too few days (``too_few_days``).
+    never applied to returns shorter than a day: scaling the ratio of an intraday run's per-bar
+    returns by bars per year overstates it, and daily aggregation is what makes runs of any
+    timeframe comparable. Unknown where ``period`` does not say how many a year holds, and over
+    too few of them (``too_few_returns``).
     """
-    enough = per_year and too_few_days(result.get("risk_days")) is None
-    scale = np.sqrt(per_year) if enough else np.nan
+    enough = period.per_year and too_few_returns(result.get("risk_returns"), period) is None
+    scale = np.sqrt(period.per_year) if enough else np.nan
     return {
         "sharpe": float(result["period_sharpe"]) * scale,
         "sortino": float(result["period_sortino"]) * scale,
@@ -2366,7 +2409,7 @@ def backtest_result(
     ``daily`` is ``EQUITY_BUCKETS`` at D1 over the whole run. Return and net P&L compare
     ``latest_equity`` (``LATEST_EQUITY``) with ``first_equity``; the worst drawdown is the
     stored summary's, over every equity point, else that of the daily closes; Period Sharpe
-    and Sortino come from daily returns, ``risk_days`` of them (see ``annualized``). Per-bar
+    and Sortino come from daily returns, ``risk_returns`` of them (see ``annualized``). Per-bar
     returns of minute bars put the mean so close to zero against their spread that both
     ratios read 0.00 whatever the strategy earned.
     """
@@ -2382,7 +2425,7 @@ def backtest_result(
     result.update(period_risk(daily))
     values = daily["equity"].astype(float).to_numpy()
     solvent = solvent_length(values) if np.isfinite(values).all() else 0
-    result["risk_days"] = max(solvent - 1, 0)
+    result["risk_returns"] = max(solvent - 1, 0)
     return result
 
 

@@ -375,6 +375,23 @@ def test_an_annualized_ratio_over_too_few_days_says_so_instead(mode, monkeypatch
         assert _note(app, label) == f"{days} days, needs 60"
 
 
+@pytest.mark.parametrize("mode", ["sim", "backtest"])
+def test_a_weekly_runs_ratios_say_they_are_of_weeks(mode, monkeypatch) -> None:
+    def weekly(sql, params=()):
+        rows = query(sql, params)
+        return rows.assign(timeframe="W1") if "timeframe" in rows else rows
+
+    monkeypatch.setattr(db, "query", weekly)
+    monkeypatch.setattr(queries, "MIN_RATIO_LONGER", 1)
+    app = _strategy_app()
+    app.session_state[common.MODE_KEY] = mode
+    app.run()
+    assert not app.exception
+    tip = _tips(app)["Sharpe (ann.)"]
+    assert "Annualized Sharpe ratio of weekly " in tip and "Weeks used: " in tip
+    assert "Times √52: weeks in a year" in tip
+
+
 def test_backtest_results_cover_the_whole_run_whatever_resolution_the_chart_draws(
     monkeypatch,
 ) -> None:
@@ -401,7 +418,7 @@ def test_backtest_results_cover_the_whole_run_whatever_resolution_the_chart_draw
     # Drawdown is the stored summary's, over every equity point; the ratios use daily returns.
     stored = query(queries.PERFORMANCE, ("run-trend-backtest", "USD-main"))
     assert rows["Max Drawdown"] == f"{stored['max_drawdown'].iloc[0]:.2%}"
-    risk = queries.annualized(queries.period_risk(daily), 365)
+    risk = queries.annualized(queries.period_risk(daily), queries.return_period(["H1"], ["24/7"]))
     assert rows["Sharpe (ann.)"] == f"{risk['sharpe']:.2f}"
     assert rows["Sortino (ann.)"] == f"{risk['sortino']:.2f}"
     assert _tips(app)["Sharpe (ann.)"].endswith(f"Days used: {len(daily) - 1}")

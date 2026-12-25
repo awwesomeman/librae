@@ -4346,7 +4346,20 @@ def test_every_column_and_metric_hover_follows_the_hover_format() -> None:
             performance._ratio_tip(name, kpi, deployment=deployment)
             for name in ("Sharpe", "Sortino")
             for deployment in (False, True)
-            for kpi in ({"per_year": 365, "risk_days": 12}, {"per_year": None, "risk_days": 900})
+            for timeframes, calendars in (
+                (["H1"], ["24/7"]),
+                (["H1"], ["XNYS"]),
+                (["H1"], []),
+                (["W1"], []),
+                (["MN1", "D1"], []),
+            )
+            for kpi in (
+                {
+                    "return_period": queries.return_period(timeframes, calendars),
+                    "risk_returns": count,
+                }
+                for count in (12, 900)
+            )
         ),
         *queries.RUN_INFO_HINTS.values(),
     ]

@@ -11,7 +11,7 @@ from librae.console import charts, common, db, queries, tz, ui
 _UNREALIZED = "Includes unrealized P&L of open positions"
 _AFTER_COSTS = "After commission, slippage, tax and financing"
 _WHOLE_RUN = "Over every equity point of the run"
-_DAILY_RETURNS = "each UTC day's last equity, whole run"
+_RUN_RETURNS = "each {}'s last equity, whole run"
 _TOTAL_RETURN = ui.tip(
     "Return since the run started", "Latest equity ÷ initial cash − 1", _UNREALIZED, _AFTER_COSTS
 )
@@ -64,21 +64,25 @@ def _trade_t(kpi: dict) -> str:
 
 def _ratio_tip(name: str, kpi: dict, *, deployment: bool) -> str:
     """The hover of an annualized Sharpe or Sortino tile: its definition and its sample."""
-    per_year = kpi.get("per_year")
-    days = kpi.get("risk_days")
-    what = "daily P&L" if deployment else "daily returns"
+    period, count = kpi["return_period"], kpi.get("risk_returns")
+    often = {"day": "daily", "week": "weekly", "month": "monthly"}.get(period.unit, "")
+    what = f"{often} {'P&L' if deployment else 'returns'}".strip()
     spread = "its standard deviation" if name == "Sharpe" else "downside deviation"
-    if not per_year:
-        scale = "No trading calendar recorded, so not annualized"
+    if not period.per_year:
+        scale = f"{period.unknown}, so not annualized"
     else:
-        market = "a market open every day" if per_year == 365 else "exchange trading days"
-        scale = f"Times √{per_year}: {market}, risk-free 0"
-    sample = "Days used: none" if days is None or pd.isna(days) else f"Days used: {int(days):,}"
-    if queries.too_few_days(days) is not None:
-        sample += f"; under {queries.MIN_RATIO_DAYS} the ratio is mostly noise, so not shown"
+        year = {365: "a market open every day", 252: "exchange trading days"}.get(
+            period.per_year, f"{period.unit}s in a year"
+        )
+        scale = f"Times √{period.per_year}: {year}, risk-free 0"
+    used = "none" if count is None or pd.isna(count) else f"{int(count):,}"
+    sample = f"{period.unit.title()}s used: {used}"
+    if queries.too_few_returns(count, period) is not None:
+        sample += f"; under {period.fewest} the ratio is mostly noise, so not shown"
+    points = "UTC day" if period.unit == "day" else "bar"
     return ui.tip(
         f"Annualized {name} ratio of {what}",
-        f"Mean ÷ {spread}; {_DEPLOYMENT_DAYS if deployment else _DAILY_RETURNS}",
+        f"Mean ÷ {spread}; {(_DEPLOYMENT_RETURNS if deployment else _RUN_RETURNS).format(points)}",
         scale,
         sample,
     )
@@ -86,7 +90,7 @@ def _ratio_tip(name: str, kpi: dict, *, deployment: bool) -> str:
 
 _CAPITAL = "Starting capital is the first run’s starting equity"
 _SEGMENT = "A change in starting capital begins a new deployment"
-_DEPLOYMENT_DAYS = "each UTC day's P&L change on fixed capital"
+_DEPLOYMENT_RETURNS = "each {}'s P&L change on fixed capital"
 _DEPLOYMENT_RETURN = ui.tip("Deployment net P&L ÷ starting capital", _CAPITAL, _SEGMENT)
 _DEPLOYMENT_PNL = ui.tip(
     "Sum of each run’s last equity minus its first equity",
@@ -273,11 +277,13 @@ def _trade_figures(
     return trades
 
 
-def _annualize(kpi: dict, run_id: str) -> None:
-    """Add the annualized ratios, from the trading calendars the run subscribed to."""
-    calendars = queries.run_calendars(db.query(queries.RUN_INFO, (run_id,)))
-    kpi["per_year"] = queries.days_per_year(calendars)
-    kpi.update(queries.annualized(kpi, kpi["per_year"]))
+def _annualize(kpi: dict, run_id: str, runs: pd.DataFrame | None = None) -> None:
+    """Add the annualized ratios, from the trading calendars the run subscribed to and the bars it
+    ran on, or all of a deployment's ``runs`` did."""
+    info = db.query(queries.RUN_INFO, (run_id,))
+    timeframes = (info if runs is None else runs)["timeframe"].unique()
+    kpi["return_period"] = queries.return_period(timeframes, queries.run_calendars(info))
+    kpi.update(queries.annualized(kpi, kpi["return_period"]))
 
 
 def _pnl_parts_line(kpi: dict) -> str | None:
@@ -306,7 +312,7 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
 
     left_open = kpi.get("left_open", 0)
     count = kpi.get("trades")
-    few_days = queries.too_few_days(kpi.get("risk_days")) or ""
+    too_few = queries.too_few_returns(kpi.get("risk_returns"), kpi["return_period"]) or ""
     unit = f" ({currency})" if currency else ""
 
     def signed(value: float, spec: str) -> tuple[str, str]:
@@ -334,14 +340,14 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
             _fmt(kpi["sharpe"], ".2f"),
             "",
             _ratio_tip("Sharpe", kpi, deployment=deployment),
-            few_days,
+            too_few,
         ),
         (
             "Sortino (ann.)",
             _fmt(kpi["sortino"], ".2f"),
             "",
             _ratio_tip("Sortino", kpi, deployment=deployment),
-            few_days,
+            too_few,
         ),
     ]
     trade_row = [
@@ -572,7 +578,7 @@ def _deployment_results(selected: common.Selection, rows: pd.DataFrame) -> None:
     trades = _trade_figures(
         kpi, runs.index.tolist(), account, "deployment", deployment=(runs, segment.later)
     )
-    _annualize(kpi, selected.run["run_id"])
+    _annualize(kpi, selected.run["run_id"], runs)
     _results(kpi, selected.currency, deployment=True)
     spec = charts.deployment_pnl(curve, runs, selected.currency, segment.earlier_cash)
     caption = "Daily closes (UTC), which can miss Max Drawdown"

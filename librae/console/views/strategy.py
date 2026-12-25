@@ -98,7 +98,7 @@ _OWN_RESULTS = ui.tip(
 def _own_results(run_id: str, mode: str, account_id: str | None) -> dict[str, str]:
     """A run's results as text, in its account of the same name or else its first."""
     accounts = db.query(queries.RUN_ACCOUNTS, (run_id,))["account_id"].tolist()
-    result, trades, few_days = {}, None, None
+    result, trades, too_few = {}, None, None
     if accounts:
         account = account_id if account_id in accounts else accounts[0]
         stored = db.query(queries.PERFORMANCE, (run_id, account))
@@ -111,7 +111,7 @@ def _own_results(run_id: str, mode: str, account_id: str | None) -> dict[str, st
             )
             drawdown = None if worst.empty else worst["max_drawdown"].iloc[0]
         result = performance.run_results(run_id, account, drawdown)
-        few_days = queries.too_few_days(result["risk_days"])
+        too_few = queries.too_few_returns(result["risk_returns"], result["return_period"])
 
     def text(value: object, spec: str) -> str:
         return queries.EMPTY if value is None or pd.isna(value) else format(value, spec)
@@ -119,7 +119,7 @@ def _own_results(run_id: str, mode: str, account_id: str | None) -> dict[str, st
     return {
         "Total Return": text(result.get("total_return"), "+.2%"),
         "Max Drawdown": text(result.get("max_drawdown"), ".2%"),
-        "Sharpe (ann.)": few_days or text(result.get("sharpe"), ".2f"),
+        "Sharpe (ann.)": too_few or text(result.get("sharpe"), ".2f"),
         "Trades": text(trades, ",.0f"),
     }
 

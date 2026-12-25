@@ -216,7 +216,7 @@ def check_long_run(cursor: object) -> None:
     rows = rows.sort_values("ts", ignore_index=True)
     assert rows["ts"].tolist() == ts.tolist() and rows["equity"].tolist() == equity.tolist()
     result = queries.deployment_result(*queries.deployment_history(rows))
-    assert result["risk_days"] == len(daily) - 1
+    assert result["risk_returns"] == len(daily) - 1
     assert 0.28 < result["period_sharpe"] < 0.32
 
 
