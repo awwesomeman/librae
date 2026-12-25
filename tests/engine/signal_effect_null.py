@@ -105,7 +105,7 @@ def one_run(kind: str, seed: int) -> pd.DataFrame:
     bars, places = KINDS[kind](rng)
     none = pd.DatetimeIndex([], tz="UTC")
     fired = pd.DatetimeIndex(bars["ts"].iloc[places])
-    found = measure_signal_effect(bars, fired, none, max(LATER), "H1").by_bars.loc[list(LATER)]
+    found = measure_signal_effect(bars, fired, none, LATER, "H1").by_bars
     return pd.DataFrame(
         {
             "change": ~((found["change"] - found["all_change"]).abs() <= found["change_error"]),

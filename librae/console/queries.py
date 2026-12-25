@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -26,14 +25,16 @@ from librae.core.metrics import (
 from librae.core.readiness import next_expected_close
 from librae.core.rolled_series import contract_end
 from librae.core.run_config import HEARTBEAT_STALE_AFTER_POLLS, DecideAt
-from librae.core.taifex import taifex_last_trading_close, taifex_roll_session
+from librae.core.signal_effect import bars_after as bars_after
+from librae.core.signal_effect import contract_changes as contract_changes
+from librae.core.signal_effect import distribution as distribution
+from librae.core.signal_effect import signal_bars as signal_bars
+from librae.core.signal_effect import signal_lengths as signal_lengths
 from librae.core.trading_calendar import (
     ALWAYS_OPEN_CALENDAR,
-    TAIFEX_INDEX_CALENDAR,
     decision_clock_text,
     next_segment_open_after,
     segment_closes,
-    session_bounds,
     trading_days_per_year,
 )
 from librae.core.utils import interval_to_timedelta, to_canonical
@@ -2677,9 +2678,6 @@ def fill_markers(events: pd.DataFrame) -> pd.DataFrame:
 
 # Below this many separate signals (``_separate``) an average says little, and the page says so.
 FEW_SIGNALS = 30
-# How many bars after a signal the Signal page follows price for when no closed trade says how
-# long the run holds.
-DEFAULT_BARS_AFTER = 24
 # The most points a path chart is drawn through.
 PATH_POINTS = 24
 # The most bars a long run's average bar is taken over, and how many times in it are drawn for the
@@ -2719,30 +2717,6 @@ def _counted(count: float, unit: str) -> str:
     return f"{round(count, 1):g} {unit}{'' if count == 1 else 's'}"
 
 
-def contract_changes(ts: pd.Series, calendar_id: str | None, *, rolled: bool) -> pd.DatetimeIndex:
-    """When a TAIFEX index futures series goes over to its next contract, each month ``ts`` covers.
-
-    Prices on either side are two contracts', and the stored bars do not name theirs. A series
-    librae rolls (``rolled``, as SIGNAL_SYMBOLS tells) changes as the roll session starts, a
-    venue's alias as the expiring month stops trading, a session later. Empty for other calendars,
-    and without the months the exchange calendar does not reach.
-    """
-    if calendar_id != TAIFEX_INDEX_CALENDAR or ts.empty:
-        return pd.DatetimeIndex([], tz="UTC")
-    months = pd.date_range(ts.min().normalize().replace(day=1), ts.max(), freq="MS")
-    changes = []
-    for month in months.strftime("%Y%m"):
-        try:
-            changes.append(
-                session_bounds(taifex_roll_session(month), calendar_id)[0]
-                if rolled
-                else taifex_last_trading_close(month)
-            )
-        except ValueError:  # DateOutOfBounds: the calendar starts in 2000
-            continue
-    return pd.DatetimeIndex(changes, tz="UTC")
-
-
 def non_overlapping(starts: np.ndarray, ends: np.ndarray) -> np.ndarray:
     """Which of the windows, in order, to keep so that each starts after the last one kept ended.
 
@@ -2757,22 +2731,6 @@ def non_overlapping(starts: np.ndarray, ends: np.ndarray) -> np.ndarray:
     return keep
 
 
-def bars_after(median_held: float | None) -> int:
-    """How many bars after a signal price is followed for unless the reader says: as long as the
-    run typically holds a trade, where it closed any.
-
-    ``periods_held`` counts the bar a position was filled in and each one after it before the bar
-    of its exit: N for one held from a bar's open to the open N bars on, as a window of N is. One
-    closed within the bar it was filled in has 0, and counts as one bar here.
-    """
-    return DEFAULT_BARS_AFTER if pd.isna(median_held) else max(1, round(float(median_held)))
-
-
-def signal_lengths(horizon: int) -> list[int]:
-    """The numbers of bars a table lists: one, a quarter, half and all of ``horizon``, each once."""
-    return sorted({1, *(max(1, round(horizon * part / 4)) for part in (1, 2, 4))})
-
-
 def signal_steps(horizon: int) -> list[int]:
     """The numbers of bars a path chart is drawn at: each, or evenly spaced ones of a long horizon.
 
@@ -2781,22 +2739,6 @@ def signal_steps(horizon: int) -> list[int]:
     if horizon <= PATH_POINTS:
         return list(range(1, horizon + 1))
     return sorted({1, *(round(horizon * part / 20) for part in range(1, 21))})
-
-
-def signal_bars(
-    bars: pd.DataFrame, signals: pd.DataFrame, side: int, since: pd.Timestamp | None
-) -> pd.DatetimeIndex:
-    """The bars the signals were known on: the last one to start by each signal's time.
-
-    ``side`` picks the signals of one sign, 0 all of them. ``since`` is the run's
-    first decision (``SIGNAL_SYMBOLS``): no signal was looked for on the bars before it.
-    """
-    if side:
-        signals = signals[np.sign(signals["signal_value"]) == side]
-    ts = pd.DatetimeIndex(bars["ts"])
-    at = np.unique(ts.searchsorted(pd.DatetimeIndex(signals["ts"]), side="right") - 1)
-    known = ts[at[at >= 0]]
-    return known if pd.isna(since) else known[known >= since]
 
 
 def bars_at_params(
@@ -3165,49 +3107,6 @@ def left_out(windows: Windows, recorded: int) -> dict[str, int]:
         "ended": int((missing & ~crosses).sum()),
         "unlisted": recorded - len(windows.rows),
     }
-
-
-def distribution(signals: np.ndarray, usual: np.ndarray) -> pd.DataFrame:
-    """The share of the price changes after the ``signals``, and of the ``usual`` ones, in each of
-    the same ranges, from ``low`` to ``high``. ``usual`` may be empty, and its shares are then NaN.
-
-    The ranges are of one round width, one of them around zero, as a price that did not change is
-    neither up nor down. They stop a little past the middle 98% of either, and the outermost then
-    hold what lies ``beyond`` them, so each column adds up to 1.
-    """
-    limits = []
-    for moves in (signals, usual):
-        if len(moves):
-            low, high = np.quantile(moves, [0.01, 0.99])
-            spare = (high - low) / 4
-            limits.append((max(moves.min(), low - spare), min(moves.max(), high + spare)))
-            limits.append((moves.mean(), moves.mean()))  # drawn too, so always within
-    low, high = min(0.0, *(each[0] for each in limits)), max(0.0, *(each[1] for each in limits))
-    # More signals fill narrower ranges.
-    raw = (high - low) / min(40, max(10, round(math.sqrt(len(signals))))) or 0.001
-    size = 10.0 ** math.floor(math.log10(raw))
-    width = next(size * step for step in (1, 2, 5, 10) if size * step >= raw * (1 - 1e-9))
-    first, last = math.floor(low / width + 0.5), math.ceil(high / width - 0.5)
-    edges = width * (np.arange(first, last + 2) - 0.5)
-
-    def share(moves: np.ndarray) -> np.ndarray:
-        if not len(moves):
-            return np.full(len(edges) - 1, np.nan)
-        return np.histogram(np.clip(moves, edges[0], edges[-1]), edges)[0] / len(moves)
-
-    everything = np.r_[signals, usual]
-    beyond = np.zeros(len(edges) - 1, dtype=bool)
-    beyond[0] = everything.min() < edges[0] - width / 1e6
-    beyond[-1] = everything.max() > edges[-1] + width / 1e6
-    return pd.DataFrame(
-        {
-            "low": edges[:-1],
-            "high": edges[1:],
-            "signals": share(signals),
-            "usual": share(usual),
-            "beyond": beyond,
-        }
-    )
 
 
 def average_until(windows: Windows, fired: pd.DatetimeIndex) -> pd.DataFrame:

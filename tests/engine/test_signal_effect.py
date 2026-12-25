@@ -6,7 +6,13 @@ import numpy as np
 import pandas as pd
 import pytest
 from librae.core import signal_effect
-from librae.core.signal_effect import measure_signal_effect
+from librae.core.signal_effect import (
+    differences_between,
+    lengths_after,
+    measure_run_signals,
+    measure_signal_effect,
+    signal_sides,
+)
 
 from tests.engine import signal_effect_null
 from tests.engine.signal_effect_null import random_bars
@@ -50,10 +56,10 @@ def effective(places: np.ndarray, length: int) -> float:
     return sum(groups) ** 2 / max(sum(each**2 for each in groups), 1)
 
 
-def expected_rows(bars, places, changes, horizon, sells):
-    """``by_bars`` and the changes at ``horizon``, one window at a time."""
+def expected_rows(bars, places, changes, lengths, sells):
+    """``by_bars`` and the changes at the last of the ``lengths``, one window at a time."""
     rows = []
-    for k in range(1, horizon + 1):
+    for k in lengths:
         found = [window(bars, place, k, changes) for place in range(len(bars))]
         moves = np.array([each or (np.nan,) * 3 for each in found])
         if sells:
@@ -84,7 +90,7 @@ def expected_rows(bars, places, changes, horizon, sells):
                 variance = newey_west(terms, reach) * observed / (observed - 1)
                 row[f"{name}_error"] = signal_effect._student(observed - 1) * variance**0.5
         rows.append({**row, "effective": min(effective(side, k) for side in sides)})
-    return pd.DataFrame(rows, index=range(1, horizon + 1)), moves[:, 0]
+    return pd.DataFrame(rows, index=lengths), moves[:, 0]
 
 
 # At the start of the run, between two bars, while the market was closed, and inside its last bar.
@@ -93,6 +99,7 @@ CHANGES = pd.DatetimeIndex(
 )
 
 
+@pytest.mark.parametrize("block", [7, 32_768])
 @pytest.mark.parametrize("sells", [False, True])
 @pytest.mark.parametrize(
     ("places", "changes"),
@@ -105,32 +112,60 @@ CHANGES = pd.DatetimeIndex(
         ([119], NO_CHANGES),
     ],
 )
-def test_every_figure_is_that_of_a_loop_over_windows(places, changes, sells) -> None:
+def test_every_figure_is_that_of_a_loop_over_windows(
+    places, changes, sells, block, monkeypatch
+) -> None:
+    monkeypatch.setattr(signal_effect, "_BLOCK", block)
+    # An average is told from three windows on here, or no signal of so few bars had one.
+    monkeypatch.setattr(signal_effect, "WINDOWS_BEFORE", 3)
     bars = random_bars(np.random.default_rng(1), 120)
     # The market was closed for a while: a window counts bars, not hours.
     bars.loc[70:, "ts"] += pd.Timedelta(hours=40)
     fired = pd.DatetimeIndex(bars["ts"][list(places)])
-    effect = measure_signal_effect(bars, fired, changes, 24, "H1", sells=sells)
-    rows, changed = expected_rows(bars, list(places), changes, 24, sells)
+    lengths = [*range(1, 11), 15, 24]
+    effect = measure_signal_effect(bars, fired, changes, lengths, "H1", sells=sells, detailed=[24])
+    rows, changed = expected_rows(bars, list(places), changes, lengths, sells)
 
     rows = rows.reindex(columns=effect.by_bars.columns)
     pd.testing.assert_frame_equal(
         effect.by_bars, rows, check_dtype=False, check_index_type=False, rtol=1e-9, atol=1e-12
     )
-    np.testing.assert_allclose(effect.signals["change"], changed[list(places)], atol=1e-12)
-    np.testing.assert_allclose(effect.all_changes, changed[np.isfinite(changed)], atol=1e-12)
-    for place, row in zip(places, effect.signals.itertuples(), strict=True):
+    found, ours = effect.at[24], changed[list(places)]
+    measured = [place for place in places if np.isfinite(changed[place])]
+    # Those that the run goes on after, to its end, without a contract change.
+    left = {place: len(bars) - 1 - place for place in places if place not in measured}
+    ended = sum(not bar or window(bars, at, bar, changes) is not None for at, bar in left.items())
+    assert (found.crosses, found.ended) == (len(left) - ended, ended)
+    ends = [bars["ts"][measured[each]] if measured else None for each in (0, -1)]
+    assert [found.first, found.last] == ends
+    np.testing.assert_allclose(found.median, np.nanmedian(ours) if measured else np.nan)
+    np.testing.assert_allclose(found.all_median, np.nanmedian(changed))
+    pd.testing.assert_frame_equal(
+        found.shares,
+        signal_effect.distribution(ours[np.isfinite(ours)], changed[np.isfinite(changed)]),
+    )
+    differences, early = {}, 0
+    for place in measured:
         # The window of the bar 24 before the signal's ends with the signal's own.
         known = changed[: max(place - 23, 0)]
         known = known[np.isfinite(known)]
-        assert row.count == len(known)
-        assert row.average == pytest.approx(known.mean()) if len(known) else np.isnan(row.average)
+        if len(known) < 3 * 24:
+            early += 1
+            continue
+        differences[bars["ts"][place]] = changed[place] - known.mean()
+    assert found.early == early
+    # The bars are hourly, so each signal has an hour to itself.
+    assert list(found.over_time.index) == list(differences)
+    np.testing.assert_allclose(found.over_time["total"], list(differences.values()), atol=1e-12)
+    np.testing.assert_allclose(
+        found.over_time["squares"], np.square(list(differences.values())), atol=1e-12
+    )
 
 
 @pytest.mark.parametrize("reach", [1, 2, 7, 39, 40, 41, 100])
 def test_the_variance_is_that_of_the_autocovariances_one_lag_at_a_time(reach) -> None:
     terms = np.random.default_rng(2).normal(0.3, 1, 40)  # they need not add up to zero
-    half = signal_effect._half_width(terms.copy(), reach, 11.0, np.empty(41))
+    half = signal_effect._half_width(np.r_[0, np.cumsum(terms)], reach, 11.0)
     variance = newey_west(terms, reach) * 11 / 10
     assert half == pytest.approx(signal_effect._student(10.0) * variance**0.5)
 
@@ -145,7 +180,7 @@ def test_a_signal_on_nearly_every_bar_is_worth_the_bars_without_one() -> None:
     bars = random_bars(np.random.default_rng(7), 2_000)
     quiet = [300, 301, 900, 1_500]
     fired = pd.DatetimeIndex(bars["ts"].drop(quiet))
-    rows = measure_signal_effect(bars, fired, NO_CHANGES, 10, "H1").by_bars
+    rows = measure_signal_effect(bars, fired, NO_CHANGES, range(1, 11), "H1").by_bars
     assert rows["effective"].tolist() == [4, *[pytest.approx(16 / 6)] * 9]
     assert np.isfinite(rows["change_error"]).tolist() == [False] * 10
 
@@ -153,7 +188,7 @@ def test_a_signal_on_nearly_every_bar_is_worth_the_bars_without_one() -> None:
 def test_too_few_observations_get_no_interval() -> None:
     terms = np.random.default_rng(8).normal(0, 1, 40)
     for observed, given in ((1.0, False), (3.99, False), (4.0, True)):
-        half = signal_effect._half_width(terms.copy(), 3, observed, np.empty(41))
+        half = signal_effect._half_width(np.r_[0, np.cumsum(terms)], 3, observed)
         assert np.isfinite(half) == given
 
 
@@ -167,29 +202,36 @@ def test_the_t_quantile_is_the_tables() -> None:
 def test_what_a_signal_could_have_known_does_not_change_with_later_bars() -> None:
     bars = random_bars(np.random.default_rng(3), 400)
     fired = pd.DatetimeIndex(bars["ts"][::7])
-    before = measure_signal_effect(bars, fired, NO_CHANGES, 20, "H1").signals
     later = bars.copy()
-    later.loc[201:, ["open", "high", "low", "close"]] *= 1.5
-    after = measure_signal_effect(later, fired, NO_CHANGES, 20, "H1").signals
-
-    known = fired <= bars["ts"][200]
-    columns = ["average", "count"]
-    pd.testing.assert_frame_equal(before.loc[known, columns], after.loc[known, columns])
-    assert not np.allclose(before["average"][~known], after["average"][~known])
+    later.loc[301:, ["open", "high", "low", "close"]] *= 1.5
+    before, after = (
+        measure_signal_effect(each, fired, NO_CHANGES, [5], "H1", detailed=[5]).at[5].over_time
+        for each in (bars, later)
+    )
+    # Those whose window has ended by then too.
+    known = before.index <= bars["ts"][295]
+    assert 10 < known.sum() < len(before)
+    pd.testing.assert_frame_equal(before[known], after[known])
+    assert not np.allclose(before["total"][~known], after["total"][~known])
 
 
 def test_a_run_too_short_for_any_window_has_none() -> None:
     bars = random_bars(np.random.default_rng(4), 5)
-    effect = measure_signal_effect(bars, pd.DatetimeIndex(bars["ts"][1:2]), NO_CHANGES, 8, "H1")
+    fired, lengths = pd.DatetimeIndex(bars["ts"][1:2]), range(1, 9)
+    effect = measure_signal_effect(bars, fired, NO_CHANGES, lengths, "H1", detailed=[8])
     assert effect.by_bars["all_count"].tolist() == [4, 3, 2, 1, 0, 0, 0, 0]
     assert effect.by_bars["count"].tolist() == [1, 1, 1, 0, 0, 0, 0, 0]
     assert effect.by_bars["change_error"].isna().all()
-    assert effect.signals["change"].isna().all() and not len(effect.all_changes)
+    found = effect.at[8]
+    assert (found.first, found.last, found.crosses, found.ended) == (None, None, 0, 1)
+    assert np.isnan([found.median, found.all_median, found.middle]).all()
+    assert found.over_time.empty and not found.early
 
 
 def test_a_signal_on_every_bar_has_nothing_to_differ_from() -> None:
     bars = random_bars(np.random.default_rng(5), 300)
-    rows = measure_signal_effect(bars, pd.DatetimeIndex(bars["ts"]), NO_CHANGES, 5, "H1").by_bars
+    fired = pd.DatetimeIndex(bars["ts"])
+    rows = measure_signal_effect(bars, fired, NO_CHANGES, range(1, 6), "H1").by_bars
     np.testing.assert_allclose(rows["change"], rows["all_change"])
     np.testing.assert_allclose(rows[["change_error", "edge_error"]], 0, atol=1e-12)
 
@@ -197,15 +239,83 @@ def test_a_signal_on_every_bar_has_nothing_to_differ_from() -> None:
 def test_input_it_cannot_measure_is_refused() -> None:
     bars = random_bars(np.random.default_rng(6), 50)
     ts = pd.DatetimeIndex(bars["ts"])
-    for wrong, fired, horizon, message in (
-        (bars, ts[:3], 0, "horizon"),
-        (bars[::-1], ts[:3], 5, "times of bars"),
-        (bars, ts[[2, 1]], 5, "times of fired"),
-        (bars, ts[:1] + pd.Timedelta(minutes=5), 5, "on one of the bars"),
-        (bars.assign(low=0.0), ts[:3], 5, "positive"),
+    for wrong, fired, lengths, message in (
+        (bars, ts[:3], [0, 1], "lengths"),
+        (bars, ts[:3], [2, 1], "lengths"),
+        (bars, ts[:3], [], "lengths"),
+        (bars, ts[:3], [1, 3], "detailed"),
+        (bars[::-1], ts[:3], [2, 5], "times of bars"),
+        (bars, ts[[2, 1]], [2, 5], "times of fired"),
+        (bars, ts[:1] + pd.Timedelta(minutes=5), [2, 5], "on one of the bars"),
+        (bars, ts[-1:] + pd.Timedelta(hours=1), [2, 5], "on one of the bars"),
+        (bars.assign(low=0.0), ts[:3], [2, 5], "positive"),
     ):
         with pytest.raises(ValueError, match=message):
-            measure_signal_effect(wrong, fired, NO_CHANGES, horizon, "H1")
+            measure_signal_effect(wrong, fired, NO_CHANGES, lengths, "H1", detailed=[2])
+
+
+@pytest.mark.parametrize("median_held", [None, np.nan, 0, 1, 3, 13, 24, 50, 249, 250, 840, 5_000])
+def test_the_lengths_of_a_run_go_to_twice_what_it_holds(median_held) -> None:
+    lengths, detailed = lengths_after(median_held, 100_000)
+    usual = signal_effect.bars_after(median_held)
+    step = max(1, usual // 4)
+    # The usual number of bars and those that its reader steps to, a quarter at a time.
+    assert {1, usual, usual + step} <= set(detailed) <= set(lengths)
+    assert max(2 * usual, 24) - step < lengths[-1] <= max(2 * usual, 24)
+    assert len(detailed) <= 24 and len(lengths) <= 530
+    if lengths[-1] <= 500:
+        assert lengths == list(range(1, lengths[-1] + 1))
+    listed = {length for each in detailed for length in signal_effect.signal_lengths(each)}
+    assert listed <= set(lengths)
+
+
+def test_no_length_is_longer_than_the_run() -> None:
+    assert lengths_after(20, 13) == (list(range(1, 11)), [1, 5, 10])
+    assert lengths_after(20, 1) == lengths_after(20, 0) == ([1], [1])
+
+
+def test_the_signals_are_told_apart_by_sign_and_by_the_sides_traded() -> None:
+    assert signal_sides("entry", 5, 3, long=True, short=True) == [(1, False), (-1, True)]
+    assert signal_sides("exit", 5, 3, long=True, short=True) == [(1, True), (-1, False)]
+    assert signal_sides("entry", 0, 3, long=False, short=True) == [(-1, True)]
+    assert signal_sides("entry", 5, 0, long=False, short=True) == [(0, True)]
+    assert signal_sides("exit", 5, 0, long=True, short=False) == [(0, True)]
+    for traded in (True, False):  # mixed, or not known
+        assert signal_sides("entry", 5, 0, long=traded, short=traded) == [(0, None)]
+
+
+def test_a_run_is_measured_from_its_first_decision_on() -> None:
+    bars = random_bars(np.random.default_rng(9), 300)
+    since = bars["ts"][100]
+    # One is from before it, and one falls within a bar.
+    times = bars["ts"][[50, 120, 160]] + pd.to_timedelta([0, 7, 0], unit="min")
+    signals = pd.DataFrame({"ts": times, "signal_value": [1.0, 1.0, 1.0]})
+    how = {"sells": None, "contract_changes": NO_CHANGES, "median_held": 6, "timeframe": "H1"}
+    effect = measure_run_signals(bars, signals, 0, since=since, **how)
+    rows = effect.by_bars
+    assert (rows["count"][1], rows["all_count"][1]) == (2, 199)
+    assert (effect.at[6].first, effect.at[6].last) == (bars["ts"][120], bars["ts"][160])
+
+
+def test_periods_add_up_hours_however_they_are_cut() -> None:
+    bars = random_bars(np.random.default_rng(10), 4_000)
+    bars["ts"] = pd.date_range("2024-01-01", periods=len(bars), freq="10min", tz="UTC")
+    fired = pd.DatetimeIndex(bars["ts"][np.random.default_rng(11).random(len(bars)) < 0.3])
+    found = measure_signal_effect(bars, fired, NO_CHANGES, [9], "M10", detailed=[9]).at[9]
+    assert found.over_time["count"].max() > 1
+    edges = pd.DatetimeIndex(["2024-01-01", "2024-01-11 16:00", "2024-02-01", "2024-03-01"])
+    parts = differences_between(found.over_time, edges.tz_localize("UTC"))
+    whole = differences_between(found.over_time, edges.tz_localize("UTC")[[0, -1]]).iloc[0]
+
+    assert parts["count"].sum() == whole["count"] == len(fired) - found.early - found.ended
+    average = np.average(parts["difference"][:2], weights=parts["count"][:2])
+    assert average == pytest.approx(whole["difference"])
+    assert parts["count"][2] == 0 and np.isnan(parts["difference"][2])
+    # The hours' ``together`` counts, for each signal, those in one stretch of nine bars.
+    places = bars["ts"].searchsorted(fired)
+    late = places[found.early : len(places) - found.ended]
+    assert whole["separate"] == pytest.approx(effective(late, 9))
+    assert (parts["error"][:2] > whole["error"]).all()
 
 
 @pytest.mark.parametrize("kind", signal_effect_null.KINDS)
