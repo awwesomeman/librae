@@ -91,6 +91,7 @@ from .core.taifex import taifex_final_settlement_day
 from .core.trading_calendar import (
     SIFMA_US_CALENDAR,
     TAIFEX_INDEX_CALENDAR,
+    calendar_range,
     next_segment_open_after,
     period_close,
     period_start,
@@ -189,6 +190,7 @@ __all__ = [
     "to_canonical",
     "SIFMA_US_CALENDAR",
     "TAIFEX_INDEX_CALENDAR",
+    "calendar_range",
     "next_segment_open_after",
     "period_close",
     "period_start",
