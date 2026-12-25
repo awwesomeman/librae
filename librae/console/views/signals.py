@@ -1015,6 +1015,12 @@ def _edge(value: float) -> str:
 
 _FEW_CHART = f"The chart appears after {queries.FEW_SIGNALS} signals."
 _INTERVAL = "±: half the width of the 95% confidence interval"
+_SHADED = "Shaded: 95% confidence interval."
+_DASHED = "Dashed: the average over all bars, with a signal or without"
+_RIGHT_END = (
+    "Judge by the right end, the bars you chose; the rest only shows the way there: the more "
+    "places you look, the likelier you find a difference by chance"
+)
 
 
 def _average_bar_hint(sample: str) -> str:
@@ -1084,13 +1090,9 @@ def _change(
             f"At {_count(reading.horizon)}: {_percent(difference, decimals)} "
             f"± {_percent(error, decimals, signed=False)}{found}"
         )
-    dashed = "Dashed: the average over all bars, with a signal or without"
-    notes = [_INTERVAL] if alone else [dashed, _INTERVAL]
+    notes = [_INTERVAL] if alone else [_DASHED, _INTERVAL]
     if not (few or alone):
-        notes.append(
-            "Judge by the right end, the bars you chose; the rest only shows the way there: the more "
-            "places you look, the likelier you find a difference by chance"
-        )
+        notes.append(_RIGHT_END)
     if not few:
         notes.append(
             "The shade widens because price moves more over more bars, not because the effect fades"
@@ -1111,12 +1113,12 @@ def _change(
                 summary["change"],
                 summary["change_error"],
                 average["change"].iloc[: 0 if alone else None],
-                decimals=decimals,
+                form=f".{decimals}%",
             ),
             key=f"{key}_change",
             theme=None,
         )
-        _panel_note("Shaded: 95% confidence interval.")
+        _panel_note(_SHADED)
     name = "Difference"
     ui.figure_table(
         ["Bars later", "With signal", "Average bar", name],
@@ -1152,12 +1154,6 @@ def _difference(value: float, error: float, decimals: int) -> ui.Figure:
     return ui.Figure(_percent(value, decimals), f"± {_percent(error, decimals, signed=False)}")
 
 
-_EXCURSIONS_NOTE = ui.tip(
-    "How far price went at most, for and against the signal",
-    "MFE and MAE: maximum favorable and maximum adverse excursion, from the next bar’s open",
-    _INTERVAL,
-    "The Strategy page has the same for each trade, over the time it was held",
-)
 _EDGE = ui.tip(
     "Average MFE ÷ average MAE",
     "Above the average bar’s: price goes further the signals’ way than it usually does",
@@ -1174,10 +1170,18 @@ def _excursions(
     alone: bool,
     key: str,
 ) -> None:
-    """How far price went the signals' way and against it, bar by bar."""
-    title = "Average MFE and MAE after a signal"
+    """How far price went the signals' way over how far it went against it, bar by bar."""
+    title = "MFE ÷ MAE after a signal"
+    explanation = ui.tip(
+        "How far price went at most the signals’ way, over how far it went against it",
+        "MFE and MAE: maximum favorable and adverse excursion, averaged, from the next bar’s open",
+        "The ratio, not the sizes, is compared: busy hours move more both ways",
+        *([] if alone or reading.choice.mixed else [_DASHED]),
+        *([] if few or alone or reading.choice.mixed else [_RIGHT_END]),
+        _INTERVAL,
+    )
     if reading.choice.mixed:
-        _panel_head(title, "", explanation=_EXCURSIONS_NOTE)
+        _panel_head(title, "", explanation=explanation)
         _no_chart(_MIXED)
         return
     chosen, usual = summary.iloc[-1], average.iloc[-1]
@@ -1193,22 +1197,24 @@ def _excursions(
     else:
         side = "higher" if ours > theirs else "lower"
         result = f"{at} ± {_edge(error)}, {side} than the average bar’s {_edge(theirs)}"
-    _panel_head(title, result, explanation=_EXCURSIONS_NOTE)
+    _panel_head(title, result, explanation=explanation)
     # Two decimals, or a third where the first length moves less than they can tell apart.
     decimals = 3 if summary[["mfe", "mae"]].iloc[0].min() < 0.001 else 2
-    if few:
-        _no_chart(_FEW_CHART)
+    if few or summary["edge"].isna().all():
+        _no_chart(_FEW_CHART if few else "Price never went against these signals.")
         _panel_note("")
     else:
         st.plotly_chart(
-            charts.signal_excursions(
-                summary, average.iloc[: 0 if alone else None], decimals=decimals
+            charts.signal_path(
+                summary["edge"],
+                summary["edge_error"],
+                average["edge"].iloc[: 0 if alone else None],
+                form=".2f",
             ),
             key=f"{key}_excursions",
             theme=None,
         )
-        ways = ("fell", "rose") if reading.choice.sells else ("rose", "fell")
-        _panel_note(f"Above zero: the furthest price {ways[0]}; below: the furthest it {ways[1]}.")
+        _panel_note(_SHADED)
     lengths = queries.signal_lengths(reading.horizon)
     ui.figure_table(
         ["Bars later", "MFE", "MAE", "MFE ÷ MAE", "Average bar"],

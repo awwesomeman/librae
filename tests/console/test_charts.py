@@ -711,16 +711,19 @@ def test_a_candle_with_several_signals_gets_one_mark() -> None:
         assert mark["time"] == _second("2026-03-03") and mark["pick"] == fired[1].timestamp()
 
 
-def test_the_adverse_excursion_is_drawn_below_zero_and_all_bars_dashed() -> None:
-    signal = pd.DataFrame({"mfe": [0.01, 0.03], "mae": [0.01, 0.02]}, index=[1, 2])
-    traces = charts.signal_excursions(signal, signal / 2, decimals=2).data
-    drawn = {each.name: (list(each.y), each.line.dash) for each in traces}
-    assert drawn == {
-        "MFE with signal": ([0.01, 0.03], None),
-        "MAE with signal": ([-0.01, -0.02], None),
-        "MFE, average of all bars, with a signal or without": ([0.005, 0.015], "dash"),
-        "MAE, average of all bars, with a signal or without": ([-0.005, -0.01], "dash"),
-    }
+def test_an_average_is_drawn_in_the_form_asked_for_without_the_steps_that_have_none() -> None:
+    ratio = pd.Series([np.nan, 2.0, 1.5], index=[1, 2, 3])
+    error = pd.Series([np.nan, 0.6, 0.4], index=[1, 2, 3])
+    usual = pd.Series([1.0, 1.1], index=[1, 3])
+    fig = charts.signal_path(ratio, error, usual, form=".2f")
+    shade, dashed, line = fig.data
+    assert list(line.x) == [2, 3] and list(shade.y) == pytest.approx([2.6, 1.9, 1.1, 1.4])
+    assert dashed.line.dash == "dash" and list(dashed.y) == [1.0, 1.1]
+    assert "%{y:.2f}" in line.hovertemplate and fig.layout.yaxis.tickformat == ".2~f"
+    # The axis holds the shade and the dashed line, not zero, and every step.
+    low, high = fig.layout.yaxis.range
+    assert 0.5 < low < 1.0 and high > 2.6
+    assert list(fig.layout.xaxis.range) == [1, 3]
 
 
 def _over_time(periods: pd.DataFrame, count: int = 5_000) -> go.Figure:

@@ -701,21 +701,16 @@ def _name_at_end(fig: go.Figure, name: str, y: float, color: str, *, shift: int 
     )
 
 
-_ALL_BARS = "Avg, all bars"
-_ALL_BARS_HOVER = "Average of all bars, with a signal or without"
-
-
-def signal_path(
-    signal: pd.Series, error: pd.Series, average: pd.Series, *, decimals: int
-) -> go.Figure:
+def signal_path(signal: pd.Series, error: pd.Series, average: pd.Series, *, form: str) -> go.Figure:
     """An average after the signals bar by bar, with its interval shaded, against all bars'.
 
     The series are indexed by bars ahead; ``average`` may have fewer points, or none, and is then
-    drawn straight between those it has.
+    drawn straight between those it has. ``form`` is how a figure reads, such as ``.2%``.
     """
-    error, average = error.fillna(0.0), average.dropna()
+    steps, signal = signal.index, signal.dropna()
+    error, average = error[signal.index].fillna(0.0), average.dropna()
     edges = pd.concat([signal - error, signal + error, average])
-    fig = _signal_figure(edges.min(), edges.max(), f".{decimals}~%")
+    fig = _signal_figure(edges.min(), edges.max(), f"{form[:-1]}~{form[-1]}")
     fig.add_trace(
         go.Scatter(
             x=[*signal.index, *signal.index[::-1]],
@@ -727,35 +722,15 @@ def signal_path(
             hoverinfo="skip",
         )
     )
-    _signal_line(fig, average, _ALL_BARS_HOVER, decimals, dashed=True)
-    _signal_line(fig, signal, "With signal", decimals)
-    _name_lines(fig, [("With signal", signal, _ACCENT), (_ALL_BARS, average, _USUAL)])
-    _bars_after(fig, signal.index)
+    _signal_line(fig, average, "Average of all bars, with a signal or without", form, dashed=True)
+    _signal_line(fig, signal, "With signal", form)
+    _name_lines(fig, [("With signal", signal, _ACCENT), ("Avg, all bars", average, _USUAL)])
+    _bars_after(fig, steps)
     return fig
-
-
-def signal_excursions(signal: pd.DataFrame, average: pd.DataFrame, *, decimals: int) -> go.Figure:
-    """The average ``mfe`` and ``mae`` bar by bar, against all bars'.
-
-    The two are often close to alike, so the adverse one is drawn below zero, away from the other.
-    """
-    edges = pd.concat([side * rows[name] for rows in (signal, average) for name, side in _SIDES])
-    fig = _signal_figure(min(edges.min(), 0.0), max(edges.max(), 0.0), f".{decimals}~%")
-    for name, side in _SIDES:
-        ours, theirs = side * signal[name], side * average[name].dropna()
-        label = name.upper()
-        _signal_line(fig, theirs, f"{label}, {_ALL_BARS_HOVER.lower()}", decimals, dashed=True)
-        _signal_line(fig, ours, f"{label} with signal", decimals)
-        _name_lines(fig, [(label, ours, _ACCENT), (_ALL_BARS, theirs, _USUAL)])
-    _bars_after(fig, signal.index)
-    return fig
-
-
-_SIDES = (("mfe", 1), ("mae", -1))
 
 
 def _signal_line(
-    fig: go.Figure, line: pd.Series, name: str, decimals: int, *, dashed: bool = False
+    fig: go.Figure, line: pd.Series, name: str, form: str, *, dashed: bool = False
 ) -> None:
     """One average by bars ahead; hovering gives its size."""
     fig.add_trace(
@@ -767,7 +742,7 @@ def _signal_line(
             line={"color": _USUAL, "width": 2, "dash": "dash"}
             if dashed
             else {"color": _ACCENT, "width": 2.5},
-            hovertemplate=f"{name}<br>%{{x}} bars later: %{{y:.{decimals}%}}<extra></extra>",
+            hovertemplate=f"{name}<br>%{{x}} bars later: %{{y:{form}}}<extra></extra>",
         )
     )
 

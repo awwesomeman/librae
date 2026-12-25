@@ -711,6 +711,11 @@ def test_an_average_over_some_bars_widens_the_interval_by_its_own_error(monkeypa
     assert "vs average bar, no clear difference<" in _page_text(app)
     difference, error = (float(n) for n in re.findall(r"[\d.]+", _figure_rows(app)[0][-1][3]))
     assert error > difference
+    # The shade of the ratio has the same error as the line above it.
+    ratio = next(c for c in app.get("plotly_chart") if "%{y:.2f}" in c.proto.spec)
+    shade = json.loads(ratio.proto.spec)["data"][0]["y"]
+    last = len(shade) // 2
+    assert f"± {(shade[last - 1] - shade[last]) / 2:.2f}" in _figure_rows(app)[1][-1][3]
 
 
 def test_the_signal_page_reads_the_interval_and_keeps_its_order(monkeypatch) -> None:
@@ -725,8 +730,8 @@ def test_the_signal_page_reads_the_interval_and_keeps_its_order(monkeypatch) -> 
         "• Judge by the right end, the bars you chose; ",
         "• The shade widens because price moves more over more bars, ",
         ">Shaded: 95% confidence interval.<",
-        "Average MFE and MAE after a signal",
-        ">Above zero: the furthest price rose; below: the furthest it fell.<",
+        "MFE ÷ MAE after a signal",
+        "• The ratio, not the sizes, is compared: ",
         "Distribution of price changes after a signal",
     ]
     assert [text.find(part) for part in parts] == sorted(text.find(part) for part in parts)
@@ -735,7 +740,7 @@ def test_the_signal_page_reads_the_interval_and_keeps_its_order(monkeypatch) -> 
     (*_, change), (*_, edge, usual) = (table[-1] for table in _figure_rows(app))
     assert f">At 24 bars: {change}, higher than after the average bar<" in text
     assert f">At 24 bars: MFE ÷ MAE {edge}, higher than the average bar’s {usual}<" in text
-    assert text.count("Shaded:") == 1 and "?" not in text
+    assert text.count("Shaded:") == 2 and "?" not in text
     assert len(app.get("plotly_chart")) == 3 and "left out" not in text
     # The page is not about the account, on its cards either.
     assert "Total Return" not in text and "Equity" not in text
@@ -990,7 +995,6 @@ def test_a_short_run_reads_as_selling_and_its_prices_are_not_turned_over(monkeyp
     text = _page_text(sells)
     assert "Entry (sell)" in text and "Entry (buy)" not in text
     assert "For a sell signal, a fall afterwards is what you want." in text
-    assert "Above zero: the furthest price fell; below: the furthest it rose." in text
     known = _effectiveness_page(
         monkeypatch, "run-signal-direction", SIGNAL_SYMBOLS=lambda rows: rows.assign(long=True)
     )

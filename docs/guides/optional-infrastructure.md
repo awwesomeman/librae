@@ -516,12 +516,12 @@ reason. The page itself says little: how each figure is worked out is on hover t
   the average bar. The shorter lengths only show the way there, as the more of them are looked at,
   the likelier one differs by chance. The interval widens with the length because price moves
   more over more bars.
-- **Average MFE and MAE after a signal**: how far price went at most the signals' way (maximum
-  favorable excursion) and against it (maximum adverse excursion), from the next bar's open, and
-  the one over the other. For a sell signal a fall is favorable. The definitions are those of the
+- **MFE ÷ MAE after a signal**: how far price went at most the signals' way (maximum favorable
+  excursion) over how far it went against it (maximum adverse excursion), each averaged, from the
+  next bar's open. For a sell signal a fall is favorable. The definitions are those of the
   Strategy page's MAE / MFE, over a fixed number of bars here and over the time a trade was held
-  there. Busy hours move more both ways, so the reading compares the ratio, which that leaves
-  alone, with the average bar's, not the sizes.
+  there. The chart compares the ratio with the average bar's and leaves the sizes to the table:
+  busy hours move more both ways, which changes the sizes but not the ratio.
 - **Distribution of price changes after a signal**: the share of signals in each range of change at
   the last bar followed, against the share of all bars, as Lo, Mamaysky and Wang (2000,
   *Foundations of Technical Analysis*) compare the two. An average, in the table above, far from the
