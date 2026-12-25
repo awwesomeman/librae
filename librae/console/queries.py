@@ -230,8 +230,9 @@ _BARS_OF = f"""UNION
         WHERE r.run_id = b.run_id
       )"""
 
-# Seek on (run_id, account_id, ts) for each UTC day's last equity, over each run's latest
-# 365 days; a longer run keeps its first point and the P&L between stays chained.
+# Seek on (run_id, account_id, ts) for each UTC day's last equity over the whole of each run:
+# days left out would make one day's change of all that happened in them. It is one seek per day
+# a run went on, as ``EQUITY_BUCKETS`` takes for a backtest.
 # UNION keeps the first point and collapses repeated samples over market closures.
 # The account's runs come from strategy_performance, which a sim or live run seeds when it
 # starts, so no other run's equity is read. A run's first point is no older than the newest
@@ -274,8 +275,7 @@ DEPLOYMENT_HISTORY = f"""
       UNION
       SELECT sample.ts, sample.equity
       FROM generate_series(
-             GREATEST(date_trunc('day', m.first_ts, 'UTC'),
-                      date_trunc('day', latest.ts, 'UTC') - interval '8760 hours'),
+             date_trunc('day', m.first_ts, 'UTC'),
              date_trunc('day', latest.ts, 'UTC'), interval '24 hours') AS days(start_ts)
       JOIN LATERAL (
         SELECT ts, equity FROM equity_curve e

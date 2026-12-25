@@ -251,7 +251,7 @@ earlier run's costs and financing.
 
 The group is a five-tile results row (Total Return, Net P&L, Max Drawdown,
 Sharpe (ann.), Sortino (ann.)) and a cumulative P&L chart sampled at each UTC day's
-last point (each run's latest 365 days). Each run's
+last point over the whole of every run. Each run's
 P&L counts from its own first equity, and runs are summed, so a restart whose
 equity starts over does not move earlier results. A restarted run can record its first
 points on bars older than its predecessor's last bar; those points are drawn at

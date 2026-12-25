@@ -2380,7 +2380,11 @@ def test_deployment_filters_only_account_and_mode_before_limiting_and_sampling()
     assert "sp.initial_cash" in runs and "m.initial_cash" in samples
     assert samples.count("e.account_id = m.account_id") == 2
     assert "generate_series" in samples and "interval '24 hours'" in samples
-    assert "UTC" in samples and "/ 365" not in samples and "8760 hours" in samples
+    # Every day of a run, however long: a stretch left out would read as one day's change.
+    days = (
+        "generate_series( date_trunc('day', m.first_ts, 'UTC'), date_trunc('day', latest.ts, 'UTC')"
+    )
+    assert days in samples
     # One run more than the limit is read, which tells a cut history from a full one.
     assert samples.startswith(" + 1 )")
 

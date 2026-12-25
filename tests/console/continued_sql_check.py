@@ -1,4 +1,5 @@
-"""Hold the console's queries that walk from a run to those it continues to a real TimescaleDB.
+"""Hold the console's queries that walk from a run to those it continues, and those that read a
+long run day by day, to a real TimescaleDB.
 
 Run with ``TIMESCALE_DSN`` set to a database holding the librae schema::
 
@@ -188,6 +189,37 @@ def check(cursor: object) -> None:
         assert {run: links[run] for run in RUNS if pd.notna(links[run])} == CONTINUES
 
 
+def check_long_run(cursor: object) -> None:
+    """A run of over a year keeps every day apart: its first 35 make 1,000 each, and the rest 100
+    up and down, which one day's change of 35,000 would drown."""
+    run = "continued-sql-check-long"
+    daily = [0.0] + [1_000.0] * 35 + [100.0, -100.0] * 182
+    ts = pd.date_range("2024-01-01", periods=len(daily), freq="D", tz="UTC")
+    equity = 1_000_000 + pd.Series(daily).cumsum()
+    cursor.execute(
+        "INSERT INTO backtest_runs (run_id, strategy_name, symbols, timeframe, mode,"
+        " primary_subscriptions, started_at) VALUES (%s, %s, '[\"A\"]', 'D1', 'sim', '[]', %s)",
+        (run, run, ts[0]),
+    )
+    cursor.execute(
+        "INSERT INTO strategy_performance (run_id, account_id, currency, initial_cash,"
+        " final_equity, net_pnl, total_return) VALUES (%s, 'long', 'USD', 1000000, 1, 0, 0)",
+        (run,),
+    )
+    cursor.executemany(
+        "INSERT INTO equity_curve (ts, run_id, account_id, currency, equity, strategy_name)"
+        " VALUES (%s, %s, 'long', 'USD', %s, %s)",
+        [(at, run, value, run) for at, value in zip(ts, equity, strict=True)],
+    )
+    cursor.execute(queries.DEPLOYMENT_HISTORY, ("long", "sim", queries.DEPLOYMENT_RUNS))
+    rows = pd.DataFrame(cursor.fetchall(), columns=[column.name for column in cursor.description])
+    rows = rows.sort_values("ts", ignore_index=True)
+    assert rows["ts"].tolist() == ts.tolist() and rows["equity"].tolist() == equity.tolist()
+    result = queries.deployment_result(*queries.deployment_history(rows))
+    assert result["risk_days"] == len(daily) - 1
+    assert 0.28 < result["period_sharpe"] < 0.32
+
+
 def main() -> None:
     connection = psycopg2.connect(os.environ["TIMESCALE_DSN"])
     try:
@@ -197,6 +229,8 @@ def main() -> None:
             _store(cursor)
             check(cursor)
             print("the queries over continued runs agree")
+            check_long_run(cursor)
+            print("a long run is read day by day")
     finally:
         connection.rollback()
         connection.close()
