@@ -2,20 +2,38 @@
 
 from __future__ import annotations
 
+from typing import Any, NamedTuple
+
 import pandas as pd
-import pytest
 from librae.brokers.base import with_settled_available_at
 
 _FLAT = (100.0, 100.0, 100.0, 100.0)
+
+
+class Case(NamedTuple):
+    """What a test is given, and its name. Not pytest's own, as the SQL check runs without it."""
+
+    values: tuple
+    id: str
+
+
+def case(*values: Any, id: str) -> Case:
+    return Case(values, id)
+
+
+def as_parameters(cases: list[Case]) -> dict[str, list]:
+    """``cases`` as ``pytest.mark.parametrize`` takes them."""
+    return {"argvalues": [case.values for case in cases], "ids": [case.id for case in cases]}
+
 
 # A long's entry and exit as (minutes after the first hourly bar's start, price), the bars as
 # (open, high, low, close), and its MFE and MAE in percent. Backtest and sim stamp every fill with
 # its bar's start; a broker stamps the moment of the fill.
 TRADE_EXCURSION_CASES = [
-    pytest.param(
+    case(
         (0, 100.0), (0, 95.0), [(100, 120, 90, 110), _FLAT], 0.0, 5.0, id="stopped-in-the-entry-bar"
     ),
-    pytest.param(
+    case(
         (0, 100.0),
         (60, 95.0),
         [(100, 105, 99, 104), (115, 118, 94, 96), _FLAT],
@@ -23,7 +41,7 @@ TRADE_EXCURSION_CASES = [
         5.0,
         id="exit-bar-opens-at-the-best-price",
     ),
-    pytest.param(
+    case(
         (0, 95.0),
         (120, 96.0),
         [(100, 101, 90, 92), (95, 96, 95, 96), (96, 97, 94, 95)],
@@ -31,7 +49,7 @@ TRADE_EXCURSION_CASES = [
         300 / 95,  # The limit's bar closed at 92.
         id="limit-inside-a-bar-that-closes-lower",
     ),
-    pytest.param(
+    case(
         (0, 100.0),
         (200, 100.0),
         [(100, 101, 99, 100), (100, 103, 97, 100), (100, 102, 98, 100), (100, 150, 60, 100)],
@@ -39,7 +57,7 @@ TRADE_EXCURSION_CASES = [
         3.0,
         id="broker-exit-inside-a-bar",
     ),
-    pytest.param(
+    case(
         (20, 100.0),
         (140, 101.0),
         [(100, 150, 60, 104), (104, 106, 98, 105), (107, 150, 60, 100)],
@@ -47,9 +65,7 @@ TRADE_EXCURSION_CASES = [
         2.0,
         id="broker-entry-and-exit-inside-bars",
     ),
-    pytest.param(
-        (0, 95.0), (0, 105.0), [(100, 120, 90, 110)], 1000 / 95, 0.0, id="limits-in-one-bar"
-    ),
+    case((0, 95.0), (0, 105.0), [(100, 120, 90, 110)], 1000 / 95, 0.0, id="limits-in-one-bar"),
 ]
 
 
@@ -68,16 +84,12 @@ SESSION_BARS = pd.DataFrame(
 )
 SESSION_CASES = [
     # The day's last bar had ended by the night's open, so all of it counts.
-    pytest.param(("08:45", 100.0), ("15:00", 101.0), 4.0, 20.0, id="out-at-the-next-session"),
+    case(("08:45", 100.0), ("15:00", 101.0), 4.0, 20.0, id="out-at-the-next-session"),
     # It had ended before the entry too, and nothing of it counts.
-    pytest.param(
-        ("15:00", 101.0), ("19:00", 100.0), 100 / 101, 200 / 101, id="in-at-the-next-session"
-    ),
-    pytest.param(
-        ("15:20", 101.0), ("19:10", 100.0), 0.0, 100 / 101, id="broker-fills-inside-both-bars"
-    ),
-    pytest.param(("12:45", 100.0), ("19:00", 100.0), 4.0, 20.0, id="over-the-break"),
-    pytest.param(("12:45", 100.0), ("13:30", 95.0), 0.0, 5.0, id="inside-the-short-bar"),
+    case(("15:00", 101.0), ("19:00", 100.0), 100 / 101, 200 / 101, id="in-at-the-next-session"),
+    case(("15:20", 101.0), ("19:10", 100.0), 0.0, 100 / 101, id="broker-fills-inside-both-bars"),
+    case(("12:45", 100.0), ("19:00", 100.0), 4.0, 20.0, id="over-the-break"),
+    case(("12:45", 100.0), ("13:30", 95.0), 0.0, 5.0, id="inside-the-short-bar"),
 ]
 
 
@@ -85,9 +97,9 @@ SESSION_CASES = [
 # fell in.
 MISSING_BAR_CASES = [
     # The day's last bar had ended by the entry, so its close is of no use.
-    pytest.param(("15:20", 101.0), ("19:00", 100.0), 0.0, 100 / 101, id="in-on-the-missing-bar"),
+    case(("15:20", 101.0), ("19:00", 100.0), 0.0, 100 / 101, id="in-on-the-missing-bar"),
     # And by the exit, so all of it counts.
-    pytest.param(("08:45", 100.0), ("15:20", 101.0), 4.0, 20.0, id="out-on-the-missing-bar"),
+    case(("08:45", 100.0), ("15:20", 101.0), 4.0, 20.0, id="out-on-the-missing-bar"),
 ]
 # Monthly bars, which are not of one length: an exit on the 31st of a month falls in its own bar.
 MONTH_BARS = pd.DataFrame(
@@ -123,27 +135,27 @@ def minute(hour: int, past: int) -> pd.Timestamp:
 # each exit's largest open loss and open profit in money with the entry value they are held
 # against.
 RESIZED_CASES = [
-    pytest.param(
+    case(
         [(HOURS[0], "open", 1, 100), (HOURS[1], "add", 1, 110), (HOURS[2], "close", 2, 115)],
         [(100, 112, 90, 110), (110, 120, 104, 115), (115, 200, 10, 115)],
         # One unit lost 10 before the second came at 110, and two at 105 on average gained 15 each.
         [(10, 30, 210)],
         id="added-to-a-winner",
     ),
-    pytest.param(
+    case(
         [(HOURS[0], "open", 1, 100), (HOURS[1], "add", 1, 90), (HOURS[2], "close", 2, 95)],
         [(100, 104, 88, 90), (90, 101, 80, 95), (95, 200, 10, 95)],
         [(30, 12, 190)],
         id="averaged-down",
     ),
-    pytest.param(
+    case(
         [(HOURS[0], "open", 2, 100), (HOURS[1], "reduce", 1, 110), (HOURS[2], "close", 1, 105)],
         [(100, 112, 90, 110), (110, 115, 80, 105), (105, 200, 10, 105)],
         # What the first exit realized is not the second's.
         [(10, 12, 100), (20, 15, 100)],
         id="reduced",
     ),
-    pytest.param(
+    case(
         [
             (HOURS[0], "open", 2, 100),
             (HOURS[1], "reduce", 1, 108),
@@ -163,7 +175,7 @@ RESIZED_CASES = [
         [(10, 9, 100), (20, 20, 230), (62, 30, 230)],
         id="reduced-then-added-to",
     ),
-    pytest.param(
+    case(
         [
             (minute(0, 10), "open", 1, 100),
             (minute(0, 20), "add", 1, 104),
@@ -176,7 +188,7 @@ RESIZED_CASES = [
         [(0, 2, 102), (3, 4, 102)],
         id="several-fills-inside-a-bar",
     ),
-    pytest.param(
+    case(
         [(HOURS[0], "open", 1, 100), (HOURS[0], "add", 1, 96), (HOURS[1], "close", 2, 97)],
         [(100, 200, 10, 95), (97, 200, 10, 97)],
         # A limit reached inside the bar that opened the position, stamped with its start.

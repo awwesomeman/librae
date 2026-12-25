@@ -21,6 +21,7 @@ from tests.trade_excursion_contract import (
     SESSION_BARS,
     SESSION_CASES,
     TRADE_EXCURSION_CASES,
+    as_parameters,
     session_time,
     trade_excursion_bars,
 )
@@ -272,7 +273,9 @@ def _trade(entry: tuple[int, float], exit_: tuple[int, float]) -> list[PositionE
     ]
 
 
-@pytest.mark.parametrize(("entry", "exit_", "rows", "mfe", "mae"), TRADE_EXCURSION_CASES)
+@pytest.mark.parametrize(
+    ("entry", "exit_", "rows", "mfe", "mae"), **as_parameters(TRADE_EXCURSION_CASES)
+)
 def test_excursions_count_every_price_known_to_fall_while_held(
     entry: tuple[int, float],
     exit_: tuple[int, float],
@@ -287,7 +290,7 @@ def test_excursions_count_every_price_known_to_fall_while_held(
     assert outcome[["mfe", "mae"]].tolist() == pytest.approx([mfe, mae])
 
 
-@pytest.mark.parametrize(("entry", "exit_", "mfe", "mae"), SESSION_CASES)
+@pytest.mark.parametrize(("entry", "exit_", "mfe", "mae"), **as_parameters(SESSION_CASES))
 def test_excursions_go_by_the_bars_given_where_a_session_ends_in_a_short_one(
     entry: tuple[str, float], exit_: tuple[str, float], mfe: float, mae: float
 ) -> None:

@@ -37,6 +37,7 @@ from tests.trade_excursion_contract import (
     SESSION_BARS,
     SESSION_CASES,
     TRADE_EXCURSION_CASES,
+    as_parameters,
     minute,
     position_events,
     session_time,
@@ -519,7 +520,9 @@ def test_excursion_params_name_a_run_and_symbol_once_and_keep_times_exact() -> N
     assert starts == [hours[number].value // 1000 for number in (0, 1, 1, 0, 0)]
 
 
-@pytest.mark.parametrize(("entry", "exit_", "rows", "mfe", "mae"), TRADE_EXCURSION_CASES)
+@pytest.mark.parametrize(
+    ("entry", "exit_", "rows", "mfe", "mae"), **as_parameters(TRADE_EXCURSION_CASES)
+)
 def test_excursions_are_the_librarys_for_the_same_fills(entry, exit_, rows, mfe, mae) -> None:
     bars = trade_excursion_bars(rows)
     at = [bars.index[0] + pd.Timedelta(minutes=minutes) for minutes, _ in (entry, exit_)]
@@ -529,7 +532,7 @@ def test_excursions_are_the_librarys_for_the_same_fills(entry, exit_, rows, mfe,
     assert [100 * out["mfe"], 100 * out["mae"]] == pytest.approx([mfe, mae])
 
 
-@pytest.mark.parametrize(("entry", "exit_", "mfe", "mae"), SESSION_CASES)
+@pytest.mark.parametrize(("entry", "exit_", "mfe", "mae"), **as_parameters(SESSION_CASES))
 @pytest.mark.parametrize("closer", ["r", "s"])
 def test_excursions_go_by_the_stored_bars_where_a_session_ends_in_a_short_one(
     closer, entry, exit_, mfe, mae
@@ -549,7 +552,7 @@ def test_excursions_go_by_the_stored_bars_where_a_session_ends_in_a_short_one(
     assert [100 * out["mfe"], 100 * out["mae"]] == pytest.approx([mfe, mae])
 
 
-@pytest.mark.parametrize(("entry", "exit_", "mfe", "mae"), MISSING_BAR_CASES)
+@pytest.mark.parametrize(("entry", "exit_", "mfe", "mae"), **as_parameters(MISSING_BAR_CASES))
 def test_a_fill_whose_bar_is_not_stored_is_not_put_in_the_one_before(
     entry, exit_, mfe, mae
 ) -> None:
@@ -568,7 +571,7 @@ def test_a_months_bar_lasts_the_month_whatever_its_days() -> None:
 
 
 @pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize(("fills", "rows", "wanted"), RESIZED_CASES)
+@pytest.mark.parametrize(("fills", "rows", "wanted"), **as_parameters(RESIZED_CASES))
 def test_a_resized_positions_excursions_are_its_open_losses_and_profits(
     fills, rows, wanted, side
 ) -> None:
