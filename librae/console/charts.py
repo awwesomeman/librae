@@ -878,20 +878,29 @@ def signal_over_time(
     return fig
 
 
-def signal_distribution(
-    shares: pd.DataFrame, signals: np.ndarray, usual: np.ndarray, *, decimals: int
-) -> go.Figure:
-    """``queries.distribution`` as bars for the signals and an outline for all bars, under a row for
-    each with its average, solid, and its median, dotted.
-
-    The averages carry no figure: that of a long run's bars is of a sample here, and would differ
-    a little from the one the page prints.
-    """
+def signal_distribution(shares: pd.DataFrame, *, compared: bool) -> go.Figure:
+    """``queries.distribution`` as bars for the signals and, where they are ``compared``, an
+    outline for all bars."""
     edges = [*shares["low"], shares["high"].iloc[-1]]
     top = shares[["signals", "usual"]].max().max()
     fig = _signal_figure(0.0, top, ".2~%")
-    fig.update_layout(height=300, bargap=0)
-    fig.update_layout(yaxis_range=[0, 1.12 * top], yaxis_domain=[0.0, 0.72])
+    fig.update_layout(
+        height=300,
+        bargap=0,
+        barmode="overlay",
+        yaxis_range=[0, 1.12 * top],
+        margin={"r": 24, "t": 36},
+        showlegend=True,
+        legend={
+            "orientation": "h",
+            "x": 1,
+            "xanchor": "right",
+            "y": 1.02,
+            "yanchor": "bottom",
+            "itemclick": False,
+            "itemdoubleclick": False,
+        },
+    )
     zero = {"color": "#9aabb5", "width": 1}
     fig.add_shape(type="line", x0=0, x1=0, y0=0, y1=1.12 * top, line=zero, layer="below")
     fig.update_yaxes(title_text="Share")
@@ -916,7 +925,7 @@ def signal_distribution(
                 showarrow=False,
                 font={"size": 11},
             )
-    others = [f"<br>{share:.1%} of all bars" if len(usual) else "" for share in shares["usual"]]
+    others = [f"<br>{share:.1%} of all bars" if compared else "" for share in shares["usual"]]
     fig.add_trace(
         go.Bar(
             x=(shares["low"] + shares["high"]) / 2,
@@ -930,8 +939,7 @@ def signal_distribution(
             ),
         )
     )
-    groups = [("With signal", signals, _ACCENT)]
-    if len(usual):
+    if compared:
         outline = shares["usual"]
         fig.add_trace(
             go.Scatter(
@@ -941,45 +949,12 @@ def signal_distribution(
                 name="All bars",
                 line={"color": _USUAL, "width": 2, "shape": "hv"},
                 hoverinfo="skip",
+                showlegend=False,
             )
         )
-        groups.append(("All bars", usual, _USUAL))
-    fig.update_layout(
-        yaxis2={
-            "domain": [0.76, 1.0],
-            "range": [len(groups), 0],
-            "visible": False,
-            "fixedrange": True,
-        }
-    )
-    for row, (name, moves, color) in enumerate(groups):
-        for label, x, dash in (
-            ("Average", moves.mean(), "solid"),
-            ("Median", np.median(moves), "dot"),
-        ):
-            figure = f": {x:+.{decimals}%}" if label == "Median" else ""
-            fig.add_trace(
-                go.Scatter(
-                    x=[x, x],
-                    y=[row + 0.12, row + 0.88],
-                    yaxis="y2",
-                    mode="lines",
-                    name=f"{label}, {name.lower()}",
-                    line={"color": color, "width": 2.5, "dash": dash},
-                    hovertemplate=f"{label}, {name.lower()}{figure}<extra></extra>",
-                )
-            )
-        fig.add_annotation(
-            text=name,
-            x=1,
-            xref="paper",
-            xanchor="left",
-            xshift=8,
-            y=row + 0.5,
-            yref="y2",
-            showarrow=False,
-            font={"color": color, "size": 12, "weight": 600},
-        )
+        # Drawn for the legend alone, whose mark for a line would not look like an outline.
+        hollow = {"color": "rgba(0, 0, 0, 0)", "line": {"color": _USUAL, "width": 2}}
+        fig.add_trace(go.Bar(x=[None], y=[None], name="All bars", marker=hollow))
     fig.update_xaxes(
         range=[edges[0], edges[-1]],
         tickformat="~%",

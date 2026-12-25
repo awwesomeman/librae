@@ -13,6 +13,7 @@ from typing import Literal
 
 import numpy as np
 import pandas as pd
+import psycopg2
 import streamlit as st
 
 from librae.console import charts, common, db, queries, tz, ui
@@ -31,6 +32,11 @@ _OPENED_KEY = "librae_signal_opened"
 _HELD_KEY = common.SIGNAL_HELD_KEY
 # Set when the page draws again only to show what it has measured.
 _MEASURED_KEY = "librae_signal_measured"
+# Set while the whole page is drawn, not its results alone, and the section those last showed.
+_WHOLE_KEY = "librae_signal_whole"
+_SECTION_DRAWN_KEY = "librae_signal_section_drawn"
+# More than the parts, one under another, that either section is drawn in.
+_MOST_PARTS = 10
 # The ``_Reading.key`` the page last drew, and the page of the list of signals it shows.
 _DRAWN_KEY = "librae_signal_reading"
 _PAGE_KEY = "librae_signal_page"
@@ -149,20 +155,23 @@ class _Held:
         # A copy, as a measurement under way adds what it finds from its own thread.
         return [each for each in list(self._found.values()) if isinstance(each, Future)]
 
-    def renew(self, after: float) -> None:
+    def renew(self, after: float) -> bool:
         """Look whether the run has gone on, if that was last done this many seconds ago or more.
 
-        Everything is let go if it has, or once it is ``_STALE_SECONDS`` old.
+        Everything is let go if it has, or once it is ``_STALE_SECONDS`` old. Says whether it was.
         """
         now = time.monotonic()
         if self.mode == "backtest" or now - self._looked < after:
-            return
+            return False
         if not all(each.done() for each in self._measurements()):
-            return
-        recorded = self._read_recorded()
+            return False
         self._looked = now
+        try:
+            recorded = self._read_recorded()
+        except psycopg2.Error:
+            return False  # what is held is still true of the run as it was
         if now - self._since < _STALE_SECONDS and recorded.equals(self.recorded()):
-            return
+            return False
         before = copy.copy(self)
         for reading, measured in self.answers().items():
             if all(each.exception() is None for each in measured):
@@ -173,6 +182,7 @@ class _Held:
         # Rows cached from before would otherwise pass for those of the run as it is now.
         db.forget_queries()
         self._start({"recorded": recorded})
+        return True
 
     def drop(self) -> None:
         for each in self._measurements():
@@ -300,6 +310,7 @@ def render(selected: common.Selection) -> None:
     drawn = st.session_state.get(_DRAWN_KEY)
     st.session_state[_DRAWN_KEY] = reading.key
     results = st.container() if drawn == reading.key else st.empty().container()
+    st.session_state[_WHOLE_KEY] = True
     with results:
         _results(reading)
 
@@ -370,17 +381,21 @@ def _controls(run: pd.Series, held: _Held) -> _Reading | None:
     )
 
 
+@st.fragment(run_every=common.HISTORY_REFRESH_SECONDS, key="librae_signal_results")
 @common.says_when_unread("The signal measurements")
 def _results(reading: _Reading) -> None:
+    """One of the page's two sections. It draws again alone: the rest of the page does not depend
+    on it, and has reads of its own that a change of section would wait for."""
+    whole = st.session_state.pop(_WHOLE_KEY, False)
+    if common.SIGNAL_VIEW_KEY in st.session_state:
+        # Streamlit forgets the value of a control that is not drawn, as in the other section.
+        st.session_state[common.SIGNAL_VIEW_KEY] = st.session_state[common.SIGNAL_VIEW_KEY]
     # Read once here: the parts below share it, and a read that takes too long says so once.
     with st.spinner("Reading the signals…"):
         if _fired(reading).empty:
             st.info("None of these signals falls on a bar this run stored and decided on.")
             return
-        # A long run's chart most often opens on its last signal, so its candles are read with
-        # what says so.
-        last = _fired(reading)[-1]
-        db.read_ahead(lambda: _newest(reading), lambda: _opening(reading, last))
+        _read_opening(reading)
         _newest(reading)
     common.keep_valid(common.SIGNAL_SECTION_KEY, [_SIGNALS, _EFFECTIVENESS])
     section = st.radio(
@@ -390,10 +405,34 @@ def _results(reading: _Reading) -> None:
         horizontal=True,
         label_visibility="collapsed",
     )
-    if section == _SIGNALS:
-        _one(reading)
-    else:
-        _all(reading)
+    changed = st.session_state.get(_SECTION_DRAWN_KEY) != section
+    st.session_state[_SECTION_DRAWN_KEY] = section
+    with st.container():
+        if section == _SIGNALS:
+            _list(reading, _price(reading))
+        else:
+            _all(reading)
+        if changed:
+            # What the other section drew further down would stay until ``_go_on`` is done: the
+            # new one is drawn over the old, part by part, so that the page is never empty.
+            for _ in range(_MOST_PARTS):
+                st.empty()
+    if not whole:
+        _go_on(reading, db.CACHE_SECONDS if changed else _STALE_SECONDS)
+
+
+def _go_on(reading: _Reading, after: float) -> None:
+    """Draw again if the run has recorded more, now that its reader has what was held."""
+    held, before = reading.held, _of_controls(reading.held.recorded())
+    if held.renew(after):
+        same = before.equals(_of_controls(held.recorded()))
+        st.rerun(scope="fragment" if same else "app")
+
+
+def _of_controls(recorded: pd.DataFrame) -> pd.DataFrame:
+    """What the page's controls are drawn from, of the signals a run recorded."""
+    signs = {sign: recorded[sign] > 0 for sign in ("positive", "negative")}
+    return recorded.drop(columns=["last_bar", "bars"]).assign(**signs)
 
 
 def _spans(reading: _Reading) -> tuple[pd.Timestamp | None, pd.DatetimeIndex]:
@@ -570,14 +609,6 @@ def _pick_signal(key: str, times: pd.DatetimeIndex, at: int, opens_on: str) -> N
         beside("Next", at + 1, "chevron_right", "right")
 
 
-@st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
-@common.says_when_unread("The signals")
-def _one(reading: _Reading) -> None:
-    """Price with the signals on it, and what became of each."""
-    reading.held.renew(_STALE_SECONDS)
-    _list(reading, _price(reading))
-
-
 @common.says_when_unread("The prices around the signals")
 def _price(reading: _Reading) -> pd.Timestamp:
     """The candles the reader dragged to, or those around one signal; which signal is chosen."""
@@ -655,6 +686,14 @@ def _around(reading: _Reading, ts: pd.Timestamp) -> pd.Series:
         where = (reading.run_id, reading.symbol, ts)
         bars = reading.read(queries.BARS_AROUND, (*where, before, *where, later))
     return queries.around(bars, ts, before, later)["ts"]
+
+
+@_keeps(_of_windows)
+def _read_opening(reading: _Reading) -> None:
+    """Read the newest signals and, with them, the candles around the last one: a long run's chart
+    most often opens on it."""
+    last = _fired(reading)[-1]
+    db.read_ahead(lambda: _newest(reading), lambda: _opening(reading, last))
 
 
 def _opening(reading: _Reading, ts: pd.Timestamp) -> None:
@@ -811,7 +850,6 @@ def _closure(closed: pd.Timestamp, opened: pd.Timestamp) -> str:
     return f"Market closed {tz.local(closed):{form}}–{tz.local(opened):{form}}"
 
 
-@st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
 @common.says_when_unread("The averages after a signal")
 def _all(reading: _Reading) -> None:
     """Every signal on average, against the average bar.
@@ -819,9 +857,7 @@ def _all(reading: _Reading) -> None:
     Where the run has gone on, the page shows what it last said of the same reading until the new
     signals and bars are measured. Its counts and dates come from the same hold as its figures.
     """
-    held = reading.held
-    held.renew(_STALE_SECONDS)
-    every_signal = (0, len(_fired(reading)))
+    held, every_signal = reading.held, (0, len(_fired(reading)))
     pending = [_later(reading, _listed, *every_signal), _later(reading, _average_bar)]
     held.answers()[reading] = pending
     if not _done(*pending):
@@ -1038,7 +1074,15 @@ def _change(
         )
     dashed = "Dashed: the average over all bars, with a signal or without"
     notes = [_INTERVAL] if alone else [dashed, _INTERVAL]
+    if not (few or alone):
+        notes.append(
+            "Judge by the right end, the bars you chose; the rest only shows the way there: the more "
+            "places you look, the likelier you find a difference by chance"
+        )
     if not few:
+        notes.append(
+            "The shade widens because price moves more over more bars, not because the effect fades"
+        )
         others = "" if alone else f", against {usual['rises']:.0%} of all bars"
         notes.append(f"{chosen['rises']:.0%} of the signals were followed by a rise{others}")
     _panel_head(
@@ -1183,11 +1227,14 @@ def _spread(
     """How the price changes behind the averages lie, against ``usual``, those after all bars."""
     signals = windows.changes[windows.measured, -1]
     title, ahead = "Distribution of price changes after a signal", _count(reading.horizon)
+    sample = ", a random sample of them" if _at_random(reading) else ""
     explanation = ui.tip(
         f"The share of signals by how far price had moved {ahead} later",
-        *(["Grey: the same for all bars, with a signal or without"] if len(usual) else []),
+        *([f"All bars: with a signal or without{sample}"] if len(usual) else []),
         "Average far from the median: a few large moves pull it",
-        *(["All bars: a random sample of them"] if _at_random(reading) and len(usual) else []),
+        "The averages are in the table above, under With signal and Average bar"
+        if len(usual)
+        else "The average is in the table above, under With signal",
     )
     if few:
         _panel_head(title, "", explanation=explanation)
@@ -1200,13 +1247,10 @@ def _spread(
         result += f", {_percent(np.median(usual), decimals)} over all bars"
     _panel_head(title, result, explanation=explanation)
     st.plotly_chart(
-        charts.signal_distribution(
-            queries.distribution(signals, usual), signals, usual, decimals=decimals
-        ),
+        charts.signal_distribution(queries.distribution(signals, usual), compared=len(usual) > 0),
         key=f"{key}_spread",
         theme=None,
     )
-    _panel_note("Lines on top: the average solid, the median dotted.")
 
 
 def _by_period(periods: pd.DataFrame, unit: str) -> str:

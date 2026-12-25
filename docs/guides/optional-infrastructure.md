@@ -513,7 +513,9 @@ reason. The page itself says little: how each figure is worked out is on hover t
 - **Average price change after a signal**, against the average bar: every bar of the run
   since its first decision, with a signal or without. The line under the title reads the
   difference at the last bar followed: price can rise after a signal and still be lower than after
-  the average bar.
+  the average bar. The shorter lengths only show the way there, as the more of them are looked at,
+  the likelier one differs by chance. The interval widens with the length because price moves
+  more over more bars.
 - **Average MFE and MAE after a signal**: how far price went at most the signals' way (maximum
   favorable excursion) and against it (maximum adverse excursion), from the next bar's open, and
   the one over the other. For a sell signal a fall is favorable. The definitions are those of the
@@ -522,8 +524,8 @@ reason. The page itself says little: how each figure is worked out is on hover t
   alone, with the average bar's, not the sizes.
 - **Distribution of price changes after a signal**: the share of signals in each range of change at
   the last bar followed, against the share of all bars, as Lo, Mamaysky and Wang (2000,
-  *Foundations of Technical Analysis*) compare the two. An average far from the median says that
-  a few large moves pull it. The outermost ranges hold all that lies beyond them, and are marked
+  *Foundations of Technical Analysis*) compare the two. An average, in the table above, far from the
+  median says that a few large moves pull it. The outermost ranges hold all that lies beyond them, and are marked
   where any does.
 
 The dashed lines are the average over all bars, those with a signal among them. The two charts
@@ -602,6 +604,11 @@ the run has recorded a bar, a signal or a trade, which the page tells from
 A measurement under way goes on first. Meanwhile Effectiveness shows its last answer for the
 same signals and number of bars, counts and dates included, and says that it is measuring only
 where it has none.
+
+The two sections are a Streamlit fragment of their own: going from one to the other, or from one
+view to the other, reads nothing of the cards and the header, and draws what is held before it
+looks whether the run has gone on. The whole page is drawn again only where the controls change,
+or to show what was measured on the other thread.
 
 Reads that do not need one another's answer go out together (`db.at_once`), as every one that
 waits its turn adds a round trip to the database.

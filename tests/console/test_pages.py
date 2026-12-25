@@ -662,7 +662,7 @@ def test_a_long_runs_averages_say_what_they_are_taken_over(monkeypatch) -> None:
     text = unescape(_page_text(app))
     assert "• Worked out from one in every 7 bars" in text
     assert "• Worked out from a random sample of its bars" in text
-    assert "• All bars: a random sample of them" in text
+    assert "• All bars: with a signal or without, a random sample of them" in text
     assert text.count("no clear difference<") == 2
     app.segmented_control(key="librae_signal_view").set_value("Over time").run()
     assert not app.exception
@@ -722,11 +722,12 @@ def test_the_signal_page_reads_the_interval_and_keeps_its_order(monkeypatch) -> 
         ">All 200 signals, 2026-01-04 to 2026-11-27<",
         "Average price change after a signal",
         "• ±: half the width of the 95% confidence interval",
+        "• Judge by the right end, the bars you chose; ",
+        "• The shade widens because price moves more over more bars, ",
         ">Shaded: 95% confidence interval.<",
         "Average MFE and MAE after a signal",
         ">Above zero: the furthest price rose; below: the furthest it fell.<",
         "Distribution of price changes after a signal",
-        ">Lines on top: the average solid, the median dotted.<",
     ]
     assert [text.find(part) for part in parts] == sorted(text.find(part) for part in parts)
     assert all(part in text for part in parts)
@@ -922,32 +923,19 @@ def test_a_signal_on_every_bar_has_no_average_bar_to_compare_with(monkeypatch) -
     assert {row[-1] for row in (*change, *excursions)} == {"–"}
     *_, spread = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
     drawn = [trace["name"].lower() for trace in spread["data"]]
-    assert drawn == ["with signal", "average, with signal", "median, with signal"]
+    assert drawn == ["with signal"]
     text = _page_text(app)
-    assert not any(said in text for said in ("over all bars", "Dashed", "Grey"))
+    assert not any(said in text for said in ("over all bars", "Dashed", "dashed", "All bars"))
 
 
-def test_the_distributions_average_is_the_one_the_other_chart_ends_on(monkeypatch) -> None:
-    """Of a run held whole the average bar's is too; it is a sample's for a longer one."""
+def test_the_distribution_is_of_every_signal_and_says_where_the_averages_are(monkeypatch) -> None:
     app = _effectiveness_page(monkeypatch, "run-signal-direction")
-    change, _, spread = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
-
-    def named(chart: dict, name: str) -> dict:
-        (trace,) = [each for each in chart["data"] if each.get("name", "").lower() == name]
-        return trace
-
-    def ends(trace: dict) -> float:
-        return np.frombuffer(base64.b64decode(trace["y"]["bdata"]), trace["y"]["dtype"])[-1]
-
-    signals = named(spread, "average, with signal")["x"][0]
-    assert signals == pytest.approx(ends(named(change, "with signal")))
-    usual = named(spread, "average, all bars")["x"][0]
-    assert usual == pytest.approx(
-        ends(named(change, "average of all bars, with a signal or without"))
-    )
-    shares = named(spread, "with signal")["y"]
+    *_, spread = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
+    shares = spread["data"][0]["y"]
     shares = np.frombuffer(base64.b64decode(shares["bdata"]), shares["dtype"])
     assert shares.sum() == pytest.approx(1)
+    where = "The averages are in the table above, under With signal and Average bar"
+    assert where in unescape(_page_text(app))
 
 
 def _choices(positive: int, negative: int, *, long: bool, short: bool) -> list[tuple]:
@@ -1559,6 +1547,92 @@ def test_a_live_run_is_measured_again_in_time_as_a_bar_can_be_corrected(monkeypa
     _measure(begun)
     app.run()
     assert not app.exception and _told(app) != before and len(begun) == 4
+
+
+def _page_with_results_apart(monkeypatch, run_id: str, **changes) -> tuple[AppTest, list[str]]:
+    """The Signal page with a button that draws its results alone, and the queries it asks. A
+    click in the results does so too in a browser, while ``AppTest`` runs the whole page."""
+    from tests.console.sample_data import query
+
+    altered = {getattr(queries, name): change for name, change in changes.items()}
+    asked: list[str] = []
+
+    def read(sql, params=()):
+        asked.append(sql)
+        rows = with_signal_runs(query)(sql, params)
+        return altered[sql](rows) if sql in altered else rows
+
+    monkeypatch.setattr(db, "query", read)
+    app = AppTest.from_string(
+        "import streamlit as st\n"
+        "from librae.console import common\n"
+        "from librae.console.views import signal\n"
+        f"common.request_signal('{run_id}')\n"
+        "common.sidebar()\nsignal.render()\n"
+        "alone = lambda: st.rerun('librae_signal_results')\n"
+        "st.button('Alone', key='alone', on_click=alone)",
+    ).run()
+    assert not app.exception
+    return app, asked
+
+
+def test_going_to_the_other_section_reads_nothing_of_the_rest_of_the_page(monkeypatch) -> None:
+    app, asked = _page_with_results_apart(monkeypatch, "run-signal-direction", SIGNAL_RUNS=_a_sim)
+    first = _shown(app)
+
+    def go_to(section: str) -> None:
+        app.run()  # the button is not among the results
+        asked.clear()
+        app.radio(key="librae_signal_section").set_value(section)
+        app.button(key="alone").click().run()
+        assert not app.exception and asked == []
+
+    go_to("Effectiveness")
+    assert not app.dataframe and len(app.get("plotly_chart")) == 3
+    app.segmented_control(key="librae_signal_view").set_value("Over time").run()
+    go_to("Signals")
+    assert _shown(app) == first and not app.get("plotly_chart")
+    # A control that only one section has keeps its value through the other.
+    go_to("Effectiveness")
+    assert app.segmented_control(key="librae_signal_view").value == "Over time"
+
+
+def test_a_section_is_drawn_before_the_page_looks_whether_the_run_has_gone_on(
+    monkeypatch, clock
+) -> None:
+    from librae.console.views import signals
+
+    until = _goes_on(monkeypatch, "run-signal-direction", 300)
+    app, asked = _page_with_results_apart(monkeypatch, "run-signal-direction", SIGNAL_RUNS=_a_sim)
+    drawn: list[tuple[int, bool]] = []
+    listed = signals._list
+
+    def draw(reading, shown):
+        listed(reading, shown)
+        drawn.append((len(signals._fired(reading)), queries.SIGNAL_SYMBOLS in asked))
+
+    monkeypatch.setattr(signals, "_list", draw)
+    app.radio(key="librae_signal_section").set_value("Effectiveness").run()
+    until(0)
+    clock.now += 2 * db.CACHE_SECONDS
+    asked.clear()
+    app.radio(key="librae_signal_section").set_value("Signals")
+    app.button(key="alone").click().run()
+    # First what was held, then, once that was looked at, the new signals.
+    assert not app.exception and len(_listed(app)) == 200
+    assert drawn[0][0] < 200 and drawn == [(drawn[0][0], False), (200, True)]
+    assert queries.SIGNAL_RUNS not in asked and queries.ACCOUNT_OVERVIEW_SIGNALS not in asked
+
+    # Signals the controls do not know yet are for the whole page to draw.
+    both = sample("run-signal-both")
+    _sampled(monkeypatch, both[0], **both[1])
+    clock.now += db.CACHE_SECONDS / 2
+    app.run()
+    clock.now += signals._STALE_SECONDS
+    asked.clear()
+    app.button(key="alone").click().run()
+    assert not app.exception and queries.SIGNAL_RUNS in asked
+    assert [each.label for each in app.segmented_control].count("Signal") == 1
 
 
 def test_the_newest_measured_signal_is_found_behind_many_that_are_not(monkeypatch) -> None:

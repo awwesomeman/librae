@@ -769,26 +769,21 @@ def test_the_periods_bars_share_the_lines_time_axis_and_show_their_interval() ->
     assert "95% confidence interval" in " ".join(each.text for each in fig.layout.annotations)
 
 
-def test_a_distribution_marks_its_averages_and_medians_and_what_lies_beyond() -> None:
+def test_a_distribution_names_its_bars_and_outline_and_marks_what_lies_beyond() -> None:
     draws = np.random.default_rng(1)
     signals, usual = np.r_[draws.normal(0, 0.01, 500), 0.5], draws.normal(0, 0.01, 2_000)
-    fig = charts.signal_distribution(
-        queries.distribution(signals, usual), signals, usual, decimals=2
-    )
-    marks = {each.name: (each.x[0], each.line.dash) for each in fig.data[2:]}
-    assert marks == {
-        "Average, with signal": (pytest.approx(signals.mean()), "solid"),
-        "Median, with signal": (pytest.approx(np.median(signals)), "dot"),
-        "Average, all bars": (pytest.approx(usual.mean()), "solid"),
-        "Median, all bars": (pytest.approx(np.median(usual)), "dot"),
-    }
-    # The average's figure is the other chart's to give.
-    assert not any(re.search(r"\d", t.hovertemplate) for t in fig.data if "Average" in t.name)
+    shares = queries.distribution(signals, usual)
+    fig = charts.signal_distribution(shares, compared=True)
+    bars, outline, hollow = fig.data
+    assert list(bars.y) == list(shares["signals"])
+    # The legend's marks look as the chart does: filled bars and an outline of one colour.
+    named = [each for each in fig.data if each.showlegend is not False]
+    assert [each.name for each in named] == ["With signal", "All bars"]
+    assert hollow.marker.line.color == outline.line.color
+    assert fig.layout.showlegend and fig.layout.yaxis.domain is None
     notes = [each.text for each in fig.layout.annotations]
     assert sum("or higher" in note for note in notes) == 1
     assert not any("or lower" in note for note in notes)
 
-    alone = charts.signal_distribution(
-        queries.distribution(signals, usual[:0]), signals, usual[:0], decimals=2
-    )
-    assert "all bars" not in " ".join(each.name.lower() for each in alone.data)
+    alone = charts.signal_distribution(queries.distribution(signals, usual[:0]), compared=False)
+    assert [each.name for each in alone.data] == ["With signal"]
