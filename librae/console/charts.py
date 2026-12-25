@@ -29,6 +29,8 @@ _component = components.declare_component("chart", path=str(Path(__file__).with_
 
 # Colour is the console's accent and greys; green and red mean a rising or falling
 # price here, as on trading screens, and a position's profit or loss.
+# The text of every chart: the stylesheet's --fs-label, which Plotly cannot read.
+TEXT_SIZE = 12.5
 _ACCENT = "#087f8c"
 _SIGNAL = "#6fb3bb"
 _EQUITY_COLOR = _ACCENT
@@ -663,6 +665,8 @@ def excursions(trades: pd.DataFrame) -> go.Figure:
 
 # The comparison a signal is drawn against: dashed and grey, so the signal's own line leads.
 _USUAL = "#5a6d7b"
+# A bar whose difference from zero is not clear, beside the accent of one that is.
+_PALE = "rgba(8, 127, 140, 0.25)"
 _SIGNAL_HEIGHT = 250
 
 
@@ -697,24 +701,61 @@ def _name_at_end(fig: go.Figure, name: str, y: float, color: str, *, shift: int 
         y=y,
         yshift=shift,
         showarrow=False,
-        font={"color": color, "size": 12, "weight": 600},
+        font={"color": color, "weight": 600},
     )
 
 
-def signal_path(signal: pd.Series, error: pd.Series, average: pd.Series, *, form: str) -> go.Figure:
-    """An average after the signals bar by bar, with its interval shaded, against all bars'.
+def _name_favorable(fig: go.Figure, way: Literal["up", "down"] | None) -> None:
+    """Say above the plot which way is good for the signals, where a reader may take it wrong."""
+    if way is None:
+        return
+    fig.update_layout(margin_t=30)
+    fig.add_annotation(
+        text="↑ Higher is favorable" if way == "up" else "↓ Lower is favorable",
+        x=0,
+        xref="paper",
+        xanchor="left",
+        y=1,
+        yref="paper",
+        yanchor="bottom",
+        yshift=6,
+        showarrow=False,
+        font={"color": _USUAL},
+    )
 
-    The series are indexed by bars ahead; ``average`` may have fewer points, or none, and is then
-    drawn straight between those it has. ``form`` is how a figure reads, such as ``.2%``.
+
+def _ranges(low: pd.Series, high: pd.Series, form: str) -> list[str]:
+    ends = zip(low, high, strict=True)
+    return [f"{a:{form}} to {b:{form}}".replace("-", "−") for a, b in ends]
+
+
+def signal_path(
+    signal: pd.Series,
+    error: pd.Series,
+    average: pd.Series,
+    *,
+    form: str,
+    times: list[str],
+    clear: bool | None = None,
+    favorable: Literal["up", "down"] | None = None,
+) -> go.Figure:
+    """An average after the signals bar by bar, with its 95% range shaded, against all bars'.
+
+    The series are indexed by bars ahead, which last as long as ``times`` say; ``average`` may
+    have fewer points, or none, and is then drawn straight between those it has. ``form`` is how a
+    figure reads, such as ``.2%``. The line ends in a dot, filled where the difference there is
+    ``clear`` and hollow where it is not. ``favorable`` is the way that is good for the signals.
     """
+    lasts = pd.Series(times, index=signal.index)
     steps, signal = signal.index, signal.dropna()
     error, average = error[signal.index].fillna(0.0), average.dropna()
-    edges = pd.concat([signal - error, signal + error, average])
+    low, high = signal - error, signal + error
+    edges = pd.concat([low, high, average])
     fig = _signal_figure(edges.min(), edges.max(), f"{form[:-1]}~{form[-1]}")
     fig.add_trace(
         go.Scatter(
             x=[*signal.index, *signal.index[::-1]],
-            y=[*(signal + error), *(signal - error)[::-1]],
+            y=[*high, *low[::-1]],
             fill="toself",
             fillcolor="rgba(8, 127, 140, 0.13)",
             line={"width": 0},
@@ -722,17 +763,43 @@ def signal_path(signal: pd.Series, error: pd.Series, average: pd.Series, *, form
             hoverinfo="skip",
         )
     )
-    _signal_line(fig, average, "Average of all bars, with a signal or without", form, dashed=True)
-    _signal_line(fig, signal, "With signal", form)
-    _name_lines(fig, [("With signal", signal, _ACCENT), ("Avg, all bars", average, _USUAL)])
+    form = f"+{form}" if form.endswith("%") else form
+    _signal_line(fig, average, "Average bar", form, lasts, dashed=True)
+    _signal_line(fig, signal, "With signal", form, lasts, _ranges(low, high, form))
+    if clear is not None:
+        fig.add_trace(
+            go.Scatter(
+                x=signal.index[-1:],
+                y=signal.iloc[-1:],
+                mode="markers",
+                marker={
+                    "color": _ACCENT if clear else "#ffffff",
+                    "size": 9,
+                    "line": {"color": _ACCENT, "width": 2},
+                },
+                cliponaxis=False,
+                hoverinfo="skip",
+            )
+        )
+    _name_lines(fig, [("With signal", signal, _ACCENT), ("Average bar", average, _USUAL)])
+    _name_favorable(fig, favorable)
     _bars_after(fig, steps)
     return fig
 
 
 def _signal_line(
-    fig: go.Figure, line: pd.Series, name: str, form: str, *, dashed: bool = False
+    fig: go.Figure,
+    line: pd.Series,
+    name: str,
+    form: str,
+    lasts: pd.Series,
+    ranges: list[str] | None = None,
+    *,
+    dashed: bool = False,
 ) -> None:
-    """One average by bars ahead; hovering gives its size."""
+    """One average by bars ahead; hovering gives its size, and its 95% range where known."""
+    likely = [f"<br>95% range: {each}" for each in ranges] if ranges else [""] * len(line)
+    after = [f"{n:,} bar{'s' if n > 1 else ''} ({lasts[n]})" for n in line.index]
     fig.add_trace(
         go.Scatter(
             x=line.index,
@@ -742,7 +809,11 @@ def _signal_line(
             line={"color": _USUAL, "width": 2, "dash": "dash"}
             if dashed
             else {"color": _ACCENT, "width": 2.5},
-            hovertemplate=f"{name}<br>%{{x}} bars later: %{{y:{form}}}<extra></extra>",
+            customdata=np.column_stack([after, likely]),
+            hovertemplate=(
+                f"%{{customdata[0]}} after<br>{name}: %{{y:{form}}}%{{customdata[1]}}"
+                "<extra></extra>"
+            ),
         )
     )
 
@@ -762,10 +833,12 @@ def _name_lines(fig: go.Figure, lines: list[tuple[str, pd.Series, str]]) -> None
 
 
 def _bars_after(fig: go.Figure, steps: pd.Index) -> None:
+    """About a quarter of the axis from one label to the next, back from its end to bar 1."""
     last = steps[-1]
+    apart = max(1, round(last / 4))
     fig.update_xaxes(
         title_text="Bars after the signal",
-        tickvals=sorted({1, *(max(1, round(last * part / 4)) for part in (1, 2, 3, 4))}),
+        tickvals=[1, *[n for n in range(last, 1, -apart) if n - 1 >= apart / 2][::-1]],
         range=[min(1, last - 1), last],
     )
 
@@ -777,7 +850,13 @@ _MOST_POINTS = 2_000
 
 
 def signal_total(
-    ts: pd.DatetimeIndex, total: pd.Series, span: Span, *, decimals: int, height: int
+    ts: pd.DatetimeIndex,
+    total: pd.Series,
+    span: Span,
+    *,
+    decimals: int,
+    height: int,
+    favorable: Literal["up", "down"] | None = None,
 ) -> go.Figure:
     """The signals' differences from the average bar added up, one step up or down per signal."""
     fig = _dated_figure(total.min(), total.max(), span, decimals=decimals, height=height)
@@ -795,14 +874,23 @@ def signal_total(
             ),
         )
     )
+    _name_favorable(fig, favorable)
     return fig
 
 
-def signal_periods(periods: pd.DataFrame, span: Span, *, decimals: int, height: int) -> go.Figure:
+def signal_periods(
+    periods: pd.DataFrame,
+    span: Span,
+    *,
+    decimals: int,
+    height: int,
+    favorable: Literal["up", "down"] | None = None,
+) -> go.Figure:
     """The average difference from the average bar in each of ``periods``, under ``signal_total``.
 
     ``periods`` has a row per bar to draw, by its label: when it ``starts`` and ``ends``, its
-    ``difference``, half its 95% interval, ``error``, and the ``count`` of its signals.
+    ``difference``, half its 95% range, ``error``, that range as text, ``likely``, whether the
+    difference is ``clear``, drawn darker, and the ``count`` of its signals.
     """
     difference, error = periods["difference"], periods["error"]
     low, high = (difference - error).min(), (difference + error).max()
@@ -813,15 +901,16 @@ def signal_periods(periods: pd.DataFrame, span: Span, *, decimals: int, height: 
             x=starts + (ends - starts) / 2,
             y=difference,
             width=0.6 * (ends - starts).total_seconds() * 1000,
-            marker_color=_ACCENT,
+            marker_color=[_ACCENT if clear else _PALE for clear in periods["clear"]],
             error_y={"array": error, "color": _USUAL, "thickness": 1.5, "width": 4},
-            customdata=np.column_stack([periods.index, error, periods["count"]]),
+            customdata=np.column_stack([periods.index, periods["likely"], periods["count"]]),
             hovertemplate=(
-                f"%{{customdata[0]}}<br>%{{y:+.{decimals}%}} ± %{{customdata[1]:.{decimals}%}}"
-                " over %{customdata[2]:,} signals<extra></extra>"
+                f"%{{customdata[0]}}: %{{y:+.{decimals}%}}<br>95% range: %{{customdata[1]}}"
+                "<br>%{customdata[2]:,} signals<extra></extra>"
             ),
         )
     )
+    _name_favorable(fig, favorable)
     return fig
 
 
@@ -892,7 +981,6 @@ def signal_distribution(shares: pd.DataFrame, *, compared: bool) -> go.Figure:
                 yanchor="bottom",
                 yshift=2,
                 showarrow=False,
-                font={"size": 11},
             )
     others = [f"<br>{share:.1%} of all bars" if compared else "" for share in shares["usual"]]
     fig.add_trace(
@@ -940,11 +1028,12 @@ def _plain(fig: go.Figure, *, height: int) -> None:
         template="plotly_white",
         paper_bgcolor="#ffffff",
         plot_bgcolor="#ffffff",
-        font={"family": "Inter, system-ui, sans-serif", "size": 12, "color": "#47606d"},
+        font={"family": "Inter, system-ui, sans-serif", "size": TEXT_SIZE, "color": "#47606d"},
         hoverlabel={"bgcolor": "#ffffff", "font_color": "#172b35", "bordercolor": "#dbe4e9"},
     )
-    fig.update_xaxes(gridcolor="#edf1f4", automargin=True)
-    fig.update_yaxes(gridcolor="#edf1f4", automargin=True)
+    # Plotly sets an axis's title larger than its labels.
+    fig.update_xaxes(gridcolor="#edf1f4", automargin=True, title_font_size=TEXT_SIZE)
+    fig.update_yaxes(gridcolor="#edf1f4", automargin=True, title_font_size=TEXT_SIZE)
 
 
 # Fewer distinct values than this do not say how wide a histogram's bars should be: Plotly

@@ -52,7 +52,7 @@ def test_the_stylesheet_sets_type_only_from_the_scale_and_the_font_ships_inline(
     import re
     from pathlib import Path
 
-    from librae.console import ui
+    from librae.console import charts, ui
 
     css = (Path(ui.__file__).with_name("style.css")).read_text(encoding="utf-8")
     sizes = re.findall(r"(?<!-)font-size:\s*([^;}]+)", css)
@@ -60,6 +60,17 @@ def test_the_stylesheet_sets_type_only_from_the_scale_and_the_font_ships_inline(
     # Only the scale's own definitions (--fs-*: 24px) carry a literal size.
     assert len(scale) == len(sizes) and "font-size: var(--fs-body)" in css
     assert not re.search(r"font-size:\s*[\d.]+(px|rem|em)", css)
+    # The markup, the charts and the frame around them add no size of their own.
+    console = Path(ui.__file__).parent
+    literal = re.compile(r"font-size:\s*[\d.]+|font_size\s*=\s*[\d.]+|font=\{[^}]*\"size\": [\d.]")
+    for source in (*console.rglob("*.py"), *console.glob("frontend/*.*")):
+        assert not literal.search(source.read_text(encoding="utf-8")), source.name
+    label = re.search(r"--fs-label: ([\d.]+)px", css)[1]
+    assert float(label) == charts.TEXT_SIZE
+    frame = (console / "frontend" / "index.html").read_text(encoding="utf-8")
+    assert re.findall(r"font: \d+ ([\d.]+)px", frame) == [label]
+    script = (console / "frontend" / "chart.js").read_text(encoding="utf-8")
+    assert set(re.findall(r"fontSize: ([\d.]+)", script)) == {label}
     face = ui._font_face()
     assert face.startswith("@font-face { font-family: Inter;") and "base64," in face
     assert ui.THEME_DEFAULTS["STREAMLIT_THEME_FONT"].startswith("Inter,")
@@ -604,7 +615,7 @@ def test_the_signal_page_prints_the_figures_the_queries_work_out(run_id, monkeyp
     )
 
     change, excursions = _figure_rows(app)
-    lengths = {"1 bar": 1, "6 bars": 6, "12 bars": 12, "24 bars": 24}
+    lengths = {"1 bar 1 h": 1, "6 bars 6 h": 6, "12 bars 12 h": 12, "24 bars 1 day": 24}
     assert [row[0] for row in change] == [row[0] for row in excursions] == list(lengths)
 
     def numbers(cells: list[str]) -> list[float]:
@@ -612,13 +623,13 @@ def test_the_signal_page_prints_the_figures_the_queries_work_out(run_id, monkeyp
 
     for moved, reached in zip(change, excursions, strict=True):
         want, usual = (rows.loc[lengths[moved[0]]] for rows in (summary, average))
-        figures = [want["change"], usual["change"], want["change"] - usual["change"]]
-        figures.append(want["change_error"])
+        difference, error = want["change"] - usual["change"], want["change_error"]
+        figures = [want["change"], usual["change"], difference - error, difference + error]
         assert numbers(moved[1:]) == pytest.approx([100 * f for f in figures], abs=0.0051)
-        figures = [100 * want["mfe"], 100 * want["mae"], want["edge"], want["edge_error"]]
-        assert numbers(reached[1:]) == pytest.approx([*figures, usual["edge"]], abs=0.0051)
-    text = unescape(_page_text(app))
-    assert f"{summary['rises'][24]:.0%} of the signals were followed by a rise" in text
+        ratio = [want["edge"] - want["edge_error"], want["edge"] + want["edge_error"]]
+        figures = [100 * want["mfe"], 100 * want["mae"], *ratio, usual["edge"]]
+        assert numbers(reached[1:]) == pytest.approx(figures, abs=0.0051)
+    assert f"• Rose after {summary['rises'][24]:.0%} of the signals" in unescape(_page_text(app))
 
 
 @pytest.mark.parametrize("run_id", ["run-signal-direction", "run-signal-rare", "run-signals"])
@@ -637,11 +648,11 @@ def test_a_run_too_long_to_hold_reads_the_same(run_id, monkeypatch) -> None:
     assert _page_text(long_chart) == _page_text(chart)
     assert _signal_chart(long_chart) == _signal_chart(chart)
     pd.testing.assert_frame_equal(_listed(long_chart), _listed(chart))
-    (change, excursions), (held_change, held_excursions) = _figure_rows(long), _figure_rows(held)
-    assert change == held_change
-    # The average bar's ratio is of a sample, whose own error widens the signals'.
-    apart = [[cell.split(" ±")[0] for cell in row] for row in excursions]
-    assert apart == [[cell.split(" ±")[0] for cell in row] for row in held_excursions]
+    tables, held_tables = _figure_rows(long), _figure_rows(held)
+    assert tables[:1] == held_tables[:1]
+    # The average bar's ratio is of a sample, whose own error widens the signals' range.
+    apart = [[row[:3] + row[4:] for row in each] for each in (*tables[1:], *held_tables[1:])]
+    assert apart[:1] == apart[1:]
     figures = [[json.loads(c.proto.spec) for c in app.get("plotly_chart")] for app in (long, held)]
     assert len(figures[0]) == len(figures[1])
     # The average bar's change is read at the lengths of the table alone, the signals' at each.
@@ -652,7 +663,12 @@ def test_a_run_too_long_to_hold_reads_the_same(run_id, monkeypatch) -> None:
         ]
         for each in figures
     )
-    assert ours == theirs and all(ours)
+    assert _lines(ours) == _lines(theirs) and [*map(bool, ours)] == [True] * len(ours)
+
+
+def _lines(figures: list[list[dict]]) -> list[list[tuple]]:
+    """What the traces draw, without the ranges their hover text gives."""
+    return [[(str(trace["x"]), str(trace["y"])) for trace in each] for each in figures]
 
 
 def test_a_long_runs_averages_say_what_they_are_taken_over(monkeypatch) -> None:
@@ -664,11 +680,11 @@ def test_a_long_runs_averages_say_what_they_are_taken_over(monkeypatch) -> None:
     text = unescape(_page_text(app))
     assert "• Worked out from one in every 7 bars" in text
     assert "• Worked out from a random sample of its bars" in text
-    assert "• All bars: with a signal or without, a random sample of them" in text
-    assert text.count("no clear difference<") == 2
+    assert "• Outline: all bars, with a signal or without, a random sample of them" in text
+    assert text.count(">Can’t tell from these signals<") == 2
     app.segmented_control(key="librae_signal_view").set_value("Over time").run()
     assert not app.exception
-    assert len(app.get("plotly_chart")) == 2 and len(_figure_rows(app)[0]) == 5
+    assert len(app.get("plotly_chart")) == 2 and len(_figure_rows(app)[0]) == 4
     assert "• Average bar: worked out from one in every 7 bars" in unescape(_page_text(app))
 
 
@@ -707,42 +723,42 @@ def test_an_average_over_some_bars_widens_the_interval_by_its_own_error(monkeypa
     monkeypatch.setattr(queries, "MOST_BARS", 1_000)
     monkeypatch.setattr(queries, "AVERAGE_BARS", 1_000)
     app = _effectiveness_page(monkeypatch, "run-signal-direction")
-    assert ", higher than after the average bar<" in _page_text(app)
+    assert ">Higher than after the average bar<" in _page_text(app)
     db.backtest_query.clear()
     app = _effectiveness_page(monkeypatch, "run-signal-direction", AVERAGE_BAR=far_off)
-    assert "vs average bar, no clear difference<" in _page_text(app)
-    difference, error = (float(n) for n in re.findall(r"[\d.]+", _figure_rows(app)[0][-1][3]))
-    assert error > difference
+    assert ">Can’t tell from these signals<" in _page_text(app)
+    low, high = _figure_rows(app)[0][-1][3].split(" to ")
+    assert low.startswith("−") and high.startswith("+")
     # The shade of the ratio has the same error as the line above it.
     ratio = next(c for c in app.get("plotly_chart") if "%{y:.2f}" in c.proto.spec)
     shade = json.loads(ratio.proto.spec)["data"][0]["y"]
     last = len(shade) // 2
-    assert f"± {(shade[last - 1] - shade[last]) / 2:.2f}" in _figure_rows(app)[1][-1][3]
+    assert f"{shade[last]:.2f} to {shade[last - 1]:.2f}" == _figure_rows(app)[1][-1][3]
 
 
-def test_the_signal_page_reads_the_interval_and_keeps_its_order(monkeypatch) -> None:
+def test_the_signal_page_says_what_it_finds_and_how_to_read_it_in_order(monkeypatch) -> None:
     app = _effectiveness_page(monkeypatch, "run-signal-direction")
     text = unescape(_page_text(app))
+    # The last row of each table is what the line above its chart says.
+    (*_, change), (*_, edge, usual) = (table[-1] for table in _figure_rows(app))
     parts = [
         "strategy-title",
-        "= 1 day · 24-bar default: this run has closed no trades",
+        "= 1 day",
+        "Opens on 24 bars: this run has closed no trades",
         ">All 200 signals, 2026-01-04 to 2026-11-27<",
+        "price moves, not the strategy’s profit<",
         "Average price change after a signal",
-        "• ±: half the width of the 95% confidence interval",
-        "• Judge by the right end, the bars you chose; ",
-        "• The shade widens because price moves more over more bars, ",
-        ">Shaded: 95% confidence interval.<",
+        "• Shaded: 95% range. Can’t tell where it holds the dashed average bar",
+        "• Judge by the right end: the more lengths you compare, ",
+        f'>Higher than after the average bar<span class="more">difference {change}<',
         "MFE ÷ MAE after a signal",
-        "• The ratio, not the sizes, is compared: ",
+        "• The ratio is compared, not the sizes: ",
+        f'>More favorable than the average bar<span class="more">ratio {edge}, average bar’s {usual}<',
         "Distribution of price changes after a signal",
     ]
+    assert all(part in text for part in parts), [part for part in parts if part not in text]
     assert [text.find(part) for part in parts] == sorted(text.find(part) for part in parts)
-    assert all(part in text for part in parts)
-    # What the charts say in words is the last row of each table, and only that.
-    (*_, change), (*_, edge, usual) = (table[-1] for table in _figure_rows(app))
-    assert f">At 24 bars: {change}, higher than after the average bar<" in text
-    assert f">At 24 bars: MFE ÷ MAE {edge}, higher than the average bar’s {usual}<" in text
-    assert text.count("Shaded:") == 2 and "?" not in text
+    assert "?" not in text and "±" not in text
     assert len(app.get("plotly_chart")) == 3 and "left out" not in text
     # The page is not about the account, on its cards either.
     assert "Total Return" not in text and "Equity" not in text
@@ -750,9 +766,45 @@ def test_the_signal_page_reads_the_interval_and_keeps_its_order(monkeypatch) -> 
     app = _effectiveness_page(monkeypatch, "run-signal-volatility")
     text = unescape(_page_text(app))
     # Larger moves both ways leave the ratio of the two where it was.
-    *_, edge, usual = _figure_rows(app)[1][-1]
-    assert "vs average bar, no clear difference<" in text
-    assert f"MFE ÷ MAE {edge} vs average bar {usual}, no clear difference<" in text
+    (*_, change), (*_, edge, usual) = (table[-1] for table in _figure_rows(app))
+    unsure = '<p class="section-line unsure">Can’t tell from these signals<span class="more">'
+    assert f"{unsure}any difference is likely {change}<" in text
+    assert f"{unsure}ratio likely {edge}, average bar’s {usual}<" in text
+
+
+@pytest.mark.parametrize(
+    ("difference", "error", "said", "clear"),
+    [
+        (0.75, 0.5, "Higher than after the average bar", True),
+        (-0.75, 0.5, "Lower than after the average bar", True),
+        (0.25, 0.5, "Can’t tell from these signals", False),
+        (-0.25, 0.5, "Can’t tell from these signals", False),
+        (0.5, 0.5, "Can’t tell from these signals", False),
+        (0.25, float("nan"), "Can’t tell from these signals", False),
+    ],
+)
+def test_only_a_range_on_one_side_of_the_average_bar_is_called_a_difference(
+    difference, error, said, clear
+) -> None:
+    from librae.console.views import signals
+
+    found = signals._compared(difference, error, 2)
+    assert (found.text, found.clear) == (said, clear)
+    # The same rule for a ratio, whose average bar is not at zero.
+    ratio = signals._compared_edge(1.0 + difference, 1.0, error)
+    ways = {True: "favorable than the average bar", False: said}
+    assert ratio.text.endswith(ways[clear]) and ratio.clear is clear
+
+
+def test_a_range_that_leaves_out_zero_is_not_rounded_to_reach_it() -> None:
+    from librae.console.views import signals
+
+    assert signals._range(0.0022, 0.0056, 2) == "−0.34% to +0.78%"
+    assert signals._range(0.00031, 0.0003, 2) == "+0.001% to +0.061%"
+    assert signals._range(-0.00031, 0.0003, 2) == "−0.061% to −0.001%"
+    assert signals._range(0.0003, 0.0003, 2) == "0.00% to +0.06%"
+    assert signals._range(0.01, float("nan"), 2) == "–"
+    assert signals._edge_range(0.5, 0.8) == "0.00 to 1.30"  # a ratio is never below zero
 
 
 def test_a_rise_smaller_than_the_average_bars_is_not_called_a_fall(monkeypatch) -> None:
@@ -766,9 +818,9 @@ def test_a_rise_smaller_than_the_average_bars_is_not_called_a_fall(monkeypatch) 
     _sampled(monkeypatch, bars, **signals)
     app = _effectiveness_page(monkeypatch, "run-signal-random")
     (*_, (_, after, _, difference)), _ = _figure_rows(app)
-    assert after.startswith("+") and difference.startswith("−")
+    assert after.startswith("+") and difference.count("−") == 2
     text = _page_text(app)
-    assert ", lower than after the average bar<" in text and "fall" not in text
+    assert ">Lower than after the average bar<" in text and "fall" not in text
 
 
 def test_only_the_chosen_length_decides_the_answer(monkeypatch) -> None:
@@ -777,11 +829,14 @@ def test_only_the_chosen_length_decides_the_answer(monkeypatch) -> None:
     app.number_input(key="librae_signal_after_run-signal-direction_BTCUSDT").set_value(200).run()
     assert not app.exception
     direction, _ = _figure_rows(app)
-    assert [row[0] for row in direction] == ["1 bar", "50 bars", "100 bars", "200 bars"]
-    difference, error = (float(n) for n in re.findall(r"[\d.]+", direction[0][3]))
-    assert difference > error  # one bar ahead, on its own, would be called a rise
-    assert ">At 200 bars: " in _page_text(app)
-    assert "vs average bar, no clear difference<" in _page_text(app)
+    lengths = ["1 bar 1 h", "50 bars 2.1 days", "100 bars 4.2 days", "200 bars 8.3 days"]
+    assert [row[0] for row in direction] == lengths
+    assert direction[0][3].count("+") == 2  # one bar ahead, on its own, would be called a rise
+    assert ">Can’t tell from these signals<" in _page_text(app)
+    # Only the lengths that differ are set heavier.
+    (table, *_) = [e.proto.body for e in app.get("html") if 'class="figures"' in e.proto.body]
+    clear = [" class=clear" in row for row in table.split("<tbody>")[1].split("</tr>")[:-1]]
+    assert clear == [row[3].count("+") == 2 for row in direction] and not clear[-1]
 
 
 def test_the_signals_are_measured_as_far_as_the_run_holds(monkeypatch) -> None:
@@ -791,15 +846,17 @@ def test_the_signals_are_measured_as_far_as_the_run_holds(monkeypatch) -> None:
     app = _effectiveness_page(monkeypatch, "run-signal-direction", SIGNAL_SYMBOLS=held)
     ahead = app.number_input(key="librae_signal_after_run-signal-direction_BTCUSDT")
     assert ahead.value == 40
-    assert [row[0] for row in _figure_rows(app)[0]] == ["1 bar", "10 bars", "20 bars", "40 bars"]
-    assert "= 40 h · typical holding time of this run’s trades" in _page_text(app)
+    lengths = ["1 bar 1 h", "10 bars 10 h", "20 bars 20 h", "40 bars 40 h"]
+    assert [row[0] for row in _figure_rows(app)[0]] == lengths
+    note = "Opens on 40 bars: how long this run typically holds a trade"
+    assert "= 40 h<" in _page_text(app) and note in _page_text(app)
     # Two bars leave no quarter or half to list, and are the reader's own.
     ahead.set_value(2).run()
-    assert [row[0] for row in _figure_rows(app)[0]] == ["1 bar", "2 bars"]
-    assert "= 2 h<" in _page_text(app) and "holding time" not in _page_text(app)
+    assert [row[0] for row in _figure_rows(app)[0]] == ["1 bar 1 h", "2 bars 2 h"]
+    assert "= 2 h<" in _page_text(app) and note in _page_text(app)
     ahead.set_value(1).run()
     assert not app.exception
-    assert [row[0] for row in _figure_rows(app)[1]] == ["1 bar"]
+    assert [row[0] for row in _figure_rows(app)[1]] == ["1 bar 1 h"]
 
 
 def _over_time(monkeypatch, run_id: str, horizon: int) -> AppTest:
@@ -836,39 +893,39 @@ def test_over_time_the_differences_are_added_up_and_listed_by_quarter(most, monk
 
     text = unescape(_page_text(app))
     early = 200 - len(line)
-    assert early == 1 and "Without the first one\n• Too few bars came before" in text
+    assert early == 1 and "1 left out\n• 1: too few bars came before to know the average" in text
     assert "Price change vs average bar, added up over time" in text
-    assert ">A steady slope means the difference was there all along; one steep stretch" in text
-    assert "Not a profit" in text and "Shaded" not in text
+    assert "• A steady slope: the difference was there all along. " in text
+    assert "• Not a return: " in text and "Shaded" not in text
     (table,) = _figure_rows(app)
     # Under three years there would be too few points by year.
-    assert [row[0] for row in table] == ["2026 Q1", "2026 Q2", "2026 Q3", "2026 Q4", "All"]
+    assert [row[0] for row in table] == ["2026 Q1", "2026 Q2", "2026 Q3", "2026 Q4"]
     quarter = line.groupby(line["ts"].dt.quarter)["difference"]
-    assert [row[1] for row in table] == [*map(str, quarter.count()), str(len(line))]
-    listed = [float(re.match(r"[+−]?[\d.]+", row[2])[0].replace("−", "-")) for row in table]
-    expected = [*quarter.mean(), line["difference"].mean()]
-    assert listed == pytest.approx([100 * value for value in expected], abs=0.0051)
+    assert [row[1] for row in table] == [*map(str, quarter.count())]
+    told = [(row, mean) for row, mean in zip(table, quarter.mean(), strict=True) if row[2] != "–"]
+    listed = [float(row[2].rstrip("%").replace("−", "-")) for row, _ in told]
+    assert listed == pytest.approx([100 * mean for _, mean in told], abs=0.0051)
     # The heading counts the quarters that have enough signals to be drawn, and only those.
-    told = [row for row in table[:-1] if "±" in row[2]]
-    higher = sum(row[2].startswith("+") for row in told)
-    assert told and f">Higher than the average bar in {higher} of {len(told)} quarters, " in text
+    higher = sum(value > 0 for value in listed)
+    assert told and f">Higher than the average bar in {higher} of {len(told)} quarters<" in text
     assert (
-        "with fewer than 30 separate signals has no bar and is not counted: signals close together "
-        "share bars and count as fewer\n• Clearly: by more than its ±" in text
+        "• No bar under 30 separate signals: signals close together share bars and count as fewer"
+        in text
     )
     assert "By quarter: the shortest period of which at least half have 30 separate signals" in text
-    # Each chart has its own head and note, and the table its heading.
+    # Each chart has its own head, and the table its heading and no toggle.
     parts = [
         "Price change vs average bar, added up over time",
-        f">Over {len(line)} signals: ",
-        ">A steady slope means",
+        f">{len(line)} of 200 signals, ",
+        ">Higher than after the average bar<",
         "Price change vs average bar, by quarter",
         ">Higher than the average bar in ",
-        ">Thin lines: 95% confidence interval.<",
-        "Figures by quarter",
+        "Difference by quarter",
     ]
-    assert [text.find(part) for part in parts] == sorted(text.find(part) for part in parts)
-    assert len(app.get("plotly_chart")) == 2
+    assert all(part in text for part in parts)
+    assert [text.find(part) for part in parts[2:]] == sorted(text.find(p) for p in parts[2:])
+    assert len(app.get("plotly_chart")) == 2 and not app.expander
+    assert not app.caption and "±" not in text
 
     # The view stays while another signal is measured, when its control is not there.
     done = signals_view._done
@@ -884,25 +941,40 @@ def test_over_time_the_differences_are_added_up_and_listed_by_quarter(most, monk
 
 
 @pytest.mark.parametrize(
-    ("differences", "said"),
+    ("differences", "buys", "sells"),
     [
-        ([1.0, 2.0, -2.0], "Higher than the average bar in 2 of 3 years, clearly in none"),
-        ([1.0, 2.1, -2.0], "Higher than the average bar in 2 of 3 years, clearly in 1"),
+        (
+            [1.0, 2.0, -2.0],
+            "Can’t tell in any of the 3 years, higher than the average bar in 2",
+            "Can’t tell in any of the 3 years, lower than the average bar in 1",
+        ),
+        (
+            [1.0, 2.1, -2.0],
+            "Higher than the average bar in 2 of 3 years, clearly in 1",
+            "Lower than the average bar in 1 of 3 years, clearly in none, clearly higher in 1",
+        ),
         (
             [2.1, 2.1, -2.1],
-            "Higher than the average bar in 2 of 3 years, clearly in 2; clearly lower in 1",
+            "Higher than the average bar in 2 of 3 years, clearly in 2, clearly lower in 1",
+            "Lower than the average bar in 1 of 3 years, clearly in 1, clearly higher in 2",
         ),
         (
             [1.0, -2.1, -2.1],
-            "Higher than the average bar in 1 of 3 years, clearly in none; clearly lower in 2",
+            "Higher than the average bar in 1 of 3 years, clearly in none, clearly lower in 2",
+            "Lower than the average bar in 2 of 3 years, clearly in 2",
         ),
     ],
 )
-def test_the_periods_whose_difference_is_clear_are_counted_either_way(differences, said) -> None:
+def test_periods_are_counted_the_way_the_signals_want_and_clear_ones_either_way(
+    differences, buys, sells
+) -> None:
     from librae.console.views import signals
 
     periods = pd.DataFrame({"difference": differences, "error": 2.0})
-    assert signals._by_period(periods, "year") == said
+    for said, selling in ((buys, False), (sells, True)):
+        found = signals._by_period(periods, "year", sells=selling)
+        assert f"{found.text}, {found.more}" == said
+        assert found.clear is not said.startswith("Can’t tell")
 
 
 def test_a_period_with_few_signals_only_says_how_many(monkeypatch) -> None:
@@ -916,9 +988,9 @@ def test_a_period_with_few_signals_only_says_how_many(monkeypatch) -> None:
     (table,) = _figure_rows(app)
     (bars,) = json.loads(app.get("plotly_chart")[1].proto.spec)["data"]
     assert [each[0] for each in bars["customdata"]] == ["2026-02", "2026-04"]
-    assert " of 2 months, clearly in " in _page_text(app)
-    assert table[0][1:] == ["0", "–"] and "±" in table[1][2]
-    assert table[2][1:] == ["5", "Too few signals"] and "±" in table[-1][2]
+    assert "of the 2 months<" in _page_text(app) or " of 2 months<" in _page_text(app)
+    assert table[0][1:] == ["0", "–", "–"] and " to " in table[1][3]
+    assert table[2][1:] == ["5", "–", "Too few signals"] and " to " in table[3][3]
 
 
 def test_a_longer_window_is_compared_over_longer_periods(monkeypatch) -> None:
@@ -933,9 +1005,8 @@ def test_a_longer_window_is_compared_over_longer_periods(monkeypatch) -> None:
     ):
         _sampled(monkeypatch, bars, entry=fired)
         app = _over_time(monkeypatch, "run-signal-random", horizon)
-        ((*periods, everything),) = _figure_rows(app)
-        assert "±" in everything[2]
-        told = sum("±" in row[2] for row in periods)
+        periods = [row for table in _figure_rows(app) for row in table]
+        told = sum(" to " in row[3] for row in periods)
         said.append((_unit(app), len(periods), told * 2 >= len(periods)))
     assert said == [
         ("Month", 6, True),
@@ -946,17 +1017,17 @@ def test_a_longer_window_is_compared_over_longer_periods(monkeypatch) -> None:
 
 
 def _unit(app: AppTest) -> str:
-    """What the rows of the table over time are."""
-    return re.findall(r'<th scope="col">(Month|Quarter|Year|Period)</th>', _page_text(app))[-1]
+    """What the bars of the second chart over time are."""
+    return re.findall(r"vs average bar, by (\w+)<", _page_text(app))[-1].title()
 
 
 @pytest.mark.parametrize(
     ("difference", "separate", "said"),
     [
-        (0.02, 29.9, "Over 1,200 signals: too few to judge"),
-        (0.01, 30, "Over 1,200 signals: no clear difference from the average bar"),
-        (0.02, 30, "Over 1,200 signals: higher than after the average bar"),
-        (-0.02, 30, "Over 1,200 signals: lower than after the average bar"),
+        (0.02, 29.9, "Too few to judge"),
+        (0.01, 30, "Can’t tell from these signals"),
+        (0.02, 30, "Higher than after the average bar"),
+        (-0.02, 30, "Lower than after the average bar"),
     ],
 )
 def test_the_added_up_line_is_read_without_its_size(difference, separate, said) -> None:
@@ -964,7 +1035,7 @@ def test_the_added_up_line_is_read_without_its_size(difference, separate, said) 
 
     row = pd.Series({"count": 1_200, "separate": separate, "difference": difference})
     row["error"] = 0.01
-    assert signals._in_all(row) == said
+    assert signals._in_all(row, 2).text == said
 
 
 def test_a_run_too_short_to_know_its_average_bar_says_so(monkeypatch) -> None:
@@ -973,11 +1044,11 @@ def test_a_run_too_short_to_know_its_average_bar_says_so(monkeypatch) -> None:
     _sampled(monkeypatch, bars, entry=bars["ts"].iloc[:400:10])
     app = _over_time(monkeypatch, "run-signal-random", 5)
     text = _page_text(app)
-    assert "Too few signals to compare one period with another." in text
+    assert ">Too few signals to compare one period with another<" in text
     assert "Price change vs average bar, by period" in text and "Thin lines" not in text
-    assert "Over 24 signals: too few to judge" in text and len(app.get("plotly_chart")) == 1
-    assert _figure_rows(app) == [[["All", "24", "Too few signals"]]]
-    monkeypatch.setattr(queries, "enough_before", lambda until, *_: until["count"] < 0)
+    assert ">Too few to judge<" in text and len(app.get("plotly_chart")) == 1
+    assert ">24 of 40 signals, " in text and not _figure_rows(app)
+    monkeypatch.setattr(queries, "enough_before", lambda until, *_: until["count"].to_numpy() < 0)
     app = _over_time(monkeypatch, "run-signal-random", 5)
     assert not app.get("plotly_chart") and not _figure_rows(app)
     assert "No signal has enough of the run before it" in _page_text(app)
@@ -988,7 +1059,7 @@ def test_a_signal_on_every_bar_has_no_average_bar_to_compare_with(monkeypatch) -
     _sampled(monkeypatch, bars, entry=bars["ts"])
     app = _effectiveness_page(monkeypatch, "run-signal-random")
     assert "librae_signal_view" not in [each.key for each in app.segmented_control]
-    assert "Every bar of this run has a signal" in _page_text(app)
+    assert _page_text(app).count("every bar has a signal, so there is no other") == 2
     change, excursions = _figure_rows(app)
     assert {row[-1] for row in (*change, *excursions)} == {"–"}
     *_, spread = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
@@ -1016,19 +1087,17 @@ def test_an_average_bar_that_is_not_compared_with_adds_no_error(monkeypatch) -> 
         monkeypatch.setattr(queries, "read_average_bar", off_by)
         db.backtest_query.clear()
         app = _effectiveness_page(monkeypatch, "run-signal-random")
-        assert "Every bar of this run has a signal" in _page_text(app)
+        assert "every bar has a signal, so there is no other" in _page_text(app)
         shades.append([chart.proto.spec for chart in app.get("plotly_chart")[:2]])
     assert shades[0] == shades[1]
 
 
-def test_the_distribution_is_of_every_signal_and_says_where_the_averages_are(monkeypatch) -> None:
+def test_the_distribution_is_of_every_signal(monkeypatch) -> None:
     app = _effectiveness_page(monkeypatch, "run-signal-direction")
     *_, spread = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
     shares = spread["data"][0]["y"]
     shares = np.frombuffer(base64.b64decode(shares["bdata"]), shares["dtype"])
     assert shares.sum() == pytest.approx(1)
-    where = "The averages are in the table above, under With signal and Average bar"
-    assert where in unescape(_page_text(app))
 
 
 def _choices(positive: int, negative: int, *, long: bool, short: bool) -> list[tuple]:
@@ -1068,10 +1137,11 @@ def test_signals_that_cannot_be_told_apart_are_said_to_be_mixed(monkeypatch) -> 
         return rows.assign(long=True, short=True)
 
     mixed = _effectiveness_page(monkeypatch, "run-signal-direction", SIGNAL_SYMBOLS=both)
-    assert "Long and short signals are mixed here." in _page_text(mixed)
-    # What is favorable to one is adverse to the other, so there is nothing to average.
-    assert "so no move is favorable to all of them" in _page_text(mixed)
-    assert len(_figure_rows(mixed)) == 1 and len(mixed.get("plotly_chart")) == 2
+    assert ">Long and short signals are mixed<" in _page_text(mixed)
+    # A rise after one is as good as a fall after another, so nothing is said of them together.
+    assert not _figure_rows(mixed) and not mixed.get("plotly_chart")
+    text = _page_text(mixed)
+    assert "Can’t tell" not in text and "than the average bar" not in text
     assert "mixed" not in _page_text(_effectiveness_page(monkeypatch, "run-signal-direction"))
 
 
@@ -1082,22 +1152,74 @@ def test_a_short_run_reads_as_selling_and_its_prices_are_not_turned_over(monkeyp
     sells = _effectiveness_page(monkeypatch, "run-signal-direction", SIGNAL_SYMBOLS=short)
     text = _page_text(sells)
     assert "Entry (sell)" in text and "Entry (buy)" not in text
-    assert "For a sell signal, a fall afterwards is what you want." in text
+    assert "sell signals, so a fall is favorable" in text
     known = _effectiveness_page(
         monkeypatch, "run-signal-direction", SIGNAL_SYMBOLS=lambda rows: rows.assign(long=True)
     )
     unknown = _effectiveness_page(monkeypatch, "run-signal-direction")
     assert _figure_rows(unknown) == _figure_rows(known)
-    note = "This run does not say which way its signals go, so they are read as buys."
+    note = "read as buys, as the run does not say which way they go"
     assert note in _page_text(unknown) and note not in _page_text(known) + text
     # The change is as it was. A fall is what a sell wants, so the two excursions trade places.
     (change, excursions), (bought, reached) = _figure_rows(sells), _figure_rows(known)
     assert change == bought
     assert [row[1:3] for row in excursions] == [[row[2], row[1]] for row in reached]
+    # Which way is favorable is said on every chart that goes up and down, where it can mislead.
+    assert _favorable(sells) == ["↓ Lower is favorable", "↑ Higher is favorable", None]
+    assert _favorable(known) == _favorable(unknown) == [None] * 3
+    sells.segmented_control(key="librae_signal_view").set_value("Over time").run()
+    assert _favorable(sells)[0] == "↓ Lower is favorable"
     chart = _signal_chart(_signal_page(monkeypatch, "run-signal-direction", SIGNAL_SYMBOLS=short))
     assert chart["markers"][0]["shape"] == "arrowDown"
     chart = _signal_chart(_signal_page(monkeypatch, "run-signal-direction"))
     assert chart["markers"][0]["shape"] == "arrowUp"
+
+
+def _favorable(app: AppTest) -> list[str | None]:
+    """The way each chart names as good for the signals, if it does."""
+    figures = [json.loads(chart.proto.spec)["layout"] for chart in app.get("plotly_chart")]
+    notes = [[each["text"] for each in layout.get("annotations", [])] for layout in figures]
+    return [next((note for note in each if "favorable" in note), None) for each in notes]
+
+
+def _toggle(app: AppTest, table: int, opened: bool, monkeypatch) -> None:
+    """Open or close one of the tables, which ``AppTest`` has no way to."""
+    from streamlit.proto.WidgetStates_pb2 import WidgetState
+    from streamlit.testing.v1.element_tree import ElementTree
+
+    sent, name = ElementTree.get_widget_states, app.expander[table].proto.id
+
+    def with_the_table(tree):
+        states = sent(tree)
+        states.widgets.append(WidgetState(id=name, bool_value=opened))
+        return states
+
+    with monkeypatch.context() as patched:
+        patched.setattr(ElementTree, "get_widget_states", with_the_table)
+        app.run()
+
+
+def test_the_tables_open_together_and_stay_open_through_another_signal(monkeypatch) -> None:
+    app = _effectiveness_page(monkeypatch, "run-signal-both")
+
+    def opened() -> list[bool]:
+        assert not app.exception and [each.label for each in app.expander] == ["Table"] * 2
+        return [each.proto.expanded for each in app.expander]
+
+    assert opened() == [False, False]
+    _toggle(app, 1, True, monkeypatch)
+    assert opened() == [True, True]
+    app.segmented_control(key="librae_signal_choice_run-signal-both_BTCUSDT").set_value(
+        "Exit"
+    ).run()
+    assert opened() == [True, True]
+    view = "librae_signal_view"
+    app.segmented_control(key=view).set_value("Over time").run()
+    app.segmented_control(key=view).set_value("Time after signal").run()
+    next(b for b in app.button if b.label == "Direction Works").click().run()
+    assert opened() == [True, True]
+    _toggle(app, 0, False, monkeypatch)
+    assert opened() == [False, False]
 
 
 def test_a_run_with_two_signals_lets_you_choose_and_one_with_one_names_it(monkeypatch) -> None:
@@ -1243,7 +1365,7 @@ def test_dragging_loads_that_stretch_with_its_signals(most, monkeypatch) -> None
     assert chart["lazy"]["step"] == 24 * 3600 and chart["lazy"]["finer_below"] == 240 * 4 * 3600
     picks = [mark["pick"] for mark in chart["markers"]]
     assert len({mark["time"] for mark in chart["markers"]}) == len(picks) < len(fired)
-    assert any("Some marks stand for several signals" in c.value for c in app.caption)
+    assert "• Pale marks: other signals, or several on one candle" in _page_text(app)
 
 
 def test_dragging_back_and_forth_reads_each_stretch_of_a_long_run_once(monkeypatch) -> None:
@@ -1344,14 +1466,14 @@ def test_a_contract_change_is_marked_with_the_closure_it_falls_on(monkeypatch) -
     at = pd.Timestamp("2026-11-16 15:00", tz="Asia/Taipei").timestamp()
     assert change == {
         "time": at,
-        "label": "Contract change · Market closed 05:45–07:00",
+        "label": "Contract change · Opens 07:00, closed since 05:45",
         "major": True,
     }
     others = [each for each in chart["breaks"] if each != change]
-    assert others and all(each["label"].startswith("Market closed") for each in others)
+    assert others and all(each["label"].startswith("Opens ") for each in others)
     # Only a weekend's is as long as a day.
     assert {each["label"] for each in others if each["major"]} == {
-        "Market closed Fri 21:00–Mon 00:45"
+        "Opens Mon 00:45, closed since Fri 21:00"
     }
 
 
@@ -1405,7 +1527,7 @@ def test_more_signals_than_bars_averaged_still_leaves_bars_to_compare_with(monke
     monkeypatch.setattr(queries, "MOST_BARS", 1_000)
     monkeypatch.setattr(queries, "AVERAGE_BARS", 1_000)
     text = _page_text(_effectiveness_page(monkeypatch, "run-signal-random"))
-    assert "one in every 7 bars" in text and "no other bar to compare" not in text
+    assert "one in every 7 bars" in text and "no other to compare" not in text
 
 
 def test_a_long_runs_newest_signals_are_drawn_before_all_are_measured(monkeypatch) -> None:
@@ -1542,7 +1664,7 @@ def _goes_on(monkeypatch, run_id: str, most: int) -> Callable[[int], None]:
 
 def _told(app: AppTest) -> tuple[list[str], list]:
     """What the page says of its signals, without the header's times, and its figures."""
-    notes = [e.proto.body for e in app.get("html") if 'class="signal-note"' in e.proto.body]
+    notes = [e.proto.body for e in app.get("html") if 'class="section-line' in e.proto.body]
     return notes, _figure_rows(app)
 
 
@@ -1758,10 +1880,10 @@ def test_the_newest_measured_signal_is_found_behind_many_that_are_not(monkeypatc
 
 def test_many_bars_after_a_signal_are_drawn_in_coarser_candles(monkeypatch) -> None:
     app = _signal_page(monkeypatch, "run-signal-direction")
-    assert not any("candle" in c.value for c in app.caption)
+    assert "each candle" not in _page_text(app)
     app.number_input(key="librae_signal_after_run-signal-direction_BTCUSDT").set_value(400).run()
     assert not app.exception
-    assert any(c.value.startswith("Each candle covers 4 h.") for c in app.caption)
+    assert ", each candle 4 h<" in _page_text(app)
     chart = _signal_chart(app)
     first, last = chart["lazy"]["opens"]
     assert chart["lazy"]["step"] == 4 * 3600
@@ -1776,14 +1898,9 @@ def test_too_few_signals_get_no_answer_interval_or_chart(mode, monkeypatch) -> N
     text = unescape(_page_text(app))
     count = "6 signals so far" if mode == "sim" else "6 signals"
     assert f"<strong>Too few to judge:</strong> {count}, at least 30 needed." in text
-    assert "At 24 bars" not in text  # nothing is read from so few
-    assert text.count("The chart appears after 30 separate signals.") == 3
-    assert not app.get("plotly_chart") and "Shaded" not in text
+    # Nothing is read from so few, and no figure of them invites it.
+    assert not app.get("plotly_chart") and not _figure_rows(app) and "Median" not in text
     assert not [w for w in app.segmented_control if w.key == "librae_signal_view"]
-    change, excursions = _figure_rows(app)
-    assert all(row[1] != "–" and row[2] != "–" for row in (*change, *excursions))
-    assert all(row[3] == "–" for row in change)
-    assert "±" not in " ".join(cell for row in excursions for cell in row)
     assert "Too few" not in _page_text(_effectiveness_page(monkeypatch, "run-signal-random"))
 
 
@@ -1825,7 +1942,7 @@ def test_a_sims_warmup_is_not_what_its_signals_are_compared_with(monkeypatch) ->
     assert all(row[2:4] == ["–", "–"] and row[1] != "–" for row in change)
     assert all(row[4] == "–" and row[1] != "–" for row in excursions)
     text = _page_text(app)
-    assert "Every bar of this run has a signal, so there is no other bar to compare with." in text
+    assert "every bar has a signal, so there is no other to compare with" in text
     assert f"976 of 1,000 signals, {tz.local(decided.iloc[0]):%Y-%m-%d} to " in text
 
 
@@ -2042,7 +2159,7 @@ def test_a_run_with_hardly_any_bars_still_draws(bars_stored, monkeypatch) -> Non
     _sampled(monkeypatch, bars, entry=bars["ts"].iloc[[0, -1]])
     app = _effectiveness_page(monkeypatch, "run-signal-random")
     assert "2 signals, at least 30 needed." in _page_text(app)
-    assert len(_figure_rows(app)) == 2
+    assert not _figure_rows(app)
     assert len(_listed(_signal_page(monkeypatch, "run-signal-random"))) == 2
 
 

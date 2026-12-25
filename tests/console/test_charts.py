@@ -714,15 +714,42 @@ def test_an_average_is_drawn_in_the_form_asked_for_without_the_steps_that_have_n
     ratio = pd.Series([np.nan, 2.0, 1.5], index=[1, 2, 3])
     error = pd.Series([np.nan, 0.6, 0.4], index=[1, 2, 3])
     usual = pd.Series([1.0, 1.1], index=[1, 3])
-    fig = charts.signal_path(ratio, error, usual, form=".2f")
+    times = ["1 h", "2 h", "3 h"]
+    fig = charts.signal_path(ratio, error, usual, form=".2f", times=times)
     shade, dashed, line = fig.data
     assert list(line.x) == [2, 3] and list(shade.y) == pytest.approx([2.6, 1.9, 1.1, 1.4])
     assert dashed.line.dash == "dash" and list(dashed.y) == [1.0, 1.1]
+    said = ["2 bars (2 h)", "<br>95% range: 1.40 to 2.60"]
+    assert list(line.customdata[0]) == said and list(dashed.customdata[1]) == ["3 bars (3 h)", ""]
     assert "%{y:.2f}" in line.hovertemplate and fig.layout.yaxis.tickformat == ".2~f"
     # The axis holds the shade and the dashed line, not zero, and every step.
     low, high = fig.layout.yaxis.range
     assert 0.5 < low < 1.0 and high > 2.6
     assert list(fig.layout.xaxis.range) == [1, 3]
+    # It ends in a dot, filled only where the difference there is clear.
+    ends = [
+        charts.signal_path(ratio, error, usual, form=".2f", times=times, clear=clear).data[-1]
+        for clear in (True, False)
+    ]
+    assert [(*end.x, *end.y) for end in ends] == [(3, 1.5)] * 2
+    assert [end.marker.color for end in ends] == [line.line.color, "#ffffff"]
+
+
+@pytest.mark.parametrize(
+    ("last", "ticks"),
+    [
+        (1, [1]),
+        (2, [1, 2]),
+        (7, [1, 3, 5, 7]),
+        (11, [1, 5, 8, 11]),
+        (24, [1, 6, 12, 18, 24]),
+        (840, [1, 210, 420, 630, 840]),
+    ],
+)
+def test_the_bars_after_a_signal_are_marked_evenly_back_from_the_last(last, ticks) -> None:
+    line = pd.Series(1.0, index=range(1, last + 1))
+    fig = charts.signal_path(line, 0 * line, line, form=".2f", times=[""] * last)
+    assert list(fig.layout.xaxis.tickvals) == ticks
 
 
 _YEAR = (pd.Timestamp("2024-01-01", tz="UTC"), pd.Timestamp("2025-01-01", tz="UTC"))
@@ -734,6 +761,8 @@ _QUARTERS = pd.DataFrame(
         "difference": [0.01, -0.02],
         "error": [0.03, 0.01],
         "count": [40, 50],
+        "clear": [False, True],
+        "likely": ["−2.000% to +4.000%", "−3.000% to −1.000%"],
     },
     index=["2024 Q1", "2024 Q3"],
 )
@@ -750,6 +779,11 @@ def test_the_periods_bars_show_their_interval_under_the_same_dates_as_the_line()
     fig = charts.signal_periods(_QUARTERS, _YEAR, decimals=3, height=200)
     (bars,) = fig.data
     assert list(bars.y) == [0.01, -0.02] and list(bars.error_y.array) == [0.03, 0.01]
+    # What cannot be told from zero is paler than what can, and hovering gives the range.
+    pale, dark = bars.marker.color
+    assert pale.endswith(", 0.25)") and dark.startswith("#")
+    assert [row[1] for row in bars.customdata] == list(_QUARTERS["likely"])
+    assert "±" not in bars.hovertemplate
     assert pd.DatetimeIndex(bars.x).strftime("%Y-%m").tolist() == ["2024-02", "2024-08"]
     low, high = fig.layout.yaxis.range
     assert low < -0.03 and high > 0.04

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+from streamlit.delta_generator import DeltaGenerator
 
 from librae.console import queries, tz
 
@@ -72,29 +73,61 @@ def few_note(finding: str, detail: str) -> None:
     st.html(f'<p class="few-note"><strong>{escape(finding)}</strong> {escape(detail)}</p>')
 
 
+@dataclass(frozen=True)
+class Finding:
+    """What the figures under a heading say, on the line below it: the finding, then what adds to
+    it, ``more``, muted. All of it is muted where the figures cannot tell (``clear`` False)."""
+
+    text: str
+    more: str = ""
+    clear: bool = True
+
+
+def finding_line(line: str | Finding) -> str:
+    """The line itself, as HTML; a plain string is a finding with nothing to add."""
+    said = line if isinstance(line, Finding) else Finding(line)
+    if not said.text:
+        return ""
+    more = f'<span class="more">{escape(said.more)}</span>' if said.more else ""
+    unsure = "" if said.clear else " unsure"
+    return f'<p class="section-line{unsure}">{escape(said.text)}{more}</p>'
+
+
 def section_header(
     title: str,
-    note: str = "",
+    line: str | Finding = "",
     *,
     inline: bool = False,
     level: int = 2,
-    under: str = "",
     explanation: str = "",
 ) -> None:
-    """A section's heading and, muted beside it, what it covers.
+    """A heading and, under it, one line on what is below: a chart's or a table's finding.
 
-    ``inline`` sizes it to its text, for a heading that shares a row with a control. ``level`` is
-    3 for a section within another. ``under`` is a line below the heading, in the same
-    element, and ``explanation`` its hover text.
+    How to read it and what its marks mean is the title's hover text, ``explanation``, so nothing
+    is written beside or below a chart. ``inline`` sizes it to its text, for a heading that shares
+    a row with a control. ``level`` is 3 for a section within another.
     """
     heading = hint(title, explanation) if explanation else escape(title)
     st.html(
-        f'<div class="section-heading{" inline" if inline else ""}">'
-        f"<h{level}>{heading}</h{level}>"
-        f"<span>{escape(note)}</span></div>"
-        + (f'<p class="section-line">{escape(under)}</p>' if under else ""),
+        f'<div><div class="section-heading{" inline" if inline else ""}">'
+        f"<h{level}>{heading}</h{level}></div>{finding_line(line)}</div>",
         width="content" if inline else "stretch",
     )
+
+
+# Whether the reader has the tables below the charts open: one choice for all of them, kept while
+# another signal, strategy or run is shown.
+_TABLES_KEY = "librae_tables_open"
+
+
+def _open_tables(key: str) -> None:
+    st.session_state[_TABLES_KEY] = st.session_state[key]
+
+
+def folded_table(key: str) -> DeltaGenerator:
+    """Where a table goes that only has the figures of the chart right above it."""
+    st.session_state[key] = st.session_state.get(_TABLES_KEY, False)
+    return st.expander("Table", key=key, type="compact", on_change=_open_tables, args=(key,))
 
 
 def tip(summary: str, *bullets: str) -> str:
@@ -371,24 +404,23 @@ def run_summary(rows: list[list[tuple[str, ...]]]) -> None:
 
 @dataclass(frozen=True)
 class Figure:
-    """A table figure with a muted note after it, coloured by ``tone`` (``gain`` or ``loss``)."""
+    """A cell of a table of figures, with a muted note after it. ``clear`` sets it heavier, as the
+    one kind of figure in the table that can be read as a difference."""
 
     value: str
     note: str = ""
-    tone: str = ""
+    clear: bool = False
 
 
 def figure_table(
     columns: list[str],
     rows: list[list[str | Figure]],
     *,
-    answer: int,
     chosen: int | None = None,
     hints: dict[str, str] | None = None,
 ) -> None:
     """A small table of figures read as text: a row label, then one figure per column.
 
-    ``answer`` is the column the table is read for, set heavier than the ones that support it;
     ``chosen`` is the row the charts beside the table follow. ``hints`` defines columns by name,
     shown on hover, focus or touch. A data grid would hide columns behind a scroll of its own.
     """
@@ -399,7 +431,7 @@ def figure_table(
     )
     body = "".join(
         f"<tr{' class=chosen' if index == chosen else ''}>"
-        + "".join(_figure(cell, column, answer) for column, cell in enumerate(row))
+        + "".join(_figure(cell, column) for column, cell in enumerate(row))
         + "</tr>"
         for index, row in enumerate(rows)
     )
@@ -408,14 +440,13 @@ def figure_table(
     )
 
 
-def _figure(cell: str | Figure, column: int, answer: int) -> str:
+def _figure(cell: str | Figure, column: int) -> str:
     figure = cell if isinstance(cell, Figure) else Figure(cell)
     note = f'<span class="note"> {escape(figure.note)}</span>' if figure.note else ""
     text = f"{escape(figure.value)}{note}"
     if column == 0:
         return f'<th scope="row">{text}</th>'
-    classes = " ".join(filter(None, ("answer" if column == answer else "", figure.tone)))
-    return f"<td{f' class={chr(34)}{classes}{chr(34)}' if classes else ''}>{text}</td>"
+    return f"<td{' class=clear' if figure.clear else ''}>{text}</td>"
 
 
 # A line's leading label: up to 24 characters ending in a colon that is followed by a space,

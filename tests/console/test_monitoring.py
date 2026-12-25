@@ -498,7 +498,7 @@ def test_trade_returns_cover_the_deployments_closed_trades_not_its_newest_runs(
     # The newest run has closed none of them.
     assert _points(bars["x"]) == sum(_points(trace["x"]) for trace in scatter) == 2
     headings = [
-        fromstring(e.proto.body).find("h2").text
+        fromstring(e.proto.body).find(".//h2").text
         for e in app.get("html")
         if "section-heading" in e.proto.body
     ]

@@ -63,8 +63,13 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .section-heading.inline { margin: 0; }
 .st-key-librae_fills_head { margin-top: var(--space-4); }
 .section-heading h2, .section-heading h3 { margin: 0; padding: 0; color: var(--text-primary); }
-.section-line { margin: var(--space-1) 0 0; color: var(--text-secondary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
-.section-heading > span { color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
+.section-line { margin: var(--space-1) 0 0; color: var(--text-primary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
+/* What adds to a finding is muted, and all of one is that the figures below cannot tell. */
+.section-line.unsure, .section-line .more { color: var(--text-muted); }
+.section-line .more::before { content: " · "; }
+.section-line.measuring { animation: measuring 1.6s ease-in-out infinite alternate; }
+@keyframes measuring { to { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) { .section-line.measuring { animation: none; } }
 [data-testid="stSidebar"] { border-right: 1px solid var(--side-line); }
 [data-testid="stSidebarUserContent"] { padding-top: 1.6rem; }
 .brand { display: flex; gap: .75rem; align-items: center; margin-bottom: 2rem; }
@@ -181,8 +186,8 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .kpi.up .kpi-value, .card-return.up { color: var(--gain); }
 .kpi.down .kpi-value, .card-return.down { color: var(--loss); }
 .card-return { color: var(--text-muted); font-size: var(--fs-body); font-weight: var(--fw-section); line-height: var(--lh-body); }
-/* A few rows of figures read as text. The answer column is heavier than those that support it,
-   and the chosen row is washed and heavier in its label. */
+/* A few rows of figures read as text. A clear difference is heavier than the rest, and the chosen
+   row is washed and heavier in its label. */
 .figures { overflow-x: auto; }
 /* A header's help opens over the figures, and leftwards, as its column can be the last. Scrolling
    would cut it off, and a table with help is narrow enough not to need it on a wider screen. */
@@ -194,10 +199,10 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .figures :is(th, td):first-child { text-align: left; }
 .figures thead th { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 .figures tbody :is(th, td) { color: var(--text-secondary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
-.figures tbody td.answer { color: var(--text-primary); font-weight: var(--fw-figure); }
+.figures tbody td.clear { color: var(--text-primary); font-weight: var(--fw-figure); }
 .figures tbody td.gain { color: var(--gain); }
 .figures tbody td.loss { color: var(--loss); }
-.figures .note { color: var(--text-secondary); font-weight: var(--fw-body); }
+.figures .note { color: var(--text-muted); font-weight: var(--fw-body); }
 .figures tbody tr.chosen { background: var(--accent-wash); }
 .figures tbody tr.chosen th { color: var(--text-primary); font-weight: var(--fw-figure); }
 .few-note { margin: 0; padding: 12px 14px; border-radius: var(--radius-card); background: var(--warn-bg); color: var(--warn-text); font-size: var(--fs-body); line-height: var(--lh-body); }
@@ -210,22 +215,24 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .st-key-librae_signal_pages > *:first-child { margin-right: auto; }
 :is(.st-key-librae_signal_pick, .st-key-librae_signal_all_head) button { min-height: var(--control-height); padding: 0 var(--control-pad); }
 .st-key-librae_signal_date :is([data-baseweb="input"], [data-baseweb="base-input"], input) { box-sizing: border-box; height: var(--control-height); padding-block: 0; }
-.signal-note { margin: 0; color: var(--text-secondary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
-.signal-note.small { color: var(--text-muted); font-size: var(--fs-label); }
 .st-key-librae_signal_chart { min-height: 340px; }
-.signal-no-chart { box-sizing: border-box; display: grid; place-items: center; height: 250px; padding: var(--space-6); border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--fill); color: var(--text-secondary); font-size: var(--fs-body); text-align: center; }
-/* Two answers side by side share their rows, so a chart, a note of any length and a table stay
-   level with the ones beside them. Each column holds the same four parts. */
+/* Two answers side by side share their rows, so a finding of any length, a chart and a table stay
+   level with the ones beside them. Each column holds the same three parts. */
 .st-key-librae_signal_answers [data-testid="stHorizontalBlock"] { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: var(--space-3) var(--space-6); }
-.st-key-librae_signal_answers [data-testid="stColumn"] { display: grid; grid-row: span 4; grid-template-rows: subgrid; width: auto; min-width: 0; }
+.st-key-librae_signal_answers [data-testid="stColumn"] { display: grid; grid-row: span 3; grid-template-rows: subgrid; width: auto; min-width: 0; }
 .st-key-librae_signal_answers [data-testid="stColumn"] > [data-testid="stVerticalBlock"] { display: grid; grid-row: 1 / -1; grid-template: subgrid / minmax(0, 1fr); min-width: 0; }
 /* Two charts over time, one above the other, beside or above the table of their figures. */
 .st-key-librae_signal_over_time [data-testid="stHorizontalBlock"] { flex-wrap: wrap; gap: var(--space-3) var(--space-6); }
 .st-key-librae_signal_over_time [data-testid="stColumn"] { flex: 3 1 440px; width: auto; min-width: 0; }
 .st-key-librae_signal_over_time [data-testid="stColumn"]:last-child { flex: 2 1 300px; }
 .st-key-librae_signal_over_time [data-testid="stVerticalBlock"] { gap: var(--space-3); }
-:is(.st-key-librae_signal_answers, .st-key-librae_signal_over_time, .st-key-librae_signal_spread) [data-testid="stPlotlyChart"] { position: relative; }
-:is(.st-key-librae_signal_answers, .st-key-librae_signal_over_time, .st-key-librae_signal_spread) [data-testid="stPlotlyChart"]::after { content: ""; position: absolute; inset: 0; border: 1px solid var(--border); border-radius: var(--radius-card); pointer-events: none; }
+/* Every chart has the frame that a card does; the ones over time draw their own. */
+[data-testid="stPlotlyChart"] { position: relative; }
+[data-testid="stPlotlyChart"]::after { content: ""; position: absolute; inset: 0; border: 1px solid var(--border); border-radius: var(--radius-card); pointer-events: none; }
+/* The table under a chart, folded: a quiet toggle in line with the chart's edge. */
+[data-testid="stExpander"] summary, [data-testid="stExpander"] summary p { color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
+[data-testid="stExpander"] summary { opacity: 1; }
+[data-testid="stExpander"] summary:hover p { color: var(--accent); }
 :is(.st-key-librae_strategy_section, .st-key-librae_signal_section) { width: 100%; margin-top: var(--space-3); }
 :is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] { gap: 0 24px; border-bottom: 1px solid var(--border); }
 :is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] label { margin: 0; padding: 10px 0 12px; border-bottom: 2px solid transparent; }

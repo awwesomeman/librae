@@ -748,7 +748,7 @@
         background: { type: "solid", color: "#ffffff" },
         textColor: "#47606d",
         fontFamily: 'Inter, system-ui, -apple-system, "Segoe UI", sans-serif',
-        fontSize: 12,
+        fontSize: 12.5,
         attributionLogo: true,
         panes: { separatorColor: "#e3e9ed" },
       },
@@ -775,7 +775,7 @@
     if (document.fonts && document.fonts.load) {
       const created = chart;
       document.fonts.load("500 12px Inter").then(() => {
-        if (chart === created) chart.applyOptions({ layout: { fontSize: 12 } });
+        if (chart === created) chart.applyOptions({ layout: { fontSize: 12.5 } });
       });
     }
     for (const series of spec.series) {
