@@ -422,6 +422,7 @@ def deployment_history(rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
 
     The curve has the cumulative ``pnl``, and ``growth``: what one unit of money would have become
     had each run gone on with all that the one before it left, so that a restart is no return.
+    ``starts`` marks a time that has only the first point of a run, which measures nothing yet.
     """
     ordered = rows.sort_values(["started_at", "run_id", "ts"])
     if not np.isfinite(ordered["equity"].astype(float)).all():
@@ -453,6 +454,7 @@ def deployment_history(rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     curve = ordered[["ts"]].assign(
         pnl=by_run["equity"].diff().fillna(0).cumsum(),
         growth=growth * ordered["run_id"].map(start),
+        starts=(~ordered["run_id"].duplicated()).groupby(ordered["ts"]).transform("all"),
     )
     return curve.drop_duplicates("ts", keep="last"), runs
 
@@ -469,10 +471,11 @@ def deployment_result(curve: pd.DataFrame, runs: pd.DataFrame) -> dict[str, floa
     """
     capital = float(runs["equity"].iloc[0])
     pnl = curve["pnl"]
-    # A restart can give a day several samples. Its last one includes every run. The first point
+    # A restart can give a day several samples. Its last one includes every run. A day with only
+    # the start of a later run has no return, as a run's own first day has none. The first point
     # stays beside its day's last, as the start of the first return.
     days = pd.to_datetime(curve["ts"], utc=True).dt.normalize()
-    kept = ~days.duplicated(keep="last")
+    kept = ~days.duplicated(keep="last") & ~curve["starts"].groupby(days).transform("all")
     kept.iloc[0] = True
     daily = curve.loc[kept, ["ts"]].assign(equity=curve.loc[kept, "growth"])
     return {
@@ -628,22 +631,28 @@ class ReturnPeriod:
     unknown: str = ""
 
 
-def return_period(timeframes: object, calendars: list[str]) -> ReturnPeriod:
-    """The period of the returns of runs on bars of ``timeframes`` and on ``calendars``.
+def return_period(runs: pd.DataFrame) -> ReturnPeriod:
+    """The period of the returns of ``runs``, their ``RUN_SUBSCRIPTIONS`` rows.
 
     Returns are daily, from each UTC day's last equity. A run on weekly or monthly bars has an
     equity point a week or a month, so its returns are that long: there are 52 or 12 a year, on
     every calendar. Bars of other lengths over a day, and runs whose returns are of different
-    lengths, have no one number a year.
+    lengths or of markets open a different number of days, have no one number a year.
     """
     lengths = {
         to_canonical(each) if interval_to_timedelta(each) > pd.Timedelta(days=1) else "D1"
-        for each in timeframes
+        for each in runs["timeframe"]
     }
     if lengths == {"D1"}:
-        per_year = days_per_year(calendars)
-        unknown = "" if per_year else "No trading calendar recorded"
-        return ReturnPeriod("day", per_year, MIN_RATIO_DAYS, unknown)
+        years = {
+            days_per_year(calendars) for calendars in map(_calendars, runs["primary_subscriptions"])
+        }
+        if None in years:
+            return ReturnPeriod("day", None, MIN_RATIO_DAYS, "No trading calendar recorded")
+        if len(years) > 1:
+            unknown = "Its runs' markets are open a different number of days a year"
+            return ReturnPeriod("day", None, MIN_RATIO_DAYS, unknown)
+        return ReturnPeriod("day", years.pop(), MIN_RATIO_DAYS)
     if lengths == {"W1"}:
         return ReturnPeriod("week", 52, MIN_RATIO_LONGER)
     if lengths == {"MN1"}:
@@ -654,19 +663,20 @@ def return_period(timeframes: object, calendars: list[str]) -> ReturnPeriod:
 
 
 def too_few_returns(count: object, period: ReturnPeriod) -> str | None:
-    """Why ``count`` returns are too few for an annualized ratio; None when they are enough."""
-    if count is None or pd.isna(count) or count >= period.fewest:
+    """Why ``count`` returns are too few for an annualized ratio; None when they are enough, or
+    when no number of them would be."""
+    if not period.per_year or count is None or pd.isna(count) or count >= period.fewest:
         return None
     return f"{int(count)} {period.unit}{'' if count == 1 else 's'}, needs {period.fewest}"
 
 
-def run_calendars(info: pd.DataFrame) -> list[str]:
-    """The trading calendars of a run's primary subscriptions, from its ``RUN_INFO`` row."""
-    if info.empty or not isinstance(info["primary_subscriptions"].iloc[0], list):
+def _calendars(subscriptions: object) -> list[str]:
+    """The trading calendars of a run's primary ``subscriptions``."""
+    if not isinstance(subscriptions, list):
         return []
     return [
         sub["calendar_id"]
-        for sub in info["primary_subscriptions"].iloc[0]
+        for sub in subscriptions
         if isinstance(sub, dict) and isinstance(sub.get("calendar_id"), str)
     ]
 
@@ -991,8 +1001,8 @@ TRADE_EXCURSIONS = f"""
     ) last ON once.versions > once.bars
 """
 
-RUN_TIMEFRAMES = """
-    SELECT run_id, timeframe
+RUN_SUBSCRIPTIONS = """
+    SELECT run_id, timeframe, primary_subscriptions
     FROM backtest_runs
     WHERE run_id = ANY(%s)
 """
@@ -2518,7 +2528,12 @@ def period_risk(curve: pd.DataFrame) -> dict[str, float]:
 
 def daily_risk(daily: pd.DataFrame) -> dict[str, float]:
     """``period_risk`` of the first equity point and each day's last, and how many
-    ``risk_returns`` it is over."""
+    ``risk_returns`` it is over.
+
+    A run that continues another starts a microsecond before the bar that one ended on, which it
+    may decide again: the two points are of one time, and the later one counts.
+    """
+    daily = daily[~pd.to_datetime(daily["ts"], utc=True).dt.ceil("ms").duplicated(keep="last")]
     values = daily["equity"].astype(float).to_numpy()
     solvent = solvent_length(values) if np.isfinite(values).all() else 0
     return {**period_risk(daily), "risk_returns": max(solvent - 1, 0)}

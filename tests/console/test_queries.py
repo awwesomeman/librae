@@ -16,7 +16,7 @@ from librae.core.metrics import compute_trade_lifecycle_outcomes
 from librae.core.utils import interval_to_timedelta
 
 from tests.console import signal_reference
-from tests.console.sample_data import equity_drawdowns
+from tests.console.sample_data import equity_drawdowns, subscriptions
 from tests.console.signal_samples import sample
 from tests.signal_outcome_contract import (
     SIGNAL_OUTCOME_LONG_FRACTIONS,
@@ -2589,12 +2589,51 @@ def test_deployment_result_measures_every_run_against_the_first_runs_capital() -
     # Run a +100, run b −300, run c has not moved: −200 on 1,000 of initial capital.
     assert result["net_pnl"] == pytest.approx(-200)
     assert result["total_return"] == pytest.approx(-0.2)
-    # Each run's daily returns are on its own equity: +10%, −6% and 0. The 5,000 that run b
-    # starts with is no return.
-    daily = np.array([0.1, -0.06, 0.0])
+    # Each run's daily returns are on its own equity: +10% and −6%. What a run starts with is no
+    # return: not the 5,000 of run b, and not the only point of run c.
+    daily = np.array([0.1, -0.06])
     assert result["period_sharpe"] == pytest.approx(daily.mean() / daily.std(ddof=1))
-    assert result["period_sortino"] == pytest.approx(daily.mean() / np.sqrt(0.06**2 / 3))
-    assert result["risk_returns"] == 3
+    assert result["period_sortino"] == pytest.approx(daily.mean() / np.sqrt(0.06**2 / 2))
+    assert result["risk_returns"] == 2
+
+
+@pytest.mark.parametrize(("step", "gap"), [("D", 0), ("D", 1), ("7D", 0)])
+@pytest.mark.parametrize("continued", [False, True])
+def test_a_restart_adds_no_return_of_its_own(step, gap, continued) -> None:
+    """A run on daily or weekly bars has one point a bar, so a later run's first is alone."""
+    moves = [0.02, -0.01, 0.04, 0.03]
+    bar = pd.Timedelta(step if step[0].isdigit() else f"1{step}")
+    first = pd.Timestamp("2026-01-05", tz="UTC")
+    left = [100.0, 102.0, 102.0 * 0.99]
+    if continued:
+        # From the equity and the bar the first run ended on, as ``save_run_continuation`` writes.
+        opening, start = left[-1], first + 2 * bar - pd.Timedelta(microseconds=1)
+        times = [start, *(first + (3 + gap + number) * bar for number in range(2))]
+    else:
+        opening = 100.0
+        times = [first + (3 + gap + number) * bar for number in range(3)]
+    taken = [opening, opening * 1.04, opening * 1.04 * 1.03]
+    rows = pd.DataFrame(
+        {
+            "run_id": ["a"] * 3 + ["b"] * 3,
+            "continued_from": [None] * 3 + ["a" if continued else None] * 3,
+            "started_at": [first] * 3 + [first + 3 * bar] * 3,
+            "ended_at": pd.NaT,
+            "ts": [first, first + bar, first + 2 * bar, *times],
+            "equity": left + taken,
+        }
+    )
+    result = queries.deployment_result(*queries.deployment_history(rows))
+    returns = np.array(moves)
+    assert result["risk_returns"] == 4
+    assert result["period_sharpe"] == pytest.approx(returns.mean() / returns.std(ddof=1))
+
+
+def test_the_bar_a_run_took_over_on_and_decided_again_is_no_return() -> None:
+    bar = pd.Timestamp("2026-01-05", tz="UTC")
+    times = [bar - pd.Timedelta(microseconds=1), bar, bar + pd.Timedelta(days=1)]
+    daily = pd.DataFrame({"ts": times, "equity": [100.0, 100.0, 104.0]})
+    assert queries.daily_risk(daily)["risk_returns"] == 1
 
 
 def _single_run(equity: list[float]) -> pd.DataFrame:
@@ -2937,20 +2976,19 @@ def test_backtest_ratios_come_from_daily_returns_of_the_whole_run() -> None:
 
 
 def test_ratios_annualize_daily_figures_by_the_trading_days_of_the_runs_calendars() -> None:
-    info = pd.DataFrame(
-        {"primary_subscriptions": [[{"calendar_id": "XTAIFEX"}, {"calendar_id": "SIFMA_US"}]]}
-    )
-    assert queries.days_per_year(queries.run_calendars(info)) == 252
+    assert queries.days_per_year(["XTAIFEX", "SIFMA_US"]) == 252
     # A market open every day gives the run a daily return every day of the year.
     assert queries.days_per_year(["XTAIFEX", "24/7"]) == 365
     assert queries.days_per_year([]) is None
     daily = {"period_sharpe": 0.1, "period_sortino": 0.2}
-    exchange = queries.return_period(["H1", "M5", "D1"], ["XTAIFEX"])
+    exchange = queries.return_period(
+        subscriptions(("H1", "XTAIFEX"), ("M5", "XNYS"), ("D1", "XTAIFEX"))
+    )
     assert (exchange.unit, exchange.per_year, exchange.fewest) == ("day", 252, 60)
     assert queries.annualized(daily, exchange) == pytest.approx(
         {"sharpe": 0.1 * np.sqrt(252), "sortino": 0.2 * np.sqrt(252)}
     )
-    unknown = queries.return_period(["H1"], [])
+    unknown = queries.return_period(subscriptions(("H1", None)))
     assert unknown.per_year is None and unknown.unknown == "No trading calendar recorded"
     assert all(np.isnan(v) for v in queries.annualized(daily, unknown).values())
     # Under sixty days both are withheld, and one place says so.
@@ -2961,6 +2999,11 @@ def test_ratios_annualize_daily_figures_by_the_trading_days_of_the_runs_calendar
     assert queries.too_few_returns(None, exchange) is None
     assert queries.too_few_returns(59, exchange) == "59 days, needs 60"
     assert queries.too_few_returns(1, exchange) == "1 day, needs 60"
+    # A deployment whose runs trade by different years has no one of them, whichever is chosen.
+    mixed = queries.return_period(subscriptions(("H1", "XTAIFEX"), ("H1", "24/7")))
+    assert mixed.per_year is None and "different number of days" in mixed.unknown
+    assert np.isnan(queries.annualized(daily, mixed)["sharpe"])
+    assert queries.too_few_returns(10, mixed) is None
     # The days a ratio rests on: daily returns after the first point, or daily P&L changes.
     times = pd.date_range("2026-11-01", periods=5, freq="D", tz="UTC")
     curve = pd.DataFrame({"ts": times, "equity": [100.0, 101, 99, 102, 103]})
@@ -2983,7 +3026,7 @@ def test_weekly_and_monthly_returns_are_annualized_as_what_they_are(
     ts = pd.date_range("2024-01-01", periods=105, freq=f"{days}D", tz="UTC")
     curve = pd.DataFrame({"ts": ts, "equity": 100 * np.cumprod(np.r_[1, 1 + moves])})
     result = queries.backtest_result(curve, 100.0, curve["equity"].iloc[-1], None)
-    period = queries.return_period([timeframe], ["24/7"])
+    period = queries.return_period(subscriptions((timeframe, "24/7")))
     assert result["risk_returns"] == 104
     expected = moves.mean() / moves.std(ddof=1) * np.sqrt(per_year)
     assert queries.annualized(result, period)["sharpe"] == pytest.approx(expected)
@@ -2991,9 +3034,10 @@ def test_weekly_and_monthly_returns_are_annualized_as_what_they_are(
     assert queries.too_few_returns(30, period) is None
     # Neither other lengths over a day nor a mix of lengths has one number of returns a year.
     for mixed in ([timeframe, "H1"], ["W2"], ["D3"]):
-        assert np.isnan(
-            queries.annualized(result, queries.return_period(mixed, ["24/7"]))["sharpe"]
-        )
+        period = queries.return_period(subscriptions(*((each, "24/7") for each in mixed)))
+        assert np.isnan(queries.annualized(result, period)["sharpe"])
+        # And no number of them would do, so none is asked for.
+        assert queries.too_few_returns(10, period) is None
 
 
 def test_buckets_are_fixed_lengths_in_seconds_whatever_the_session_time_zone() -> None:

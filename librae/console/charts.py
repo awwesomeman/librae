@@ -688,9 +688,7 @@ def excursions(trades: pd.DataFrame) -> go.Figure:
         )
     _plain(fig, height=300)
     fig.update_layout(legend={"orientation": "h", "y": 1.02, "yanchor": "bottom", "x": 0})
-    fig.update_xaxes(
-        title_text="MAE: worst move against the entry", tickformat="~%", rangemode="tozero"
-    )
+    fig.update_xaxes(title_text="MAE: largest open loss", tickformat="~%", rangemode="tozero")
     fig.update_yaxes(title_text="Net return per trade", tickformat="~%", zerolinecolor="#c2ccd2")
     return fig
 

@@ -233,7 +233,7 @@ def run_results(run_id: str, account_id: str, drawdown: object) -> dict[str, flo
         None if latest.empty else float(latest["equity"].iloc[0]),
         drawdown,
     )
-    _annualize(result, run_id)
+    _annualize(result, [run_id])
     return result
 
 
@@ -271,8 +271,7 @@ def _trades(
 def _excursions(trades: pd.DataFrame) -> tuple[pd.DataFrame, str]:
     """``trades`` with their MAE and MFE where they can be read, and why not where they cannot."""
     runs = trades["held_by"].explode().dropna().unique().tolist()
-    timeframes = db.query(queries.RUN_TIMEFRAMES, (runs,))
-    params, bars = queries.excursion_params(trades, timeframes)
+    params, bars = queries.excursion_params(trades, db.query(queries.RUN_SUBSCRIPTIONS, (runs,)))
     if params is None:
         return queries.with_excursions(trades, _NO_EXCURSIONS), ""
     if bars > queries.MAX_EXCURSION_BARS:
@@ -330,12 +329,9 @@ def _trade_figures(
     return trades
 
 
-def _annualize(kpi: dict, run_id: str, runs: pd.DataFrame | None = None) -> None:
-    """Add the annualized ratios, from the trading calendars the run subscribed to and the bars it
-    ran on, or all of a deployment's ``runs`` did."""
-    info = db.query(queries.RUN_INFO, (run_id,))
-    timeframes = (info if runs is None else runs)["timeframe"].unique()
-    kpi["return_period"] = queries.return_period(timeframes, queries.run_calendars(info))
+def _annualize(kpi: dict, run_ids: list[str]) -> None:
+    """Add the annualized ratios, from the bars and trading calendars of the runs they are of."""
+    kpi["return_period"] = queries.return_period(db.query(queries.RUN_SUBSCRIPTIONS, (run_ids,)))
     kpi.update(queries.annualized(kpi, kpi["return_period"]))
 
 
@@ -633,7 +629,7 @@ def _deployment_results(selected: common.Selection, rows: pd.DataFrame) -> None:
     trades = _trade_figures(
         kpi, runs.index.tolist(), account, "deployment", deployment=(runs, segment.later)
     )
-    _annualize(kpi, selected.run["run_id"], runs)
+    _annualize(kpi, runs.index.tolist())
     _results(kpi, selected.currency, deployment=True)
     if not curve["pnl"].astype(float).any():
         ui.section_header(
@@ -653,7 +649,7 @@ def _deployment_results(selected: common.Selection, rows: pd.DataFrame) -> None:
 
 
 def _excursion_chart(trades: pd.DataFrame, key: str) -> None:
-    """Each closed trade's worst move against it while held, against its net return."""
+    """Each closed trade's largest open loss while held, against its net return."""
     measured = trades.dropna(subset=["mae"])
     # The figure's own colours, not the Streamlit theme's: a dark theme's light text would
     # vanish on the console's white charts.

@@ -4733,6 +4733,8 @@ def _hover_rule_violations(text: str) -> list[str]:
 def test_every_column_and_metric_hover_follows_the_hover_format() -> None:
     from librae.console.views import events, performance, positions, runs
 
+    from tests.console.sample_data import subscriptions
+
     helps = [
         config["help"]
         for module in (events, performance, positions, runs)
@@ -4757,16 +4759,17 @@ def test_every_column_and_metric_hover_follows_the_hover_format() -> None:
             performance._ratio_tip(name, kpi, deployment=deployment)
             for name in ("Sharpe", "Sortino")
             for deployment in (False, True)
-            for timeframes, calendars in (
-                (["H1"], ["24/7"]),
-                (["H1"], ["XNYS"]),
-                (["H1"], []),
-                (["W1"], []),
-                (["MN1", "D1"], []),
+            for runs in (
+                [("H1", "24/7")],
+                [("H1", "XNYS")],
+                [("H1", None)],
+                [("H1", "XNYS"), ("H1", "24/7")],
+                [("W1", None)],
+                [("MN1", None), ("D1", None)],
             )
             for kpi in (
                 {
-                    "return_period": queries.return_period(timeframes, calendars),
+                    "return_period": queries.return_period(subscriptions(*runs)),
                     "risk_returns": count,
                 }
                 for count in (12, 900)

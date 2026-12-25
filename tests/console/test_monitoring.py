@@ -89,7 +89,7 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
     events = preview_query(queries.TRADE_EVENTS, (["second", current], "USD-main", 0))
     trades = queries.pooled_trades(events, events.iloc[:0])
     params, _ = queries.excursion_params(
-        trades, preview_query(queries.RUN_TIMEFRAMES, (["second", current],))
+        trades, preview_query(queries.RUN_SUBSCRIPTIONS, (["second", current],))
     )
     trades = queries.with_excursions(trades, preview_query(queries.TRADE_EXCURSIONS, params))
     stats = queries.trade_stats(trades) | queries.excursion_stats(trades)
@@ -432,7 +432,10 @@ def test_backtest_results_cover_the_whole_run_whatever_resolution_the_chart_draw
     # Drawdown is the stored summary's, over every equity point; the ratios use daily returns.
     stored = query(queries.PERFORMANCE, ("run-trend-backtest", "USD-main"))
     assert rows["Max drawdown"] == f"{stored['max_drawdown'].iloc[0]:.2%}"
-    risk = queries.annualized(queries.period_risk(daily), queries.return_period(["H1"], ["24/7"]))
+    risk = queries.annualized(
+        queries.period_risk(daily),
+        queries.return_period(query(queries.RUN_SUBSCRIPTIONS, (["run-trend-backtest"],))),
+    )
     assert rows["Sharpe (ann.)"] == f"{risk['sharpe']:.2f}"
     assert rows["Sortino (ann.)"] == f"{risk['sortino']:.2f}"
     assert _tips(app)["Sharpe (ann.)"].endswith(f"Days used: {len(daily) - 1}")

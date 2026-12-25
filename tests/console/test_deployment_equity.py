@@ -259,8 +259,8 @@ def _page(
             )
         if sql == queries.PERFORMANCE:
             return pd.DataFrame()
-        if sql == queries.RUN_INFO:
-            return query(sql, ("run-trend",))
+        if sql == queries.RUN_SUBSCRIPTIONS:
+            return query(sql, params)
         raise AssertionError(f"unexpected read: {sql}")
 
     monkeypatch.setattr(db, "query", read)

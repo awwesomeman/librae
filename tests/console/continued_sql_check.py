@@ -298,8 +298,8 @@ def _read_excursions(cursor: object, positions: list[pd.DataFrame], runs: list[s
     trades = queries.pooled_trades(
         events, pd.DataFrame(), pd.DataFrame({"origin": runs[0]}, index=runs)
     )
-    cursor.execute(queries.RUN_TIMEFRAMES, (runs,))
-    timeframes = pd.DataFrame(cursor.fetchall(), columns=["run_id", "timeframe"])
+    cursor.execute(queries.RUN_SUBSCRIPTIONS, (runs,))
+    timeframes = pd.DataFrame(cursor.fetchall(), columns=[each.name for each in cursor.description])
     params, _ = queries.excursion_params(trades, timeframes)
     cursor.execute(queries.TRADE_EXCURSIONS, params)
     rows = pd.DataFrame(cursor.fetchall(), columns=["stretch", "bars", "low", "high"])

@@ -298,7 +298,8 @@ measure, the worst fall from the highest equity so far as a share of that high, 
 every equity point of the runs (`queries.EQUITY_DRAWDOWNS`); the chart, at daily
 closes, can miss it. Sharpe and Sortino
 use daily returns, as a backtest's do (zero risk-free rate and target). Each run's are on
-its own equity and are linked over redeploys, so capital a new run starts with is no return: a
+its own equity and are linked over redeploys, so neither capital a new run starts with nor a day
+with only its first equity point is a return: a
 time-weighted return treats money paid in or out the same way (CFA Institute, [*GIPS Guidance
 Statement on Calculation Methodology*](https://www.gipsstandards.org/wp-content/uploads/2021/03/calculation_methodology_gs_2011.pdf)).
 A deployment of one run has the ratios Settings gives that run. They stop at the last
@@ -387,15 +388,18 @@ included.
 Sharpe (ann.) and Sortino (ann.) are the ratio of daily returns times the square root of
 how many of them a year holds: 252 for a run on exchange calendars (TAIFEX, US),
 365 when any of its markets trades every day (24/7 crypto), from the trading
-calendars of the run's primary subscriptions
-(`trading_calendar.trading_days_per_year`). The square-root rule holds for
+calendars of the run's primary subscriptions, or of all a deployment's runs
+(`trading_calendar.trading_days_per_year`). Days are UTC days: a market whose session crosses
+00:00 UTC, such as US after-hours trading in winter, gets more of them than it has trading days,
+so its ratios count too many returns, which are partly of the same session. The square-root rule holds for
 returns independent from one period to the next (Lo, "The Statistics of Sharpe
 Ratios", *Financial Analysts Journal* 58(4), 2002); an intraday run's per-bar
 returns are not, so scaling their ratio by bars per year misstates it. Daily
 aggregation is what makes runs of any timeframe comparable. A run on weekly or
 monthly bars has one equity point a week or a month, so its returns are that long and
 annualized by 52 or 12; other bars longer than a day, or a deployment whose runs changed
-between such lengths, get no annualized ratio (`queries.return_period`). The hover gives the
+between such lengths or between markets of 252 and 365 days, get no annualized ratio
+(`queries.return_period`), and the tile does not count what is missing. The hover gives the
 number of returns used; under `queries.MIN_RATIO_DAYS` days, or `queries.MIN_RATIO_LONGER`
 weeks or months, the tile says so instead of a ratio. Both limits are the console's own
 choices. The Overview's Max drawdown of a backtest is the stored one

@@ -356,6 +356,20 @@ def long_bars(start: object, end: object) -> pd.DataFrame:
     )
 
 
+def subscriptions(*runs: tuple[str, str | None], run_ids: list[str] | None = None) -> pd.DataFrame:
+    """``RUN_SUBSCRIPTIONS`` of runs of one symbol, each a timeframe and calendar, if recorded."""
+    return pd.DataFrame(
+        {
+            "run_id": run_ids or [f"r{number}" for number in range(len(runs))],
+            "timeframe": [timeframe for timeframe, _ in runs],
+            "primary_subscriptions": [
+                None if calendar_id is None else [{"calendar_id": calendar_id}]
+                for _, calendar_id in runs
+            ],
+        }
+    )
+
+
 @functools.cache
 def _long_events(end: pd.Timestamp) -> pd.DataFrame:
     """One long trade each weekday, in at 07:00 UTC and out at 20:00, every day of the run."""
@@ -536,8 +550,8 @@ def _long_query(sql: str, params: tuple) -> pd.DataFrame | None:
         return event_page(_long_events(end), sql, params)
     if sql == queries.TRADE_EVENTS:
         return _long_events(end).assign(run_id=LONG_RUN, contract=None)
-    if sql == queries.RUN_TIMEFRAMES:
-        return pd.DataFrame({"run_id": [LONG_RUN], "timeframe": ["M1"]})
+    if sql == queries.RUN_SUBSCRIPTIONS:
+        return subscriptions(("M1", "XTAIFEX"), run_ids=[LONG_RUN])
     if sql in (queries.FINANCING_CASH_FLOWS, queries.OPEN_POSITIONS, queries.RUN_DATA_GAPS):
         frame = query(sql, ("run-backtest", *params[1:]))
         return frame.iloc[:0] if sql != queries.RUN_DATA_GAPS else frame.assign(data_gaps=None)
@@ -1147,13 +1161,14 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
         )[["run_id", "symbol", "ts", "calendar_id", "session_mode"]]
     if sql == queries.TRADE_EVENTS:
         return events.assign(run_id=params[0][0], contract=None)
-    if sql == queries.RUN_TIMEFRAMES:
-        return pd.DataFrame({"run_id": params[0], "timeframe": "H1"})
+    if sql == queries.RUN_SUBSCRIPTIONS:
+        return subscriptions(*[("H1", "24/7")] * len(params[0]), run_ids=params[0])
     if sql == queries.TRADE_EXCURSIONS:
-        return trade_excursions(
-            params,
-            lambda run_id, symbol, start, end: eth_bars if symbol == "ETHUSDT" else long_bars,
-        )
+        stored = {
+            symbol: held.assign(available_at=held["ts"] + pd.Timedelta(hours=1))
+            for symbol, held in (("ETHUSDT", eth_bars), ("BTCUSDT", long_bars))
+        }
+        return trade_excursions(params, lambda run_id, symbol, start, end: stored[symbol])
     if sql == queries.TRADE_FINANCING:
         return financing.iloc[:0].assign(run_id=None)
     if sql == queries.POSITION_EVENTS:
