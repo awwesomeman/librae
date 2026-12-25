@@ -10,6 +10,8 @@ from collections.abc import Callable
 from datetime import date
 from html import unescape
 from pathlib import Path
+from types import SimpleNamespace
+from xml.etree.ElementTree import Element, fromstring
 
 import numpy as np
 import pandas as pd
@@ -168,12 +170,10 @@ def test_strategy_sections_keep_account_data_and_charts_available(section, monke
     assert _title(app)
     assert app.dataframe or app.get("component_instance")
     if section == "Performance":
-        pos = next(c for c in app.caption if "open position" in c.value)
-        assert "this run's own equity, 113,200 USD" in pos.proto.help
+        assert "this run's own equity, 113,200 USD" in _finding(app, "Exposure").tip
         app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
         assert not app.exception
-        pos = next(c for c in app.caption if "open position" in c.value)
-        assert "this run's own equity, 25,000 USD" in pos.proto.help
+        assert "this run's own equity, 25,000 USD" in _finding(app, "Exposure").tip
 
 
 @pytest.mark.parametrize("signal", [False, True])
@@ -551,6 +551,44 @@ def _figure_rows(app: AppTest) -> list[list[list[str]]]:
         ]
         for body in tables
     ]
+
+
+def _findings(app: AppTest) -> list[SimpleNamespace]:
+    """Every heading's line and every line on its own, in page order: the heading's ``title``
+    (None on its own) and its hover ``about``, then the line's ``text``, its hover ``tip``, the
+    muted ``more``, and whether it is ``clear``."""
+
+    def hovered(node: Element | None) -> tuple[str | None, str]:
+        if node is None:
+            return None, ""
+        button, tip = node.find(".//button"), node.find(".//span[@role='tooltip']")
+        return (node if button is None else button).text, "" if tip is None else tip.text
+
+    lines = []
+    for element in app.get("html"):
+        body = element.proto.body
+        if '<div class="section-heading' in body or body.startswith('<p class="section-line'):
+            tree = fromstring(body)
+            line = tree if tree.tag == "p" else tree.find("p")
+            title, about = hovered(next((n for n in tree.iter() if n.tag in ("h2", "h3")), None))
+            text, tip = hovered(line)
+            lines.append(
+                SimpleNamespace(
+                    title=title,
+                    about=about,
+                    text=text or "",
+                    tip=tip,
+                    more="" if line is None else line.findtext("span[@class='more']", ""),
+                    clear=line is not None and "unsure" not in line.get("class"),
+                )
+            )
+    return lines
+
+
+def _finding(app: AppTest, title: str) -> SimpleNamespace:
+    """The line under the heading ``title``."""
+    (line,) = [line for line in _findings(app) if line.title == title]
+    return line
 
 
 def _page_text(app: AppTest) -> str:
@@ -3164,7 +3202,8 @@ def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch)
     app.run()
     assert not app.exception
     bodies = [e.proto.body for e in app.get("html")]
-    strips = [b for b in bodies if 'class="kpis"' in b and "Avg MAE" not in b]
+    others = ("Avg MAE", "Open Positions")
+    strips = [b for b in bodies if 'class="kpis"' in b and not any(tile in b for tile in others)]
     assert not any("results-grid" in b for b in bodies)
     assert app.radio(key=common.SECTION_KEY).value == "Performance"
     assert all("kpi-group" not in strip and "kpi-group-title" not in strip for strip in strips)
@@ -3195,21 +3234,14 @@ def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch)
         assert icon.text == "ⓘ" and icon.get("aria-label").startswith(f"Help for {label}. ")
     tips = [tip for tree in trees for tip in tree.findall(".//span[@role='tooltip']")]
     assert len(tips) == len(labels) and all(tip.text for tip in tips)
-    if mode == "backtest":
-        assert [m.label for m in app.metric] == [
-            "Equity (USD)",
-            "Open Positions",
-            "Unrealized P&L",
-            "Initial Margin",
-        ]
-        assert all(metric.help for metric in app.metric)
-    else:
-        assert not app.metric
+    # What a backtest still held at its end is a row of its own; its equity is above the tiles.
+    held = [b for b in bodies if 'class="kpis"' in b and "Open Positions" in b]
+    assert len(held) == (1 if mode == "backtest" else 0) and not app.metric
+    if mode != "backtest":
         assert not any(">Current run<" in b for b in bodies)
-        pos = next(c for c in app.caption if "open position" in c.value)
-        assert "initial margin" in pos.value and pos.proto.help
+        line = _finding(app, "Exposure")
+        assert "initial margin" in line.more and line.tip
     assert len(labels) == len(set(labels))
-    assert not [m for m in app.metric if m.label in labels]
 
     app.radio(key=common.SECTION_KEY).set_value("Positions").run()
     assert not any('class="kpis"' in e.proto.body for e in app.get("html"))
@@ -3433,7 +3465,7 @@ def test_events_closed_trades_refuse_show_the_reason_and_leave_the_page_readable
         assert any("closed trades cannot be built" in info.value for info in app.info)
         # The equity and exposure charts still draw beside the refused trades.
         assert len(app.get("component_instance")) >= 2
-        assert any("open position" in c.value for c in app.caption)
+        assert "open position" in _finding(app, "Exposure").text
     else:
         assert "event_type" in app.dataframe[-1].value.columns
 
@@ -3465,7 +3497,8 @@ def test_position_events_page_through_every_fill_newest_first(monkeypatch) -> No
     fills = _long_events(LONG_END).iloc[::-1].reset_index(drop=True)
     assert len(fills) > queries.HISTORY_ROWS / 10
     notes = " ".join(e.proto.body for e in app.get("html") if "field-note" in e.proto.body)
-    assert f"1–100 of {len(fills):,}, newest first" in notes
+    assert f"1–100 of {len(fills):,}<" in notes
+    assert _finding(app, "Position Events").more == "newest first"
     table = app.dataframe[-1].value
     assert list(table["ts"]) == list(fills["ts"].iloc[:100])
     pages = [(sql, p) for sql, p in reads if sql == queries.POSITION_EVENT_PAGE]
@@ -3884,14 +3917,43 @@ def test_cards_note_positions_only_where_they_are_monitored(monkeypatch) -> None
     assert "Flat" not in card("Mean Reversion") and " position" not in card("Mean Reversion")
 
 
-def test_card_notes_wrap_and_the_row_opens_on_the_chosen_card() -> None:
+def test_card_notes_wrap() -> None:
     from librae.console import ui
 
     css = (Path(ui.__file__).parent / "style.css").read_text()
     notes = re.search(r"(?m)^\.card-notes \{([^}]*)\}", css).group(1)
     assert "white-space: normal" in notes and "ellipsis" not in notes
-    chosen = re.search(r"(?m)^[^\n]*cardbox_\"\]:has\(\.is-selected\) \{([^}]*)\}", css).group(1)
-    assert "scroll-initial-target: nearest" in chosen
+
+
+def test_the_row_of_cards_scrolls_to_the_chosen_one_and_only_for_another_choice(
+    monkeypatch,
+) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+
+    def scroll(app: AppTest) -> str:
+        assert not app.exception
+        (script,) = [e.proto for e in app.get("html") if "scrollBy" in e.proto.body]
+        assert script.unsafe_allow_javascript
+        return script.body
+
+    def place(app: AppTest, mode: str, name: str) -> str:
+        labels = [
+            b.label for b in app.button if (b.key or "").startswith(f"librae_cardpick_{mode}")
+        ]
+        return f'librae_cardbox_{mode}_{labels.index(name)}"]'
+
+    app = _strategy_app().run()
+    first = scroll(app)
+    assert place(app, "sim", "Momentum Trend") in first
+    # The browser runs a script again only where its text differs, so a refresh moves nothing.
+    assert scroll(app.run()) == first
+    app.button(key="librae_cardpick_sim_1").click().run()
+    chosen = app.session_state[common.STRATEGY_KEY]
+    assert chosen != "Momentum Trend" and place(app, "sim", chosen) in scroll(app) != first
 
 
 def test_each_mode_shows_one_card_per_strategy_that_has_a_run_of_it(monkeypatch) -> None:
@@ -4073,8 +4135,7 @@ def test_a_single_account_is_plain_text_and_several_keep_their_selector(monkeypa
         '<span class="field-label">Account</span><span class="field-value">USD-main · USD</span>'
         in "".join(e.proto.body for e in app.get("html"))
     )
-    pos = next(c for c in app.caption if "open position" in c.value)
-    assert "this run's own equity, 113,200 USD" in pos.proto.help
+    assert "this run's own equity, 113,200 USD" in _finding(app, "Exposure").tip
 
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app().run()

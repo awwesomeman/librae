@@ -814,3 +814,19 @@ def test_a_distribution_names_its_bars_and_outline_and_marks_what_lies_beyond() 
 
     alone = charts.signal_distribution(queries.distribution(signals, usual[:0]), compared=False)
     assert [each.name for each in alone.data] == ["With signal"]
+
+
+def test_exposure_lines_that_coincide_are_one_line_that_names_them_all() -> None:
+    def drawn(gross: list[float], net: list[float], largest: list[float]) -> list[str]:
+        ts = pd.date_range("2026-03-01", periods=len(gross), freq="h", tz="UTC")
+        frame = pd.DataFrame(
+            {"ts": ts, "gross_exposure": gross, "net_exposure": net, "concentration": largest}
+        )
+        spec = charts.exposure(frame)
+        return [] if spec is None else [series["name"] for series in spec["series"]]
+
+    assert drawn([0.0, 0.5], [0.0, 0.5], [0.0, 0.5]) == ["Gross = Net = Largest"]
+    assert drawn([0.0, 0.5], [0.0, -0.5], [0.0, 0.5]) == ["Gross = Largest", "Net"]
+    assert drawn([0.6, 0.5], [0.2, 0.1], [0.4, 0.3]) == ["Gross", "Net", "Largest"]
+    # Nothing was held at any of these closes, so there is nothing to draw.
+    assert drawn([0.0, 0.0], [0.0, 0.0], [0.0, 0.0]) == []

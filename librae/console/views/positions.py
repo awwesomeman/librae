@@ -203,15 +203,21 @@ def _chosen_trade(key: str, table: pd.DataFrame) -> pd.Series | None:
 
 def render(selected: common.Selection) -> None:
     if selected.account_id is None:
-        st.info("This run has not written an equity curve yet.")
+        common.no_equity(selected.run)
         return
-    _open_positions(selected.run["run_id"], selected.account_id, selected.run["mode"])
+    if selected.run["mode"] in ("sim", "live"):
+        # The results on Performance are of all the runs of its deployment.
+        ui.finding(
+            ui.Finding("This run only", "for an earlier one, choose it under Run", clear=False)
+        )
+    _open_positions(selected.run, selected.account_id)
     _fills(selected)
 
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
 @common.says_when_unread("The open positions")
-def _open_positions(run_id: str, account_id: str, mode: str) -> None:
+def _open_positions(run: pd.Series, account_id: str) -> None:
+    run_id = run["run_id"]
     latest = db.query(queries.LATEST_EQUITY, (run_id, account_id))
     marks = db.query(queries.LATEST_MARKS, (run_id,))
     snapshot = queries.position_snapshot(
@@ -219,14 +225,19 @@ def _open_positions(run_id: str, account_id: str, mode: str) -> None:
         marks,
         float(latest["equity"].iloc[0]) if not latest.empty else None,
     )
-    ui.section_header("Open Positions", "Marked to the latest stored bar")
-    if snapshot.empty:
-        st.info("Flat: no open position.")
-    else:
+    ui.section_header(
+        "Open Positions",
+        ui.Finding("No open position", clear=False)
+        if snapshot.empty
+        else ui.Finding("Marked to the latest stored bar"),
+    )
+    if not snapshot.empty:
         shown = _in_percent(_without_empty(snapshot, _MARGIN_COLUMNS), "weight", "mtm_return")
         st.dataframe(shown, column_config=_SNAPSHOT_COLUMNS, hide_index=True, placeholder="")
         if snapshot["market_price"].isna().any():
-            st.caption(f"A position without a mark has no stored bar. {common.missing_bars(mode)}")
+            st.caption(
+                f"A position without a mark has no stored bar. {common.missing_bars(run['mode'])}"
+            )
 
 
 def _held(run_id: str, account_id: str, symbol: str, marks: pd.DataFrame) -> pd.Series | None:
@@ -236,6 +247,28 @@ def _held(run_id: str, account_id: str, symbol: str, marks: pd.DataFrame) -> pd.
     )
     held = snapshot[snapshot["symbol"] == symbol]
     return None if held.empty else held.iloc[0]
+
+
+_CLOSED_TRADES = "newest first · select a row to chart that trade"
+_PRICE_AND_FILLS = ui.tip(
+    "The run's fills on its price bars",
+    "Drag to pan, scroll to zoom: a closer view loads finer bars",
+    "Bars longer than the run's own are built from them; a fill sits on the bar that holds it",
+)
+
+
+def _subject(trade: pd.Series | None, held: pd.Series | None) -> ui.Finding | str:
+    """What the price chart is of: the trade chosen in the table, else the open position."""
+    if trade is not None:
+        when = f"{tz.local(trade['entry_at']):%Y-%m-%d %H:%M}"
+        return ui.Finding(
+            f"{str(trade['side']).capitalize()} trade entered {when}, returned "
+            f"{trade['net_return']:+.2%}",
+            "clear its row below for the newest bars",
+        )
+    if held is None:
+        return ""
+    return f"{str(held['side']).capitalize()} since {tz.local(held['entry_at']):%Y-%m-%d %H:%M}"
 
 
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
@@ -267,7 +300,7 @@ def _fills(selected: common.Selection) -> None:
     with st.container(
         horizontal=True, vertical_alignment="center", gap="medium", key="librae_fills_head"
     ):
-        ui.section_header("Price And Fills", inline=True)
+        ui.section_header("Price And Fills", inline=True, explanation=_PRICE_AND_FILLS)
         if len(symbols) > 1:
             ui.control_label("Symbol")
             symbol = st.selectbox(
@@ -304,6 +337,9 @@ def _fills(selected: common.Selection) -> None:
     else:
         # A chosen trade is the subject, so the open position matters only on the latest view.
         held = None if trade is not None else _held(run_id, account_id, symbol, marks)
+        subject_line = _subject(trade, held)
+        if subject_line:
+            ui.finding(subject_line)
         newest = marks.loc[marks["symbol"] == symbol, "ts"].max()
         chosen = st.session_state.get(f"librae_positions_bars_{run_id}")
         override = None if chosen in (None, common.AUTO) else chosen
@@ -373,23 +409,17 @@ def _fills(selected: common.Selection) -> None:
                 charts.zoomable(spec, resolution, bounds, finer_below=finer, request=request),
                 key=key,
             )
-            built = (
-                f"{resolution} bars built from the run's {timeframe} bars, in UTC-aligned "
-                "buckets; each fill sits on the bar that holds it. "
-                if resolution != timeframe
-                else ""
-            )
-            st.caption(f"{built}Drag to pan, scroll to zoom: a closer view loads finer bars.")
 
-    ui.section_header(
-        "Closed Trades",
-        f"{symbol + ' · ' if symbol else ''}Newest first; select a row to chart that trade",
-    )
-    if refused is not None:
-        st.error(queries.trades_refused(refused))
-    elif table.empty:
-        st.info("No closed trades yet.")
+    if refused is not None or table.empty:
+        none = "" if refused is not None else ui.Finding("No closed trades", clear=False)
+        ui.section_header("Closed Trades", none)
+        if refused is not None:
+            st.error(queries.trades_refused(refused))
     else:
+        ui.section_header(
+            "Closed Trades",
+            ui.Finding(symbol or "", "newest first · select a row to chart that trade"),
+        )
         st.dataframe(
             _in_percent(table, "net_return"),
             column_config=_TRADE_COLUMNS,
@@ -400,20 +430,20 @@ def _fills(selected: common.Selection) -> None:
             selection_mode="single-row",
         )
 
-    ui.section_header("Position Events", symbol or "")
-    if symbol is None:
-        st.info("No fills recorded for this account.")
-        return
-    _event_page(run_id, account_id, symbol)
-
-
-def _event_page(run_id: str, account_id: str, symbol: str) -> None:
-    """One page of the symbol's fills, newest first, read from the database page by page."""
     params = (run_id, account_id, symbol)
-    total = int(db.query(queries.POSITION_EVENT_COUNT, params)["events"].iloc[0])
+    total = 0
+    if symbol is not None:
+        total = int(db.query(queries.POSITION_EVENT_COUNT, params)["events"].iloc[0])
     if not total:
-        st.info(f"No fills recorded for {symbol}.")
+        ui.section_header("Position Events", ui.Finding("No fills", clear=False))
         return
+    ui.section_header("Position Events", ui.Finding(symbol, "newest first"))
+    _event_page(params, total)
+
+
+def _event_page(params: tuple[str, str, str], total: int) -> None:
+    """One page of the symbol's fills, newest first, read from the database page by page."""
+    run_id, account_id, symbol = params
     page_key = f"librae_positions_event_page_{run_id}_{account_id}"
     # Another symbol's table starts on its first page.
     if st.session_state.get(f"{page_key}_symbol") != symbol:
@@ -445,6 +475,6 @@ def _event_page(run_id: str, account_id: str, symbol: str) -> None:
             width=120,
         )
         first = (page - 1) * size
-        ui.control_note(f"{first + 1:,}–{min(first + size, total):,} of {total:,}, newest first")
+        ui.control_note(f"{first + 1:,}–{min(first + size, total):,} of {total:,}")
     rows = db.query(queries.POSITION_EVENT_PAGE, (*params, size, first))
     st.dataframe(_events_table(rows), column_config=_EVENT_COLUMNS, hide_index=True, placeholder="")

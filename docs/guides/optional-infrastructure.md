@@ -232,7 +232,8 @@ differs from the previous run's starts a new deployment, as a track record
 starts over after a change in capital; the values come from the configuration,
 not from equity, so they are compared exactly. The newest run shows the latest
 deployment, and choosing an earlier run under Run shows the one it belongs to,
-with a line saying that its results are the same for each of its runs. The Run list
+whose results are the same for each of its runs; what covers the chosen run alone,
+Exposure and everything on Positions, says "this run only". The Run list
 can count more runs than the deployment does; its hover says why.
 A run without a performance row, or whose deployment goes back beyond those
 runs, has no deployment figures: its card, its
@@ -260,7 +261,7 @@ bar, comes after a later run's start, two runs shared the account and the group
 shows an error instead; a run that stopped without recording its end is judged
 by its last bar alone, which misses an overlap shorter than a bar.
 
-Equity in sim and live, on the card and in the Deployment section's caption beside
+Equity in sim and live, on the card and in the line under the Deployment heading beside
 starting capital (`capital → equity`), is the deployment's: the
 first run's starting equity plus the net P&L of every run, so Equity over
 starting capital is always one plus Total Return. A run's own equity starts from
@@ -303,16 +304,17 @@ capital the two do not describe one path of equity. Trades, win rate, profit fac
 run's closed trades, never an open or left-open position (Trades notes how many
 redeploys left open), and are left out above `queries.TRADE_ROWS` event or
 financing rows, because a cut could split a trade. Dark lines on the chart mark settings changes and faint lines mark
-version updates; hover for the old and new config hashes, image revisions and
+version updates; hover over one for the old and new config hashes, image revisions and
 versions, plus the new run's period and return. A deployment that follows a
 capital change marks its start with a dark line that gives the old and new
 starting capital. The selected run's open position count and initial margin at its
-last equity point appear in the Exposure section's caption (or on their own when
-there is no Exposure section), with the bar time and that the share is of that run's
-own equity — not the deployment's — in a help tooltip: the engine sizes positions and
+last equity point are the line over the Exposure chart (which is left out where no
+bar closed with a position), with the bar time and that the share is of that run's
+own equity — not the deployment's — in its hover: the engine sizes positions and
 checks margin on that equity, and the weights under Positions use it too. Per-position
 unrealized P&L stays on the Positions tab. A live fill newer than that point shows under Positions first. A backtest has no Deployment group: its results
-row covers the whole run whatever its chart draws. Return and net P&L compare
+row covers the whole run whatever its chart draws, under a line with the first and last
+date of its equity, the time between them, and the equity then and now. Return and net P&L compare
 the latest equity with the first equity point; max drawdown comes from the
 stored summary, which covers every equity point, and is blank for a run stored without one; the trade figures come from
 every closed trade of the run, read whole as for a deployment (above
@@ -323,7 +325,7 @@ earned.
 
 The trade figures sit on a row of their own below the account's. When no trade has
 closed, the trade tiles, Trade Returns and MAE / MFE sections are omitted and one
-line reads "No closed trades yet." (for both deployments and backtests). Trade Sharpe is
+line reads "No closed trades" (for both deployments and backtests). Trade Sharpe is
 the mean over the sample standard deviation of the closed trades' net returns
 (financing included, a multi-leg order's legs as one trade), per trade and not
 annualized. Its hover gives the t-statistic, Trade Sharpe times the square root
@@ -352,8 +354,8 @@ follows the same rule for a position opened once. Where one was added to, the co
 the whole trade from its final average entry price, the time before the addition included; the
 library measures that time from the entry price of then, so the two differ: the
 console's MAE is larger after adding to a winner and smaller after averaging down. A multi-leg trade, or one with no stored bars, has
-none: the section is left out where every trade has several legs, and gives the reason
-where no bar is stored. Its tiles are Avg MAE, Worst MAE and Edge Ratio, average MFE over average
+none: the section gives the reason in place of figures where every trade has several legs
+or no bar is stored. Its tiles are Avg MAE, Worst MAE, Avg MFE and Edge Ratio, average MFE over average
 MAE with both in its hover; unlike Faith's e-ratio it is not normalized by
 volatility (ATR) and runs to the exit, not over a fixed number of bars. Its
 chart plots each trade's MAE against its net return, winners and losers apart,
@@ -402,11 +404,12 @@ run, and the hover says when that deployment started and how many runs it
 covers, which the footer also counts;
 it stands for the strategy's newest run of the chosen mode, so a strategy with
 live and sim runs has a card under each, and choosing it opens that run. The
-chosen card is marked with the accent and its panel's top edge shares it, and the
-row opens scrolled to it. The
+chosen card is marked with the accent, and the row scrolls to it when it is chosen,
+here or on another page. While another run is read, a box takes the place of the last
+one's figures. The
 header's Mode control (the strategy's own modes) and Run list narrow to any
-other run of the strategy; a run is named by when it started, not by its last
-restart. A control with a single choice (the mode, the account, the symbol, the
+other run of the strategy; a sim or live run is named by when it started, not by its last
+restart, and a backtest by when it was run, as its recorded start is the first bar of its data. A control with a single choice (the mode, the account, the symbol, the
 run) reads as a read-only value pill of the same size as the control. Lists cover the most recent runs, bounded by `queries.RECENT_RUNS`.
 
 The chip is Running, Market closed (with the next open), Stalled, Stopped, Halted or

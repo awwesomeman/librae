@@ -277,6 +277,33 @@ def lines(frame: pd.DataFrame, columns: dict[str, str], *, percent: bool = False
     )
 
 
+def exposure(equity: pd.DataFrame) -> dict | None:
+    """Gross, net and largest exposure over time, in percent of equity; None if there was none.
+
+    Lines that lie on each other, as with one position at a time, are drawn as one that names
+    them all: only the last of them could be seen.
+    """
+    if not equity["gross_exposure"].astype(float).fillna(0.0).any():
+        return None
+    names: dict[str, str] = {}
+    for column, name in (
+        ("gross_exposure", "Gross"),
+        ("net_exposure", "Net"),
+        ("concentration", "Largest"),
+    ):
+        values = equity[column].astype(float)
+        same = [
+            each
+            for each in names
+            if np.allclose(equity[each].astype(float), values, equal_nan=True)
+        ]
+        if same:
+            names[same[0]] += f" = {name}"
+        else:
+            names[column] = name
+    return lines(equity, names, percent=True)
+
+
 def deployment_pnl(
     curve: pd.DataFrame, runs: pd.DataFrame, currency: str | None, earlier_cash: float | None = None
 ) -> dict:

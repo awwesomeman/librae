@@ -61,15 +61,19 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .section-heading { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-4); margin: var(--space-4) 0 0; }
 [data-testid="stHeading"] { margin-top: var(--space-4); }
 .section-heading.inline { margin: 0; }
-.st-key-librae_fills_head { margin-top: var(--space-4); }
+:is(.st-key-librae_fills_head, .st-key-librae_equity_head) { margin-top: var(--space-4); }
 .section-heading h2, .section-heading h3 { margin: 0; padding: 0; color: var(--text-primary); }
 .section-line { margin: var(--space-1) 0 0; color: var(--text-primary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
 /* What adds to a finding is muted, and all of one is that the figures below cannot tell. */
 .section-line.unsure, .section-line .more { color: var(--text-muted); }
 .section-line .more::before { content: " · "; }
-.section-line.measuring { animation: measuring 1.6s ease-in-out infinite alternate; }
+.measuring { animation: measuring 1.6s ease-in-out infinite alternate; }
 @keyframes measuring { to { opacity: .45; } }
-@media (prefers-reduced-motion: reduce) { .section-line.measuring { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .measuring { animation: none; } }
+/* What stands for a page being read: as tall as most of a window, so that the page keeps its
+   length and the reader their place in it. */
+.loading { box-sizing: border-box; min-height: 70vh; padding: var(--space-6); border-radius: var(--radius-card); background: var(--fill); }
+.loading p { margin: 0; color: var(--text-secondary); font-size: var(--fs-body); line-height: var(--lh-body); }
 [data-testid="stSidebar"] { border-right: 1px solid var(--side-line); }
 [data-testid="stSidebarUserContent"] { padding-top: 1.6rem; }
 .brand { display: flex; gap: .75rem; align-items: center; margin-bottom: 2rem; }
@@ -106,8 +110,6 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 [class*="st-key-librae_cardbox_"]:hover .strategy-card { border-color: var(--border-strong); }
 /* The chosen strategy: accent border and a faint accent wash, on the card alone. */
 .strategy-card.is-selected, [class*="st-key-librae_cardbox_"]:hover .strategy-card.is-selected { border-color: var(--accent); background: var(--accent-wash); }
-/* The row opens on the chosen card, clear of the 56px edge fades. */
-[class*="st-key-librae_cardbox_"]:has(.is-selected) { scroll-initial-target: nearest; scroll-margin-inline: 56px; }
 .card-name { min-width: 0; color: var(--text-primary); font-size: var(--fs-section); font-weight: var(--fw-section); line-height: var(--lh-section); overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
 .card-figures { display: grid; gap: 2px; margin-top: var(--space-1); }
 .card-row { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-2); min-width: 0; white-space: nowrap; }
@@ -152,17 +154,17 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .kv-toggle:checked ~ .kv-label .kv-close { display: inline; }
 /* A figure tile, one component for the overview's counts and a run's figures; both sit on the white page or card. */
 .kpis { display: flex; flex-direction: column; gap: var(--space-3); margin: 0; }
-.kpi-row { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: var(--space-3); }
+.kpi-row { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--space-3); }
 .kpi { min-width: 0; box-sizing: border-box; min-height: var(--tile-height); padding: var(--tile-pad); border-radius: var(--radius-card); background: var(--fill); }
 .kpi-label { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 .kpi-label .help-icon { overflow-wrap: anywhere; }
 .kpi-label .help-icon > span:not(.detail-tooltip) { white-space: nowrap; }
-/* Each row of tiles is one line where its labels and figures fit; the strip's own width
-   decides, not the window's, as the sidebar takes its share. Narrower, a row of five folds
+/* Five to a line where their labels and figures fit, so that the tiles of one row stand under
+   those of another, whatever their number; the strip's own width decides, not the window's, as the sidebar takes its share. Narrower, a row of five folds
    into three and two, each line filling the width, and a row of four stays one line; on a
    phone every row is two a line. A tooltip opens leftward from the tiles on the right. */
 .kpis { container-type: inline-size; }
-.kpi:nth-child(n+4) .detail-tooltip { left: auto; right: 0; }
+.kpi:nth-child(5n) .detail-tooltip { left: auto; right: 0; }
 @container (560px <= width < 1000px) {
   .kpi-row { grid-auto-flow: row; grid-template-columns: repeat(6, minmax(0, 1fr)); }
   .kpi-row > .kpi { grid-column: span 2; }

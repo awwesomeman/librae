@@ -252,7 +252,7 @@ def _page(
                 {
                     "ts": [ts for ts, _ in newest.points],
                     "equity": [equity for _, equity in newest.points],
-                    "gross_exposure": 0.0,
+                    "gross_exposure": 0.5,
                     "net_exposure": 0.0,
                     "concentration": 0.0,
                 }
@@ -293,6 +293,7 @@ def test_deployment_shows_equity_parts_and_margin_caption_with_one_history_read(
     with_exposure, missing_margin, monkeypatch
 ) -> None:
     from tests.console.test_monitoring import _results
+    from tests.console.test_pages import _finding, _findings
 
     newest = Run("c", START + 8 * HOUR).fill("buy", 1, 100).bar(A=110)
     app, calls = _page(
@@ -313,25 +314,26 @@ def test_deployment_shows_equity_parts_and_margin_caption_with_one_history_read(
         "Sharpe (ann.)",
         "Sortino (ann.)",
     }
-    parts = next(c for c in app.caption if c.value.startswith("Net P&L:"))
-    assert parts.value == "Net P&L: open +97 · left open at redeploys +197"
-    assert "Closed:" in parts.proto.help
-    assert "Open:" in parts.proto.help
-    assert "Left open at redeploys:" in parts.proto.help
-    assert [c.value for c in app.caption].count("No closed trades yet.") == 1
+    parts = next(line for line in _findings(app) if line.text.startswith("Net P&L:"))
+    assert parts.text == "Net P&L: open +97 · left open at redeploys +197"
+    assert "Closed:" in parts.tip
+    assert "Open:" in parts.tip
+    assert "Left open at redeploys:" in parts.tip
+    assert [line.text for line in _findings(app)].count("No closed trades") == 1
     assert ">Trade Returns<" not in html
     assert not app.metric and ">Current run<" not in html
-    assert (">Exposure<" in html) is with_exposure
-    pos = next(c for c in app.caption if "open position" in c.value)
+    # The P&L's chart, and the exposure's where any was recorded.
+    assert len(app.get("component_instance")) == (2 if with_exposure else 1)
+    pos = _finding(app, "Exposure")
+    assert pos.text == "1 open position" and pos.clear
     if missing_margin:
-        assert pos.value == (
-            "1 open position · initial margin unavailable (a position lacks a margin value)"
-        )
+        margin = "initial margin unavailable (a position lacks a margin value)"
     else:
         # Share is of the run's own 1,097, not the deployment's 1,294.
-        assert pos.value == "1 open position · initial margin 22.8% (250 USD)"
-    assert "this run's own equity, 1,097 USD" in pos.proto.help
-    assert "2026-01-05 09:00 UTC bar" in pos.proto.help
+        margin = "initial margin 22.8% (250 USD)"
+    assert pos.more == f"{margin} · this run only"
+    assert "this run's own equity, 1,097 USD" in pos.tip
+    assert "2026-01-05 09:00 UTC bar" in pos.tip
     # Positions are read up to the end of the bar the equity point stands for, and history once.
     reads = {sql: params for sql, params in calls}
     ends = newest.points[-1][0] + HOUR
@@ -342,13 +344,15 @@ def test_deployment_shows_equity_parts_and_margin_caption_with_one_history_read(
 def test_pnl_parts_line_omits_when_only_one_part_is_nonzero_and_shows_all_three_when_present(
     monkeypatch,
 ) -> None:
+    from tests.console.test_pages import _findings
+
     single, _ = _page(monkeypatch, (_closed_run(),))
-    assert not any(c.value.startswith("Net P&L:") for c in single.caption)
+    assert not any(line.text.startswith("Net P&L:") for line in _findings(single))
 
     newest = Run("c", START + 8 * HOUR).fill("buy", 1, 100).bar(A=110)
     all_three, _ = _page(monkeypatch, (_closed_run(), _held_run(), newest))
-    parts = next(c for c in all_three.caption if c.value.startswith("Net P&L:"))
-    assert parts.value == "Net P&L: closed -106 · open +97 · left open at redeploys +197"
+    parts = next(line for line in _findings(all_three) if line.text.startswith("Net P&L:"))
+    assert parts.text == "Net P&L: closed -106 · open +97 · left open at redeploys +197"
 
 
 def test_trades_say_how_many_positions_redeploys_left_open(monkeypatch) -> None:
@@ -377,6 +381,7 @@ def test_trades_say_how_many_positions_redeploys_left_open(monkeypatch) -> None:
 
 def test_parts_that_cannot_be_explained_are_blank_with_the_reason(monkeypatch) -> None:
     from tests.console.test_monitoring import _results
+    from tests.console.test_pages import _findings
 
     run = _closed_run()
     run.events.clear()
@@ -384,7 +389,7 @@ def test_parts_that_cannot_be_explained_are_blank_with_the_reason(monkeypatch) -
     tiles = _results(app)
     html = "".join(item.proto.body for item in app.get("html"))
     assert "1,000 → 894 USD" in html and tiles["Net P&L (USD)"] == "-106"
-    assert not any(c.value.startswith("Net P&L:") for c in app.caption)
+    assert not any(line.text.startswith("Net P&L:") for line in _findings(app))
     assert any("closed trades do not explain" in caption.value for caption in app.caption)
 
 

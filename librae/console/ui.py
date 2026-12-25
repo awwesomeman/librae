@@ -76,11 +76,13 @@ def few_note(finding: str, detail: str) -> None:
 @dataclass(frozen=True)
 class Finding:
     """What the figures under a heading say, on the line below it: the finding, then what adds to
-    it, ``more``, muted. All of it is muted where the figures cannot tell (``clear`` False)."""
+    it, ``more``, muted. All of it is muted where the figures cannot tell (``clear`` False).
+    ``explanation`` is its hover text."""
 
     text: str
     more: str = ""
     clear: bool = True
+    explanation: str = ""
 
 
 def finding_line(line: str | Finding) -> str:
@@ -90,7 +92,49 @@ def finding_line(line: str | Finding) -> str:
         return ""
     more = f'<span class="more">{escape(said.more)}</span>' if said.more else ""
     unsure = "" if said.clear else " unsure"
-    return f'<p class="section-line{unsure}">{escape(said.text)}{more}</p>'
+    text = hint(said.text, said.explanation) if said.explanation else escape(said.text)
+    return f'<p class="section-line{unsure}">{text}{more}</p>'
+
+
+def finding(line: str | Finding) -> None:
+    """The line on its own, below a heading that shares its row with a control."""
+    st.html(finding_line(line))
+
+
+def loading(text: str) -> str:
+    """A box, as HTML, that holds a page's height while what goes there is read."""
+    return f'<div class="loading" role="status"><p class="measuring">{escape(text)}</p></div>'
+
+
+# Brings the chosen card into view, clear of the row's edge fades, once the row shows it: only
+# along the row, so that the page stays where the reader left it.
+_SHOW_CHOSEN = """<script>
+(() => {
+  const until = performance.now() + 3000;
+  const look = () => {
+    const row = document.querySelector(".st-key-librae_strategy_cards");
+    const card = row && row.querySelector('[class*="st-key-librae_cardbox_%s"] .is-selected');
+    if (!card) {
+      if (performance.now() < until) requestAnimationFrame(look);
+      return;
+    }
+    const [seen, box] = [row.getBoundingClientRect(), card.getBoundingClientRect()];
+    const [before, after] = [box.left - seen.left - 56, box.right - seen.right + 56];
+    if (before < 0) row.scrollBy(before, 0);
+    else if (after > 0) row.scrollBy(after, 0);
+  };
+  requestAnimationFrame(look);
+})();
+</script>"""
+
+
+def show_chosen_card(place: str) -> None:
+    """Scroll the row of cards to the chosen one, at ``place`` in it (``mode_index``).
+
+    The browser runs it again only for another place, so a refresh leaves a row that the reader
+    has scrolled alone.
+    """
+    st.html(_SHOW_CHOSEN % place, unsafe_allow_javascript=True)
 
 
 def section_header(

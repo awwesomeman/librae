@@ -5,7 +5,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from librae.console import common, db, queries, tz, ui
+from librae.console import common, db, queries, ui
 from librae.console.views import events, performance, positions
 
 
@@ -25,12 +25,8 @@ def _settings(selected: common.Selection) -> None:
 
 
 def _compared_label(run: pd.Series) -> str:
-    code = queries.version_code(run["strategy_version"])
-    return (
-        f"{str(run['mode']).title()} \u00b7 started "
-        f"{tz.local(run['started_at'] if pd.notna(run['started_at']) else run['run_at']):%Y-%m-%d %H:%M}"
-        f" \u00b7 {'unversioned' if code is None else f'version {code}'}"
-    )
+    parts = (str(run["mode"]).title(), common.run_when(run))
+    return " \u00b7 ".join((*parts, common.version_text(run["strategy_version"])))
 
 
 def _comparison(run: pd.Series, account_id: str | None) -> None:
@@ -38,7 +34,10 @@ def _comparison(run: pd.Series, account_id: str | None) -> None:
     the one that ran the same version as a backtest, else the strategy's latest run."""
     ui.section_header(
         "Compare With Another Run",
-        "Same version = same code and settings; only settings that differ are shown",
+        explanation=ui.tip(
+            "Each run's own results, then the settings that differ",
+            "Same version: same code and settings",
+        ),
     )
     runs = db.query(queries.STRATEGY_RUNS, (run["strategy_name"], queries.COMPARE_RUNS))
     others = runs[runs["run_id"] != run["run_id"]].set_index("run_id")
