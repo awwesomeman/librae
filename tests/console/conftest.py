@@ -21,6 +21,34 @@ def _app_test_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _signals_measured_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Signal page waits for its slow measurements instead of looking for them again."""
+    from librae.console.views import signals
+
+    monkeypatch.setattr(signals, "PATIENCE", APP_TEST_TIMEOUT)
+
+
+class Clock:
+    """The time the Signal page goes by to tell how old what it holds is."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    """Stands still until a test moves it, so that no result depends on how fast the machine is."""
+    from librae.console.views import signals
+
+    clock = Clock()
+    monkeypatch.setattr(signals, "time", clock)
+    return clock
+
+
+@pytest.fixture(autouse=True)
 def _fresh_settled_cache() -> None:
     """Tests swap ``db.query`` for their own rows; a settled read must not outlive one."""
     from librae.console import db

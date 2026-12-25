@@ -72,14 +72,27 @@ def few_note(finding: str, detail: str) -> None:
     st.html(f'<p class="few-note"><strong>{escape(finding)}</strong> {escape(detail)}</p>')
 
 
-def section_header(title: str, note: str = "", *, inline: bool = False) -> None:
+def section_header(
+    title: str,
+    note: str = "",
+    *,
+    inline: bool = False,
+    level: int = 2,
+    under: str = "",
+    explanation: str = "",
+) -> None:
     """A section's heading and, muted beside it, what it covers.
 
-    ``inline`` sizes it to its text, for a heading that shares a row with a control.
+    ``inline`` sizes it to its text, for a heading that shares a row with a control. ``level`` is
+    3 for a section within another. ``under`` is a line below the heading, in the same
+    element, and ``explanation`` its hover text.
     """
+    heading = hint(title, explanation) if explanation else escape(title)
     st.html(
-        f'<div class="section-heading{" inline" if inline else ""}"><h2>{escape(title)}</h2>'
-        f"<span>{escape(note)}</span></div>",
+        f'<div class="section-heading{" inline" if inline else ""}">'
+        f"<h{level}>{heading}</h{level}>"
+        f"<span>{escape(note)}</span></div>"
+        + (f'<p class="section-line">{escape(under)}</p>' if under else ""),
         width="content" if inline else "stretch",
     )
 
@@ -92,7 +105,8 @@ def tip(summary: str, *bullets: str) -> str:
     important first; no paragraphs. Where the marker sits follows three tiers:
     ``label_hint`` for a KPI tile, ``hint`` for an
     inline label, ``plain_hint`` for a status chip or chart element. A table header and a
-    widget label keep Streamlit's own help marker, which cannot be restyled.
+    widget label keep Streamlit's own help marker, which cannot be restyled; ``figure_table``'s
+    headers are inline labels.
     """
     return "\n".join([summary, *(f"\u2022 {bullet}" for bullet in bullets)])
 
@@ -175,13 +189,15 @@ def state_note(chip: str, text: str) -> None:
     st.html(f'<div class="state-note">{chip}<span>{escape(text)}</span></div>')
 
 
-def field(label: str, value: str, *, stacked: bool = False) -> None:
+def field(label: str, value: str, *, stacked: bool = False, explanation: str | None = None) -> None:
     """A control with a single choice: its label, then the one value as a read-only pill.
 
-    ``stacked`` puts the label above the value, as a form control's label sits.
+    ``stacked`` puts the label above the value, as a form control's label sits. ``explanation``
+    adds the help on hover, as ``control_label``'s does.
     """
+    name = escape(label) if explanation is None else hint(label, explanation)
     st.html(
-        f'<div class="field{" stacked" if stacked else ""}"><span class="field-label">{escape(label)}</span>'
+        f'<div class="field{" stacked" if stacked else ""}"><span class="field-label">{name}</span>'
         f'<span class="field-value">{escape(value)}</span></div>',
         width="content",
     )
@@ -368,14 +384,19 @@ def figure_table(
     *,
     answer: int,
     chosen: int | None = None,
+    hints: dict[str, str] | None = None,
 ) -> None:
     """A small table of figures read as text: a row label, then one figure per column.
 
     ``answer`` is the column the table is read for, set heavier than the ones that support it;
-    ``chosen`` is the row the charts beside the table follow. A data grid would hide columns
-    behind a scroll of its own.
+    ``chosen`` is the row the charts beside the table follow. ``hints`` defines columns by name,
+    shown on hover, focus or touch. A data grid would hide columns behind a scroll of its own.
     """
-    head = "".join(f'<th scope="col">{escape(label)}</th>' for label in columns)
+    hints = hints or {}
+    head = "".join(
+        f'<th scope="col">{hint(label, hints[label]) if label in hints else escape(label)}</th>'
+        for label in columns
+    )
     body = "".join(
         f"<tr{' class=chosen' if index == chosen else ''}>"
         + "".join(_figure(cell, column, answer) for column, cell in enumerate(row))

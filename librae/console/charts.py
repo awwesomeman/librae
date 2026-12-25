@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from itertools import pairwise
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pandas as pd
@@ -29,6 +30,7 @@ _component = components.declare_component("chart", path=str(Path(__file__).with_
 # Colour is the console's accent and greys; green and red mean a rising or falling
 # price here, as on trading screens, and a position's profit or loss.
 _ACCENT = "#087f8c"
+_SIGNAL = "#6fb3bb"
 _EQUITY_COLOR = _ACCENT
 _DRAWDOWN_COLOR = "#6b7f8c"
 _LINE_COLORS = (_ACCENT, "#33454f", "#8a9aa4", "#c2ccd2")
@@ -133,6 +135,23 @@ def requested_view(value: object) -> tuple[pd.Timestamp, pd.Timestamp] | None:
     return (first, last) if first < last else None
 
 
+def requested_length(value: object) -> pd.Timedelta | None:
+    """How long the bars in the view asked for are together, from a chart that counts in bars."""
+    try:
+        length = pd.Timedelta(seconds=float(value["length"]))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    return length if length > pd.Timedelta(0) else None
+
+
+def picked_signal(value: object) -> pd.Timestamp | None:
+    """The signal whose mark the reader clicked, if the chart's value holds one."""
+    try:
+        return pd.Timestamp(int(value["pick"]), unit="s", tz="UTC")
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def _utc(seconds: float) -> pd.Timestamp:
     """A chart time back in UTC; a wall-clock time a zone skips or repeats takes its later one."""
     wall = pd.Timestamp(seconds, unit="s").floor("s")
@@ -146,6 +165,8 @@ def zoomable(
     *,
     finer_below: int | None,
     request: object,
+    opens: tuple[pd.Timestamp, pd.Timestamp] | None = None,
+    longest: pd.Timedelta | None = None,
 ) -> dict:
     """``spec`` drawn as a zoomable chart: it asks for the span in view when the bars it has
     no longer serve it, past their ends or shorter than ``finer_below`` seconds, where
@@ -154,6 +175,11 @@ def zoomable(
 
     ``bounds`` is the series' first and last time (either None where unknown), past which
     there is nothing to ask for; ``request`` is the value this spec answers.
+
+    ``opens`` is the first and last candle a new chart shows, and makes the chart count in bars
+    instead of clock time: it sends the ``length`` of the bars in view with its span, compares
+    that with ``finer_below``, and keeps the view on the same bars when those of a market with
+    closures are added to it. Such a chart zooms out to ``longest`` of bars at most.
     """
     ends = [
         None if b is None or pd.isna(b) else int(_seconds(pd.Series([b])).iloc[0]) for b in bounds
@@ -164,6 +190,9 @@ def zoomable(
         "finer_below": finer_below,
         "request": request if isinstance(request, dict) else None,
     }
+    if opens is not None and longest is not None:
+        spec["lazy"]["opens"] = _seconds(pd.Series(opens)).tolist()
+        spec["lazy"]["longest"] = int(longest.total_seconds())
     return spec
 
 
@@ -517,61 +546,73 @@ def _candlesticks(candles: pd.DataFrame) -> dict:
     }
 
 
-def price_around_signal(
+def price_and_signals(
     candles: pd.DataFrame,
-    signal: pd.Timestamp,
+    signals: pd.DatetimeIndex,
+    chosen: pd.Timestamp,
     label: str,
     *,
-    sells: bool,
+    points: Literal["up", "down"] | None,
     window: tuple[pd.Timestamp, pd.Timestamp, str] | None,
-    closures: list[tuple[pd.Timestamp, str]],
+    breaks: list[tuple[pd.Timestamp, str, bool]],
 ) -> dict:
-    """The candles around one signal, all in view.
+    """Candles, with one mark on each that holds any of the ``signals``.
 
-    ``window`` is the first and last bar of the stretch measured after the signal, and its label:
-    a shaded band. Each closure is when the market opened again, and what it says beside a dashed
-    line there. A sell signal points down from above the candles around it, so its name covers
-    none of them, any other up from below.
+    The ``chosen`` signal's is larger and named, and stands clear of the candles around it; a
+    click on another sends its time back (``picked_signal``). A mark points ``up`` from below
+    its candle, ``down`` from above it, and is a dot where buys and sells are mixed.
+
+    ``window`` is the first and last bar of the stretch measured after the chosen signal, and its
+    label: a shaded band. Each of ``breaks`` is a candle that follows a closure or a contract
+    change, what the dashed line there says, and whether it stays when the lines get crowded.
     """
     candles = candles.assign(time=_seconds(candles["ts"]))
-    candles = candles[_rising(candles["time"])]
-    starts = candles["time"].to_numpy()
+    candles = candles[_rising(candles["time"])].reset_index(drop=True)
+    starts = pd.DatetimeIndex(candles["ts"])
 
-    def index(ts: pd.Timestamp) -> int:
-        """Which candle holds ``ts``."""
-        at = int(_seconds(pd.Series([ts])).iloc[0])
-        return max(0, int(np.searchsorted(starts, at, side="right")) - 1)
+    def place(ts: object) -> np.ndarray:
+        """Which candle holds each time."""
+        return np.maximum(0, starts.searchsorted(ts, side="right") - 1)
 
     def candle(ts: pd.Timestamp) -> int:
         """The chart time of the candle that holds ``ts``."""
-        return int(starts[index(ts)])
+        return int(candles["time"].iloc[place(ts)])
 
-    # The name is about a tenth of the chart's width, centred on its candle.
-    at, beside = index(signal), -(-len(candles) // 20)
-    around = candles.iloc[max(0, at - beside) : at + beside + 1]
-    spec = _spec(
-        [_candlesticks(candles)],
-        height=340,
-        fit_all=True,
-        markers=[
-            {
-                "time": candle(signal),
-                "shape": "arrowDown" if sells else "arrowUp",
+    shape = {"up": "arrowUp", "down": "arrowDown", None: "circle"}[points]
+    above = points == "down"
+    markers = []
+    places, firsts = np.unique(place(signals), return_index=True)
+    for at, first in zip(places, firsts, strict=True):
+        mark = {
+            "time": int(candles["time"].iloc[at]),
+            "shape": shape,
+            "color": _SIGNAL,
+            "placement": "aboveBar" if above else "belowBar",
+            "label": label,
+            "pick": int(signals[first].timestamp()),
+        }
+        if chosen in signals and at == place(chosen):
+            # The name is about a tenth of a view's width, centred on its candle.
+            beside = -(-min(len(candles), queries.SIGNAL_CANDLES) // 20)
+            around = candles.iloc[max(0, at - beside) : at + beside + 1]
+            mark |= {
                 "color": _ACCENT,
-                "placement": "atPriceTop" if sells else "atPriceBottom",
-                "price": float(around["high"].max() if sells else around["low"].min()),
-                "label": label,
+                "placement": "atPriceTop" if above else "atPriceBottom",
+                "price": float(around["high"].max() if above else around["low"].min()),
                 "text": label,
+                "pick": int(chosen.timestamp()),
             }
-        ],
-    )
+        markers.append(mark)
+    spec = _spec([_candlesticks(candles)], height=340, fit_all=False, markers=markers)
     spec["window"] = window and {
         "from": candle(window[0]),
         "to": candle(window[1]),
         "label": window[2],
         "color": _ACCENT,
     }
-    spec["closures"] = [{"time": candle(ts), "label": text} for ts, text in closures]
+    spec["breaks"] = [
+        {"time": candle(ts), "label": text, "major": major} for ts, text, major in breaks
+    ]
     return spec
 
 
@@ -633,7 +674,7 @@ def _signal_figure(low: float, high: float, tickformat: str) -> go.Figure:
     fig = go.Figure()
     _plain(fig, height=_SIGNAL_HEIGHT)
     pad = 0.08 * ((high - low) or abs(high) or 1.0)
-    fig.update_layout(showlegend=False, margin={"l": 56, "r": 104, "t": 12, "b": 32})
+    fig.update_layout(showlegend=False, margin={"l": 56, "r": 104, "t": 12, "b": 44})
     fig.update_xaxes(showgrid=False, zeroline=False, fixedrange=True)
     fig.update_yaxes(
         range=[low - pad, high + pad],
@@ -660,30 +701,20 @@ def _name_at_end(fig: go.Figure, name: str, y: float, color: str, *, shift: int 
     )
 
 
-def signal_path(
-    steps: list[int],
-    signal: pd.Series,
-    error: pd.Series,
-    usual: pd.Series,
-    *,
-    usual_name: str,
-    decimals: int,
-    from_zero: bool = False,
-) -> go.Figure:
-    """An average after the signals bar by bar, with its interval shaded, against ``usual``.
+def signal_path(signal: pd.Series, error: pd.Series, average: pd.Series, *, form: str) -> go.Figure:
+    """An average after the signals bar by bar, with its interval shaded, against all bars'.
 
-    The series are indexed by bars ahead; ``usual`` may have fewer points, or none, and is then
-    drawn straight between those it has.
+    The series are indexed by bars ahead; ``average`` may have fewer points, or none, and is then
+    drawn straight between those it has. ``form`` is how a figure reads, such as ``.2%``.
     """
-    error = error.fillna(0.0)
-    usual = usual.dropna()
-    edges = pd.concat([signal - error, signal + error, usual])
-    fig = _signal_figure(min(edges.min(), 0.0) if from_zero else edges.min(), edges.max(), ".2~%")
-    band = [*(signal + error), *(signal - error)[::-1]]
+    steps, signal = signal.index, signal.dropna()
+    error, average = error[signal.index].fillna(0.0), average.dropna()
+    edges = pd.concat([signal - error, signal + error, average])
+    fig = _signal_figure(edges.min(), edges.max(), f"{form[:-1]}~{form[-1]}")
     fig.add_trace(
         go.Scatter(
-            x=[*steps, *steps[::-1]],
-            y=band,
+            x=[*signal.index, *signal.index[::-1]],
+            y=[*(signal + error), *(signal - error)[::-1]],
             fill="toself",
             fillcolor="rgba(8, 127, 140, 0.13)",
             line={"width": 0},
@@ -691,85 +722,212 @@ def signal_path(
             hoverinfo="skip",
         )
     )
-    mode = "lines+markers" if len(steps) == 1 else "lines"
-    for name, line, style in (
-        (usual_name, usual, {"color": _USUAL, "width": 2, "dash": "dash"}),
-        ("With signal", signal, {"color": _ACCENT, "width": 2.5}),
-    ):
-        fig.add_trace(
-            go.Scatter(
-                x=line.index,
-                y=line,
-                mode=mode,
-                name=name,
-                line=style,
-                hovertemplate=f"{name}<br>%{{x}} bars later: %{{y:.{decimals}%}}<extra></extra>",
-            )
+    _signal_line(fig, average, "Average of all bars, with a signal or without", form, dashed=True)
+    _signal_line(fig, signal, "With signal", form)
+    _name_lines(fig, [("With signal", signal, _ACCENT), ("Avg, all bars", average, _USUAL)])
+    _bars_after(fig, steps)
+    return fig
+
+
+def _signal_line(
+    fig: go.Figure, line: pd.Series, name: str, form: str, *, dashed: bool = False
+) -> None:
+    """One average by bars ahead; hovering gives its size."""
+    fig.add_trace(
+        go.Scatter(
+            x=line.index,
+            y=line,
+            mode="lines+markers" if len(line) == 1 else "lines",
+            name=name,
+            line={"color": _USUAL, "width": 2, "dash": "dash"}
+            if dashed
+            else {"color": _ACCENT, "width": 2.5},
+            hovertemplate=f"{name}<br>%{{x}} bars later: %{{y:{form}}}<extra></extra>",
         )
+    )
+
+
+def _name_lines(fig: go.Figure, lines: list[tuple[str, pd.Series, str]]) -> None:
+    """Name the signals' line and the average's, if there is one, where they end: moved apart
+    where they are closer than a line of text."""
+    (name, line, color), (other, usual, grey) = lines
     if usual.empty:
-        _name_at_end(fig, "With signal", signal.iloc[-1], _ACCENT)
-    else:
-        low, high = fig.layout.yaxis.range
-        apart = (signal.iloc[-1] - usual.iloc[-1]) / (high - low) * (_SIGNAL_HEIGHT - 44)
-        # Two names closer than a line of text are moved apart until they are not.
-        shift = max(0, round((16 - abs(apart)) / 2))
-        above = shift if apart >= 0 else -shift
-        _name_at_end(fig, "With signal", signal.iloc[-1], _ACCENT, shift=above)
-        _name_at_end(fig, usual_name, usual.iloc[-1], _USUAL, shift=-above)
+        _name_at_end(fig, name, line.iloc[-1], color)
+        return
+    low, high = fig.layout.yaxis.range
+    apart = (line.iloc[-1] - usual.iloc[-1]) / (high - low) * (_SIGNAL_HEIGHT - 56)
+    shift = max(0, round((16 - abs(apart)) / 2)) * (1 if apart >= 0 else -1)
+    _name_at_end(fig, name, line.iloc[-1], color, shift=shift)
+    _name_at_end(fig, other, usual.iloc[-1], grey, shift=-shift)
+
+
+def _bars_after(fig: go.Figure, steps: pd.Index) -> None:
     last = steps[-1]
-    ticks = sorted({1, *(max(1, round(last * part / 4)) for part in (1, 2, 3, 4))})
     fig.update_xaxes(
-        tickvals=ticks,
-        ticktext=["1 bar", *(f"{tick}" for tick in ticks[1:])],
+        title_text="Bars after the signal",
+        tickvals=sorted({1, *(max(1, round(last * part / 4)) for part in (1, 2, 3, 4))}),
         range=[min(1, last - 1), last],
+    )
+
+
+# From when to when a time axis goes.
+Span = tuple[pd.Timestamp, pd.Timestamp]
+# The most points the line of a run's signals is drawn through: more would lie on one another.
+_MOST_POINTS = 2_000
+
+
+def signal_total(
+    ts: pd.DatetimeIndex, total: pd.Series, span: Span, *, decimals: int, height: int
+) -> go.Figure:
+    """The signals' differences from the average bar added up, one step up or down per signal."""
+    fig = _dated_figure(total.min(), total.max(), span, decimals=decimals, height=height)
+    shown = np.unique(np.linspace(0, len(total) - 1, _MOST_POINTS).round().astype(int))
+    fig.add_trace(
+        go.Scatter(
+            x=_local(ts[shown]),
+            y=total.iloc[shown],
+            mode="lines+markers" if len(total) == 1 else "lines",
+            line={"color": _ACCENT, "width": 2.5, "shape": "hv"},
+            customdata=shown + 1,
+            hovertemplate=(
+                "%{x|%Y-%m-%d %H:%M}<br>"
+                f"%{{y:+.{decimals}%}} after %{{customdata:,}} signals<extra></extra>"
+            ),
+        )
     )
     return fig
 
 
-def signal_groups(
-    starts: list[pd.Timestamp],
-    values: pd.Series,
-    error: pd.Series,
-    *,
-    reference: float,
-    reference_name: str,
-    percent: bool,
-    decimals: int,
-) -> go.Figure:
-    """One dot and its interval per group of signals, oldest first, against a reference line."""
-    edges = pd.concat([values - error, values + error, pd.Series([reference])])
-    fig = _signal_figure(edges.min(), edges.max(), ".2~%" if percent else ".2~f")
-    if not percent:
-        fig.update_yaxes(ticksuffix="×")
-    fig.add_hline(y=reference, line={"color": _USUAL, "width": 1.5})
-    _name_at_end(fig, reference_name, reference, _USUAL)
-    dates = [f"{tz.local(ts):%Y-%m}" for ts in starts]
-    if len(set(dates)) < len(dates):  # several groups start in one month
-        dates = [f"{tz.local(ts):%Y-%m-%d}" for ts in starts]
-    figures = f"%{{y:+.{decimals}%}}" if percent else f"%{{y:.{decimals}f}}×"
-    spread = f"%{{error_y.array:.{decimals}{'%' if percent else 'f'}}}"
+def signal_periods(periods: pd.DataFrame, span: Span, *, decimals: int, height: int) -> go.Figure:
+    """The average difference from the average bar in each of ``periods``, under ``signal_total``.
+
+    ``periods`` has a row per bar to draw, by its label: when it ``starts`` and ``ends``, its
+    ``difference``, half its 95% interval, ``error``, and the ``count`` of its signals.
+    """
+    difference, error = periods["difference"], periods["error"]
+    low, high = (difference - error).min(), (difference + error).max()
+    fig = _dated_figure(low, high, span, decimals=decimals, height=height)
+    starts, ends = _local(periods["starts"]), _local(periods["ends"])
     fig.add_trace(
-        go.Scatter(
-            x=list(range(len(starts))),
-            y=values,
-            mode="markers",
-            marker={"color": _ACCENT, "size": 8},
-            error_y={
-                "type": "data",
-                "array": error,
-                "color": "rgba(8, 127, 140, 0.45)",
-                "thickness": 2,
-                "width": 0,
-            },
-            customdata=dates,
-            hovertemplate=f"From %{{customdata}}<br>{figures} ± {spread}<extra></extra>",
+        go.Bar(
+            x=starts + (ends - starts) / 2,
+            y=difference,
+            width=0.6 * (ends - starts).total_seconds() * 1000,
+            marker_color=_ACCENT,
+            error_y={"array": error, "color": _USUAL, "thickness": 1.5, "width": 4},
+            customdata=np.column_stack([periods.index, error, periods["count"]]),
+            hovertemplate=(
+                f"%{{customdata[0]}}<br>%{{y:+.{decimals}%}} ± %{{customdata[1]:.{decimals}%}}"
+                " over %{customdata[2]:,} signals<extra></extra>"
+            ),
         )
     )
-    shown = list(range(0, len(starts), max(1, -(-len(starts) // 4))))
+    return fig
+
+
+def _dated_figure(low: float, high: float, span: Span, *, decimals: int, height: int) -> go.Figure:
+    """An empty chart of differences from the average bar over ``span``.
+
+    Charts of one span, one above the other, have each date at the same place: the width of an
+    axis's own labels does not move its edges.
+    """
+    fig = _signal_figure(min(low, 0.0), max(high, 0.0), f".{decimals}~%")
+    fig.update_layout(height=height, margin_b=36)
     fig.update_xaxes(
-        tickvals=shown,
-        ticktext=[dates[at] for at in shown],
-        range=[-0.5, len(starts) - 0.5],
+        range=list(_local(span)), automargin=False, ticks="outside", ticklen=6, tickcolor="#c2ccd2"
+    )
+    fig.update_yaxes(automargin=False)
+    fig.add_hline(y=0.0, line={"color": _USUAL, "width": 1.5})
+    _name_at_end(fig, "Average bar", 0.0, _USUAL)
+    return fig
+
+
+def _local(times: object) -> pd.DatetimeIndex:
+    """Times as the reader's clock shows them, for Plotly, which knows no time zones."""
+    return pd.DatetimeIndex([tz.local(each).tz_localize(None) for each in times])
+
+
+def signal_distribution(shares: pd.DataFrame, *, compared: bool) -> go.Figure:
+    """``queries.distribution`` as bars for the signals and, where they are ``compared``, an
+    outline for all bars."""
+    edges = [*shares["low"], shares["high"].iloc[-1]]
+    top = shares[["signals", "usual"]].max().max()
+    fig = _signal_figure(0.0, top, ".2~%")
+    fig.update_layout(
+        height=300,
+        bargap=0,
+        barmode="overlay",
+        yaxis_range=[0, 1.12 * top],
+        margin={"r": 24, "t": 36},
+        showlegend=True,
+        legend={
+            "orientation": "h",
+            "x": 1,
+            "xanchor": "right",
+            "y": 1.02,
+            "yanchor": "bottom",
+            "itemclick": False,
+            "itemdoubleclick": False,
+        },
+    )
+    zero = {"color": "#9aabb5", "width": 1}
+    fig.add_shape(type="line", x0=0, x1=0, y0=0, y1=1.12 * top, line=zero, layer="below")
+    fig.update_yaxes(title_text="Share")
+    # As many decimals as say where an edge is.
+    places = next(n for n in range(12) if np.allclose(np.round(100 * edges[0], n), 100 * edges[0]))
+    at_edge = [f"{edge:+.{places}%}".replace("-", "−") for edge in edges]
+    names = [f"{low} to {high}" for low, high in pairwise(at_edge)]
+    ends = {
+        0: (f"{at_edge[1]} or lower", "left"),
+        len(shares) - 1: (f"{at_edge[-2]} or higher", "right"),
+    }
+    for at, (name, side) in ends.items():
+        if shares["beyond"].iloc[at]:
+            names[at] = name
+            fig.add_annotation(
+                text=name,
+                x=edges[0] if side == "left" else edges[-1],
+                y=shares[["signals", "usual"]].iloc[at].max(),
+                xanchor=side,
+                yanchor="bottom",
+                yshift=2,
+                showarrow=False,
+                font={"size": 11},
+            )
+    others = [f"<br>{share:.1%} of all bars" if compared else "" for share in shares["usual"]]
+    fig.add_trace(
+        go.Bar(
+            x=(shares["low"] + shares["high"]) / 2,
+            y=shares["signals"],
+            width=shares["high"] - shares["low"],
+            name="With signal",
+            marker={"color": "rgba(8, 127, 140, 0.45)", "line": {"color": "#ffffff", "width": 1}},
+            customdata=np.column_stack([names, others]),
+            hovertemplate=(
+                "%{customdata[0]}<br>%{y:.1%} of signals%{customdata[1]}<extra></extra>"
+            ),
+        )
+    )
+    if compared:
+        outline = shares["usual"]
+        fig.add_trace(
+            go.Scatter(
+                x=[edges[0], *edges, edges[-1]],
+                y=[0.0, *outline, outline.iloc[-1], 0.0],
+                mode="lines",
+                name="All bars",
+                line={"color": _USUAL, "width": 2, "shape": "hv"},
+                hoverinfo="skip",
+                showlegend=False,
+            )
+        )
+        # Drawn for the legend alone, whose mark for a line would not look like an outline.
+        hollow = {"color": "rgba(0, 0, 0, 0)", "line": {"color": _USUAL, "width": 2}}
+        fig.add_trace(go.Bar(x=[None], y=[None], name="All bars", marker=hollow))
+    fig.update_xaxes(
+        range=[edges[0], edges[-1]],
+        tickformat="~%",
+        title_text="Price change",
     )
     return fig
 

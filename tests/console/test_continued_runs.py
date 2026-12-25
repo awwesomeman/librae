@@ -399,5 +399,6 @@ def test_closed_trades_of_a_run_list_what_it_took_over_whole(monkeypatch) -> Non
 
 def test_the_signals_page_measures_nothing_before_a_runs_own_first_bar(monkeypatch) -> None:
     """Its latest prices are then those of the run it continues."""
-    app = _page(monkeypatch, {queries.FIRST_BAR: lambda found: found.iloc[:0]}, "signal")
+    no_bars = {queries.SIGNAL_SYMBOLS: lambda found: found.assign(first_bar=pd.NaT)}
+    app = _page(monkeypatch, no_bars, "signal")
     assert any("stored no bars" in item.value for item in app.info)

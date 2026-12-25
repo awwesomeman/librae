@@ -71,6 +71,11 @@ def sample(run_id: str) -> tuple[pd.DataFrame, dict[str, pd.DatetimeIndex]]:
     return bars, signals
 
 
+def signal_values(fired: pd.DatetimeIndex) -> float | np.ndarray:
+    """What the run stored as the value of each of its signals."""
+    return 1.0
+
+
 def with_signal_runs(query: Callable[..., pd.DataFrame]) -> Callable[..., pd.DataFrame]:
     """``query`` with these runs added; anything else about them reads as the sample's own
     signal-only run."""
@@ -92,23 +97,12 @@ def with_signal_runs(query: Callable[..., pd.DataFrame]) -> Callable[..., pd.Dat
                     "symbol": SYMBOL,
                     "positive": [len(signals[name]) for name in sorted(signals)],
                     "negative": 0,
-                    "rolled": False,
+                    **signal_reference.symbol_facts(bars, bars["ts"].iloc[0]),
                 }
             )
-        if sql == queries.SIGNAL_TRADES:
-            return pd.DataFrame({"median_held": [None], "long": False, "short": False})
-        if sql in (queries.FIRST_DECISION, queries.FIRST_BAR):
-            return bars[["ts"]].head(1).reset_index(drop=True)
-        if sql == queries.LATEST_MARKS:
-            return (
-                bars[["ts", "close"]]
-                .tail(1)
-                .assign(symbol=SYMBOL, calendar_id="24/7", session_mode="regular")
-            )
         fired = signals[params[2]] if sql in (queries.RUN_SIGNALS, queries.SIGNAL_BARS) else ()
-        read = signal_reference.answers(
-            sql, params, bars, pd.DataFrame({"ts": fired, "signal_value": 1.0})
-        )
+        recorded = pd.DataFrame({"ts": fired, "signal_value": signal_values(fired)})
+        read = signal_reference.answers(sql, params, bars, recorded)
         if read is not None:
             return read
         return query(sql, ("run-signals", *params[1:]))

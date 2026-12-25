@@ -37,6 +37,8 @@ ACCOUNT_KEY = "librae_account_id"
 STRATEGY_KEY = "librae_strategy_name"
 SECTION_KEY = "librae_strategy_section"
 SIGNAL_NAME_KEY = "librae_signal_analysis"
+SIGNAL_SECTION_KEY = "librae_signal_section"
+SIGNAL_VIEW_KEY = "librae_signal_view"
 # The chosen mode is shared by the strategy and signal pages, and by each page's list
 # filter and run header; every control has its own key, as the modes each can offer differ.
 MODE_KEY = "librae_mode"
@@ -47,6 +49,9 @@ SIGNAL_HEAD_MODE_KEY = "librae_head_mode_signal"
 SIGNAL_RUN_KEY = "librae_signal_run_id"
 _PENDING_SIGNAL_KEY = "librae_pending_signal_run_id"
 _CARD_PICKED_KEY = "librae_card_picked"
+# The mode and run the signal page last drew, and what it holds of that run (``signals._Held``).
+_SIGNAL_DRAWN_KEY = "librae_signal_drawn"
+SIGNAL_HELD_KEY = "librae_signal_held"
 
 
 @dataclass(frozen=True)
@@ -71,6 +76,8 @@ def sidebar() -> None:
         ACCOUNT_KEY,
         SECTION_KEY,
         SIGNAL_NAME_KEY,
+        SIGNAL_SECTION_KEY,
+        SIGNAL_VIEW_KEY,
         MODE_KEY,
         STRATEGY_FILTER_KEY,
         SIGNAL_FILTER_KEY,
@@ -141,6 +148,8 @@ def _cards(mode: str, *, signal: bool) -> pd.DataFrame:
         if signal
         else (queries.RUNS, queries.ACCOUNT_OVERVIEW_LATEST, queries.RECENT_MARKS_LATEST)
     )
+    if signal:
+        _read_signal_page(None)
     states = db.query(overview, (queries.RECENT_RUNS,))
     cards = queries.strategy_cards(
         db.query(runs_sql, (queries.RECENT_RUNS,)),
@@ -208,6 +217,23 @@ _RUN_COUNT = ui.tip(
 )
 
 
+def _read_signal_page(run_id: str | None) -> None:
+    """Read at once what the signal page starts with, instead of one after another."""
+    recent = (queries.RECENT_RUNS,)
+    asked = [
+        (queries.SIGNAL_RUNS, recent),
+        (queries.ACCOUNT_OVERVIEW_SIGNALS, recent),
+        (queries.RECENT_MARKS_SIGNALS, recent),
+    ]
+    held = st.session_state.get(SIGNAL_HELD_KEY)
+    if run_id is not None and (held is None or held.run_id != run_id or held.mode != "backtest"):
+        asked.append((queries.SIGNAL_SYMBOLS, queries.signal_symbols_params(run_id)))
+        if st.session_state.get(MODE_KEY) != "backtest":
+            header = (queries.RUN_STATE, queries.LATEST_MARKS, queries.LATEST_HALT)
+            asked += [(sql, (run_id,)) for sql in header]
+    db.read_ahead(*(functools.partial(db.query, *each) for each in asked))
+
+
 def run_selectors(*, signal: bool = False) -> Header | None:
     """The strategies of one mode as a list of cards, then the chosen strategy's surface.
 
@@ -219,6 +245,17 @@ def run_selectors(*, signal: bool = False) -> Header | None:
     Returns None when there is no run to choose.
     """
     name_key, run_key = (SIGNAL_NAME_KEY, SIGNAL_RUN_KEY) if signal else (STRATEGY_KEY, RUN_KEY)
+    strategies = cleared = None
+    if signal:
+        asked = st.session_state.get(_PENDING_SIGNAL_KEY) or st.session_state.get(run_key)
+        drawn = st.session_state.pop(_SIGNAL_DRAWN_KEY, None)
+        if drawn is not None and drawn != (st.session_state.get(MODE_KEY), asked):
+            # Streamlit leaves the last run's header in place until this one's is drawn.
+            strategies, cleared = st.container(key="librae_strategies"), st.empty()
+            with cleared, st.spinner("Reading the run…"):
+                _read_signal_page(asked)
+        else:
+            _read_signal_page(asked)
     runs = db.query(queries.SIGNAL_RUNS if signal else queries.RUNS, (queries.RECENT_RUNS,))
     pending = st.session_state.pop(_PENDING_SIGNAL_KEY if signal else _PENDING_RUN_KEY, None)
     if pending is not None:
@@ -239,7 +276,7 @@ def run_selectors(*, signal: bool = False) -> Header | None:
     # The shared choice applies where this page offers it; otherwise the page shows its
     # first mode and leaves the choice for the page that does.
     chosen_mode = st.session_state.get(MODE_KEY)
-    with st.container(key="librae_strategies"):
+    with strategies or st.container(key="librae_strategies"):
         with st.container(
             horizontal=True, vertical_alignment="center", gap="medium", key="librae_strategies_head"
         ):
@@ -289,7 +326,12 @@ def run_selectors(*, signal: bool = False) -> Header | None:
         m for m in modes if m in set(runs.loc[runs["strategy_name"] == strategy, "mode"])
     ]
     head_widget = SIGNAL_HEAD_MODE_KEY if signal else STRATEGY_HEAD_MODE_KEY
-    panel = st.container(key="librae_detail")
+    if signal:
+        chosen = st.session_state[run_key]
+        st.session_state[_SIGNAL_DRAWN_KEY] = (st.session_state.get(MODE_KEY), chosen)
+        if chosen != asked:  # as another mode's, or on the first visit
+            _read_signal_page(chosen)
+    panel = (cleared or st).container(key="librae_detail")
     with panel:
         title = st.container(key="librae_strategy_head")
         controls = st.container(
@@ -763,6 +805,8 @@ def refresh_button(page: Literal["strategy", "signal"]) -> None:
         ),
     ):
         db.clear_query_cache()
+        if SIGNAL_HELD_KEY in st.session_state:
+            st.session_state[SIGNAL_HELD_KEY] = st.session_state[SIGNAL_HELD_KEY].anew()
         st.rerun()
 
 

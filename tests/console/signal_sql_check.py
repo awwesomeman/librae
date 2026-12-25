@@ -11,7 +11,7 @@ It writes its rows in one transaction and rolls it back.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -33,10 +33,8 @@ class Case:
     fires: float = 0.1
     calendar_id: str = "24/7"
     rolled: bool = False
-    price_col: str = "open"
     side: int = 0
     decided_at: int | None = None
-    periods_at: tuple[int, ...] = field(default_factory=tuple)
     every: int = 1
     timeframe: str = "H1"
 
@@ -50,8 +48,7 @@ _NOVEMBER = _clock("2026-11-10 00:00", 1500, "10min")
 CASES = [
     Case("every bar of a short window", _clock("2026-03-01", 500, "h"), 5),
     Case("a path of spaced points", _clock("2026-03-01", 700, "h"), 50),
-    Case("from the close", _clock("2026-03-01", 500, "h"), 24, price_col="close"),
-    Case("one bar ahead from the close", _clock("2026-03-01", 300, "h"), 1, price_col="close"),
+    Case("one bar ahead", _clock("2026-03-01", 300, "h"), 1),
     Case("daily bars", _clock("2024-03-01", 400, "D"), 2, calendar_id="XNYS"),
     Case("a rolled series", _NOVEMBER, 12, calendar_id="XTAIFEX", rolled=True),
     Case("a venue alias", _NOVEMBER, 12, calendar_id="XTAIFEX"),
@@ -61,12 +58,11 @@ CASES = [
     Case("buys only", _clock("2026-03-01", 500, "h"), 10, side=1, fires=0.3),
     Case("sells only", _clock("2026-03-01", 500, "h"), 10, side=-1, fires=0.3),
     Case("after a warm-up", _clock("2026-03-01", 500, "h"), 10, decided_at=200),
-    Case("by period", _clock("2026-03-01", 900, "h"), 10, fires=0.3, periods_at=(300, 600)),
     Case("a signal on every bar", _clock("2026-03-01", 200, "h"), 10, fires=1.0),
     Case("fewer bars than the window", _clock("2026-03-01", 20, "h"), 40, fires=0.5),
     Case("a daylight saving change", _clock("2026-03-05", 400, "h"), 6, calendar_id="XNYS"),
     Case("an average over some bars", _NOVEMBER, 24, calendar_id="XTAIFEX", rolled=True, every=7),
-    Case("an average from the close", _NOVEMBER, 5, decided_at=100, every=11, price_col="close"),
+    Case("an average after a warm-up", _NOVEMBER, 5, decided_at=100, every=11),
 ]
 
 
@@ -128,9 +124,9 @@ def _read(cursor: object, sql: str, params: tuple) -> pd.DataFrame:
     return pd.DataFrame(cursor.fetchall(), columns=[column.name for column in cursor.description])
 
 
-def compare(found: pd.DataFrame, expected: pd.DataFrame, key: str, what: str) -> None:
+def compare(found: pd.DataFrame, expected: pd.DataFrame, key: str | list[str], what: str) -> None:
     """Fail unless both hold the same rows with the same figures."""
-    found = found.sort_values(key).reset_index(drop=True)
+    found, expected = (rows.sort_values(key, ignore_index=True) for rows in (found, expected))
     assert list(found.columns) == list(expected.columns), f"{what}: columns"
     for column in expected.columns:
         ours, theirs = found[column], expected[column]
@@ -152,9 +148,9 @@ def check(cursor: object, case: Case, seed: int) -> int:
     since = None if case.decided_at is None else case.ts[case.decided_at]
     changes = queries.contract_changes(bars["ts"], case.calendar_id, rolled=case.rolled)
     assert len(changes) or case.calendar_id != "XTAIFEX"
-    how = (case.price_col, case.horizon, case.timeframe)
+    how = (case.horizon, case.timeframe)
 
-    def read(sql: str, params: tuple, key: str = "ts") -> pd.DataFrame:
+    def read(sql: str, params: tuple, key: str | list[str] = "ts") -> pd.DataFrame:
         """The rows the database gives, once they are the reference's."""
         found = _read(cursor, sql, params)
         expected = signal_reference.answers(sql, params, bars, signals)
@@ -163,70 +159,108 @@ def check(cursor: object, case: Case, seed: int) -> int:
 
     # As the page reads a run it can hold.
     stored = len(bars) + 2 * len(bars[::5])  # with the earlier versions
+    *run, symbols_most, first, last = queries.signal_symbols_params(RUN)
+    assert symbols_most == queries.MOST_BARS + 1
     for most in (stored - 1, stored + 1):
-        size = _read(cursor, queries.RUN_SIZE, (RUN, SYMBOL, most))["bars"][0]
-        assert size == min(most, stored)
+        found = _read(cursor, queries.SIGNAL_SYMBOLS, (*run, most, first, last)).iloc[0]
+        assert found["bars"] == min(most, stored)
+        assert (found["first_bar"], found["last_bar"]) == (bars["ts"].iloc[0], bars["ts"].iloc[-1])
+        assert found["calendar_id"] == case.calendar_id
     held = read(queries.RUN_BARS, (RUN, SYMBOL))
     known = read(queries.RUN_SIGNALS, (RUN, SYMBOL, "entry"))
     fired = queries.signal_bars(held, known, case.side, since)
-    at = queries.bars_at_times_of(pd.DatetimeIndex(held["ts"]), fired, case.calendar_id, since)
-    short = queries.measure_windows(held, at, changes, *how)
+    short = queries.measure_windows(held, fired, changes, *how)
 
     # And as it reads a longer one.
     rows = read(queries.SIGNAL_BARS, (RUN, SYMBOL, "entry", case.side, case.side, since))
     assert rows["ts"].tolist() == fired.tolist()
-    first, last = bars["ts"].iloc[0] if since is None else since, bars["ts"].iloc[-1]
-    times, sampled = queries.times_like(fired, case.calendar_id, first, last)
-    assert not sampled
-    params = queries.signal_window_params(RUN, SYMBOL, fired.union(times), *how)
+    params = queries.signal_window_params(RUN, SYMBOL, fired, *how)
     windows = queries.read_windows(read(queries.SIGNAL_WINDOWS, params), changes, case.horizon)
     signal_reference.assert_same_windows(windows, short)
-    periods = tuple(case.ts[at] for at in case.periods_at)
-    one, other = (
-        queries.signal_group_summary(
-            queries.signal_moves(each, fired, case.calendar_id, case.horizon, periods=periods)
-        )
-        for each in (windows, short)
-    )
-    pd.testing.assert_frame_equal(one, other)
+    first, last = bars["ts"].iloc[0] if since is None else since, bars["ts"].iloc[-1]
+    drawn = read(queries.BARS_AT, queries.bars_at_params(RUN, SYMBOL, first, last, case.timeframe))
+    drawn = queries.measure_windows(held, pd.DatetimeIndex(drawn["ts"]), changes, *how)
 
-    params = queries.average_bar_params(RUN, SYMBOL, since, changes, *how, case.every)
-    average = queries.read_average_bar(
-        read(queries.AVERAGE_BAR, params, "length"), case.horizon, case.every
+    params = queries.average_bar_params(RUN, SYMBOL, since, changes, *how, fired, case.every)
+    ahead, until = queries.read_average_bar(
+        read(queries.AVERAGE_BAR, params, ["length", "before"]),
+        drawn,
+        fired,
+        case.horizon,
+        case.every,
     )
+    ahead = ahead.loc[queries.signal_lengths(case.horizon)]
     if case.every == 1:
-        expected = queries.average_bar(held, since, changes, *how)
-        pd.testing.assert_frame_equal(average, expected, check_names=False)
+        decided = pd.DatetimeIndex(held["ts"][held["ts"] >= first])
+        every = queries.measure_windows(held, decided, changes, *how)
+        columns = ["count", "change", "rises"]
+        expected = queries.signal_summary(every, whole=True).loc[ahead.index, columns]
+        same = {"check_dtype": False, "check_names": False}
+        pd.testing.assert_frame_equal(ahead[columns], expected, **same)
+        pd.testing.assert_frame_equal(until, queries.average_until(every, fired), **same)
     middle = case.ts[len(case.ts) // 2]
     around = read(queries.BARS_AROUND, (RUN, SYMBOL, middle, 7, RUN, SYMBOL, middle, 9))
     compare(around, queries.around(held, middle, 7, 9), "ts", f"{case.name}, around")
+
+    # The candles a drag reads, from the run's own bars and from longer ones.
+    span = (case.ts[len(case.ts) // 4], middle)
+    rows = _read(cursor, queries.RUN_BARS_BETWEEN, (RUN, SYMBOL, *span, 1_000))
+    inside = held[held["ts"].between(*span)].reset_index(drop=True)
+    compare(queries.oldest_first(rows), inside, "ts", f"{case.name}, between")
+    for resolution in ("H4", "D1"):
+        step = queries.interval_to_timedelta(resolution)
+        start, end = queries.bucket_start(span[0], resolution), span[1].floor("D") + step
+        bucket = (queries.bucket_seconds(resolution), queries.BUCKET_ORIGIN)
+        rows = read(queries.RUN_BARS_BUCKETS, (*bucket, RUN, SYMBOL, start, end))
+        inside = held[held["ts"].between(start, end)]
+        compare(rows, queries.candles(inside, resolution), "ts", f"{case.name}, {resolution}")
     return len(fired)
 
 
 def check_choices(cursor: object) -> None:
-    """The reads that pick a run's buttons and its look-ahead, over the last case's signals."""
+    """What picks a run's buttons and the bars after its signals, over the last case's signals."""
+
+    def found() -> dict:
+        rows = _read(cursor, queries.SIGNAL_SYMBOLS, queries.signal_symbols_params(RUN))
+        (row,) = rows.to_dict("records")
+        return row
+
     values = _read(cursor, "SELECT signal_value AS v FROM signal_events WHERE run_id = %s", (RUN,))[
         "v"
     ]
-    (row,) = _read(cursor, queries.SIGNAL_SYMBOLS, (RUN,)).itertuples(index=False)
-    assert (row.positive, row.negative) == ((values > 0).sum(), (values < 0).sum())
-    none = _read(cursor, queries.SIGNAL_TRADES, (RUN, SYMBOL)).iloc[0]
-    assert pd.isna(none["median_held"]) and not none["long"] and not none["short"]
+    none = found()
+    assert (none["positive"], none["negative"]) == ((values > 0).sum(), (values < 0).sum())
+    assert pd.isna(none["median_held"]) and pd.isna(none["since"])
+    assert not (none["long"] or none["short"] or none["rolled"])
     cursor.executemany(
         """
-        INSERT INTO position_events (event_id, run_id, strategy_name, mode, timeframe, ts,
+        INSERT INTO position_events (event_id, run_id, strategy_name, mode, timeframe, ts, contract,
                                      account_id, currency, symbol, side, event_type, periods_held)
-        VALUES (%s, %s, %s, 'backtest', 'H1', '2026-03-01', 'a', 'USD', %s, 'short', %s, %s)
+        VALUES (%s, %s, %s, 'backtest', 'H1', '2026-03-01', %s, 'a', 'USD', %s, 'short', %s, %s)
         """,
         [
-            (f"{RUN}-{n}", RUN, RUN, SYMBOL, event, held)
-            for n, (event, held) in enumerate(
-                [("open", None), ("reduce", 90), ("close", 3), ("close", 7), ("close", 80)]
+            (f"{RUN}-{n}", RUN, RUN, contract, SYMBOL, event, held)
+            for n, (contract, event, held) in enumerate(
+                [
+                    ("202603", "open", None),
+                    (None, "reduce", 90),
+                    (None, "close", 3),
+                    (None, "close", 7),
+                    (None, "close", 80),
+                ]
             )
         ],
     )
-    trades = _read(cursor, queries.SIGNAL_TRADES, (RUN, SYMBOL)).iloc[0]
+    cursor.executemany(
+        """
+        INSERT INTO equity_curve (run_id, strategy_name, account_id, currency, ts, equity)
+        VALUES (%s, %s, 'a', 'USD', %s, 1)
+        """,
+        [(RUN, RUN, "2026-03-04 05:00+00"), (RUN, RUN, "2026-03-04 04:00+00")],
+    )
+    trades = found()
     assert trades["median_held"] == 7 and trades["short"] and not trades["long"]
+    assert trades["rolled"] and trades["since"] == pd.Timestamp("2026-03-04 04:00", tz="UTC")
 
 
 def main() -> None:

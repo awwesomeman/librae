@@ -28,7 +28,7 @@
   --side-line: #314852; --side-active: #23424e; --side-text: #edf4f6; --side-muted: #9bb0ba; --side-link: #9bd3d9;
   /* Type: three levels of text (page title, section header, field label), each with one size,
      weight and line height wherever it appears, plus the body text of values and the larger
-     key figures. Every font-size in this file is one of these. */
+     key figures, whose size also titles the parts of a page split in two. Every font-size in this file is one of these. */
   --fs-title: 24px; --fw-title: 600; --lh-title: 1.25; --ls-title: -.01em;
   --fs-section: 15px; --fw-section: 600; --lh-section: 1.35;
   --fs-label: 12.5px; --fw-label: 500; --lh-label: 1.45;
@@ -62,7 +62,8 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 [data-testid="stHeading"] { margin-top: var(--space-4); }
 .section-heading.inline { margin: 0; }
 .st-key-librae_fills_head { margin-top: var(--space-4); }
-.section-heading h2 { margin: 0; padding: 0; color: var(--text-primary); }
+.section-heading h2, .section-heading h3 { margin: 0; padding: 0; color: var(--text-primary); }
+.section-line { margin: var(--space-1) 0 0; color: var(--text-secondary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
 .section-heading > span { color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 [data-testid="stSidebar"] { border-right: 1px solid var(--side-line); }
 [data-testid="stSidebarUserContent"] { padding-top: 1.6rem; }
@@ -183,6 +184,10 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 /* A few rows of figures read as text. The answer column is heavier than those that support it,
    and the chosen row is washed and heavier in its label. */
 .figures { overflow-x: auto; }
+/* A header's help opens over the figures, and leftwards, as its column can be the last. Scrolling
+   would cut it off, and a table with help is narrow enough not to need it on a wider screen. */
+@media (min-width: 641px) { .figures:has(.detail-hint) { overflow-x: visible; } }
+.figures .detail-tooltip { left: auto; right: 0; text-align: left; }
 .figures table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .figures th, .figures td { padding: 9px var(--space-2); border: 0; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
 .figures tbody tr:last-child :is(th, td) { border-bottom: 0; }
@@ -200,31 +205,37 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 /* The Signal page. A note after a control, and the page's sections. */
 .st-key-librae_signal_controls { gap: var(--space-3) var(--space-6); }
 .st-key-librae_signal_controls .field-note { display: inline-flex; align-items: center; min-height: var(--control-height); }
-:is(.st-key-librae_signal_price_head, .st-key-librae_signal_next_head) { justify-content: space-between; margin-top: var(--space-4); }
-:is(.st-key-librae_signal_price_head, .st-key-librae_signal_next_head) > *:first-child { margin-right: auto; }
-:is(.st-key-librae_signal_price_head, .st-key-librae_signal_next_head) button { min-height: var(--control-height); padding: 0 var(--control-pad); }
+/* The rows above the price chart, above a list of several pages and in Effectiveness. */
+:is(.st-key-librae_signal_pick, .st-key-librae_signal_pages, .st-key-librae_signal_all_head) { gap: var(--space-2) var(--space-3); }
+.st-key-librae_signal_pages > *:first-child { margin-right: auto; }
+:is(.st-key-librae_signal_pick, .st-key-librae_signal_all_head) button { min-height: var(--control-height); padding: 0 var(--control-pad); }
+.st-key-librae_signal_date :is([data-baseweb="input"], [data-baseweb="base-input"], input) { box-sizing: border-box; height: var(--control-height); padding-block: 0; }
 .signal-note { margin: 0; color: var(--text-secondary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
 .signal-note.small { color: var(--text-muted); font-size: var(--fs-label); }
-.signal-answer h3 { margin: 0; color: var(--text-secondary); font-size: var(--fs-label) !important; font-weight: var(--fw-label) !important; line-height: var(--lh-label) !important; }
-.signal-answer p { margin: var(--space-1) 0 0; color: var(--text-primary); font-size: var(--fs-figure); font-weight: var(--fw-figure); line-height: var(--lh-figure); }
+.st-key-librae_signal_chart { min-height: 340px; }
 .signal-no-chart { box-sizing: border-box; display: grid; place-items: center; height: 250px; padding: var(--space-6); border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--fill); color: var(--text-secondary); font-size: var(--fs-body); text-align: center; }
 /* Two answers side by side share their rows, so a chart, a note of any length and a table stay
    level with the ones beside them. Each column holds the same four parts. */
 .st-key-librae_signal_answers [data-testid="stHorizontalBlock"] { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: var(--space-3) var(--space-6); }
 .st-key-librae_signal_answers [data-testid="stColumn"] { display: grid; grid-row: span 4; grid-template-rows: subgrid; width: auto; min-width: 0; }
 .st-key-librae_signal_answers [data-testid="stColumn"] > [data-testid="stVerticalBlock"] { display: grid; grid-row: 1 / -1; grid-template: subgrid / minmax(0, 1fr); min-width: 0; }
-.st-key-librae_signal_answers [data-testid="stPlotlyChart"] { position: relative; }
-.st-key-librae_signal_answers [data-testid="stPlotlyChart"]::after { content: ""; position: absolute; inset: 0; border: 1px solid var(--border); border-radius: var(--radius-card); pointer-events: none; }
-.st-key-librae_strategy_section { width: 100%; margin-top: var(--space-3); }
-.st-key-librae_strategy_section [role="radiogroup"] { gap: 0 24px; border-bottom: 1px solid var(--border); }
-.st-key-librae_strategy_section [role="radiogroup"] label { margin: 0; padding: 10px 0 12px; border-bottom: 2px solid transparent; }
-.st-key-librae_strategy_section [data-baseweb="radio"] > div:first-child { display: none; }
-.st-key-librae_strategy_section [data-baseweb="radio"] > div:last-child { padding-left: 0; }
-.st-key-librae_strategy_section [data-testid="stRadioOption"] > div > div:first-child { display: none; }
-.st-key-librae_strategy_section [role="radiogroup"] p { color: var(--text-secondary); font-size: var(--fs-section); font-weight: var(--fw-section); line-height: var(--lh-section); }
-.st-key-librae_strategy_section label:has(input:checked) { border-bottom-color: var(--accent); }
-.st-key-librae_strategy_section label:has(input:checked) p { color: var(--text-primary); }
-.st-key-librae_strategy_section label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+/* Two charts over time, one above the other, beside or above the table of their figures. */
+.st-key-librae_signal_over_time [data-testid="stHorizontalBlock"] { flex-wrap: wrap; gap: var(--space-3) var(--space-6); }
+.st-key-librae_signal_over_time [data-testid="stColumn"] { flex: 3 1 440px; width: auto; min-width: 0; }
+.st-key-librae_signal_over_time [data-testid="stColumn"]:last-child { flex: 2 1 300px; }
+.st-key-librae_signal_over_time [data-testid="stVerticalBlock"] { gap: var(--space-3); }
+:is(.st-key-librae_signal_answers, .st-key-librae_signal_over_time, .st-key-librae_signal_spread) [data-testid="stPlotlyChart"] { position: relative; }
+:is(.st-key-librae_signal_answers, .st-key-librae_signal_over_time, .st-key-librae_signal_spread) [data-testid="stPlotlyChart"]::after { content: ""; position: absolute; inset: 0; border: 1px solid var(--border); border-radius: var(--radius-card); pointer-events: none; }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) { width: 100%; margin-top: var(--space-3); }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] { gap: 0 24px; border-bottom: 1px solid var(--border); }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] label { margin: 0; padding: 10px 0 12px; border-bottom: 2px solid transparent; }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [data-baseweb="radio"] > div:first-child { display: none; }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [data-baseweb="radio"] > div:last-child { padding-left: 0; }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [data-testid="stRadioOption"] > div > div:first-child { display: none; }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] p { color: var(--text-secondary); font-size: var(--fs-section); font-weight: var(--fw-section); line-height: var(--lh-section); }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) label:has(input:checked) { border-bottom-color: var(--accent); }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) label:has(input:checked) p { color: var(--text-primary); }
+:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
 [data-testid="stSidebar"] [data-testid="stCaptionContainer"], [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p { color: var(--side-muted); }
 [data-testid="stMetric"] { box-sizing: border-box; height: 100%; padding: var(--tile-pad); border-radius: var(--radius-card); background: var(--fill); }
 [data-testid="stMetricLabel"], [data-testid="stMetricLabel"] p { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
@@ -279,13 +290,13 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
   [data-testid="stMainBlockContainer"] { padding-left: 1.7rem; padding-right: 1.7rem; }
     }
 @media (max-width: 640px) {
-  .st-key-librae_strategy_section [role="radiogroup"] { flex-wrap: nowrap; gap: 0 18px; overflow-x: auto; }
-  .st-key-librae_strategy_section [role="radiogroup"] > * { flex: 0 0 auto; }
+  :is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] { flex-wrap: nowrap; gap: 0 18px; overflow-x: auto; }
+  :is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] > * { flex: 0 0 auto; }
   [data-testid="stMainBlockContainer"] { padding: 2.5rem 1rem 2rem; }
   .strategy-head-meta .sep { display: none; }
   .strategy-head-meta { gap: 0 var(--space-3); }
   .st-key-librae_detail { padding: var(--space-4) var(--space-4) var(--space-6); }
-  .st-key-librae_strategy_section [role="radiogroup"] p { font-size: var(--fs-body); }
+  :is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] p { font-size: var(--fs-body); }
   [data-testid="stMetric"] > div { grid-template-columns: minmax(0, 1fr); }
   .figures th, .figures td { padding-left: var(--space-1); padding-right: var(--space-1); }
   .settings-grid { grid-template-columns: 1fr; }
