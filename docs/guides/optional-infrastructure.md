@@ -317,7 +317,10 @@ bar closed with a position), with the bar time and that the share is of that run
 own equity — not the deployment's — in its hover: the engine sizes positions and
 checks margin on that equity, and the weights under Positions use it too. Per-position
 unrealized P&L stays on the Positions tab. An equity point has the fills up to the end of its
-bar, and the Overview counts open positions at the same moment. A live fill newer than that
+bar, and the Overview counts open positions at the same moment. That end is when the stored
+bar could first be read (`run_bars.available_at`), not a timeframe's length after its start: a
+day bar can last over a weekend and a session's last bar an hour of four. A point without
+stored bars has the fills stamped with its own time. A live fill newer than that
 shows under Positions first. A backtest has no Deployment group: its results
 row covers the whole run whatever its chart draws, under a line with the first and last
 date of its equity, the time between them, and the equity then and now. Return and net P&L compare
@@ -364,13 +367,15 @@ bar the order of prices is unknown, so a bar holding an entry counts only its op
 time before it and only its close for the time after, and a bar holding the exit only its
 open. A bar holding both ends of such a time adds nothing to the fills, and an entry at a
 bar's open, as a market order on the next bar is, leaves that bar whole. Which bars those are
-goes by the bars stored, as a session's last bar can be shorter than the others. Backtest and
+goes by when each stored bar ended, by the same time as an equity point's, so a fill whose own
+bar is not stored falls in none. Backtest and
 sim stamp a limit or stop reached inside a bar with the bar's start too, so an entry is at the
 open only when its fill price is the bar's open. A trade of a rolled series ends at its
 contract's last bar: an exit on the switch bar trades the expiring contract, and
 that bar's prices are the next one's.
 
-A multi-leg trade, or one with no stored bars for part of the time it was held, has
+A multi-leg trade, one with no stored bars for a time between two of its fills, or one held by
+several runs of which one stored none of the bars it decided on, has
 none: the section gives the reason in place of figures where every trade has several legs
 or no bar is stored. Its tiles are Avg MAE, Worst MAE, Avg MFE and Edge ratio, average MFE over average
 MAE with both in its hover; unlike Faith's e-ratio it is not normalized by

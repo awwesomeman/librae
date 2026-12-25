@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, fields
 
+import numpy as np
 import pandas as pd
 import pytest
 from librae.console import db, queries
@@ -74,6 +75,7 @@ def _history(kept: _Database, cash: dict[str, float] | None = None) -> pd.DataFr
     rows, start = [], _hour(0)
     for number, run_id in enumerate(kept.runs):
         curve, link = kept.curve_of(run_id), kept.link(run_id)
+        last = pd.Timestamp(max(curve)) if curve else None
         for ts, (equity, _) in curve.items():
             rows.append(
                 {
@@ -83,6 +85,8 @@ def _history(kept: _Database, cash: dict[str, float] | None = None) -> pd.DataFr
                     "strategy_version": None,
                     "code_revision": None,
                     "timeframe": "H1",
+                    # The point a run takes over with has no bar of its own.
+                    "bar_end": last + (pd.Timedelta(microseconds=1) if last.microsecond else _HOUR),
                     "initial_cash": (cash or {}).get(run_id, 100_000.0),
                     "started_at": start + pd.Timedelta(microseconds=number),
                     "ended_at": pd.NaT,
@@ -215,22 +219,37 @@ def test_excursions_of_a_trade_cover_the_bars_of_every_run_that_held_it(scenario
     options, polls = _ALL[scenario]
     bars = pd.DataFrame({"ts": pd.date_range(_hour(0), periods=9, freq="h")})
     bars = bars.assign(open=100.0, close=100.0, low=100.0, high=100.0)
+    bars["available_at"] = bars["ts"] + _HOUR
     # The one held from 02:00 to 06:00 is worst off in the second run and best off in the third.
     bars.loc[3, "low"], bars.loc[5, "high"] = 60.0, 210.0
 
-    def excursions(sim: _Sim) -> pd.DataFrame:
+    def excursions(sim: _Sim, lost: int | None = None) -> pd.DataFrame:
         _, trades, *_ = _account(sim.db)
         # A run stores the bars past the one the run it continues ended on.
-        ends = [max(sim.db.curve_of(run)) for run in sim.db.runs]
-        stored = pd.cut(bars["ts"], [_hour(0) - _HOUR, *ends], labels=sim.db.runs)
+        ends = pd.Series([max(sim.db.curve_of(run)) for run in sim.db.runs]).cummax()
+        stored = np.append(sim.db.runs, "none")[ends.searchsorted(bars["ts"])]
         frames = pd.DataFrame({"run_id": sim.db.runs, "timeframe": "H1"})
         params, lengths = queries.excursion_params(trades, frames)
-        read = trade_excursions(params, lambda run, *_: bars[stored == run])
+        gone = None if lost is None else sim.db.runs[lost]
+        read = trade_excursions(
+            params, lambda run, *_: bars[(stored == run) & (run != gone)], sim.db.curve_of
+        )
         return queries.with_excursions(trades, read)[["mae", "mfe"]].assign(lengths=lengths)
 
     whole = excursions(_play(polls, **options))
     assert (whole["mae"] > 0).all() and (whole["mfe"] > 0).all()
     pd.testing.assert_frame_equal(excursions(_play(polls, replaced_after=(2, 3), **options)), whole)
+    # Half of a trade's bars would show the worst of that half as the whole trade's.
+    partly = excursions(_play(polls, replaced_after=(2, 3), **options), lost=1)
+    assert partly.loc[0, ["mae", "mfe"]].isna().all()
+    # A run replaced before it read a bar had none to store.
+    sim = _play(polls[:4], **options)
+    sim.replace_image()
+    sim.replace_image()
+    for hour, feed in polls[4:]:
+        sim.poll(hour, **feed)
+    assert len(sim.db.runs) == 3 and len(sim.db.curve_of(sim.db.runs[1])) == 1
+    pd.testing.assert_frame_equal(excursions(sim), whole)
 
 
 def test_a_reset_run_starts_over_and_leaves_the_position_behind() -> None:

@@ -13,6 +13,7 @@ from librae.core.margin import MarginSpec
 from streamlit.testing.v1 import AppTest
 
 from tests.console.sample_data import equity_drawdowns, query
+from tests.trade_excursion_contract import stored
 
 ACCOUNT, CASH = "acct", 1_000.0
 START = pd.Timestamp("2026-01-05", tz="UTC")
@@ -36,6 +37,7 @@ class Run:
         self.run_id, self.start, self.initial = run_id, start, cash
         self.cash, self.positions, self.prices = cash, {}, {}
         self.now, self.points, self.events, self.flows = start, [], [], []
+        self.bar_end: pd.Timestamp | None = None
         self.bar()
 
     def bar(self, **prices: float) -> Run:
@@ -98,6 +100,7 @@ def _history(*runs: Run) -> pd.DataFrame:
             "strategy_version": None,
             "code_revision": None,
             "timeframe": "H1",
+            "bar_end": run.bar_end or run.points[-1][0] + HOUR,
             "initial_cash": run.initial,
             "started_at": run.start,
             "ended_at": pd.NaT,
@@ -246,7 +249,7 @@ def _page(
             return pd.DataFrame({"ts": [ts], "equity": [equity]})
         if sql == queries.LATEST_EQUITY:
             ts, equity = newest.points[-1]
-            return pd.DataFrame({"ts": [ts], "equity": [equity]})
+            return pd.DataFrame({"ts": [ts], "equity": [equity], "bar_end": [ts + HOUR]})
         if sql == queries.EQUITY_BUCKETS:
             return pd.DataFrame(
                 {
@@ -394,5 +397,24 @@ def test_parts_that_cannot_be_explained_are_blank_with_the_reason(monkeypatch) -
 
 
 def test_reads_before_a_time_differ_from_the_plain_ones_only_by_that_bound() -> None:
-    assert queries.OPEN_POSITIONS_BEFORE.replace(" AND ts < %s", "") == queries.OPEN_POSITIONS
+    bound = " AND (back > 0 OR ts < %s)"
+    assert queries.OPEN_POSITIONS_BEFORE.replace(bound, "") == queries.OPEN_POSITIONS
     assert queries.OPEN_POSITIONS_BEFORE.count("%s") == queries.OPEN_POSITIONS.count("%s") + 1
+
+
+def test_a_day_bar_over_a_weekend_has_the_fills_of_all_of_it() -> None:
+    """A broker stamps a fill inside its bar, here on the Monday of a bar that opened on Friday."""
+    friday = pd.Timestamp("2026-11-06 15:00", tz="Asia/Taipei")
+    bar = pd.DataFrame({"ts": [friday], "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0})
+    run = Run("a", friday - pd.Timedelta(days=1))
+    run.now = pd.Timestamp("2026-11-09 11:00", tz="Asia/Taipei")
+    run.fill("buy", 2, 100.0)
+    run.now += HOUR
+    run.fill("sell", 2, 110.0)
+    run.now = friday
+    run.bar(A=110.0)
+    run.bar_end = stored(bar, "D1", "XTAIFEX")["available_at"].iloc[0]
+    # A trade whose fills were left out would be P&L that nothing explains, which is refused.
+    result = _parts(run)
+    assert result["closed_pnl"] == pytest.approx(result["net_pnl"]) and result["net_pnl"] > 0
+    assert result["open_pnl"] == result["left_open_pnl"] == 0

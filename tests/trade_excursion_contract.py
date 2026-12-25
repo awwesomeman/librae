@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pandas as pd
 import pytest
+from librae.brokers.base import with_settled_available_at
 
 _FLAT = (100.0, 100.0, 100.0, 100.0)
 
@@ -78,6 +79,31 @@ SESSION_CASES = [
     pytest.param(("12:45", 100.0), ("19:00", 100.0), 4.0, 20.0, id="over-the-break"),
     pytest.param(("12:45", 100.0), ("13:30", 95.0), 0.0, 5.0, id="inside-the-short-bar"),
 ]
+
+
+# As the cases above without the bar of 15:00: what is stored nearest a fill is not always the bar it
+# fell in.
+MISSING_BAR_CASES = [
+    # The day's last bar had ended by the entry, so its close is of no use.
+    pytest.param(("15:20", 101.0), ("19:00", 100.0), 0.0, 100 / 101, id="in-on-the-missing-bar"),
+    # And by the exit, so all of it counts.
+    pytest.param(("08:45", 100.0), ("15:20", 101.0), 4.0, 20.0, id="out-on-the-missing-bar"),
+]
+# Monthly bars, which are not of one length: an exit on the 31st of a month falls in its own bar.
+MONTH_BARS = pd.DataFrame(
+    {
+        "ts": pd.to_datetime(["2026-12-01", "2027-01-01", "2027-02-01"], utc=True),
+        "open": [100.0, 101.0, 100.0],
+        "high": [103.0, 150.0, 150.0],
+        "low": [98.0, 50.0, 50.0],
+        "close": [101.0, 100.0, 100.0],
+    }
+)
+MONTH_FILLS = [
+    (pd.Timestamp("2026-12-01", tz="UTC"), "open", 1, 100),
+    (pd.Timestamp("2027-01-31 12:00", tz="UTC"), "close", 1, 102),
+]
+MONTH_EXCURSION = (0.02, 0.03)
 
 
 def session_time(clock: str) -> pd.Timestamp:
@@ -164,6 +190,12 @@ def trade_excursion_bars(rows: list[tuple[float, float, float, float]]) -> pd.Da
     """Hourly bars of ``rows`` from the start the cases count minutes from."""
     index = pd.date_range("2026-01-01", periods=len(rows), freq="h", tz="UTC")
     return pd.DataFrame(rows, columns=["open", "high", "low", "close"], index=index, dtype=float)
+
+
+def stored(bars: pd.DataFrame, timeframe: str, calendar_id: str = "24/7") -> pd.DataFrame:
+    """``bars`` as a run stores them, with the time each could first be read."""
+    timed = bars if "ts" in bars else bars.rename_axis("ts").reset_index()
+    return with_settled_available_at(timed, timeframe, calendar_id)
 
 
 def position_events(fills: list[tuple], side: str = "long", symbol: str = "A") -> pd.DataFrame:

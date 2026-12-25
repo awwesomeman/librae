@@ -30,6 +30,10 @@ from tests.sql_schema_check import (
 )
 from tests.trade_excursion_contract import (
     HOURS,
+    MISSING_BAR_CASES,
+    MONTH_BARS,
+    MONTH_EXCURSION,
+    MONTH_FILLS,
     RESIZED_CASES,
     SESSION_BARS,
     SESSION_CASES,
@@ -37,6 +41,7 @@ from tests.trade_excursion_contract import (
     minute,
     position_events,
     session_time,
+    stored,
     trade_excursion_bars,
 )
 
@@ -458,8 +463,8 @@ def test_excursions_count_whole_bars_and_only_what_follows_a_fill_inside_a_bar()
         strict=True,
     )
     entries, exits = ([at.timestamp() + second for second in each] for each in (entries, exits))
-    params = [0, 1, 2, 3], [1] * 4, entries, exits, prices, [False] * 4, ["r"], ["A"], [3600]
-    rows = trade_excursions(params, lambda *_: bars).set_index("stretch")
+    params = [0, 1, 2, 3], [1] * 4, entries, exits, prices, [False] * 4, ["r"], ["A"]
+    rows = trade_excursions(params, lambda *_: stored(bars, "H1")).set_index("stretch")
     assert rows.loc[0, ["low", "high"]].tolist() == [80, 110]
     assert rows.loc[1, ["low", "high"]].tolist() == [80, 104]
     assert rows.loc[1, "bars"] == 4
@@ -468,9 +473,8 @@ def test_excursions_count_whole_bars_and_only_what_follows_a_fill_inside_a_bar()
     sql = " ".join(queries.TRADE_EXCURSIONS.split())
     assert "interval '1 microsecond' ELSE interval '0' END AS until" in sql
     # The bars the fills fell in are those stored, a session's short last one included.
-    assert "COALESCE(start_bar, start_at - length + interval '1 microsecond') AS since" in sql
-    ended = "GREATEST(end_at - length, end_bar - interval '1 microsecond') END AS whole_to"
-    assert ended in sql
+    assert "COALESCE(start_bar, start_at) AS since" in sql
+    assert "COALESCE(end_bar - interval '1 microsecond', until) AS whole_to" in sql
     # Each stretch's bars by the index alone, and at their last version where one has several.
     for bars in (
         "SELECT ts, open, high, low, close FROM run_bars WHERE run_id = t.run_id "
@@ -510,7 +514,7 @@ def test_excursion_params_name_a_run_and_symbol_once_and_keep_times_exact() -> N
 
     # The stretch before the add belongs to both exits and is asked for once.
     assert params[:2] == ([0, 1, 2, 3, 4], [1, 1, 1, 2, 3])
-    assert params[6:] == (["r", "r", "s"], ["A", "B", "A"], [60, 60, 3600])
+    assert params[6:] == (["r", "r", "s"], ["A", "B", "A"])
     # A stored time has microseconds, which to_timestamp rounds a float's seconds to.
     starts = [round(1e6 * start) for start in params[2]]
     assert starts == [hours[number].value // 1000 for number in (0, 1, 1, 0, 0)]
@@ -522,7 +526,7 @@ def test_excursions_are_the_librarys_for_the_same_fills(entry, exit_, rows, mfe,
     at = [bars.index[0] + pd.Timedelta(minutes=minutes) for minutes, _ in (entry, exit_)]
     events = position_events([(at[0], "open", 2.0, entry[1]), (at[1], "close", 2.0, exit_[1])])
 
-    out = _measured(events, lambda *_: bars.rename_axis("ts").reset_index()).iloc[0]
+    out = _measured(events, lambda *_: stored(bars, "H1")).iloc[0]
     assert [100 * out["mfe"], 100 * out["mae"]] == pytest.approx([mfe, mae])
 
 
@@ -539,10 +543,29 @@ def test_excursions_go_by_the_stored_bars_where_a_session_ends_in_a_short_one(
     def bars_of(run_id, *_):
         # A second run that took the trade over stored only what came after, and changes nothing.
         night = SESSION_BARS["ts"] >= session_time("15:00")
-        return SESSION_BARS if closer == "r" else SESSION_BARS[night == (run_id == "s")]
+        bars = SESSION_BARS if closer == "r" else SESSION_BARS[night == (run_id == "s")]
+        return stored(bars, "H4", "XTAIFEX")
 
     out = _measured(events, bars_of, "H4").iloc[0]
     assert [100 * out["mfe"], 100 * out["mae"]] == pytest.approx([mfe, mae])
+
+
+@pytest.mark.parametrize(("entry", "exit_", "mfe", "mae"), MISSING_BAR_CASES)
+def test_a_fill_whose_bar_is_not_stored_is_not_put_in_the_one_before(
+    entry, exit_, mfe, mae
+) -> None:
+    fills = [
+        (session_time(entry[0]), "open", 1, entry[1]),
+        (session_time(exit_[0]), "close", 1, exit_[1]),
+    ]
+    bars = SESSION_BARS[SESSION_BARS["ts"] != session_time("15:00")]
+    out = _measured(position_events(fills), lambda *_: stored(bars, "H4", "XTAIFEX"), "H4").iloc[0]
+    assert [100 * out["mfe"], 100 * out["mae"]] == pytest.approx([mfe, mae])
+
+
+def test_a_months_bar_lasts_the_month_whatever_its_days() -> None:
+    out = _measured(position_events(MONTH_FILLS), lambda *_: stored(MONTH_BARS, "MN1"), "MN1")
+    assert out.loc[0, ["mae", "mfe"]].tolist() == pytest.approx(list(MONTH_EXCURSION))
 
 
 @pytest.mark.parametrize("side", ["long", "short"])
@@ -553,11 +576,20 @@ def test_a_resized_positions_excursions_are_its_open_losses_and_profits(
     """A short's figures are a long's with its losses and profits the other way round."""
     bars = pd.DataFrame(rows, columns=["open", "high", "low", "close"], dtype=float)
     bars["ts"] = HOURS[: len(rows)]
-    out = _measured(position_events(fills, side), lambda *_: bars)
+    out = _measured(position_events(fills, side), lambda *_: stored(bars, "H1"))
 
     found = out[["mae", "mfe"] if side == "long" else ["mfe", "mae"]].to_numpy()
     expected = [(loss / value, profit / value) for loss, profit, value in wanted]
     assert found == pytest.approx(np.array(expected))
+
+
+def test_a_position_reversed_inside_a_bar_leaves_each_side_its_own_prices() -> None:
+    long = position_events([(HOURS[0], "open", 1, 100), (minute(1, 20), "close", 1, 104)])
+    short = position_events([(minute(1, 20), "open", 1, 104), (HOURS[3], "close", 1, 100)], "short")
+    bars = _bars("2026-03-01 00:00", [100, 103, 102, 100], [105, 150, 110, 101], [98, 50, 97, 99])
+    out = _measured(pd.concat([long, short]), lambda *_: stored(bars, "H1"))
+    assert out.loc[0, ["mae", "mfe"]].tolist() == pytest.approx([0.02, 0.05])
+    assert out.loc[1, ["mae", "mfe"]].tolist() == pytest.approx([6 / 104, 7 / 104])
 
 
 def test_a_position_added_to_and_then_rolled_is_a_trade_of_each_contract() -> None:
@@ -572,7 +604,7 @@ def test_a_position_added_to_and_then_rolled_is_a_trade_of_each_contract() -> No
     rolled.loc[BEFORE, "high"] = 20_400.0
     backtest, _, _ = _backtest(rolled, HOLD | {held: [_long(1.0)]})
     events = pd.DataFrame(backtest.build_output().position_events).assign(run_id="r")
-    out = _measured(events, lambda *_: rolled.rename_axis("ts").reset_index(), "D1")
+    out = _measured(events, lambda *_: stored(rolled, "D1", "XTAIFEX"), "D1")
 
     assert out.loc[0, "mae"] == pytest.approx(2 * 400 / (3 * 20_100))
     assert out.loc[0, "mfe"] == pytest.approx(3 * 300 / (3 * 20_100))
@@ -590,7 +622,7 @@ def test_a_switch_bars_prices_are_not_an_expiring_contracts() -> None:
     params, _ = queries.excursion_params(
         trades, pd.DataFrame({"run_id": ["r"], "timeframe": ["D1"]})
     )
-    bars = NOV_ROLLED.rename_axis("ts").reset_index()
+    bars = stored(NOV_ROLLED, "D1", "XTAIFEX")
     out = queries.with_excursions(trades, trade_excursions(params, lambda *_: bars))
 
     assert params[5] == [True, False]
@@ -621,14 +653,12 @@ def test_a_regular_session_bar_before_the_switch_counts_whole() -> None:
     assert params[5] == [True, False]
     assert last < pd.Timestamp(params[3][0], unit="s", tz="UTC") < last + pd.Timedelta(days=1)
 
-    bars = rolled.rename_axis("ts").reset_index()
+    bars = stored(rolled, "D1", "XTAIFEX")
     out = queries.with_excursions(trades, trade_excursions(params, lambda *_: bars))
     assert out.loc[0, ["mae", "mfe"]].tolist() == pytest.approx([0.005, 0.01])
     library = compute_trade_lifecycle_outcomes(records, {SYMBOL: rolled})
     assert (100 * out["mae"]).tolist() == pytest.approx(library["mae"].tolist())
     assert (100 * out["mfe"]).tolist() == pytest.approx(library["mfe"].tolist())
-    sql = " ".join(queries.TRADE_EXCURSIONS.split())
-    assert "CASE WHEN switched THEN end_at - interval '1 microsecond' ELSE GREATEST(" in sql
 
 
 def test_excursions_read_fills_that_name_a_contract_beside_fills_that_do_not() -> None:
@@ -673,7 +703,9 @@ def test_mae_and_mfe_are_moves_against_and_for_the_side_in_entry_price_terms() -
     )
     trades = queries.pooled_trades(events, pd.DataFrame())
     # D's run stored no bars.
-    rows = pd.DataFrame({"stretch": range(4), "bars": [5, 5, 5, 0], "low": 95.0, "high": 108.0})
+    rows = pd.DataFrame(
+        {"stretch": range(4), "bars": [5, 5, 5, 0], "missing": False, "low": 95.0, "high": 108.0}
+    )
     out = queries.with_excursions(trades, rows).set_index("symbol")
     # A long's adverse move is down and a short's up; MFE is the other way.
     assert out.loc["A", ["mae", "mfe"]].tolist() == pytest.approx([0.05, 0.08])
@@ -692,7 +724,9 @@ def test_mae_and_mfe_are_moves_against_and_for_the_side_in_entry_price_terms() -
 def test_a_trade_with_a_stretch_no_bars_are_stored_for_has_no_excursion() -> None:
     fills = [(HOURS[0], "open", 1, 100), (HOURS[1], "add", 1, 110), (HOURS[3], "close", 2, 115)]
     trades = queries.pooled_trades(position_events(fills), pd.DataFrame())
-    rows = pd.DataFrame({"stretch": [0, 1], "bars": [0, 3], "low": 95.0, "high": 120.0})
+    rows = pd.DataFrame(
+        {"stretch": [0, 1], "bars": [0, 3], "missing": False, "low": 95.0, "high": 120.0}
+    )
     assert queries.with_excursions(trades, rows)[["mae", "mfe"]].isna().all().all()
 
 
@@ -728,7 +762,7 @@ def test_excursions_read_single_leg_trades() -> None:
     params, bars = queries.excursion_params(
         trades, pd.DataFrame({"run_id": ["r"], "timeframe": ["M5"]})
     )
-    assert params[:2] == ([0], [1]) and params[6:] == (["r"], ["A"], [300])
+    assert params[:2] == ([0], [1]) and params[6:] == (["r"], ["A"])
     assert bars == 12 + 2
     assert (
         queries.excursion_params(trades, pd.DataFrame(columns=["run_id", "timeframe"]))[0] is None

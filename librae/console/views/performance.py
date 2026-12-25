@@ -286,7 +286,7 @@ def _excursions(trades: pd.DataFrame) -> tuple[pd.DataFrame, str]:
     return queries.with_excursions(trades, rows), ""
 
 
-_NO_EXCURSIONS = pd.DataFrame(columns=["stretch", "bars", "low", "high"])
+_NO_EXCURSIONS = pd.DataFrame(columns=["stretch", "bars", "missing", "low", "high"])
 
 
 def _trade_figures(
@@ -528,8 +528,8 @@ def _position_line(selected: common.Selection, rows: pd.DataFrame) -> ui.Finding
         return None
     point = own.sort_values("ts").iloc[-1]
     equity = float(point["equity"])
-    before = queries.recorded_before(point["ts"], selected.run["timeframe"])
-    positions = db.query(queries.OPEN_POSITIONS_BEFORE, (run_id, account_id, before))
+    params = (run_id, account_id, point["bar_end"])
+    positions = db.query(queries.OPEN_POSITIONS_BEFORE, params)
     count = len(positions)
     unit = f" {selected.currency}" if selected.currency else ""
     text, margin_text = f"{count} open position{'s' if count != 1 else ''}", ""
@@ -718,13 +718,13 @@ def _trade_runs(selected: common.Selection) -> tuple[list[str], str, pd.DataFram
 
 
 def _worst_moves(trades: pd.DataFrame) -> ui.Finding:
-    """How far price typically went against the trades that won, and those that lost."""
+    """The typical largest open loss of the trades that won, and of those that lost."""
     sides = {
         "winners": trades.loc[trades["net_pnl"] > 0, "mae"].dropna(),
         "losers": trades.loc[trades["net_pnl"] <= 0, "mae"].dropna(),
     }
     said = [f"{name} {mae.median():.2%}" for name, mae in sides.items() if len(mae)]
-    return ui.Finding(f"Median worst move while held: {', '.join(said)}")
+    return ui.Finding(f"Median largest open loss: {', '.join(said)}")
 
 
 _EDGE = "Not volatility-normalized (Faith's e-ratio uses ATR); measured to exit"

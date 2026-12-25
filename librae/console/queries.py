@@ -231,6 +231,20 @@ _BARS_OF = f"""UNION
         WHERE r.run_id = b.run_id
       )"""
 
+# When the bar that an equity point of run ``run`` is of ended: when its bars there could first be
+# read, which is their close as the trading calendar or the source has it, and a minute more where
+# a session ends. The one time a bar's end is taken from: a timeframe's length is not it, as a day
+# bar can last over a weekend and a session's last bar an hour of four. Fills, financing and bars
+# before it are part of the point, which is stamped with the bar's start and written once it ended.
+# Without a stored bar, only what is stamped with the point's own time is: a backtest's and a sim's
+# fills all are of a bar's start.
+_BAR_END = """COALESCE((
+          SELECT MAX(bar.available_at)
+          FROM jsonb_array_elements_text({run}.symbols) AS traded (symbol)
+          JOIN run_bars bar
+            ON bar.run_id = {run}.run_id AND bar.symbol = traded.symbol AND bar.ts = {ts}
+        ), {ts} + interval '1 microsecond')"""
+
 # Seek on (run_id, account_id, ts) for each UTC day's last equity over the whole of each run:
 # days left out would make one day's change of all that happened in them. It is one seek per day
 # a run went on, as ``EQUITY_BUCKETS`` takes for a backtest.
@@ -242,7 +256,7 @@ _BARS_OF = f"""UNION
 # the planner takes the ts index and would otherwise scan each of them for every run.
 DEPLOYMENT_HISTORY = f"""
     WITH deployment_runs AS MATERIALIZED (
-      SELECT r.run_id, r.config_hash, r.strategy_version, r.code_revision, r.timeframe,
+      SELECT r.run_id, r.config_hash, r.strategy_version, r.code_revision, r.timeframe, r.symbols,
              sp.account_id, sp.initial_cash, COALESCE(r.started_at, r.run_at) AS started_at,
              COALESCE(r.ended_at, CASE WHEN r.last_heartbeat_at IS NULL
                        OR r.stopped_at >= r.last_heartbeat_at THEN r.stopped_at END) AS ended_at
@@ -264,10 +278,12 @@ DEPLOYMENT_HISTORY = f"""
       ORDER BY d.started_at DESC, d.run_id DESC LIMIT %s + 1
     )
     SELECT m.run_id, m.config_hash, m.strategy_version, m.code_revision, m.timeframe,
-           m.initial_cash, m.started_at, m.ended_at, m.continued_from, points.ts, points.equity
+           m.initial_cash, m.started_at, m.ended_at, m.continued_from, latest.bar_end,
+           points.ts, points.equity
     FROM matching m
     JOIN LATERAL (
-      SELECT ts FROM equity_curve e
+      SELECT ts, {_BAR_END.format(run="m", ts="e.ts")} AS bar_end
+      FROM equity_curve e
       WHERE e.run_id = m.run_id AND e.account_id = m.account_id
       ORDER BY ts DESC LIMIT 1
     ) latest ON true
@@ -418,6 +434,7 @@ def deployment_history(rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
 
     Each run also keeps ``net_pnl``, its last equity minus its first, and those two points' own
     times, ``first_equity_at`` and ``last_equity_at``, where the chart's points may have moved.
+    ``bar_end`` is when the bar of the last one ended (``_BAR_END``).
     ``origin`` is the first run of its account: itself, or that of the run it continues.
 
     The curve has the cumulative ``pnl``, and ``growth``: what one unit of money would have become
@@ -523,30 +540,18 @@ def drawdown_params(
     return (account_id, *(list(column) for column in zip(*spans, strict=True)))
 
 
-def recorded_before(last_equity_at: object, timeframe: str) -> pd.Timestamp:
-    """The time before which a run's fills, financing and bars are part of an equity point.
-
-    An equity point is stamped with its bar's start and written once that bar closed, so what
-    happened up to the bar's end is in it. Reading a run's other tables up to here gives
-    figures of the same moment as its equity, whenever each table is read.
-    """
-    return pd.Timestamp(last_equity_at) + interval_to_timedelta(timeframe)
-
-
 def recorded_rows(rows: pd.DataFrame, runs: pd.DataFrame) -> pd.DataFrame:
     """``TRADE_EVENTS`` or ``TRADE_FINANCING`` rows that are part of their account's last equity.
 
-    ``runs`` is ``deployment_history``'s; see ``recorded_before``. The account's last equity is
-    its newest run's: a fill the old run made for a bar still open is in the new run's point.
+    ``runs`` is ``deployment_history``'s. The account's last equity is its newest run's and has
+    what happened before its ``bar_end``. That run took over with all that is stored of those
+    before it, so their rows count whole, as in ``OPEN_POSITIONS_BEFORE`` and ``ACCOUNT_OVERVIEW``.
     """
     if rows.empty:
         return rows
-    latest = runs.groupby("origin")["last_equity_at"].transform("max")
-    ends = {
-        run_id: recorded_before(latest[run_id], timeframe)
-        for run_id, timeframe in runs["timeframe"].items()
-    }
-    return rows[pd.to_datetime(rows["ts"], utc=True) < rows["run_id"].map(ends)]
+    newest = runs[~runs["origin"].duplicated(keep="last")]
+    ends = rows["run_id"].map(pd.to_datetime(newest["bar_end"], utc=True))
+    return rows[ends.isna() | (pd.to_datetime(rows["ts"], utc=True) < ends)]
 
 
 def _in_run_order(rows: pd.DataFrame, run_ids: pd.Index) -> pd.DataFrame:
@@ -936,50 +941,52 @@ _HELD_BARS = """FROM run_bars
 # only a stretch with a bar of several versions reads its bars again, from the table, in ``last``.
 # The bounds are worked out in ``held``, once per stretch and not per bar.
 #
-# The bars its two fills fell in are looked up in ``filled``, as a bar can be shorter than the
-# run's bar length: a session's last one ends with it, and the next session's first can start
-# sooner than that length after it. ``start_bar`` is the last to start by the first fill and
-# ``end_bar`` by the second. The bar before the latter has ended whatever its length, so
-# ``whole_to``, the last start of a bar known to have ended by then, is just before ``end_bar``,
-# or a bar length before the fill where that bar had ended too. Where several runs held the
-# position each stored only the bars of its own time, so it goes by the latest any has. No bar is
-# shorter than a minute, so minute bars, whose runs have the most trades, need no look.
+# The bars its two fills fell in, ``start_bar`` and ``end_bar``, are looked up in ``filled``: the
+# last to start by then, unless it had ended (``available_at``, as in ``_BAR_END``), which leaves
+# none where a session was closed or a bar is not stored. The bars before the latter have ended,
+# whatever their length, so ``whole_to`` is just before it.
+# Where several runs held the position each stored only the bars of its own time, so the two go by
+# the latest any has, and ``missing`` says a run lacks its part: it stored none though it has equity
+# after its first point, which it writes before it reads a bar of its own.
 TRADE_EXCURSIONS = f"""
     WITH asked AS MATERIALIZED (
-      SELECT stretch, run_id, symbol, start_price, switched, make_interval(secs => step) AS length,
+      SELECT stretch, run_id, symbol, start_price, switched,
         to_timestamp(start_s) AS start_at, to_timestamp(end_s) AS end_at
       FROM unnest(%s::int[], %s::int[], %s::float8[], %s::float8[], %s::float8[], %s::bool[])
         AS t(stretch, series, start_s, end_s, start_price, switched)
-      JOIN unnest(%s::text[], %s::text[], %s::int[]) WITH ORDINALITY
-        AS s(run_id, symbol, step, series) USING (series)
+      JOIN unnest(%s::text[], %s::text[]) WITH ORDINALITY
+        AS s(run_id, symbol, series) USING (series)
     ), filled AS MATERIALIZED (
-      SELECT a.*, max(starting.ts) OVER (PARTITION BY stretch) AS start_bar,
-        max(ending.ts) OVER (PARTITION BY stretch) AS end_bar
+      SELECT a.*, COUNT(*) OVER own AS runs, MAX(starting.ts) OVER own AS start_bar,
+        MAX(ending.ts) OVER own AS end_bar
       FROM asked a
       LEFT JOIN LATERAL (
-        SELECT ts FROM run_bars
-        WHERE run_id = a.run_id AND symbol = a.symbol
-          AND a.length > interval '1 minute'
-          AND ts > a.start_at - a.length AND ts <= a.start_at
-        ORDER BY ts DESC LIMIT 1
-      ) starting ON true
+        SELECT ts, available_at FROM run_bars
+        WHERE run_id = a.run_id AND symbol = a.symbol AND ts <= a.start_at
+        ORDER BY ts DESC, available_at DESC LIMIT 1
+      ) starting ON starting.available_at > a.start_at
       LEFT JOIN LATERAL (
-        SELECT ts FROM run_bars
-        WHERE run_id = a.run_id AND symbol = a.symbol AND NOT a.switched
-          AND a.length > interval '1 minute'
-          AND ts > a.end_at - a.length AND ts <= a.end_at
-        ORDER BY ts DESC LIMIT 1
-      ) ending ON true
+        SELECT ts, available_at FROM run_bars
+        WHERE run_id = a.run_id AND symbol = a.symbol AND ts <= a.end_at AND NOT a.switched
+        ORDER BY ts DESC, available_at DESC LIMIT 1
+      ) ending ON ending.available_at > a.end_at
+      WINDOW own AS (PARTITION BY stretch)
     ), held AS MATERIALIZED (
-      SELECT stretch, run_id, symbol, start_price, start_at,
-        COALESCE(start_bar, start_at - length + interval '1 microsecond') AS since,
-        end_at - CASE WHEN switched THEN interval '1 microsecond' ELSE interval '0' END AS until,
-        CASE WHEN switched THEN end_at - interval '1 microsecond'
-             ELSE GREATEST(end_at - length, end_bar - interval '1 microsecond')
-             END AS whole_to
+      SELECT stretch, runs, run_id, symbol, start_price, start_at,
+        COALESCE(start_bar, start_at) AS since, until,
+        COALESCE(end_bar - interval '1 microsecond', until) AS whole_to
       FROM filled
+      CROSS JOIN LATERAL (
+        SELECT end_at - CASE WHEN switched THEN interval '1 microsecond'
+                             ELSE interval '0' END AS until
+      ) bound
     )
     SELECT t.stretch, once.bars,
+      once.bars = 0 AND t.runs > 1 AND EXISTS (
+        SELECT 1 FROM equity_curve
+        WHERE run_id = t.run_id AND ts BETWEEN t.since AND t.until
+          AND ts > (SELECT MIN(ts) FROM equity_curve WHERE run_id = t.run_id)
+      ) AS missing,
       CASE WHEN once.versions > once.bars THEN last.low ELSE once.low END AS low,
       CASE WHEN once.versions > once.bars THEN last.high ELSE once.high END AS high
     FROM held t
@@ -1028,21 +1035,22 @@ def _stretches(trades: pd.DataFrame) -> list[Stretch]:
     return list(found)
 
 
-def excursion_params(trades: pd.DataFrame, timeframes: pd.DataFrame) -> tuple[tuple | None, int]:
+def excursion_params(trades: pd.DataFrame, runs: pd.DataFrame) -> tuple[tuple | None, int]:
     """``TRADE_EXCURSIONS``'s parameters for the stretches of ``pooled_trades`` rows.
 
     Parallel arrays, first one entry per stretch: its place in ``_stretches``, its series, its
     start and end in epoch seconds, the price of the fill it starts with and whether its end is a
-    switch of contract. Then one entry per series, counted from one: a run, a symbol and the run's
-    bar length in seconds. Thousands of stretches share a few series and are sent to the server on
-    every first read, so each names its own by number.
+    switch of contract. Then one entry per series, counted from one: a run and a symbol.
+    Thousands of stretches share a few series and are sent to the server on every first read, so
+    each names its own by number.
 
     A stretch held by several runs has an entry for each, as each stored the bars of its own time.
-    ``timeframes`` is ``RUN_TIMEFRAMES``. Also returns how many bar lengths the stretches last, to
+    ``runs`` is ``RUN_SUBSCRIPTIONS``. Also returns how many bar lengths the stretches last, to
     hold against ``MAX_EXCURSION_BARS``; the parameters are None with none to read.
     """
     steps = {
-        row.run_id: bucket_seconds(row.timeframe) for row in timeframes.itertuples(index=False)
+        run_id: bucket_seconds(timeframe)
+        for run_id, timeframe in zip(runs["run_id"], runs["timeframe"], strict=True)
     }
     columns = ["symbol", "runs", "start", "end", "start_price", "contract"]
     rows = [[getattr(stretch, name) for name in columns] for stretch in _stretches(trades)]
@@ -1075,7 +1083,6 @@ def excursion_params(trades: pd.DataFrame, timeframes: pd.DataFrame) -> tuple[tu
         switch.notna().tolist(),
         distinct.get_level_values(0).tolist(),
         distinct.get_level_values(1).tolist(),
-        [steps[run_id] for run_id in distinct.get_level_values(0)],
     ), bars
 
 
@@ -1091,10 +1098,12 @@ def with_excursions(trades: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     An entry leaves a share ``kept`` of the position to what was held before, and an exit closes
     every part of it alike. So the largest loss up to an entry, per unit held, counts for ``kept``
     of itself after it. ``rows`` is ``TRADE_EXCURSIONS``'s; the fills count as well. A trade with a
-    stretch without stored bars, or not in ``rows``, has neither figure.
+    stretch without stored bars, or with those of a run ``missing``, has neither figure.
     """
     out = trades.assign(mae=np.nan, mfe=np.nan)
-    seen = rows[rows["bars"] > 0].astype({"low": float, "high": float})
+    lacking = rows.loc[rows["missing"].astype(bool), "stretch"]
+    seen = rows[(rows["bars"] > 0) & ~rows["stretch"].isin(lacking)]
+    seen = seen.astype({"low": float, "high": float})
     lowest, highest = (
         getattr(seen.groupby("stretch")[name], pick)().to_dict()
         for name, pick in (("low", "min"), ("high", "max"))
@@ -1146,17 +1155,6 @@ def excursion_stats(trades: pd.DataFrame) -> dict[str, float]:
     }
 
 
-# ``interval_to_timedelta`` of a run's ``timeframe``, which is stored as a canonical label (H1,
-# MN1). In seconds, as a day of an interval would follow the session's time zone.
-_BARS = "substring(r.timeframe FROM '[0-9]+')::int"
-_BAR_LENGTH = f"""make_interval(secs => CASE rtrim(r.timeframe, '0123456789')
-          WHEN 'M' THEN {_BARS} * 60
-          WHEN 'H' THEN {_BARS} * 3600
-          WHEN 'D' THEN {_BARS} * 86400
-          WHEN 'W' THEN {_BARS} * 604800
-          WHEN 'MN' THEN round({_BARS} * 30.44) * 86400
-        END)"""
-
 # The latest equity snapshot of each recent run's accounts, its first equity
 # point, and the positions open at that snapshot. Every account takes its own latest row, so one that
 # stopped writing still shows, with its older timestamp. The accounts of a run
@@ -1164,14 +1162,14 @@ _BAR_LENGTH = f"""make_interval(secs => CASE rtrim(r.timeframe, '0123456789')
 # at a time, and each first and latest row comes from the same index, so nothing scans
 # equity_curve. The first is asked for as the first of this account and those after it: with
 # the account fixed, the planner may walk the time index over every other run's older points
-# instead. A snapshot has the fills up to the end of its bar (``recorded_before``), and a broker's
+# instead. A snapshot has the fills up to the end of its bar (``_BAR_END``), and a broker's
 # are stamped inside it. Here and in OPEN_POSITIONS, event order on one timestamp is
 # (length, text) of event_id, whose numeric suffix makes "-10" follow "-9", and a symbol's position
 # is that of the run's own last fill in it, else of the run it continues (``_LINEAGE``). The last
 # fills of the runs that others continue are read once, not again for each of those others.
 ACCOUNT_OVERVIEW = f"""
     WITH RECURSIVE recent_runs AS (
-      SELECT run_id, strategy_name, mode, timeframe, poll_seconds, last_heartbeat_at,
+      SELECT run_id, strategy_name, mode, symbols, timeframe, poll_seconds, last_heartbeat_at,
              run_at, started_at, stopped_at, strategy_version, code_revision
       FROM backtest_runs
       ORDER BY run_at DESC, run_id
@@ -1191,7 +1189,7 @@ ACCOUNT_OVERVIEW = f"""
     latest_equity AS (
       SELECT ec.run_id, ec.account_id, ec.currency, ec.ts, ec.equity,
         ec.gross_exposure, ec.net_exposure, ec.concentration, fe.equity AS first_equity,
-        {_BAR_LENGTH} AS bar_length
+        {_BAR_END.format(run="r", ts="ec.ts")} AS bar_end
       FROM run_accounts a
       JOIN recent_runs r USING (run_id)
       JOIN LATERAL (
@@ -1242,7 +1240,7 @@ ACCOUNT_OVERVIEW = f"""
             FROM position_events pe
             WHERE pe.run_id = le.run_id
               AND pe.account_id = le.account_id
-              AND pe.ts < le.ts + le.bar_length
+              AND pe.ts < le.bar_end
             ORDER BY pe.symbol, pe.ts DESC, length(pe.event_id) DESC, pe.event_id DESC
           ) p ON true
           UNION ALL
@@ -1419,12 +1417,16 @@ FIRST_EQUITY = """
     LIMIT 1
 """
 
-LATEST_EQUITY = """
-    SELECT ts, equity
-    FROM equity_curve
-    WHERE run_id = %s AND account_id = %s
-    ORDER BY ts DESC
-    LIMIT 1
+LATEST_EQUITY = f"""
+    SELECT e.ts, e.equity, {_BAR_END.format(run="r", ts="e.ts")} AS bar_end
+    FROM (
+      SELECT run_id, ts, equity
+      FROM equity_curve
+      WHERE run_id = %s AND account_id = %s
+      ORDER BY ts DESC
+      LIMIT 1
+    ) e
+    JOIN backtest_runs r USING (run_id)
 """
 
 _OPEN_POSITIONS = (
@@ -1443,8 +1445,9 @@ _OPEN_POSITIONS = (
 """
 )
 OPEN_POSITIONS = _OPEN_POSITIONS.format(before="")
-# The same up to a time, ``recorded_before`` an equity point.
-OPEN_POSITIONS_BEFORE = _OPEN_POSITIONS.format(before=" AND ts < %s")
+# The same at an equity point, whose ``bar_end`` the run's own fills are read up to. Those of the
+# runs it continues are all in its equity from the start.
+OPEN_POSITIONS_BEFORE = _OPEN_POSITIONS.format(before=" AND (back > 0 OR ts < %s)")
 
 _EVENT_FIELDS = """
            ts, symbol, event_type, side, fill_quantity, price, notional, cash_flow,

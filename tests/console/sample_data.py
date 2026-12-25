@@ -230,46 +230,63 @@ def event_page(events: pd.DataFrame, sql: str, params: tuple) -> pd.DataFrame:
     return own.iloc[offset : offset + size].reset_index(drop=True)
 
 
-def trade_excursions(params: tuple, bars_of) -> pd.DataFrame:
-    """``TRADE_EXCURSIONS`` over the bars ``bars_of(run_id, symbol, start, end)`` returns.
+def trade_excursions(params: tuple, bars_of, points_of=lambda run_id: ()) -> pd.DataFrame:
+    """``TRADE_EXCURSIONS`` over the bars ``bars_of(run_id, symbol, start, end)`` returns, each
+    with its ``available_at``, and the times ``points_of(run_id)`` has equity at.
 
     A bar wholly inside the stretch counts its low and high, one holding the fill it starts with
     its close, one holding the fill it ends with its open, one holding both nothing, as the SQL's
     CASE does. The switch bar a contract's last trade exits on is not one of its bars.
-
-    The bar holding a fill is the last to start by then in any of the stretch's runs, and the one
-    before the last has ended, whatever the run's bar length.
     """
-    rows = []
     named = list(zip(*params[6:], strict=True))
+    asked = pd.DataFrame(
+        list(zip(*params[:6], strict=True)),
+        columns=["stretch", "series", "start_at", "end_at", "price", "switched"],
+    )
+    for name in ("start_at", "end_at"):
+        asked[name] = [pd.Timestamp(at, unit="s", tz="UTC") for at in asked[name]]
 
-    def filled_in(stretch: int, at: pd.Timestamp) -> pd.Timestamp:
-        """The start of the bar holding ``at``; NaT where none is stored."""
-        found = [pd.NaT]
-        for other, series in zip(params[0], params[1], strict=True):
-            run_id, symbol, seconds = named[series - 1]
-            if other == stretch:
-                since = at - pd.Timedelta(seconds=seconds)
-                starts = bars_of(run_id, symbol, since, at)["ts"]
-                found.append(starts[(starts > since) & (starts <= at)].max())
-        return pd.Series(found, dtype="datetime64[ns, UTC]").max()
+    def open_at(series: int, at: pd.Timestamp) -> pd.Timestamp:
+        """The start of the last bar to start by ``at``, NaT if it had ended or there is none."""
+        # A near look first, as the long run makes the bars it is asked for.
+        for back in (pd.Timedelta(hours=1), pd.Timedelta(days=60)):
+            bars = bars_of(*named[series - 1], at - back, at)
+            bars = bars[bars["ts"] <= at]
+            if len(bars):
+                last = bars.iloc[-1]
+                return last["ts"] if last["available_at"] > at else pd.NaT
+        return pd.NaT
 
-    for stretch, series, start_s, end_s, price, switched in zip(*params[:6], strict=True):
-        run_id, symbol, seconds = named[series - 1]
-        start_at, end_at = (pd.Timestamp(at, unit="s", tz="UTC") for at in (start_s, end_s))
-        step = pd.Timedelta(seconds=seconds)
-        bars = bars_of(run_id, symbol, start_at - step, end_at)
-        start_bar, end_bar = (filled_in(stretch, at) for at in (start_at, end_at))
-        since = start_at if pd.isna(start_bar) else start_bar
-        bars = bars[(bars["ts"] >= since) & (bars["ts"] <= end_at)]
-        bars = bars[~(switched & (bars["ts"] == end_at))]
-        from_open = (bars["ts"] > start_at) | ((bars["ts"] == start_at) & (bars["open"] == price))
-        to_close = switched | (bars["ts"] + step <= end_at) | (bars["ts"] < end_bar)
+    found = {
+        "start_bar": [open_at(row.series, row.start_at) for row in asked.itertuples(index=False)],
+        "end_bar": [
+            pd.NaT if row.switched else open_at(row.series, row.end_at)
+            for row in asked.itertuples(index=False)
+        ],
+    }
+    own = asked.assign(**{name: pd.to_datetime(at, utc=True) for name, at in found.items()})
+    own = own.groupby("stretch")
+    for name in found:
+        asked[name] = own[name].transform("max")
+    asked["runs"] = own["series"].transform("size")
+    rows = []
+    for row in asked.itertuples(index=False):
+        run_id, symbol = named[row.series - 1]
+        since = row.start_at if pd.isna(row.start_bar) else row.start_bar
+        bars = bars_of(run_id, symbol, since, row.end_at)
+        bars = bars[(bars["ts"] >= since) & (bars["ts"] <= row.end_at)]
+        bars = bars[~(row.switched & (bars["ts"] == row.end_at))]
+        from_open = bars["ts"] > row.start_at
+        from_open |= (bars["ts"] == row.start_at) & (bars["open"] == row.price)
+        to_close = pd.isna(row.end_bar) | (bars["ts"] < row.end_bar)
         whole, first, last = from_open & to_close, ~from_open & to_close, from_open & ~to_close
         lows = pd.concat([bars["low"][whole], bars["close"][first], bars["open"][last]])
         highs = pd.concat([bars["high"][whole], bars["close"][first], bars["open"][last]])
-        rows.append((stretch, len(bars), lows.min(), highs.max()))
-    return pd.DataFrame(rows, columns=["stretch", "bars", "low", "high"])
+        points = list(points_of(run_id))
+        lived = any(since <= at <= row.end_at and at > min(points) for at in points)
+        missing = bars.empty and row.runs > 1 and lived
+        rows.append((row.stretch, len(bars), missing, lows.min(), highs.max()))
+    return pd.DataFrame(rows, columns=["stretch", "bars", "missing", "low", "high"])
 
 
 def bar_buckets(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
@@ -348,6 +365,7 @@ def long_bars(start: object, end: object) -> pd.DataFrame:
     return pd.DataFrame(
         {
             "ts": times,
+            "available_at": times + pd.Timedelta(minutes=1),
             "open": opens,
             "high": np.maximum(opens, closes) + 4,
             "low": np.minimum(opens, closes) - 4,
@@ -491,7 +509,8 @@ def _long_query(sql: str, params: tuple) -> pd.DataFrame | None:
         return pd.DataFrame({"account_id": [LONG_ACCOUNT], "currency": ["TWD"]})
     if sql in (queries.FIRST_EQUITY, queries.LATEST_EQUITY):
         ts = LONG_START if sql == queries.FIRST_EQUITY else end
-        return pd.DataFrame({"ts": [ts], "equity": long_equity(pd.DatetimeIndex([ts]))})
+        equity = long_equity(pd.DatetimeIndex([ts]))
+        return pd.DataFrame({"ts": [ts], "equity": equity, "bar_end": ts + pd.Timedelta(minutes=1)})
     if sql == queries.EQUITY_BUCKETS:
         _, _, start, first_bucket, last_bucket, step, *_ = params
         step = pd.Timedelta(seconds=step)
@@ -604,6 +623,9 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
                 "started_at": [days[0]] * 2 + [days[1]] * 3 + [end],
                 "ended_at": [days[1]] * 2 + [days[3]] * 3 + [pd.NaT],
                 "timeframe": "H1",
+                "bar_end": [
+                    at + pd.Timedelta(hours=1) for at in [days[1]] * 2 + [days[3]] * 3 + [end]
+                ],
                 "continued_from": None,
                 "config_hash": ["c" * 32] * 2 + ["b" * 32] * 3 + ["a" * 32],
                 "strategy_version": VERSIONS["run-trend"],
@@ -948,6 +970,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
                 {
                     "run_id": own[0],
                     "timeframe": "H1",
+                    "bar_end": daily.index[-1] + pd.Timedelta(hours=1),
                     "config_hash": None,
                     "continued_from": None,
                     "strategy_version": run["strategy_version"],
@@ -977,6 +1000,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
                         "started_at": start,
                         "ended_at": end if history else pd.NaT,
                         "timeframe": run.timeframe,
+                        "bar_end": end + pd.Timedelta(hours=1),
                         "config_hash": CONFIG_HASHES[run.run_id],
                         "continued_from": None,
                         "initial_cash": 100000.0,
@@ -1094,7 +1118,8 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
     if sql == queries.FIRST_EQUITY:
         return curve(params[0], params[1]).iloc[[0]][["ts", "equity"]].reset_index(drop=True)
     if sql == queries.LATEST_EQUITY:
-        return curve(params[0], params[1]).iloc[[-1]][["ts", "equity"]].reset_index(drop=True)
+        last = curve(params[0], params[1]).iloc[[-1]][["ts", "equity"]].reset_index(drop=True)
+        return last.assign(bar_end=last["ts"] + pd.Timedelta(hours=1))
     if sql == queries.EQUITY_BUCKETS:
         return equity_buckets(curve(params[0], params[1]), params)
     if sql == queries.PERFORMANCE:
