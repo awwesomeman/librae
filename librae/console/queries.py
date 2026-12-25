@@ -1744,6 +1744,9 @@ SIGNAL_SYMBOLS = """
 # megabytes, and every window at once. A longer run stays in the database, which measures its
 # windows one by one, so there the number of signals and of bars after each set how long it takes.
 MOST_BARS = 100_000
+# About how many bars the windows that SIGNAL_WINDOWS reads in one statement hold together: a
+# second or two of a small server's work, far from the statement timeout on a busy one too.
+WINDOW_BARS = 500_000
 
 # Every bar a run stored of one symbol, at its last stored version. For at most MOST_BARS.
 RUN_BARS = """

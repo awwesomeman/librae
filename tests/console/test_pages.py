@@ -2134,6 +2134,54 @@ def test_a_timed_out_read_names_what_is_missing_and_leaves_the_rest_of_the_page(
     assert still_drawn in _page_text(app)
 
 
+def _long_reading(monkeypatch):
+    """What the Signal page asks of a run read as a long one is, without the page."""
+    from librae.console.views import signals
+
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(queries, "MOST_BARS", 1_000)
+    monkeypatch.setattr(db, "query", with_signal_runs(query))
+    held = signals._Held("run-signal-direction", "backtest")
+    symbol = held.recorded()["symbol"].iloc[0]
+    choice = signals.Choice("entry", 0, "Entry")
+    return signals._Reading(held, held.run_id, held.mode, "H1", symbol, choice, horizon=24)
+
+
+def test_many_windows_are_read_in_parts_that_say_the_same(monkeypatch) -> None:
+    from librae.console.views import signals
+
+    from tests.console import signal_reference
+
+    reading = _long_reading(monkeypatch)
+    asked, read, fired = [], db.query, signals._fired(reading)
+    monkeypatch.setattr(db, "query", lambda *each: asked.append(each[0]) or read(*each))
+    whole = signals._windows(reading, fired)
+    assert asked == [queries.SIGNAL_WINDOWS]
+    monkeypatch.setattr(queries, "WINDOW_BARS", 60 * reading.horizon)
+    parts = signals._windows(reading, fired)
+    assert len(fired) == 200 and asked == [queries.SIGNAL_WINDOWS] * 5
+    signal_reference.assert_same_windows(parts, whole)
+
+
+def test_a_measurement_of_many_parts_ends_as_one_statement_would(monkeypatch, clock) -> None:
+    from librae.console.views import signals
+    from psycopg2.errors import QueryCanceled
+
+    reading = _long_reading(monkeypatch)
+    read, fired = db.query, signals._fired(reading)
+
+    def slow(sql, params=()):
+        clock.now += 25
+        return read(sql, params)
+
+    monkeypatch.setattr(db, "query", slow)
+    monkeypatch.setattr(queries, "WINDOW_BARS", 1)
+    with pytest.raises(QueryCanceled):
+        signals._windows(reading, fired)
+    assert clock.now == 75
+
+
 def test_a_deep_link_to_a_run_selects_its_mode_on_both_pages(monkeypatch) -> None:
     from librae.console import common
 

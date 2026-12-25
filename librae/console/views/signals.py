@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 import psycopg2
 import streamlit as st
+from psycopg2.errors import QueryCanceled
 
 from librae.console import charts, common, db, queries, tz, ui
 from librae.core.trading_calendar import ALWAYS_OPEN_CALENDAR
@@ -44,6 +45,8 @@ _PAGE_KEY = "librae_signal_page"
 # it then looks for it.
 PATIENCE = 0.3
 _LOOKS_EVERY = 0.5
+# How long, in seconds, the windows of one measurement may take to read, all parts together.
+_MOST_MEASURING = 60
 # How old, in seconds, what a live run's page holds can get before it is read again although no
 # bar or signal came: a stored bar can be corrected. Less than the time between two refreshes, so
 # that each one reads anew.
@@ -490,10 +493,21 @@ def _windows(reading: _Reading, at: pd.DatetimeIndex) -> queries.Windows:
     bars = _bars(reading)
     if bars is not None:
         return queries.measure_windows(bars, at, changes, reading.horizon, reading.timeframe)
-    params = queries.signal_window_params(
-        reading.run_id, reading.symbol, at, reading.horizon, reading.timeframe
-    )
-    rows = reading.read(queries.SIGNAL_WINDOWS, params)
+    # Each window is read alone, so many are read a part at a time: no one statement comes near
+    # the timeout, and other reads have their turn in between.
+    most, began, rows = max(1, queries.WINDOW_BARS // reading.horizon), time.monotonic(), []
+    for first in range(0, max(1, len(at)), most):
+        if time.monotonic() - began > _MOST_MEASURING:
+            raise QueryCanceled(f"the windows took more than {_MOST_MEASURING} s to read")
+        params = queries.signal_window_params(
+            reading.run_id,
+            reading.symbol,
+            at[first : first + most],
+            reading.horizon,
+            reading.timeframe,
+        )
+        rows.append(reading.read(queries.SIGNAL_WINDOWS, params))
+    rows = rows[0] if len(rows) == 1 else pd.concat(rows, ignore_index=True)
     return queries.read_windows(rows, changes, reading.horizon)
 
 
@@ -526,10 +540,10 @@ def _average_bar(reading: _Reading) -> tuple[pd.DataFrame, pd.DataFrame, np.ndar
     params = queries.average_bar_params(
         reading.run_id, reading.symbol, since, changes, horizon, reading.timeframe, both, every
     )
-    rows, windows = db.at_once(
-        lambda: reading.read(queries.AVERAGE_BAR, params),
-        lambda: _windows(reading, _drawn_bars(reading)),
-    )
+    # One after the other, as both keep the server busy, and so does what followed the signals, which
+    # is read meanwhile: more of these at once slow each other towards the statement timeout.
+    rows = reading.read(queries.AVERAGE_BAR, params)
+    windows = _windows(reading, _drawn_bars(reading))
     ahead, until = queries.read_average_bar(rows, windows, both, horizon, every, sells=sells)
     return ahead, until.loc[fired], windows.changes[windows.measured, -1]
 

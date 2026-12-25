@@ -619,8 +619,9 @@ over many bars.
 The newest signals are measured first, so a long run's chart is drawn before the rest of the
 list or Effectiveness. Those are measured on a thread of their own: Streamlit draws one part of
 a page at a time for a reader, so measured by the page itself they would keep a drag waiting.
-The more signals and the more bars after each, the longer they take; at the statement timeout
-the page says that they are missing.
+The more signals and the more bars after each, the longer they take. Many windows are read a
+part at a time (`queries.WINDOW_BARS`), so that no one statement comes near the statement
+timeout; after `signals._MOST_MEASURING` seconds in all the page says that they are missing.
 
 The page keeps what it has read of the run shown with the reader's session, so a drag or a
 click on what is loaded asks the database for nothing. A sim or live run's is read again once
