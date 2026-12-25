@@ -773,39 +773,40 @@ def _name_favorable(fig: go.Figure, way: Literal["up", "down"] | None) -> None:
     )
 
 
-def _ranges(low: pd.Series, high: pd.Series, form: str) -> list[str]:
-    ends = zip(low, high, strict=True)
-    return [f"{a:{form}} to {b:{form}}" for a, b in ends]
-
-
 def signal_path(
     signal: pd.Series,
-    error: pd.Series,
+    ends: tuple[pd.Series, pd.Series],
     average: pd.Series,
     *,
     form: str,
     times: list[str],
+    more: list[str],
     clear: bool | None = None,
     favorable: Literal["up", "down"] | None = None,
 ) -> go.Figure:
     """An average after the signals bar by bar, with its 95% range shaded, against all bars'.
 
-    The series are indexed by bars ahead, which last as long as ``times`` say. ``error`` is half
-    the 95% range of the difference between the two, shaded around the signals' own; ``average``
-    may be empty, and it is then of theirs alone. ``form`` is how a figure reads, such as ``.2%``.
-    The line ends in a dot, filled where the difference there is ``clear`` and hollow where it is
-    not. ``favorable`` is the way that is good for the signals.
+    The series are indexed by bars ahead, which last as long as ``times`` say. ``ends`` are the
+    lowest and the highest of the shade, NaN where there is none. ``average``, all bars', may be
+    empty. ``more`` is what hovering over the signals' own says besides the average, and ``form``
+    how a figure reads, such as ``.2%``. The line ends in a dot, filled where the difference there
+    is ``clear`` and hollow where it is not. ``favorable`` is the way that is good for the signals.
     """
-    lasts = pd.Series(times, index=signal.index)
-    steps, signal = signal.index, signal.dropna()
-    error, average = error[signal.index].fillna(0.0), average.dropna()
-    low, high = signal - error, signal + error
-    edges = pd.concat([low, high, average])
+    lasts, more = (pd.Series(each, index=signal.index) for each in (times, more))
+    steps, signal, average = signal.index, signal.dropna(), average.dropna()
+    low, high = (each[signal.index] for each in ends)
+    edges = pd.concat([signal, low, high, average])
+    # A shape for each stretch of steps that have a range, as a gap ends one.
+    x, y, known = [], [], (low + high).notna()
+    for _, stretch in signal[known].groupby((~known).cumsum()[known]):
+        at = stretch.index
+        x += [*at, *at[::-1], None]
+        y += [*high[at], *low[at][::-1], None]
     fig = _signal_figure(edges.min(), edges.max(), f"{form[:-1]}~{form[-1]}")
     fig.add_trace(
         go.Scatter(
-            x=[*signal.index, *signal.index[::-1]],
-            y=[*high, *low[::-1]],
+            x=x[:-1],
+            y=y[:-1],
             fill="toself",
             fillcolor="rgba(8, 127, 140, 0.13)",
             line={"width": 0},
@@ -815,18 +816,7 @@ def signal_path(
     )
     form = f"+{form}" if form.endswith("%") else form
     _signal_line(fig, average, "Average bar", form, lasts, dashed=True)
-    signed = form if form.startswith("+") else f"+{form}"
-    apart = signal - average.reindex(signal.index)
-    said = [f"<br>95% range: {each}" for each in _ranges(low, high, form)]
-    if len(average):
-        likely = _ranges(apart - error, apart + error, signed)
-        said = [
-            f"<br>Difference: {each:{signed}}<br>95% range of the difference: {ends}"
-            if math.isfinite(each)
-            else ""
-            for each, ends in zip(apart, likely, strict=True)
-        ]
-    _signal_line(fig, signal, "With signal", form, lasts, said)
+    _signal_line(fig, signal, "With signal", form, lasts, more[signal.index].tolist())
     if clear is not None:
         fig.add_trace(
             go.Scatter(

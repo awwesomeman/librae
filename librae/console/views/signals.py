@@ -13,6 +13,7 @@ from typing import Literal
 
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import psycopg2
 import streamlit as st
 from psycopg2.errors import QueryCanceled
@@ -1011,7 +1012,13 @@ def _answer(asked: _Reading, effect: SignalEffect) -> None:
     chosen = rows.iloc[-1]
     few = chosen["effective"] < queries.FEW_SIGNALS
     # With a signal on every bar, the average bar is the signals themselves.
-    alone = chosen["count"] == chosen["all_count"]
+    own = rows["count"] == rows["all_count"]
+    alone = own.iloc[-1]
+    if alone:
+        # Shorter windows can reach some last bars of the run without a signal. What is known of
+        # those is how sure the difference from these few is, and not the average itself.
+        errors = rows[["change_error", "edge_error"]].where(own)
+        rows = rows.assign(**errors)
     view = _BY_BARS if few or alone else _view()
     if nearest != asked.horizon:
         _nearest_note(nearest, asked.horizon, list(effect.at))
@@ -1153,8 +1160,8 @@ def _percent(value: float, decimals: int, *, signed: bool = True) -> str:
     return text.lstrip("+-") if float(text.rstrip("%")) == 0 else text
 
 
-def _edge(value: float) -> str:
-    return f"{value:.2f}" if math.isfinite(value) else _NONE
+def _edge(value: float, decimals: int = 2) -> str:
+    return f"{value:.{decimals}f}" if math.isfinite(value) else _NONE
 
 
 def _edge_change(value: float, decimals: int) -> str:
@@ -1171,13 +1178,22 @@ def _side(value: float, error: float) -> int:
     return int(value > error) - int(-value > error)
 
 
+def _ends[T: (float, pd.Series)](value: T, error: T, least: float = -math.inf) -> tuple[T, T]:
+    """The two ends of a 95% range of what is never below ``least``."""
+    return np.maximum(value - error, least), value + error
+
+
 def _range(
-    value: float, error: float, decimals: int, form: Callable[[float, int], str] = _percent
+    value: float,
+    error: float,
+    decimals: int,
+    form: Callable[[float, int], str] = _percent,
+    least: float = -math.inf,
 ) -> str:
     """A 95% range, with the decimals that show a range on one side of zero to be so."""
     if not (math.isfinite(value) and math.isfinite(error)):
         return _NONE
-    ends = value - error, value + error
+    ends = _ends(value, error, least)
     while _side(value, error) and form(0.0, decimals) in (
         shown := [form(end, decimals) for end in ends]
     ):
@@ -1186,24 +1202,79 @@ def _range(
     return " to ".join(shown)
 
 
-def _edge_range(value: float, error: float) -> str:
-    """A 95% range of MFE ÷ MAE, which is never below zero."""
-    if not (math.isfinite(value) and math.isfinite(error)):
-        return _NONE
-    return f"{_edge(max(0.0, value - error))} to {_edge(value + error)}"
+@dataclass(frozen=True)
+class _Average:
+    """An average after the signals beside that of every bar, by number of bars later, as its
+    title, chart, hover text and table all give it.
 
+    The 95% range is of the difference of the two, or of the average itself where every bar has a
+    signal and it stands ``alone``. ``name`` is its column in ``SignalEffect.by_bars``, ``form`` how
+    it reads, ``by`` how a difference does, and ``least`` what it is never below.
+    """
 
-def _averaged(
-    reading: _Reading, value: str, usual: str, difference: str, likely: str, *, alone: bool
-) -> ui.Finding:
-    """An average at the last bar followed, with the average bar's and the difference of the two.
+    rows: pd.DataFrame
+    name: str
+    alone: bool
+    decimals: int
+    form: Callable[[float, int], str] = _percent
+    by: Callable[[float, int], str] = _percent
+    least: float = -math.inf
 
-    ``likely`` is the 95% range of that difference, or of the average itself where every bar has a
-    signal and it stands ``alone``."""
-    more = f"average bar {usual} · difference {difference}, 95% range {likely}"
-    if alone:
-        more = f"95% range {likely} · {_ALONE}"
-    return ui.Finding(f"{_count(reading.horizon)} later: {value}", more)
+    def _at(self, bars: int) -> tuple[float, float, float]:
+        """The average, the difference and how far the range goes either side."""
+        columns = (self.name, f"all_{self.name}", f"{self.name}_error")
+        ours, usual, error = (self.rows[column][bars] for column in columns)
+        return ours, ours - usual, error
+
+    def value(self, bars: int) -> str:
+        return self.form(self.rows[self.name][bars], self.decimals)
+
+    def usual(self, bars: int) -> str:
+        return (
+            _NONE if self.alone else self.form(self.rows[f"all_{self.name}"][bars], self.decimals)
+        )
+
+    def difference(self, bars: int) -> str:
+        return _NONE if self.alone else self.by(self._at(bars)[1], self.decimals)
+
+    def likely(self, bars: int) -> str:
+        ours, difference, error = self._at(bars)
+        if self.alone:
+            return _range(ours, error, self.decimals, self.form, self.least)
+        return _range(difference, error, self.decimals, self.by)
+
+    def clear(self, bars: int) -> bool:
+        _, difference, error = self._at(bars)
+        return not self.alone and _side(difference, error) != 0
+
+    def finding(self, bars: int) -> ui.Finding:
+        likely = f"95% range {self.likely(bars)}"
+        more = f"average bar {self.usual(bars)} · difference {self.difference(bars)}, {likely}"
+        if self.alone:
+            more = f"{likely} · {_ALONE}"
+        return ui.Finding(f"{_count(bars)} later: {self.value(bars)}", more)
+
+    def _hover(self, bars: int) -> str:
+        """What is known besides the average, a line for each."""
+        of = "95% range" if self.alone else "95% range of the difference"
+        said = {"Difference": self.difference(bars), of: self.likely(bars)}
+        return "".join(f"<br>{name}: {text}" for name, text in said.items() if text != _NONE)
+
+    def chart(
+        self, reading: _Reading, form: str, favorable: Literal["up", "down"] | None
+    ) -> go.Figure:
+        ours, error = self.rows[self.name], self.rows[f"{self.name}_error"]
+        bars = self.rows.index
+        return charts.signal_path(
+            ours,
+            _ends(ours, error, self.least if self.alone else -math.inf),
+            self.rows[f"all_{self.name}"].iloc[: 0 if self.alone else None],
+            form=form,
+            times=[_lasts(reading, n) for n in bars],
+            more=[self._hover(n) for n in bars],
+            clear=None if self.alone else self.clear(bars[-1]),
+            favorable=favorable,
+        )
 
 
 _SEPARATE = "signals close together share bars and count as fewer"
@@ -1225,19 +1296,11 @@ _AVERAGE_BAR = "Every bar of the run on average, with a signal or without"
 
 def _change(reading: _Reading, rows: pd.DataFrame, alone: bool, key: str) -> None:
     """The average price change bar by bar."""
-    chosen, error = rows.iloc[-1], rows["change_error"].iloc[-1]
-    difference = chosen["change"] - chosen["all_change"]
-    decimals = _decimals(error)
+    decimals = _decimals(rows["change_error"].iloc[-1])
+    average = _Average(rows, "change", alone, decimals)
     ui.section_header(
         "Average price change after a signal",
-        _averaged(
-            reading,
-            _percent(chosen["change"], decimals),
-            _percent(chosen["all_change"], decimals),
-            _percent(difference, decimals),
-            _range(chosen["change"] if alone else difference, error, decimals),
-            alone=alone,
-        ),
+        average.finding(reading.horizon),
         level=3,
         explanation=ui.tip(
             "From the next bar’s open to the open that many bars later",
@@ -1246,32 +1309,20 @@ def _change(reading: _Reading, rows: pd.DataFrame, alone: bool, key: str) -> Non
         ),
     )
     st.plotly_chart(
-        charts.signal_path(
-            rows["change"],
-            rows["change_error"],
-            rows["all_change"].iloc[: 0 if alone else None],
-            form=f".{decimals}%",
-            times=[_lasts(reading, n) for n in rows.index],
-            clear=None if alone else _side(difference, error) != 0,
-            favorable="down" if reading.choice.sells else None,
-        ),
+        average.chart(reading, f".{decimals}%", "down" if reading.choice.sells else None),
         key=f"{key}_change",
         theme=None,
     )
-    table = []
-    for n in signal_lengths(reading.horizon):
-        ours, off = rows["change"][n], rows["change_error"][n]
-        moved = ours - rows["all_change"][n]
-        clear = not alone and _side(moved, off) != 0
-        table.append(
-            [
-                ui.Figure(_count(n), _lasts(reading, n)),
-                _percent(ours, decimals),
-                _NONE if alone else _percent(rows["all_change"][n], decimals),
-                _NONE if alone else ui.Figure(_percent(moved, decimals), clear=clear),
-                _range(ours if alone else moved, off, decimals),
-            ]
-        )
+    table = [
+        [
+            ui.Figure(_count(n), _lasts(reading, n)),
+            average.value(n),
+            average.usual(n),
+            ui.Figure(average.difference(n), clear=average.clear(n)),
+            average.likely(n),
+        ]
+        for n in signal_lengths(reading.horizon)
+    ]
     with ui.folded_table(f"{key}_change_table"):
         ui.figure_table(
             ["After signal", "With signal", "Average bar", _DIFFERENCE, _LIKELY],
@@ -1298,19 +1349,11 @@ def _likely_hint(alone: bool, *difference: str) -> str:
 
 def _excursions(reading: _Reading, rows: pd.DataFrame, alone: bool, key: str) -> None:
     """How far price went the signals' way over how far it went against it, bar by bar."""
-    ours, theirs, error = rows[["edge", "all_edge", "edge_error"]].iloc[-1]
-    difference = ours - theirs
+    average = _Average(rows, "edge", alone, 2, _edge, _edge_change, least=0.0)
     ui.section_header(
         "Average MFE ÷ average MAE after a signal",
-        _averaged(
-            reading,
-            _edge(ours),
-            _edge(theirs),
-            _edge_change(difference, 2),
-            _edge_range(ours, error) if alone else _range(difference, error, 2, _edge_change),
-            alone=alone,
-        )
-        if math.isfinite(ours)
+        average.finding(reading.horizon)
+        if math.isfinite(rows["edge"].iloc[-1])
         else ui.Finding("Price never went against these signals"),
         level=3,
         explanation=ui.tip(
@@ -1322,15 +1365,7 @@ def _excursions(reading: _Reading, rows: pd.DataFrame, alone: bool, key: str) ->
     )
     if rows["edge"].notna().any():
         st.plotly_chart(
-            charts.signal_path(
-                rows["edge"],
-                rows["edge_error"],
-                rows["all_edge"].iloc[: 0 if alone else None],
-                form=".2f",
-                times=[_lasts(reading, n) for n in rows.index],
-                clear=None if alone else _side(difference, error) != 0,
-                favorable="up" if reading.choice.sells else None,
-            ),
+            average.chart(reading, ".2f", "up" if reading.choice.sells else None),
             key=f"{key}_excursions",
             theme=None,
         )
@@ -1339,22 +1374,17 @@ def _excursions(reading: _Reading, rows: pd.DataFrame, alone: bool, key: str) ->
     # Two decimals, or a third where the first length moves less than they can tell apart.
     decimals = 3 if rows[["mfe", "mae"]].iloc[0].min() < 0.001 else 2
     ratio = "MFE ÷ MAE"
-    table = []
-    for n in signal_lengths(reading.horizon):
-        edge, off, usual = rows["edge"][n], rows["edge_error"][n], rows["all_edge"][n]
-        clear = not alone and _side(edge - usual, off) != 0
-        table.append(
-            [
-                ui.Figure(_count(n), _lasts(reading, n)),
-                _percent(rows["mfe"][n], decimals, signed=False),
-                _percent(rows["mae"][n], decimals, signed=False),
-                _edge(edge),
-                _NONE if alone else _edge(usual),
-                _edge_range(edge, off)
-                if alone
-                else ui.Figure(_range(edge - usual, off, 2, _edge_change), clear=clear),
-            ]
-        )
+    table = [
+        [
+            ui.Figure(_count(n), _lasts(reading, n)),
+            _percent(rows["mfe"][n], decimals, signed=False),
+            _percent(rows["mae"][n], decimals, signed=False),
+            average.value(n),
+            average.usual(n),
+            ui.Figure(average.likely(n), clear=average.clear(n)),
+        ]
+        for n in signal_lengths(reading.horizon)
+    ]
     with ui.folded_table(f"{key}_excursions_table"):
         ui.figure_table(
             # No column for the difference itself: the table is as wide as its place without one.

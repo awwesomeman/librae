@@ -7,6 +7,7 @@ import importlib
 import json
 import re
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from datetime import date
 from html import unescape
 from pathlib import Path
@@ -858,7 +859,9 @@ def test_a_range_that_leaves_out_zero_is_not_rounded_to_reach_it() -> None:
     assert signals._range(-0.00031, 0.0003, 2) == "-0.061% to -0.001%"
     assert signals._range(0.0003, 0.0003, 2) == "0.00% to +0.06%"
     assert signals._range(0.01, float("nan"), 2) == "–"
-    assert signals._edge_range(0.5, 0.8) == "0.00 to 1.30"  # a ratio is never below zero
+    assert (
+        signals._range(0.5, 0.8, 2, signals._edge, least=0.0) == "0.00 to 1.30"
+    )  # a ratio is never below zero
     # What one ratio is above another by can be.
     assert signals._range(0.2, 0.8, 2, signals._edge_change) == "-0.60 to +1.00"
     assert signals._range(0.203, 0.2, 2, signals._edge_change) == "+0.003 to +0.403"
@@ -1092,6 +1095,79 @@ def test_a_signal_on_every_bar_has_no_average_bar_to_compare_with(monkeypatch) -
     assert drawn == ["with signal"]
     text = _page_text(app)
     assert not any(said in text for said in ("over all bars", "Dashed", "dashed", "All bars"))
+
+
+def _ranges_shown(app: AppTest) -> list[SimpleNamespace]:
+    """The 95% ranges by number of bars that each chart over the time after a signal shows on
+    ``hover``, those its ``table`` has, and the ends of its ``shade``."""
+    shown = []
+    for chart, table in zip(app.get("plotly_chart")[:2], _figure_rows(app)[:2], strict=True):
+        traces = json.loads(chart.proto.spec)["data"]
+        (line,) = [each for each in traces if each.get("name") == "With signal"]
+        shade = [(x, y) for x, y in zip(traces[0]["x"], traces[0]["y"], strict=True) if x]
+        shown.append(
+            SimpleNamespace(
+                hover={
+                    int(after.split()[0]): more.split("95% range")[1].split(": ")[1]
+                    if "95% range" in more
+                    else "–"
+                    for after, more in line["customdata"]
+                },
+                table={int(row[0].split()[0]): row[-1] for row in table},
+                shade={n: sorted(y for x, y in shade if x == n) for n in {x for x, _ in shade}},
+            )
+        )
+    return shown
+
+
+@pytest.mark.parametrize("quiet", [5, 20])
+def test_a_range_is_only_shown_of_what_it_is_said_to_be_of(quiet, monkeypatch) -> None:
+    """Only shorter windows reach the run's last bars, here without a signal: what is stored for
+    them is of the difference from those few, or nothing, and not of the average itself."""
+    bars, _ = sample("run-signal-random")
+    fired = bars["ts"].iloc[:-quiet]
+    _sampled(monkeypatch, bars, entry=fired)
+    app = _effectiveness_page(monkeypatch, "run-signal-random")
+    assert _page_text(app).count("every bar has a signal, so there is no other") == 2
+    none = pd.DatetimeIndex([], tz="UTC")
+    rows = measure_signal_effect(bars, pd.DatetimeIndex(fired), none, range(1, 25), "H1").by_bars
+    own = rows.index[rows["count"] == rows["all_count"]].tolist()
+    assert own == [*range(quiet - 1, 25)]
+    for shown in _ranges_shown(app):
+        assert [n for n, text in shown.hover.items() if text != "–"] == own
+        assert sorted(shown.shade) == own and all(low < high for low, high in shown.shade.values())
+        assert {n: shown.hover[n] for n in shown.table} == shown.table
+
+
+def test_a_ratio_has_no_range_below_zero_wherever_it_is_shown(monkeypatch) -> None:
+    bars, _ = sample("run-signal-random")
+    # Price goes up twentyfold within one day, which most of the average maximum favorable excursion is of.
+    rally = np.exp(np.log(20) * np.clip((np.arange(len(bars)) - 5_000) / 20, 0, 1))
+    bars = bars.assign(**{name: bars[name] * rally for name in ("open", "high", "low", "close")})
+    _sampled(monkeypatch, bars, entry=bars["ts"])
+    app = _effectiveness_page(monkeypatch, "run-signal-random")
+    _, ratio = _ranges_shown(app)
+    assert ratio.table[24].startswith("0.00 to ") and ratio.shade[24][0] == 0
+    assert min(low for low, _ in ratio.shade.values()) >= 0
+    assert {n: ratio.hover[n] for n in ratio.table} == ratio.table
+    line = _finding(app, "Average MFE ÷ average MAE after a signal")
+    assert f"95% range {ratio.table[24]} · " in line.more
+
+
+def test_a_range_close_to_zero_reads_alike_wherever_it_is_shown(monkeypatch) -> None:
+    effect = _measured("run-signal-direction", range(1, 25), detailed=(24,))
+    rows = effect.by_bars
+    near = {
+        f"{name}_error": (rows[name] - rows[f"all_{name}"]).abs() - spare
+        for name, spare in (("change", 1e-6), ("edge", 1e-3))
+    }
+    _stored(monkeypatch, replace(effect, by_bars=rows.assign(**near)))
+    app = _effectiveness_page(monkeypatch, "run-signal-direction")
+    titles = ("Average price change", "Average MFE ÷ average MAE")
+    for shown, title in zip(_ranges_shown(app), titles, strict=True):
+        assert {n: shown.hover[n] for n in shown.table} == shown.table
+        assert not any(re.match(r"[+-]?0\.0+%? to", text) for text in shown.hover.values())
+        assert _finding(app, f"{title} after a signal").more.endswith(shown.table[24])
 
 
 def test_the_distribution_is_of_every_signal(monkeypatch) -> None:

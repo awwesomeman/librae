@@ -772,33 +772,35 @@ def test_a_candle_with_several_signals_gets_one_mark() -> None:
 
 
 def test_an_average_is_drawn_in_the_form_asked_for_without_the_steps_that_have_none() -> None:
-    ratio = pd.Series([np.nan, 2.0, 1.5], index=[1, 2, 3])
-    error = pd.Series([np.nan, 0.6, 0.4], index=[1, 2, 3])
-    usual = pd.Series([1.0, 1.2], index=[1, 3])
-    times = ["1 h", "2 h", "3 h"]
-    fig = charts.signal_path(ratio, error, usual, form=".2f", times=times)
+    steps = [1, 2, 3, 4, 5]
+    ratio = pd.Series([np.nan, 2.0, 1.7, 1.6, 1.5], index=steps)
+    error = pd.Series([np.nan, 0.6, 0.5, np.nan, 0.4], index=steps)
+    usual = pd.Series([1.0, 1.1], index=[1, 5])
+    times = [f"{n} h" for n in steps]
+    how = {"form": ".2f", "times": times, "more": ["", "<br>two", "", "", "<br>five"]}
+    ends = (ratio - error, ratio + error)
+    fig = charts.signal_path(ratio, ends, usual, **how)
     shade, dashed, line = fig.data
-    assert list(line.x) == [2, 3] and list(shade.y) == pytest.approx([2.6, 1.9, 1.1, 1.4])
-    assert dashed.line.dash == "dash" and list(dashed.y) == [1.0, 1.2]
-    # Hovering gives the difference and its range, not the shade's ends, where there is an average.
-    assert list(line.customdata[0]) == ["2 bars (2 h)", ""]
-    said = "<br>Difference: +0.30<br>95% range of the difference: -0.10 to +0.70"
-    assert line.customdata[1][1] == said and list(dashed.customdata[1]) == ["3 bars (3 h)", ""]
+    assert list(line.x) == [2, 3, 4, 5]
+    # Nothing is shaded where there is no range, nor from one side of that to the other.
+    assert list(shade.x) == [2, 3, 3, 2, None, 5, 5]
+    assert [y for y in shade.y if y] == pytest.approx([2.6, 2.2, 1.2, 1.4, 1.9, 1.1])
+    assert dashed.line.dash == "dash" and list(dashed.y) == [1.0, 1.1]
+    assert list(line.customdata[0]) == ["2 bars (2 h)", "<br>two"]
+    assert list(line.customdata[3]) == ["5 bars (5 h)", "<br>five"]
+    assert list(dashed.customdata[1]) == ["5 bars (5 h)", ""]
     assert "%{y:.2f}" in line.hovertemplate and fig.layout.yaxis.tickformat == ".2~f"
     # The axis holds the shade and the dashed line, not zero, and every step.
     low, high = fig.layout.yaxis.range
     assert 0.5 < low < 1.0 and high > 2.6
-    assert list(fig.layout.xaxis.range) == [1, 3]
+    assert list(fig.layout.xaxis.range) == [1, 5]
     # It ends in a dot, filled only where the difference there is clear.
-    ends = [
-        charts.signal_path(ratio, error, usual, form=".2f", times=times, clear=clear).data[-1]
+    dots = [
+        charts.signal_path(ratio, ends, usual, **how, clear=clear).data[-1]
         for clear in (True, False)
     ]
-    assert [(*end.x, *end.y) for end in ends] == [(3, 1.5)] * 2
-    assert [end.marker.color for end in ends] == [line.line.color, "#ffffff"]
-    # With no other bar to compare with, the range is the average's own.
-    *_, alone = charts.signal_path(ratio, error, usual[:0], form=".2f", times=times).data
-    assert alone.customdata[0][1] == "<br>95% range: 1.40 to 2.60"
+    assert [(*dot.x, *dot.y) for dot in dots] == [(5, 1.5)] * 2
+    assert [dot.marker.color for dot in dots] == [line.line.color, "#ffffff"]
 
 
 @pytest.mark.parametrize(
@@ -814,7 +816,9 @@ def test_an_average_is_drawn_in_the_form_asked_for_without_the_steps_that_have_n
 )
 def test_the_bars_after_a_signal_are_marked_evenly_back_from_the_last(last, ticks) -> None:
     line = pd.Series(1.0, index=range(1, last + 1))
-    fig = charts.signal_path(line, 0 * line, line, form=".2f", times=[""] * last)
+    fig = charts.signal_path(
+        line, (line, line), line, form=".2f", times=[""] * last, more=[""] * last
+    )
     assert list(fig.layout.xaxis.tickvals) == ticks
 
 
