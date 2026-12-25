@@ -1635,6 +1635,19 @@ def test_a_section_is_drawn_before_the_page_looks_whether_the_run_has_gone_on(
     assert [each.label for each in app.segmented_control].count("Signal") == 1
 
 
+def test_refresh_shows_the_last_answer_until_it_is_measured_again(monkeypatch) -> None:
+    begun = _measured_by_hand(monkeypatch)
+    monkeypatch.setattr(db, "clear_query_cache", lambda: None)
+    app = _effectiveness_page(monkeypatch, "run-signal-direction")
+    app.button(key="librae_signal_refresh").click().run()
+    assert "Measuring" in _told(app)[0][0]  # nothing is measured yet
+    _measure(begun)
+    app.run()
+    before, count = _told(app), len(begun)
+    app.button(key="librae_signal_refresh").click().run()
+    assert not app.exception and _told(app) == before and len(begun) == count + 2
+
+
 def test_the_newest_measured_signal_is_found_behind_many_that_are_not(monkeypatch) -> None:
     bars, _ = sample("run-signal-random")
     # The last 70 signals wait for bars that have not come.
@@ -1795,15 +1808,47 @@ def test_a_click_on_a_row_takes_the_chart_to_its_signal(monkeypatch) -> None:
     fired = sample("run-signal-direction")[1]["entry"]
     state = {"table": {"selection": {"rows": [30]}}}
     monkeypatch.setattr(signals.st, "session_state", state)
-    signals._choose_row("key", "table", fired[::-1])
+    signals._choose_row("key", "table", fired[::-1], [0])
     assert state[signals._CHOSEN_KEY] == ("key", fired[-31])
     assert state[signals._JUMPS_KEY] == 1
     # A click on the chosen row takes its mark away and leaves the chart; the page puts it back.
     state["table"] = {"selection": {"rows": []}}
-    signals._choose_row("key", "table", fired[::-1])
+    signals._choose_row("key", "table", fired[::-1], [30])
     assert state[signals._JUMPS_KEY] == 1
     monkeypatch.undo()
     assert not app.exception
+
+
+def test_the_marked_row_sent_back_by_the_browser_is_not_a_click_on_it(monkeypatch) -> None:
+    """It goes with the reader's next action, whatever that is. A drag of the chart then keeps the
+    chart, instead of a new one that opens on the signal."""
+    from streamlit.proto.WidgetStates_pb2 import WidgetState
+    from streamlit.testing.v1.element_tree import ElementTree
+
+    def chart_key(app: AppTest) -> str:
+        (chart,) = app.get("component_instance")
+        return json.loads(chart.proto.json_args)["key"]
+
+    app = _signal_page(monkeypatch, "run-signal-direction")
+    app.button(key="librae_signal_previous").click().run()
+    opened, sent = chart_key(app), ElementTree.get_widget_states
+    rows = [1]
+
+    def with_the_row(tree):
+        # ``AppTest`` leaves out what a table has selected.
+        states = sent(tree)
+        selected = {"selection": {"rows": rows, "columns": [], "cells": []}}
+        states.widgets.append(
+            WidgetState(id=app.dataframe[0].proto.id, string_value=json.dumps(selected))
+        )
+        return states
+
+    monkeypatch.setattr(ElementTree, "get_widget_states", with_the_row)
+    app.run()
+    assert chart_key(app) == opened and _shown(app)[2] == [_listed(app)["ts"][1]]
+    rows = [30]
+    app.run()
+    assert chart_key(app) != opened and _shown(app)[2] == [_listed(app)["ts"][30]]
 
 
 def test_the_list_has_pages_only_past_its_most_rows(monkeypatch) -> None:

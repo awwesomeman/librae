@@ -805,7 +805,8 @@ def refresh_button(page: Literal["strategy", "signal"]) -> None:
         ),
     ):
         db.clear_query_cache()
-        st.session_state.pop(SIGNAL_HELD_KEY, None)
+        if SIGNAL_HELD_KEY in st.session_state:
+            st.session_state[SIGNAL_HELD_KEY] = st.session_state[SIGNAL_HELD_KEY].anew()
         st.rerun()
 
 

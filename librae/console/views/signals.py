@@ -172,17 +172,29 @@ class _Held:
             return False  # what is held is still true of the run as it was
         if now - self._since < _STALE_SECONDS and recorded.equals(self.recorded()):
             return False
-        before = copy.copy(self)
-        for reading, measured in self.answers().items():
-            if all(each.exception() is None for each in measured):
-                self.earlier.pop(reading, None)  # so that the newest come last
-                self.earlier[reading] = (before, measured)
-        for reading in list(self.earlier)[:-_MOST_EARLIER]:
-            del self.earlier[reading]
+        self._keep_answers()
         # Rows cached from before would otherwise pass for those of the run as it is now.
         db.forget_queries()
         self._start({"recorded": recorded})
         return True
+
+    def _keep_answers(self) -> None:
+        """Have what is measured by now among the ``earlier`` answers."""
+        before = copy.copy(self)
+        for reading, measured in self.answers().items():
+            if all(each.done() and each.exception() is None for each in measured):
+                self.earlier.pop(reading, None)  # so that the newest come last
+                self.earlier[reading] = (before, measured)
+        for reading in list(self.earlier)[:-_MOST_EARLIER]:
+            del self.earlier[reading]
+
+    def anew(self) -> _Held:
+        """A hold on the same run that has read nothing, with the answers of this one to show
+        until it has. Measurements under way go on filling this one."""
+        self._keep_answers()
+        held = _Held(self.run_id, self.mode)
+        held.earlier = self.earlier
+        return held
 
     def drop(self) -> None:
         for each in self._measurements():
@@ -1351,11 +1363,15 @@ def _over_time(reading: _Reading, windows: queries.Windows, until: pd.DataFrame,
         )
 
 
-def _choose_row(key: str, table: str, listed: pd.DatetimeIndex) -> None:
+def _choose_row(key: str, table: str, listed: pd.DatetimeIndex, marked: list[int]) -> None:
     """Take the chart to the row clicked. A click on the chosen row would leave none chosen, so
-    ``_list`` then marks it again."""
+    ``_list`` then marks it again.
+
+    The browser also sends the row the page itself ``marked`` with the reader's next action, as
+    if it were clicked. To go to it would put a new chart in place of the one they are using.
+    """
     rows = st.session_state[table]["selection"]["rows"]
-    if rows and rows[0] < len(listed):
+    if rows and rows != marked and rows[0] < len(listed):
         _choose_signal(key, listed[rows[0]])
 
 
@@ -1430,7 +1446,7 @@ def _list(reading: _Reading, shown: pd.Timestamp | None) -> None:
         hide_index=True,
         placeholder="",
         key=table,
-        on_select=lambda: _choose_row(reading.key, table, listed),
+        on_select=lambda: _choose_row(reading.key, table, listed, marked),
         selection_mode="single-row",
     )
     if not marked and shown is not None:
