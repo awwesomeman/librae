@@ -10,6 +10,7 @@ Distributions stay on Plotly.
 
 from __future__ import annotations
 
+import math
 from itertools import pairwise
 from pathlib import Path
 from typing import Literal
@@ -658,6 +659,17 @@ def _entry_bar(times: pd.Series, position: dict | None) -> int | None:
     return int(held.iloc[-1] if len(held) else times.iloc[0])
 
 
+def _hyphens(low: float, high: float) -> dict[str, str]:
+    """An axis of percentages' negative labels, each with the hyphen the tables and the text have:
+    Plotly writes a longer minus. Every step it can pick for ``low`` to ``high`` is covered."""
+    if not low < 0:
+        return {}
+    step = 5 * 10.0 ** (math.floor(math.log10(max(high, 0.0) - low)) - 2)
+    ticks = -np.arange(1, math.ceil(1.2 * -low / step) + 1) * step
+    labels = [np.format_float_positional(100 * tick, 6, trim="-") + "%" for tick in ticks]
+    return {label.replace("-", "−"): label for label in labels}
+
+
 def excursions(trades: pd.DataFrame) -> go.Figure:
     """Each trade's MAE (x) against its net return (y), winners and losers apart.
 
@@ -689,7 +701,13 @@ def excursions(trades: pd.DataFrame) -> go.Figure:
     _plain(fig, height=300)
     fig.update_layout(legend={"orientation": "h", "y": 1.02, "yanchor": "bottom", "x": 0})
     fig.update_xaxes(title_text="MAE: largest open loss", tickformat="~%", rangemode="tozero")
-    fig.update_yaxes(title_text="Net return per trade", tickformat="~%", zerolinecolor="#c2ccd2")
+    returns = trades["net_return"].astype(float)
+    fig.update_yaxes(
+        title_text="Net return per trade",
+        tickformat="~%",
+        labelalias=_hyphens(returns.min(), returns.max()),
+        zerolinecolor="#c2ccd2",
+    )
     return fig
 
 
@@ -713,6 +731,7 @@ def _signal_figure(low: float, high: float, tickformat: str) -> go.Figure:
     fig.update_yaxes(
         range=[low - pad, high + pad],
         tickformat=tickformat,
+        labelalias=_hyphens(low, high),
         nticks=6,
         zeroline=True,
         zerolinecolor="#9aabb5",
@@ -756,7 +775,7 @@ def _name_favorable(fig: go.Figure, way: Literal["up", "down"] | None) -> None:
 
 def _ranges(low: pd.Series, high: pd.Series, form: str) -> list[str]:
     ends = zip(low, high, strict=True)
-    return [f"{a:{form}} to {b:{form}}".replace("-", "−") for a, b in ends]
+    return [f"{a:{form}} to {b:{form}}" for a, b in ends]
 
 
 def signal_path(
@@ -998,7 +1017,7 @@ def signal_distribution(shares: pd.DataFrame, *, compared: bool) -> go.Figure:
     fig.update_yaxes(title_text="Share")
     # As many decimals as say where an edge is.
     places = next(n for n in range(12) if np.allclose(np.round(100 * edges[0], n), 100 * edges[0]))
-    at_edge = [f"{edge:+.{places}%}".replace("-", "−") for edge in edges]
+    at_edge = [f"{edge:+.{places}%}" for edge in edges]
     names = [f"{low} to {high}" for low, high in pairwise(at_edge)]
     ends = {
         0: (f"{at_edge[1]} or lower", "left"),
@@ -1049,6 +1068,7 @@ def signal_distribution(shares: pd.DataFrame, *, compared: bool) -> go.Figure:
     fig.update_xaxes(
         range=[edges[0], edges[-1]],
         tickformat="~%",
+        labelalias=_hyphens(edges[0], edges[-1]),
         title_text="Price change",
     )
     return fig
@@ -1093,6 +1113,8 @@ def histogram(values: pd.Series, label: str, counted: str) -> go.Figure:
     # Plotly draws no more bars than these, so its highest is about this one's or above.
     if len(values) and np.histogram(values, bins=40)[0].max() <= _FEW_VALUES:
         fig.update_yaxes(dtick=1)
-    fig.update_xaxes(title_text=label, tickformat="~%")
+    fig.update_xaxes(
+        title_text=label, tickformat="~%", labelalias=_hyphens(values.min(), values.max())
+    )
     fig.update_yaxes(title_text=counted)
     return fig

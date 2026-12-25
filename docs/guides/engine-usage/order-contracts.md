@@ -279,7 +279,22 @@ an early-close day included; its first session is 1997-01-02<!-- date-ok -->. It
 are stamped at the 07:00 ET session open; those hours come from
 pandas_market_calendars and are unverified, as SIFMA publishes none.
 `sessions_in_range(start, end, calendar_id)` lists any calendar's sessions
-between two dates.
+between two dates, and `calendar_range(calendar_id)` gives the first and last
+session a calendar holds. A bar outside that range is refused as out of
+session. Which date a calendar starts from is in `_CALENDAR_START` and
+`_CALENDAR_STARTS` in `librae/core/trading_calendar.py`.
+
+`XNYS` reaches further back than the other exchange calendars, but
+`exchange_calendars` gives it today's 09:30-16:00 hours throughout. The NYSE
+traded 10:00-15:30 in 1970
+([NYSE special closings](https://s3.amazonaws.com/armstrongeconomics-wp/2013/07/NYSE-Closings.pdf),
+entry for May 1970), closed at 16:00 from October 1974 and opened at 09:30 from
+September 1985
+([hours history](https://www.davemanuel.com/stock-market-trading-hours-history.php)).
+A daily bar from before then is stamped at 09:30 ET, earlier than the real
+open, and completes at 16:00. Early closes and late opens of those years are
+only partly in the calendar, so do not read intraday times from it there.
+
 Shioaji's clock correction remains adapter-specific and is not a calendar:
 `librae.brokers.shioaji_time.shioaji_kbar_starts` turns its raw kbar stamp, a
 Taipei wall clock posing as UTC that marks the minute's end, into the UTC

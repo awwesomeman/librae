@@ -124,7 +124,7 @@ _EVENT_COLUMNS = {
         "Cash flow",
         format="%+,.2f",
         help=ui.help_tip(
-            "Cash paid (−) or received (+) for this fill",
+            "Cash paid (-) or received (+) for this fill",
             "Spot: trade value paid or received, minus costs",
             "Futures and other contracts: costs, plus price P&L on exit",
         ),

@@ -826,7 +826,7 @@ _QUARTERS = pd.DataFrame(
         "error": [0.03, 0.01],
         "count": [40, 50],
         "clear": [False, True],
-        "likely": ["−2.000% to +4.000%", "−3.000% to −1.000%"],
+        "likely": ["-2.000% to +4.000%", "-3.000% to -1.000%"],
     },
     index=["2024 Q1", "2024 Q3"],
 )
@@ -892,3 +892,18 @@ def test_exposure_lines_that_coincide_are_one_line_that_names_them_all() -> None
     assert drawn([0.6, 0.5], [0.2, 0.1], [0.4, 0.3]) == ["Gross", "Net", "Largest"]
     # Nothing was held at any of these closes, so there is nothing to draw.
     assert drawn([0.0, 0.0], [0.0, 0.0], [0.0, 0.0]) == []
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "labels"),
+    [
+        (-0.04, 0.05, ["-4%", "-2.5%", "-1%", "-0.5%"]),
+        (-0.0012, 0.0004, ["-0.1%", "-0.05%"]),
+        (-3.2, 0.4, ["-300%", "-50%"]),
+    ],
+)
+def test_an_axis_writes_negative_numbers_as_the_tables_do(low, high, labels) -> None:
+    names = charts._hyphens(low, high)
+    assert {names[label.replace("-", "\u2212")] for label in labels} == set(labels)
+    assert len(names) < 300
+    assert charts._hyphens(0.0, high) == {}

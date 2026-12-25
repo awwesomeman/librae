@@ -31,7 +31,7 @@ _MAX_DRAWDOWN = ui.tip(
 )
 _BANKRUPT = ui.tip(
     "Equity fell to zero or below",
-    "Return and drawdown: can go below −100%",
+    "Return and drawdown: can go below -100%",
     "Sharpe and Sortino stop at the last positive equity",
 )
 _PER_TRADE = "Each partial or full exit counts as one trade"

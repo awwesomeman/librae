@@ -747,10 +747,10 @@ def _price_head(reading: _Reading, signal: pd.Timestamp, resolution: str) -> Non
         bars, pd.DatetimeIndex([signal]), changes, reading.horizon, reading.timeframe
     )
     (row,) = window.itertuples()
-    finding = _outcome(row, running=reading.mode != "backtest")
+    finding = _outcome(row, reading)
     if resolution != reading.timeframe:
-        size = queries.horizon_time(1, resolution, ALWAYS_OPEN_CALENDAR)
-        finding = replace(finding, more=f"{finding.more}, each candle {size}")
+        size = f"each candle {queries.horizon_time(1, resolution, ALWAYS_OPEN_CALENDAR)}"
+        finding = replace(finding, more=" · ".join(filter(None, (finding.more, size))))
     ui.section_header(
         "Price around the signal",
         finding,
@@ -764,18 +764,19 @@ def _price_head(reading: _Reading, signal: pd.Timestamp, resolution: str) -> Non
     )
 
 
-def _outcome(row: object, *, running: bool) -> ui.Finding:
+def _outcome(row: object, reading: _Reading) -> ui.Finding:
     """What became of one signal, from its row of ``queries.read_windows``."""
+    running = reading.mode != "backtest"
     if pd.isna(row.start_price):
         return ui.Finding("No bar after this signal yet" if running else "The run ended here")
     if row.crosses:
         return ui.Finding("Not measured", "the futures contract changed after it", clear=False)
-    moved = row.end_price - row.start_price
-    way = "rose" if moved > 0 else "fell" if moved < 0 else "ended where it began"
+    moved = _percent(row.end_price / row.start_price - 1, 2)
     if row.measured:
-        return ui.Finding(f"Price {way} after this signal", "one example, not evidence")
-    why = "its last price is not known yet" if running else "the run ended before its last price"
-    return ui.Finding(f"Price {way} so far" if running else f"Price {way} until the end", why)
+        return ui.Finding(f"{_count(reading.horizon)} later: {moved}")
+    if running:
+        return ui.Finding(f"So far: {moved}", "its last price is not known yet")
+    return ui.Finding(f"Until the run ended: {moved}")
 
 
 @_keeps(_of_windows)
@@ -1033,7 +1034,7 @@ def _nearest_note(nearest: int, asked: int, lengths: list[int]) -> None:
         ui.tip(
             "The figures here are worked out for some numbers of bars",
             f"For this run: {', '.join(f'{each:,}' for each in lengths)}",
-            "The + and − beside the number go from one to the next",
+            "The + and - beside the number go from one to the next",
             f"The {_SIGNALS} section follows each signal for the number entered",
         ),
     )
@@ -1145,7 +1146,7 @@ def _percent(value: float, decimals: int, *, signed: bool = True) -> str:
     if not math.isfinite(value):
         return _NONE
     text = f"{value:{'+' if signed else ''}.{decimals}%}"
-    return text.lstrip("+-") if float(text.rstrip("%")) == 0 else text.replace("-", "−")
+    return text.lstrip("+-") if float(text.rstrip("%")) == 0 else text
 
 
 def _edge(value: float) -> str:
@@ -1178,39 +1179,21 @@ def _edge_range(value: float, error: float) -> str:
     return f"{_edge(max(0.0, value - error))} to {_edge(value + error)}"
 
 
-_CANNOT_TELL = "Can’t tell from these signals"
-
-
-def _compared(difference: float, error: float, decimals: int) -> ui.Finding:
-    """What a difference from the average bar says, with where it likely is."""
-    side, likely = _side(difference, error), _range(difference, error, decimals)
-    if not side:
-        more = "" if likely == _NONE else f"any difference is likely {likely}"
-        return ui.Finding(_CANNOT_TELL, more, clear=False)
-    way = "Higher" if side > 0 else "Lower"
-    return ui.Finding(f"{way} than after the average bar", f"difference {likely}")
-
-
-def _compared_edge(ours: float, theirs: float, error: float) -> ui.Finding:
-    """What the signals' MFE ÷ MAE says against the average bar's."""
-    if not math.isfinite(ours):
-        return ui.Finding("Price never went against these signals")
-    side, likely = _side(ours, error, theirs), _edge_range(ours, error)
-    usual = f"average bar’s {_edge(theirs)}"
-    if not side:
-        return ui.Finding(_CANNOT_TELL, f"ratio likely {likely}, {usual}", clear=False)
-    way = "More" if side > 0 else "Less"
-    return ui.Finding(f"{way} favorable than the average bar", f"ratio {likely}, {usual}")
+def _averaged(reading: _Reading, value: str, likely: str, usual: str) -> ui.Finding:
+    """An average at the last bar followed, with its 95% range and the average bar's own; no
+    ``usual`` where every bar has a signal."""
+    beside = f"average bar {usual}" if usual else _ALONE
+    return ui.Finding(f"{_count(reading.horizon)} later: {value}", f"95% range {likely} · {beside}")
 
 
 _SEPARATE = "signals close together share bars and count as fewer"
 _ALONE = "every bar has a signal, so there is no other to compare with"
-_LINES = (
-    "Shaded: 95% range. Can’t tell where it holds the dashed average bar; filled dot: it does not"
-)
+_LINES = "Shaded: 95% range. Filled dot: the dashed average bar is outside it. Hollow: inside"
+_LINE_ALONE = "Shaded: 95% range"
 _RIGHT_END = (
     "Judge by the right end: the more lengths you compare, the likelier one differs by luck"
 )
+_AROUND = "The range is of the difference between the two, drawn around the signals’ average"
 _RANGE = (
     "The range is wider where signals share bars (Newey-West method). With few signals it is "
     "still a little too narrow"
@@ -1225,13 +1208,17 @@ def _change(reading: _Reading, rows: pd.DataFrame, alone: bool, key: str) -> Non
     decimals = _decimals(error)
     ui.section_header(
         "Average price change after a signal",
-        ui.Finding(_percent(chosen["change"], decimals), _ALONE, clear=False)
-        if alone
-        else _compared(difference, error, decimals),
+        _averaged(
+            reading,
+            _percent(chosen["change"], decimals),
+            _range(chosen["change"], error, decimals),
+            "" if alone else _percent(chosen["all_change"], decimals),
+        ),
         level=3,
         explanation=ui.tip(
             "From the next bar’s open to the open that many bars later",
-            *([] if alone else [_LINES, _RIGHT_END, _RANGE]),
+            *([_LINE_ALONE] if alone else [_LINES, _AROUND, _RIGHT_END]),
+            _RANGE,
         ),
     )
     st.plotly_chart(
@@ -1273,22 +1260,22 @@ def _change(reading: _Reading, rows: pd.DataFrame, alone: bool, key: str) -> Non
         )
 
 
-_BOLD = "Bold: a clear difference, as zero is outside the range"
+_BOLD = "Bold: zero is outside the range"
 
 
 def _excursions(reading: _Reading, rows: pd.DataFrame, alone: bool, key: str) -> None:
     """How far price went the signals' way over how far it went against it, bar by bar."""
     ours, theirs, error = rows[["edge", "all_edge", "edge_error"]].iloc[-1]
     ui.section_header(
-        "MFE ÷ MAE after a signal",
-        ui.Finding(_edge(ours), _ALONE, clear=False)
-        if alone
-        else _compared_edge(ours, theirs, error),
+        "Average MFE ÷ average MAE after a signal",
+        _averaged(reading, _edge(ours), _edge_range(ours, error), "" if alone else _edge(theirs))
+        if math.isfinite(ours)
+        else ui.Finding("Price never went against these signals"),
         level=3,
         explanation=ui.tip(
             "How far price went the signals’ way, over how far it went against them",
-            "Maximum favorable and adverse excursion, averaged, from the next bar’s open",
-            *([] if alone else [_LINES]),
+            "Maximum favorable and adverse excursion, from the next bar’s open",
+            _LINE_ALONE if alone else _LINES,
             "The ratio is compared, not the sizes: busy hours move more both ways",
         ),
     )
@@ -1319,9 +1306,7 @@ def _excursions(reading: _Reading, rows: pd.DataFrame, alone: bool, key: str) ->
                 ui.Figure(_count(n), _lasts(reading, n)),
                 _percent(rows["mfe"][n], decimals, signed=False),
                 _percent(rows["mae"][n], decimals, signed=False),
-                _edge(edge)
-                if alone
-                else ui.Figure(_edge_range(edge, off), clear=_side(edge, off, usual) != 0),
+                ui.Figure(_edge_range(edge, off), clear=not alone and _side(edge, off, usual) != 0),
                 _NONE if alone else _edge(usual),
             ]
         )
@@ -1331,11 +1316,9 @@ def _excursions(reading: _Reading, rows: pd.DataFrame, alone: bool, key: str) ->
             table,
             chosen=len(table) - 1,
             hints={
-                ratio: "Average MFE ÷ average MAE"
-                if alone
-                else ui.tip(
+                ratio: ui.tip(
                     "Average MFE ÷ average MAE, 95% range",
-                    "Bold: a clear difference, as the average bar’s is outside the range",
+                    "Bold: the average bar’s is outside the range",
                     _RANGE,
                 ),
                 "Average bar": _AVERAGE_BAR,
@@ -1371,32 +1354,15 @@ def _spread(reading: _Reading, chosen: pd.Series, found: EffectAt, alone: bool, 
     )
 
 
-def _by_period(periods: pd.DataFrame, unit: str, *, sells: bool) -> ui.Finding:
-    """In how many of the periods with enough signals price did what the signals want against the
-    average bar, and in how many the difference is clear, either way."""
-    wanted, other = (-1, "higher") if sells else (1, "lower")
-    way = "Lower" if sells else "Higher"
-    sides = [_side(*row) for row in periods[["difference", "error"]].itertuples(index=False)]
-    clear, against = sides.count(wanted), sides.count(-wanted)
-    went = int((wanted * periods["difference"] > 0).sum())
-    if not clear and not against:
-        return ui.Finding(
-            f"Can’t tell in any of the {len(periods)} {unit}s",
-            f"{way.lower()} than the average bar in {went}",
-            clear=False,
-        )
-    return ui.Finding(
-        f"{way} than the average bar in {went} of {len(periods)} {unit}s",
-        f"clearly in {clear or 'none'}" + (f", clearly {other} in {against}" if against else ""),
-    )
-
-
 def _in_all(row: pd.Series, decimals: int) -> ui.Finding:
-    """What the signals added up say. Not how much that is: a sum over windows that overlap reads
-    as a profit nobody could have made."""
+    """The average difference. Not what the signals add up to: a sum over windows that overlap
+    reads as a profit nobody could have made."""
     if row["separate"] < queries.FEW_SIGNALS:
         return ui.Finding("Too few to judge", clear=False)
-    return _compared(row["difference"], row["error"], decimals)
+    return ui.Finding(
+        f"Average difference: {_percent(row['difference'], decimals)}",
+        f"95% range {_range(row['difference'], row['error'], decimals)}",
+    )
 
 
 def _over_time(reading: _Reading, by_quarter: pd.DataFrame, key: str) -> None:
@@ -1479,7 +1445,7 @@ def _each_period(
 ) -> None:
     """The average difference of each period with enough signals."""
     few, unit = queries.FEW_SIGNALS, periods.unit
-    title = f"Price change vs average bar, by {unit or 'period'}"
+    title = f"Average price change vs average bar, by {unit or 'period'}"
     if not unit:
         ui.section_header(
             title,
@@ -1501,12 +1467,11 @@ def _each_period(
     likely = [_range(row.difference, row.error, decimals) for row in each.itertuples()]
     ui.section_header(
         title,
-        _by_period(each, unit, sells=sells),
+        ui.Finding(f"Above zero in {(each['difference'] > 0).sum()} of {len(each)} {unit}s"),
         level=3,
         explanation=ui.tip(
             f"The same differences, averaged over each {unit}",
-            "Dark: a clear difference, though about 1 in 20 is by luck. Pale: can’t tell",
-            "Thin lines: 95% range",
+            "Thin lines: 95% range. Dark: zero is outside it, by luck in about 1 of 20. Pale: inside",
             f"No bar under {few} separate signals: {_SEPARATE}",
         ),
     )
@@ -1526,7 +1491,7 @@ def _each_period(
 def _period_table(rows: pd.DataFrame, unit: str, decimals: int) -> None:
     """The figures of each period; the finding above the first chart is over all of them."""
     ui.section_header(
-        f"Difference by {unit}",
+        f"Average difference by {unit}",
         level=3,
         explanation=ui.tip(
             f"By {unit}: the shortest period of which at least half have {queries.FEW_SIGNALS} "
