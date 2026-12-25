@@ -342,12 +342,16 @@ trade, and a second from the table only where a bar was stored in several
 versions). Inside a bar the order of prices is unknown, so a bar holding the entry
 fill counts only its close, one holding the exit fill only its open, and one
 holding both nothing but the fills; an entry at a bar's open, as a market order
-on the next bar is, leaves that bar whole. Backtest and sim stamp a limit or stop
+on the next bar is, leaves that bar whole. Which bars those are goes by the bars stored, as
+a session's last bar can be shorter than the others. Backtest and sim stamp a limit or stop
 reached inside a bar with the bar's start too, so an entry is at the open only
 when its fill price is the bar's open. A trade of a rolled series ends at its
 contract's last bar: an exit on the switch bar trades the expiring contract, and
 that bar's prices are the next one's. `compute_trade_lifecycle_outcomes()`
-follows the same rule. A multi-leg trade, or one with no stored bars, has
+follows the same rule for a position opened once. Where one was added to, the console measures
+the whole trade from its final average entry price, the time before the addition included; the
+library measures that time from the entry price of then, so the two differ: the
+console's MAE is larger after adding to a winner and smaller after averaging down. A multi-leg trade, or one with no stored bars, has
 none: the section is left out where every trade has several legs, and gives the reason
 where no bar is stored. Its tiles are Avg MAE, Worst MAE and Edge Ratio, average MFE over average
 MAE with both in its hover; unlike Faith's e-ratio it is not normalized by

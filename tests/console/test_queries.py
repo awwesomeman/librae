@@ -28,7 +28,13 @@ from tests.sql_schema_check import (
     strip_non_columns,
     unknown_columns,
 )
-from tests.trade_excursion_contract import TRADE_EXCURSION_CASES, trade_excursion_bars
+from tests.trade_excursion_contract import (
+    SESSION_BARS,
+    SESSION_CASES,
+    TRADE_EXCURSION_CASES,
+    session_time,
+    trade_excursion_bars,
+)
 
 NOW = pd.Timestamp("2026-03-01 12:00", tz="UTC")
 STATEMENTS = {
@@ -441,14 +447,17 @@ def test_excursions_count_whole_bars_and_only_what_follows_a_fill_inside_a_bar()
     assert rows.loc[2, "bars"] == 1 and rows.loc[2, ["low", "high"]].isna().all()
     assert rows.loc[3, ["low", "high"]].tolist() == [101, 101]
     sql = " ".join(queries.TRADE_EXCURSIONS.split())
-    assert "to_timestamp(entry_s) - make_interval(secs => step) AS after" in sql
     assert "interval '1 microsecond' ELSE interval '0' END AS until" in sql
+    # The bars the fills fell in are those stored, a session's short last one included.
+    assert "COALESCE(entry_bar, entry_at - length + interval '1 microsecond') AS since" in sql
+    ended = "GREATEST(exit_at - length, exit_bar - interval '1 microsecond') END AS whole_to"
+    assert ended in sql
     # Each trade's bars by the index alone, and at their last version where one has several.
     for bars in (
         "SELECT ts, open, high, low, close FROM run_bars WHERE run_id = t.run_id "
-        "AND symbol = t.symbol AND ts > t.after AND ts <= t.until ORDER BY ts, available_at",
+        "AND symbol = t.symbol AND ts >= t.since AND ts <= t.until ORDER BY ts, available_at",
         "SELECT DISTINCT ON (ts) ts, open, high, low, close FROM run_bars WHERE run_id = t.run_id "
-        "AND symbol = t.symbol AND ts > t.after AND ts <= t.until AND once.versions > once.bars "
+        "AND symbol = t.symbol AND ts >= t.since AND ts <= t.until AND once.versions > once.bars "
         "ORDER BY ts, observed_at DESC NULLS LAST, available_at DESC",
     ):
         assert bars in sql
@@ -502,6 +511,30 @@ def test_excursions_are_the_librarys_for_the_same_fills(entry, exit_, rows, mfe,
     assert [100 * out["mfe"], 100 * out["mae"]] == pytest.approx([mfe, mae])
 
 
+@pytest.mark.parametrize(("entry", "exit_", "mfe", "mae"), SESSION_CASES)
+def test_excursions_go_by_the_stored_bars_where_a_session_ends_in_a_short_one(
+    entry, exit_, mfe, mae
+) -> None:
+    from tests.console.sample_data import trade_excursions
+
+    at = [session_time(clock) for clock, _ in (entry, exit_)]
+    params = _excursion_params([at[0]], [at[1]], [entry[1]])
+    trades = pd.DataFrame({"side": ["long"], "entry_price": [entry[1]], "exit_price": [exit_[1]]})
+    # A second run that took the trade over stored only what came after, and changes nothing.
+    alone = (*params[:-1], [4 * 3600])
+    both = ([0, 0], [1, 2], *(2 * each for each in params[2:6]), ["r", "s"], ["A"] * 2, [14400] * 2)
+    for asked in (alone, both):
+
+        def bars_of(run_id, *_, asked=asked):
+            night = SESSION_BARS["ts"] >= session_time("15:00")
+            if asked is alone:
+                return SESSION_BARS
+            return SESSION_BARS[night if run_id == "s" else ~night]
+
+        out = queries.with_excursions(trades, trade_excursions(asked, bars_of)).iloc[0]
+        assert [100 * out["mfe"], 100 * out["mae"]] == pytest.approx([mfe, mae])
+
+
 def test_a_switch_bars_prices_are_not_an_expiring_contracts() -> None:
     from tests.console.sample_data import trade_excursions
     from tests.engine.test_futures_roll import HOLD, NOV_ROLLED, SYMBOL, _backtest
@@ -551,10 +584,7 @@ def test_a_regular_session_bar_before_the_switch_counts_whole() -> None:
     assert (100 * out["mae"]).tolist() == pytest.approx(library["mae"].tolist())
     assert (100 * out["mfe"]).tolist() == pytest.approx(library["mfe"].tolist())
     sql = " ".join(queries.TRADE_EXCURSIONS.split())
-    assert (
-        "to_timestamp(exit_s) - CASE WHEN switched THEN interval '1 microsecond' "
-        "ELSE make_interval(secs => step) END AS whole_to" in sql
-    )
+    assert "CASE WHEN switched THEN exit_at - interval '1 microsecond' ELSE GREATEST(" in sql
 
 
 def test_excursions_read_fills_that_name_a_contract_beside_fills_that_do_not() -> None:

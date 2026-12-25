@@ -236,19 +236,35 @@ def trade_excursions(params: tuple, bars_of) -> pd.DataFrame:
     A bar wholly inside the trade counts its low and high, one holding the entry its close, one
     holding the exit its open, one holding both nothing, as the SQL's CASE does. The switch bar
     a contract's last trade exits on is not one of its bars.
+
+    The bar holding a fill is the last to start by then in any of the trade's runs, and the one
+    before the exit's has ended, whatever the run's bar length.
     """
     rows = []
     named = list(zip(*params[6:], strict=True))
+
+    def filled_in(trade: int, at: pd.Timestamp) -> pd.Timestamp:
+        """The start of the bar holding ``at``; NaT where none is stored."""
+        found = [pd.NaT]
+        for other, series in zip(params[0], params[1], strict=True):
+            run_id, symbol, seconds = named[series - 1]
+            if other == trade:
+                since = at - pd.Timedelta(seconds=seconds)
+                starts = bars_of(run_id, symbol, since, at)["ts"]
+                found.append(starts[(starts > since) & (starts <= at)].max())
+        return pd.Series(found, dtype="datetime64[ns, UTC]").max()
+
     for trade, series, entry_s, exit_s, price, switched in zip(*params[:6], strict=True):
         run_id, symbol, seconds = named[series - 1]
         entry_at, exit_at = (pd.Timestamp(at, unit="s", tz="UTC") for at in (entry_s, exit_s))
         step = pd.Timedelta(seconds=seconds)
         bars = bars_of(run_id, symbol, entry_at - step, exit_at)
-        bars = bars[(bars["ts"] > entry_at - step) & (bars["ts"] <= exit_at)]
+        entry_bar, exit_bar = (filled_in(trade, at) for at in (entry_at, exit_at))
+        since = entry_at if pd.isna(entry_bar) else entry_bar
+        bars = bars[(bars["ts"] >= since) & (bars["ts"] <= exit_at)]
         bars = bars[~(switched & (bars["ts"] == exit_at))]
-        ends = bars["ts"] + step
         from_open = (bars["ts"] > entry_at) | ((bars["ts"] == entry_at) & (bars["open"] == price))
-        to_close = switched | (ends <= exit_at)
+        to_close = switched | (bars["ts"] + step <= exit_at) | (bars["ts"] < exit_bar)
         whole, first, last = from_open & to_close, ~from_open & to_close, from_open & ~to_close
         lows = pd.concat([bars["low"][whole], bars["close"][first], bars["open"][last]])
         highs = pd.concat([bars["high"][whole], bars["close"][first], bars["open"][last]])

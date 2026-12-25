@@ -48,7 +48,7 @@ _PROFIT_FACTOR = ui.tip(
 
 _TRADE_SHARPE = "Mean ÷ standard deviation of trade returns"
 _PER_TRADE_RETURNS = "Net return per closed trade, not annualized"
-_MAE = "% of entry price, from stored bars' highs and lows"
+_MAE = "% of the final average entry price, from stored bars' highs and lows"
 
 
 def _trade_t(kpi: dict) -> str:

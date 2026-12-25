@@ -52,6 +52,39 @@ TRADE_EXCURSION_CASES = [
 ]
 
 
+# Four-hour bars of two sessions, the day's from 08:45 to 13:45 and the night's from 15:00: the
+# bar of 12:45 lasts an hour, and the next one starts within four hours of it. As the cases above.
+SESSION_BARS = pd.DataFrame(
+    {
+        "ts": pd.to_datetime(
+            [f"2026-11-10 {at}+08:00" for at in ("08:45", "12:45", "15:00", "19:00", "23:00")]
+        ).tz_convert("UTC"),
+        "open": [100.0, 100.0, 101.0, 100.0, 100.0],
+        "high": [101.0, 104.0, 102.0, 101.0, 101.0],
+        "low": [99.0, 80.0, 99.0, 99.0, 99.0],
+        "close": [100.0, 90.0, 100.0, 100.0, 100.0],
+    }
+)
+SESSION_CASES = [
+    # The day's last bar had ended by the night's open, so all of it counts.
+    pytest.param(("08:45", 100.0), ("15:00", 101.0), 4.0, 20.0, id="out-at-the-next-session"),
+    # It had ended before the entry too, and nothing of it counts.
+    pytest.param(
+        ("15:00", 101.0), ("19:00", 100.0), 100 / 101, 200 / 101, id="in-at-the-next-session"
+    ),
+    pytest.param(
+        ("15:20", 101.0), ("19:10", 100.0), 0.0, 100 / 101, id="broker-fills-inside-both-bars"
+    ),
+    pytest.param(("12:45", 100.0), ("19:00", 100.0), 4.0, 20.0, id="over-the-break"),
+    pytest.param(("12:45", 100.0), ("13:30", 95.0), 0.0, 5.0, id="inside-the-short-bar"),
+]
+
+
+def session_time(clock: str) -> pd.Timestamp:
+    """A case's time of the day ``SESSION_BARS`` start on."""
+    return pd.Timestamp(f"2026-11-10 {clock}+08:00").tz_convert("UTC")
+
+
 def trade_excursion_bars(rows: list[tuple[float, float, float, float]]) -> pd.DataFrame:
     """Hourly bars of ``rows`` from the start the cases count minutes from."""
     index = pd.date_range("2026-01-01", periods=len(rows), freq="h", tz="UTC")

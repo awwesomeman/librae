@@ -17,7 +17,13 @@ from librae.core.metrics import (
     summarize_trade_lifecycle_outcomes,
 )
 
-from tests.trade_excursion_contract import TRADE_EXCURSION_CASES, trade_excursion_bars
+from tests.trade_excursion_contract import (
+    SESSION_BARS,
+    SESSION_CASES,
+    TRADE_EXCURSION_CASES,
+    session_time,
+    trade_excursion_bars,
+)
 
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -277,6 +283,20 @@ def test_excursions_count_every_price_known_to_fall_while_held(
     outcome = compute_trade_lifecycle_outcomes(
         _trade(entry, exit_), {"X": trade_excursion_bars(rows)}
     ).iloc[0]
+
+    assert outcome[["mfe", "mae"]].tolist() == pytest.approx([mfe, mae])
+
+
+@pytest.mark.parametrize(("entry", "exit_", "mfe", "mae"), SESSION_CASES)
+def test_excursions_go_by_the_bars_given_where_a_session_ends_in_a_short_one(
+    entry: tuple[str, float], exit_: tuple[str, float], mfe: float, mae: float
+) -> None:
+    opened, closed = _trade((0, entry[1]), (0, exit_[1]))
+    fills = [
+        replace(opened, ts=session_time(entry[0]).to_pydatetime()),
+        replace(closed, ts=session_time(exit_[0]).to_pydatetime()),
+    ]
+    outcome = compute_trade_lifecycle_outcomes(fills, {"X": SESSION_BARS.set_index("ts")}).iloc[0]
 
     assert outcome[["mfe", "mae"]].tolist() == pytest.approx([mfe, mae])
 

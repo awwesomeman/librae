@@ -1,5 +1,5 @@
-"""Hold the console's queries that walk from a run to those it continues, and those that read a
-long run day by day, to a real TimescaleDB.
+"""Hold the console's queries that walk from a run to those it continues, that read a long run
+day by day and that measure a trade's excursions to a real TimescaleDB.
 
 Run with ``TIMESCALE_DSN`` set to a database holding the librae schema::
 
@@ -16,6 +16,8 @@ import os
 import pandas as pd
 import psycopg2
 from librae.console import queries
+
+from tests.trade_excursion_contract import SESSION_BARS, SESSION_CASES, session_time
 
 OLD, MID, NEW, ALONE, ITSELF, LEFT, RIGHT = RUNS = tuple(
     f"continued-sql-check-{name}"
@@ -220,6 +222,54 @@ def check_long_run(cursor: object) -> None:
     assert 0.28 < result["period_sharpe"] < 0.32
 
 
+def check_excursions(cursor: object) -> None:
+    """Trades over a session that ends in a short bar, held by one run and by two."""
+    names, bars = ["continued-sql-check-day", "continued-sql-check-night"], SESSION_BARS
+    night = bars["ts"] >= session_time("15:00")
+    stored = {names[0]: bars, names[1]: bars[night]}
+    for run, own in stored.items():
+        cursor.execute(
+            "INSERT INTO backtest_runs (run_id, strategy_name, symbols, timeframe, mode,"
+            " primary_subscriptions, started_at) VALUES (%s, %s, '[\"A\"]', 'H4', 'sim', '[]', %s)",
+            (run, run, bars["ts"].iloc[0]),
+        )
+        cursor.executemany(
+            "INSERT INTO run_bars (ts, run_id, symbol, timeframe, calendar_id, session_mode,"
+            " data_source, instrument_type, available_at, open, high, low, close) VALUES"
+            " (%s, %s, 'A', 'H4', 'XTAIFEX', 'extended', 'test', 'contract_monthly', %s, %s, %s, %s, %s)",
+            [
+                (bar.ts, run, bar.ts, bar.open, bar.high, bar.low, bar.close)
+                for bar in own.itertuples()
+            ],
+        )
+    cases = [case.values for case in SESSION_CASES]
+    trades = pd.DataFrame(
+        {
+            "side": "long",
+            "entry_price": [entry[1] for entry, *_ in cases],
+            "exit_price": [exit_[1] for _, exit_, *_ in cases],
+        }
+    )
+    for held_by in (1, 2):
+        each = [number for number in range(len(cases)) for _ in range(held_by)]
+        params = (
+            each,
+            [*range(1, held_by + 1)] * len(cases),
+            [session_time(cases[number][0][0]).timestamp() for number in each],
+            [session_time(cases[number][1][0]).timestamp() for number in each],
+            [cases[number][0][1] for number in each],
+            [False] * len(each),
+            names[:held_by],
+            ["A"] * held_by,
+            [4 * 3600] * held_by,
+        )
+        cursor.execute(queries.TRADE_EXCURSIONS, params)
+        found = pd.DataFrame(cursor.fetchall(), columns=["trade", "bars", "low", "high"])
+        out = queries.with_excursions(trades, found)
+        wanted = pd.DataFrame([case[2:] for case in cases], columns=["mfe", "mae"]) / 100
+        pd.testing.assert_frame_equal(out[["mfe", "mae"]], wanted)
+
+
 def main() -> None:
     connection = psycopg2.connect(os.environ["TIMESCALE_DSN"])
     try:
@@ -231,6 +281,8 @@ def main() -> None:
             print("the queries over continued runs agree")
             check_long_run(cursor)
             print("a long run is read day by day")
+            check_excursions(cursor)
+            print("a trade's excursions go by the bars stored")
     finally:
         connection.rollback()
         connection.close()

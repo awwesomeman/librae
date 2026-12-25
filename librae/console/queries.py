@@ -863,7 +863,7 @@ _HELD_PRICES = """count(DISTINCT ts) AS bars, count(*) AS versions,
                  THEN CASE WHEN ts <= t.whole_to THEN high ELSE open END
                  WHEN ts <= t.whole_to THEN close END) AS high"""
 _HELD_BARS = """FROM run_bars
-        WHERE run_id = t.run_id AND symbol = t.symbol AND ts > t.after AND ts <= t.until"""
+        WHERE run_id = t.run_id AND symbol = t.symbol AND ts >= t.since AND ts <= t.until"""
 
 # Each closed trade's lowest and highest price while held, from its run's stored bars at their
 # last version, as RUN_BARS reads them. A fill at a bar's open, as a market order on the next bar
@@ -879,20 +879,50 @@ _HELD_BARS = """FROM run_bars
 # bars from the (run_id, symbol, ts, available_at, prices) index alone, in its order: no table
 # page, no sort. That index lacks ``observed_at``, which says what version is the last, so only a
 # trade with a bar of several versions reads its bars again, from the table, in ``last``. The
-# bounds are worked out in ``held``, once per trade and not per bar; ``whole_to`` is the last start
-# of a bar that ends by the exit.
+# bounds are worked out in ``held``, once per trade and not per bar.
+#
+# The bars a trade was filled in are looked up in ``filled``, as a bar can be shorter than the
+# run's bar length: a session's last one ends with it, and the next session's first can start
+# sooner than that length after it. ``entry_bar`` is the last to start by the entry and
+# ``exit_bar`` by the exit. The bar before the exit's has ended whatever its length, so
+# ``whole_to``, the last start of a bar known to have ended by the exit, is just before
+# ``exit_bar``, or a bar length before the exit where that bar had ended too. Where several runs
+# held a trade each stored only the bars of its own time, so it goes by the latest any has. No
+# bar is shorter than a minute, so minute bars, whose runs have the most trades, need no look.
 TRADE_EXCURSIONS = f"""
-    WITH held AS MATERIALIZED (
-      SELECT trade, run_id, symbol, opening_price, to_timestamp(entry_s) AS entry_at,
-        to_timestamp(entry_s) - make_interval(secs => step) AS after,
-        to_timestamp(exit_s) - CASE WHEN switched THEN interval '1 microsecond'
-                                    ELSE interval '0' END AS until,
-        to_timestamp(exit_s) - CASE WHEN switched THEN interval '1 microsecond'
-                                    ELSE make_interval(secs => step) END AS whole_to
+    WITH asked AS MATERIALIZED (
+      SELECT trade, run_id, symbol, opening_price, switched, make_interval(secs => step) AS length,
+        to_timestamp(entry_s) AS entry_at, to_timestamp(exit_s) AS exit_at
       FROM unnest(%s::int[], %s::int[], %s::float8[], %s::float8[], %s::float8[], %s::bool[])
         AS t(trade, series, entry_s, exit_s, opening_price, switched)
       JOIN unnest(%s::text[], %s::text[], %s::int[]) WITH ORDINALITY
         AS s(run_id, symbol, step, series) USING (series)
+    ), filled AS MATERIALIZED (
+      SELECT a.*, max(entry.ts) OVER (PARTITION BY trade) AS entry_bar,
+        max(leaving.ts) OVER (PARTITION BY trade) AS exit_bar
+      FROM asked a
+      LEFT JOIN LATERAL (
+        SELECT ts FROM run_bars
+        WHERE run_id = a.run_id AND symbol = a.symbol
+          AND a.length > interval '1 minute'
+          AND ts > a.entry_at - a.length AND ts <= a.entry_at
+        ORDER BY ts DESC LIMIT 1
+      ) entry ON true
+      LEFT JOIN LATERAL (
+        SELECT ts FROM run_bars
+        WHERE run_id = a.run_id AND symbol = a.symbol AND NOT a.switched
+          AND a.length > interval '1 minute'
+          AND ts > a.exit_at - a.length AND ts <= a.exit_at
+        ORDER BY ts DESC LIMIT 1
+      ) leaving ON true
+    ), held AS MATERIALIZED (
+      SELECT trade, run_id, symbol, opening_price, entry_at,
+        COALESCE(entry_bar, entry_at - length + interval '1 microsecond') AS since,
+        exit_at - CASE WHEN switched THEN interval '1 microsecond' ELSE interval '0' END AS until,
+        CASE WHEN switched THEN exit_at - interval '1 microsecond'
+             ELSE GREATEST(exit_at - length, exit_bar - interval '1 microsecond')
+             END AS whole_to
+      FROM filled
     )
     SELECT t.trade, once.bars,
       CASE WHEN once.versions > once.bars THEN last.low ELSE once.low END AS low,
