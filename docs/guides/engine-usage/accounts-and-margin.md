@@ -156,8 +156,9 @@ intents for asynchronous cross-market execution.
 
 Backtest bars may contain a `funding_rate` observation, expressed as a decimal
 rate for that payment. `funding_mark_price` is optional; the same event's raw
-`close` is used when it is absent. Missing rates mean no payment: the engine
-never forward-fills them.
+`close` is used when it is absent. One that is not positive and finite is an
+error: sim refuses the perpetual's bar before it fills anything, held or not.
+Missing rates mean no payment: the engine never forward-fills them.
 
 `attach_funding_rate(bars, settlements, timeframe=...)` builds the columns, and
 the live market-data binding uses it too, so both modes charge a settlement on
@@ -168,13 +169,13 @@ bar holds several, or the next bar when it falls in a gap. It also writes
 Shadow simulation pays each settlement once, from a perpetual source's
 `fetch_funding_rate_history`. It fetches from the last settlement paid, not
 from the bars it just fetched, so a settlement published bars late, or one in
-bars a restart replays from a `warmup_fetcher`, is still paid. Only that
-settlement time is checkpointed, so a restart fetches the settlements again and
-pays none twice. The `funding_rate` on sim bars is the per-bar sum, for the
-strategy to read, and grows when a later fetch brings a settlement the bar
-holds. Fetched sim bars carrying `funding_rate` whose source has no
-`fetch_funding_rate_history` are refused before they reach the run, rather than
-left unpaid.
+bars a restart replays from a `warmup_fetcher`, is still paid. The settlements
+are not checkpointed, only that time and what the bars since it are charged on,
+so a restart fetches the settlements again and pays none twice. The
+`funding_rate` on sim bars is the per-bar sum, for the strategy to read, and
+grows when a later fetch brings a settlement the bar holds. Fetched sim bars
+carrying `funding_rate` whose source has no `fetch_funding_rate_history` are
+refused before they reach the run, rather than left unpaid.
 
 A backtest refuses:
 
@@ -189,9 +190,8 @@ Funding is applied after the event's confirmed simulated fills and stops, and
 before its equity snapshot and strategy decision. Every fill of the bar comes
 first, a stop, take-profit or limit reached inside it included, so the position
 left after them pays a settlement in that bar wherever inside it the
-settlement fell; backtest and sim order it the same way. A settlement published
-after sim processed its bar is paid on the next one, alone even when an earlier
-settlement in its bar was already paid. Positive rates mean longs pay shorts:
+settlement fell; backtest and sim order it the same way. Positive rates mean
+longs pay shorts:
 
 `cash_flow = -side_sign * quantity * mark_price * multiplier * funding_rate`
 
@@ -204,6 +204,23 @@ payment carries the accruing position's `group_id`/`entry_at`, so it is folded
 into that round-trip's PnL and return before trade-level metrics run — a
 strategy whose edge is carry rather than price convergence is not scored as if
 it had no edge.
+
+A settlement sim reads only after processing its bar, because it was published
+late or a fetch failed, is paid on the next bar that has it. It is still charged
+on the position and price its own bar left, whatever the account holds by then:
+a venue charges the position open at the funding time at that time's mark price
+([Binance](https://www.binance.com/en/support/faq/detail/360033525031)).
+
+- The payment's `ts` is the bar it charges, as in a backtest, so its trade
+  carries it even when already closed. Each further payment to the same bar is a
+  microsecond later, since the `ts` tells a symbol's payments apart.
+- Cash and the equity curve take it when it is paid; earlier points are not
+  rewritten.
+- Sim keeps what each bar left since the last settlement paid, up to
+  `MAX_FUNDING_BARS` (`librae/live/state.py`). When no settlement is read for
+  longer than that, those in the bars dropped are never charged, and one
+  Funding Not Charged [notice](../operational-runbook.md#alert-delivery) per
+  outage says so.
 
 ### Short borrow interest
 

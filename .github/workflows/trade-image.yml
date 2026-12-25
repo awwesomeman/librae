@@ -924,6 +924,230 @@ jobs:
               connection.close()
           PY
 
+      - name: Verify a continued sim ends where the next run takes over
+        run: |
+          set -a
+          source .env.example
+          source .env.secrets
+          set +a
+          docker run --rm --interactive \
+            --network quant_network \
+            --env TIMESCALE_DSN="${TRADE_TIMESCALE_DSN}" \
+            librae-trade:ci \
+            python - <<'PY'
+          import os
+          from datetime import UTC, datetime, timedelta
+
+          import psycopg2
+
+          from librae.core.market_data import MarketDataSubscription
+          from librae.core.utils import make_event_id
+          from librae.db.timescale_writer import (
+              save_run_continuation,
+              write_equity_curve_point,
+              write_financing_cash_flow,
+              write_run_metadata,
+              write_trade_event,
+          )
+
+          SYMBOLS = ("BTCUSDT", "ETHUSDT")
+          OLD, OTHER, NEW, NEXT = runs = tuple(
+              f"continue-smoke-{name}" for name in ("old", "other", "new", "next")
+          )
+          tick = timedelta(microseconds=1)
+
+
+          def hour(number):
+              return datetime(2026, 8, 1, number, tzinfo=UTC)
+
+
+          cuts = {
+              "funding": {"BTCUSDT": hour(4), "ETHUSDT": hour(6)},
+              "borrow": {"BTCUSDT": hour(6), "ETHUSDT": hour(4)},
+          }
+          link = {
+              "continued_from": OLD,
+              "event_sequence": 9,
+              "opening_equity": 10_009.0,
+              "last_point": {
+                  "ts": hour(9).isoformat(),
+                  "drawdown": -0.5,
+                  "period_return": 0.0,
+                  "gross_exposure": 0.5,
+                  "net_exposure": 0.5,
+                  "concentration": 0.5,
+                  "turnover": 0.0,
+              },
+              "financing_from": {
+                  kind: {symbol: ts.isoformat() for symbol, ts in by_symbol.items()}
+                  for kind, by_symbol in cuts.items()
+              },
+          }
+          connection = psycopg2.connect(os.environ["TIMESCALE_DSN"])
+          cursor = connection.cursor()
+
+
+          def stored(columns, table):
+              cursor.execute(f"SELECT {columns} FROM {table} WHERE run_id = ANY(%s)", (list(runs),))
+              return set(cursor.fetchall())
+
+
+          def fills():
+              return stored("run_id, account_id, event_id", "position_events")
+
+
+          def payments():
+              return stored("run_id, account_id, kind, symbol, ts", "financing_cash_flows")
+
+
+          def points():
+              return stored("run_id, account_id, ts, equity, drawdown, exposed", "equity_curve")
+
+
+          def write_point(run_id, account_id, ts, equity, exposed):
+              write_equity_curve_point(
+                  ts, run_id, account_id, "USDT", equity, "continue-smoke", exposed=exposed
+              )
+
+
+          def continue_as(run_id):
+              save_run_continuation(
+                  run_id,
+                  hour(12),
+                  link,
+                  account_id="main",
+                  currency="USDT",
+                  strategy_name="continue-smoke",
+              )
+              cursor.execute("SELECT detail FROM runtime_events WHERE run_id = %s", (run_id,))
+              [(detail,)] = cursor.fetchall()
+              removed = detail.pop("removed")
+              assert detail == link, detail
+              return removed
+
+
+          try:
+              for run_id in runs:
+                  write_run_metadata(
+                      run_id,
+                      "continue-smoke",
+                      list(SYMBOLS),
+                      "H1",
+                      "sim",
+                      data_source="binance_perpetual",
+                      primary_subscriptions=[
+                          MarketDataSubscription(
+                              symbol=symbol,
+                              timeframe="H1",
+                              calendar_id="24/7",
+                              session_mode="extended",
+                              data_source="binance_perpetual",
+                              instrument_type="contract_perpetual",
+                          )
+                          for symbol in SYMBOLS
+                      ],
+                  )
+              for run_id in (OLD, OTHER):
+                  # The fills of the second account are all past the first one's cut.
+                  for account_id, sequences in (("main", (8, 9, 10, 11)), ("side", (12, 13))):
+                      for sequence in sequences:
+                          write_trade_event(
+                              make_event_id(run_id, sequence),
+                              run_id,
+                              account_id,
+                              "USDT",
+                              "continue-smoke",
+                              "sim",
+                              "H1",
+                              hour(1),
+                              "BTCUSDT",
+                              "long",
+                              "open",
+                              fill_quantity=1.0,
+                              price=100.0,
+                              entry_price=100.0,
+                              remaining_quantity=1.0,
+                              notional=100.0,
+                          )
+                      for kind, by_symbol in cuts.items():
+                          for symbol in by_symbol:
+                              for ts in (hour(4) - tick, hour(4), hour(6) - tick, hour(6), hour(7)):
+                                  write_financing_cash_flow(
+                                      run_id,
+                                      account_id,
+                                      "USDT",
+                                      ts,
+                                      symbol,
+                                      kind,
+                                      "long",
+                                      quantity=1.0,
+                                      mark_price=100.0,
+                                      multiplier=1.0,
+                                      rate=0.01,
+                                      cash_flow=-1.0,
+                                      group_id=None,
+                                      entry_at=hour(1),
+                                  )
+                      for ts in (hour(8), hour(9), hour(9) + tick, hour(10)):
+                          equity = 10_000.0 + ts.hour if (run_id, account_id) == (OLD, "main") else 1.0
+                          write_point(run_id, account_id, ts, equity, False)
+
+              kept_fills = fills() - {(OLD, "main", make_event_id(OLD, number)) for number in (10, 11)}
+              kept_payments = {
+                  row for row in payments() if row[:2] != (OLD, "main") or row[4] < cuts[row[2]][row[3]]
+              }
+              kept_points = {row for row in points() if row[:2] != (OLD, "main") or row[2] <= hour(9)}
+              removed = {
+                  "position_events": 2,
+                  "financing_cash_flows": len(payments()) - len(kept_payments),
+                  "equity_curve": 2,
+              }
+              assert removed["financing_cash_flows"] == 12, removed
+
+              # The run before ends at the checkpoint, its last point as it was; nothing
+              # of another run or account changes. The next one opens with its equity.
+              assert continue_as(NEW) == removed
+              opening = {(run_id, "main", hour(9) - tick, 10_009.0, -0.5, True) for run_id in (NEW, NEXT)}
+              assert fills() == kept_fills, fills() ^ kept_fills
+              assert payments() == kept_payments, payments() ^ kept_payments
+              expected = kept_points | {row for row in opening if row[0] == NEW}
+              assert points() == expected, points() ^ expected
+
+              # A start made again finds nothing more to delete, and sets a last point
+              # decided again since the checkpoint back to the equity taken over.
+              write_point(OLD, "main", hour(9), 9_000.0, False)
+              assert continue_as(NEXT) == dict.fromkeys(removed, 0)
+              assert (fills(), payments()) == (kept_fills, kept_payments)
+              last = (OLD, "main", hour(9), 10_009.0)
+              expected = {row for row in kept_points if row[:4] != last} | {(*last, -0.5, False)} | opening
+              assert points() == expected, points() ^ expected
+
+              # Only a sim is ever ended.
+              cursor.execute("UPDATE backtest_runs SET mode = 'live' WHERE run_id = %s", (OLD,))
+              connection.commit()
+              try:
+                  save_run_continuation(
+                      NEXT,
+                      hour(12),
+                      link | {"event_sequence": 0},
+                      account_id="main",
+                      currency="USDT",
+                      strategy_name="continue-smoke",
+                  )
+              except ValueError as error:
+                  assert "can only continue a stored sim run" in str(error), error
+              else:
+                  raise AssertionError("a live run was ended")
+              assert fills() == kept_fills, fills() ^ kept_fills
+          finally:
+              connection.rollback()
+              for table in ("position_events", "backtest_runs"):
+                  cursor.execute(f"DELETE FROM {table} WHERE run_id = ANY(%s)", (list(runs),))
+              connection.commit()
+              cursor.close()
+              connection.close()
+          PY
+
       - name: Verify Linux host-gateway routing
         run: |
           python3 -m http.server 17497 --bind 0.0.0.0 >/tmp/fake-broker.log 2>&1 &

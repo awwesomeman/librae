@@ -81,7 +81,7 @@ cites them.
 | Level | Push | Examples |
 |---|---|---|
 | 🔴 action | Rings in live; repeats every `REPEAT_INTERVAL` while it lasts; one silent ✅ when it clears, with how long it lasted | Halted, Broker Session Lost, Order Stuck, Reconciliation Drift, Flatten Refused, Waiting or Failed, Poll Failing, Decision Skipped |
-| 🟡 notice | Silent, once per problem; its end is not pushed | Stale Data, Fetch Failed, Market Data Not Ready, Entries Paused, Warm-Up Incomplete, Store Write Failing |
+| 🟡 notice | Silent, once per problem; its end is not pushed | Stale Data, Fetch Failed, Market Data Not Ready, Entries Paused, Warm-Up Incomplete, Store Write Failing, Funding Not Charged |
 | record | Never pushed: only logged | Run Started and Stopped, Catch-Up Bars Skipped, Bar Rejected, Halt Progress |
 
 A simulation never rings: every push is silent. Two audiences:
@@ -185,8 +185,8 @@ Poll cycle alerts (rules in
 
 | Alert or cause | Meaning | Action |
 |---|---|---|
-| Poll Failing | Three cycles in a row failed, the message naming the last error: an outage (the venue or the state store gave no answer, such as an order status read that timed out), or any failure on a halted account. Each poll retries; not halted by this. While an order status read fails, the drawdown check waits with it, until Order Status Unavailable halts; a state store outage does not hold it, and a halt still cancels, a breach also closes, its alert saying `not recorded yet` ([Halt not persisted](#halt-not-persisted)). Resolves with a ✅ at the next clean cycle | Restore the store or check the venue, and watch the book if it lasts; nothing to do once it recovers |
-| Persistent Poll Error | Three cycles failed with an error that is not an outage, with no clean cycle between, such as a decision preflight refuses, a strategy or feature that raises, or an order status read the venue refused. Halted, tracked orders cancelled; the message names the last error | Fix what the error names, then `reset_halt()` |
+| Poll Failing | Three cycles in a row failed, the message naming the last error: an outage (the venue or the state store gave no answer, such as an order status read that timed out), or any failure on a halted account. Each poll retries; not halted by this. While an order status read fails, the drawdown check waits with it, until Order Status Unavailable halts; in live a state store outage does not hold it, and a halt still cancels, a breach also closes, its alert saying `not recorded yet` ([Halt not persisted](#halt-not-persisted)). A simulation's waits for the store, then checks each bar it missed. Resolves with a ✅ at the next clean cycle | Restore the store or check the venue, and watch the book if it lasts; nothing to do once it recovers |
+| Persistent Poll Error | Three cycles failed with an error that is not an outage, with no clean cycle between, such as a decision preflight refuses, a strategy or feature that raises, or an order status read the venue refused. Halted, tracked orders cancelled; the message names the last error | Fix what the error names, then `reset_halt()`. A sim redeployed with the fix keeps its positions and stays halted (**Halt Carried Over**) until then |
 | Order Status Unavailable | A tracked order's status reads kept failing, with no answer between, for as long as Periodic Reconciliation Unavailable (below) lets reconciliation go unanswered; the message names the order and the last error. The book had no drawdown check all that time. Halted; the order's cancel goes by its order id, and one the venue does not confirm is sent again each cycle and alerts Order Stuck | Check the venue and the API key: a revoked key or a lost IP whitelist can read as an outage. Once the log records Halt Cancellation Completed, check the order and positions at the broker, then `reset_halt()` without delay: the drawdown check stays off until then |
 
 Order Status Unavailable halts rather than alerting on, for two reasons. An
@@ -232,7 +232,7 @@ session lost restarts the run (rules in
 | Stale Data | The symbol's next bar is overdue against its calendar plus the publication grace; its frames are skipped, and a `market_data_stale` runtime event is recorded | Check the feed; nothing to do if it recovers. If it stays stale with the market open, restart the deployment |
 | Fetch Failed | Three fetches failed since an answer not judged stale; a stale answer between them does not reset the count | Check the venue or the adapter's session |
 | Decision Bar Missing | The bar an `execution.decide_at` decision reads had not arrived by the staleness grace past its time; the strategy decided on the bars before it. Past that grace a live run skips the time instead (Decision Skipped) | Check the feed, as for Stale Data |
-| Decision Skipped | An `execution.decide_at` decision did not trade, so the position may differ from the strategy's intent until its next decision time: its session closed before it could be executed, so it was cancelled rather than filled in the next session; a live run reached the time more than the grace after it (down, halted, behind working orders, or its feed failing); or the bars cannot decide at that time (an unusual session). Each is a `decision_skipped` event, reason `decision_session_closed`, `decision_time_missed` or `decision_time_invalid`. After a restart it names the queued entries the start dropped instead, reason `planned_before_restart`, such as a reversal's entry whose close went out before it | Check the position against what the strategy meant to hold, and close or open it at the broker if it must not wait for the next decision time. For an invalid time, check `decide_at` against that session's hours |
+| Decision Skipped | An `execution.decide_at` decision did not trade, so the position may differ from the strategy's intent until its next decision time: its session closed before it could be executed, so it was cancelled rather than filled in the next session; a live run reached the time more than the grace after it (down, halted, behind working orders, or its feed failing); or the bars cannot decide at that time (an unusual session). Each is a `decision_skipped` event, reason `decision_session_closed`, `decision_time_missed` or `decision_time_invalid`. It also names queued entries that were dropped unsent: by a start, reason `planned_before_restart`, or by a running process after a state store outage held them back until a newer bar had closed, reason `held_by_store_outage`. A reversal's entry whose close went out before it is one; the strategy is not asked again on that bar | Check the position against what the strategy meant to hold, and close or open it at the broker if it must not wait for the next decision time. For an invalid time, check `decide_at` against that session's hours |
 | Broker Session Lost | The adapter reported its session gone for good. A pending flatten became a halt, saying so, and pending halts were applied. The process exits without a clean stop, and the container's `--restart unless-stopped` starts a new one, which logs in again and recovers state ([Restart recovery](#restart-recovery)). If the message says the checkpoint is not written, the exit waits for the store up to the time it names; `exiting anyway` lists the orders the checkpoint lacks. A Shioaji session that ends under the run (a logout, an expired token) raises `AuthError` from every call, and the next poll in session, or at any hour the next broker read or order preparation, ends the run with this alert. Until `_SESSION_LOST_AFTER_NS` (`librae/brokers/shioaji_stream.py`) after the login the reads count as unanswered instead (Reconciliation Skipped, Poll Failing), so a session that dies again soon after each login restarts the run about that often, at any hour and until the cause is fixed, each restart alerting | None if the data resumes after the restart. Coming again every few minutes means the new login does not bring the session back: check the broker and the account's login. A new process that fails at login alerts **Startup Failed**, naming the adapter's error, and while each restart fails the same way, again once per `REPEAT_INTERVAL`; `trade.sh inspect` then shows `phase=failed` and a rising `restart_count`. After a flatten became a halt, review the book and `reset_halt()`. After `exiting anyway`, check the listed orders at the broker against the restored state ([Halt not persisted](#halt-not-persisted)) |
 
 ### Lasting problems
@@ -348,10 +348,10 @@ revalue and can reset immediately.
   inventory with no known entry price cannot seed cash or PnL. That is why
   the script rehearses `ETHUSDT` on an account that may hold dust, and why
   `--seed-reviewed-state` exists.
-- **Binance limits `newClientOrderId` to 36 characters.** The readable
-  `strategy-symbol-event-timestamp-sequence` id overflows for ordinary
-  symbols, so the engine falls back to a shortened, hash-suffixed id when
-  the readable form would not fit.
+- **Binance limits `newClientOrderId` to 36 characters.** An engine id fits:
+  `BTCUSDT-o0-` and 16 random characters, where the letter is the effect
+  (`o`pen, `a`dd, `r`educe, `c`lose) and the number the order's place in its
+  plan.
 - **A deep limit must stay inside the venue's price filter.** Binance's
   `PERCENT_PRICE_BY_SIDE` rejects a bid below `0.5x` the recent average
   price, so the script bids at `0.6x`. A definite refusal like this one
@@ -405,6 +405,11 @@ stopping it. It sends SIGUSR1, which the engine records as a halt request
 - The halt persists across `trade.sh restart`, and across a `trade.sh
   start` that replaces the container, even before the state store records
   it ([Halt not persisted](#halt-not-persisted)); resume as below.
+- A new image does not lift a sim's halt. The new run continues the old one's
+  account and starts with a **Halted** alert caused by **Halt Carried Over**,
+  which names the run that was halted before this start and the positions kept.
+  Review that run's own halt alert, then resume as below. The new run
+  announces it once; a restart on the same image does not repeat it.
 
 To resume after the review in [Kill-switch rehearsal](#kill-switch-rehearsal),
 run `./deploy/trade.sh reset <deployment_id>`. It sends SIGUSR2, which the
@@ -512,8 +517,9 @@ close its risk at the broker before restarting.
 ### Long store outage
 
 A process cannot start while the state store is down, and while it runs it
-decides nothing, though its drawdown breaker still acts. To close the book
-yourself instead, or to stop the process before the store returns:
+decides nothing. In live its drawdown breaker still acts; a simulation's waits
+for the store, then checks each bar it missed. To close the book yourself
+instead, or to stop the process before the store returns:
 
 1. `./deploy/trade.sh stop <deployment_id>`. The container runs with
    `--restart unless-stopped`, so a manual stop stays stopped. Stopping
@@ -763,7 +769,9 @@ manual procedure on top of the existing runner rather than a separate tool.
    `orders` reflects what was actually resting at the broker.
 6. Confirm no duplicate order was placed for the cycle that was interrupted
    — cross-check the broker's order history against `active_orders` in the
-   restored state and against `position_events` in TimescaleDB.
+   restored state and against `position_events` in TimescaleDB — and that
+   each entry the start dropped unsent is named in a **Decision Skipped**
+   alert.
 7. Confirm the state-store lease behaves correctly: attempt to start a
    second instance against the same `config_hash` while the first is
    running: `_state_store.acquire_lease` must refuse it (single-process

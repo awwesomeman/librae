@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
+from librae.core.executor import PositionEvent
 from librae.core.strategy import OrderIntent, PortfolioWeights, PositionState
 from librae.live.execution_identity import ExecutionIdentity
 from librae.live.executor import OrderRequest
 from librae.live.state import (
+    FundingBar,
     LiveRebalance,
     LiveRuntimeState,
     MemoryLiveStateStore,
@@ -542,7 +545,7 @@ def test_memory_store_lease_is_exclusive_until_release():
     assert store.acquire_lease("live:abc") is True
 
 
-@pytest.mark.parametrize("version_delta", [-5, 1])
+@pytest.mark.parametrize("version_delta", [-7, 1])
 def test_runtime_state_rejects_non_current_schema(version_delta):
     raw = LiveRuntimeState(
         state_key="sim:abc",
@@ -581,6 +584,68 @@ def _roll_leg() -> TrackedOrder:
     )
 
 
+_FUNDING_BARS = {
+    "BTC/USDT:USDT": {
+        datetime(2025, 1, 2, 7, tzinfo=UTC): FundingBar(
+            side="short",
+            quantity=0.5,
+            mark_price=90_000.0,
+            entry_at=datetime(2025, 1, 2, 3, tzinfo=UTC),
+            group_id="pair",
+            payments=1,
+        ),
+        datetime(2025, 1, 2, 8, tzinfo=UTC): None,
+    }
+}
+
+
+_UNDELIVERED = [
+    (
+        PositionEvent(
+            ts=datetime(2025, 1, 2, 8, 0, 0, 123456, tzinfo=UTC),
+            symbol="MXR1",
+            side="long",
+            event_type="reduce",
+            fill_quantity=1.0,
+            price=0.1 + 0.2,
+            entry_price=100.0,
+            remaining_quantity=2.0,
+            notional=5.0,
+            commission=1.0,
+            slippage=0.0,
+            tax=0.1,
+            realized_pnl=-3.0,
+            net_return=-1.5,
+            entry_at=datetime(2025, 1, 2, 3, tzinfo=UTC),
+            periods_held=4,
+            reason="exit",
+            group_id="pair",
+            time_in_force="day",
+            leverage=None,
+            contract="MXF202501",
+        ),
+        7,
+    ),
+    (
+        PositionEvent(
+            ts=datetime(2025, 1, 2, 9, tzinfo=UTC),
+            symbol="BTC/USDT:USDT",
+            side="short",
+            event_type="open",
+            fill_quantity=0.5,
+            price=90_000.0,
+            entry_price=90_000.0,
+            remaining_quantity=0.5,
+            notional=45_000.0,
+            commission=0.0,
+            slippage=0.0,
+            tax=0.0,
+        ),
+        8,
+    ),
+]
+
+
 def _checkpoint_with_decision_times_and_entered_groups() -> dict:
     return LiveRuntimeState(
         state_key="sim:abc",
@@ -594,11 +659,24 @@ def _checkpoint_with_decision_times_and_entered_groups() -> dict:
         entered_groups=["pair"],
         active_orders=[_roll_leg()],
         owed_roll_opens={"MXR1": OwedRollOpen("short", 3.0, "pair")},
+        funding_bars=_FUNDING_BARS,
+        pending_position_events=_UNDELIVERED,
+        event_sequence=8,
     ).to_dict()
 
 
+def _before_pending_position_events(raw: dict) -> dict:
+    del raw["pending_position_events"]
+    return raw
+
+
+def _before_funding_bars(raw: dict) -> dict:
+    del _before_pending_position_events(raw)["funding_bars"]
+    return raw
+
+
 def _before_owed_roll_opens(raw: dict) -> dict:
-    del raw["owed_roll_opens"]
+    del _before_funding_bars(raw)["owed_roll_opens"]
     return raw
 
 
@@ -637,10 +715,75 @@ def test_a_checkpoint_refuses_an_owed_roll_open_no_engine_writes(owed, message):
         LiveRuntimeState.from_dict(raw)
 
 
-def test_the_previous_version_loads_without_owed_roll_opens():
+def test_funding_bars_survive_a_checkpoint_round_trip():
+    raw = json.loads(json.dumps(_checkpoint_with_decision_times_and_entered_groups()))
+
+    assert LiveRuntimeState.from_dict(raw).funding_bars == _FUNDING_BARS
+
+
+def test_a_funding_bar_takes_any_price_an_accrual_does():
+    raw = _checkpoint_with_decision_times_and_entered_groups()
+    [bars] = raw["funding_bars"].values()
+    next(iter(bars.values()))["mark_price"] = 1e-10
+
+    [restored] = LiveRuntimeState.from_dict(raw).funding_bars.values()
+
+    assert next(iter(restored.values())).mark_price == 1e-10
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"side": "flat"},
+        {"quantity": 0.0},
+        {"mark_price": 0.0},
+        {"mark_price": float("inf")},
+        {"payments": -1},
+        {"payments": True},
+    ],
+)
+def test_a_checkpoint_refuses_a_funding_bar_no_engine_writes(wrong):
+    raw = _checkpoint_with_decision_times_and_entered_groups()
+    [bars] = raw["funding_bars"].values()
+    next(iter(bars.values())).update(wrong)
+
+    with pytest.raises(ValueError, match="a funding bar"):
+        LiveRuntimeState.from_dict(raw)
+
+
+def test_undelivered_position_events_survive_a_checkpoint_round_trip():
+    raw = json.loads(json.dumps(_checkpoint_with_decision_times_and_entered_groups()))
+
+    assert LiveRuntimeState.from_dict(raw).pending_position_events == _UNDELIVERED
+
+
+def test_version_41_loads_without_undelivered_position_events():
+    """None of its builds recorded them."""
+    raw = _before_pending_position_events(_checkpoint_with_decision_times_and_entered_groups())
+    raw["schema_version"] = 41
+
+    restored = LiveRuntimeState.from_dict(raw)
+
+    assert restored.pending_position_events == []
+    assert restored.event_sequence == 8
+    assert restored.funding_bars == _FUNDING_BARS
+
+
+def test_version_40_loads_without_funding_bars():
+    """None of its builds recorded them."""
+    raw = _before_funding_bars(_checkpoint_with_decision_times_and_entered_groups())
+    raw["schema_version"] = 40
+
+    restored = LiveRuntimeState.from_dict(raw)
+
+    assert restored.funding_bars == {}
+    assert restored.owed_roll_opens == {"MXR1": OwedRollOpen("short", 3.0, "pair")}
+
+
+def test_version_39_loads_without_owed_roll_opens():
     """None of its builds recorded one."""
     raw = _before_owed_roll_opens(_checkpoint_with_decision_times_and_entered_groups())
-    raw["schema_version"] -= 1
+    raw["schema_version"] = 39
 
     restored = LiveRuntimeState.from_dict(raw)
 
@@ -648,10 +791,10 @@ def test_the_previous_version_loads_without_owed_roll_opens():
     assert restored.active_orders == [_roll_leg()]
 
 
-def test_the_version_before_it_loads_its_orders_as_no_roll():
+def test_version_38_loads_its_orders_as_no_roll():
     """Only a live roll sets them, and none ran before."""
     raw = _before_live_rolls(_checkpoint_with_decision_times_and_entered_groups())
-    raw["schema_version"] -= 2
+    raw["schema_version"] = 38
 
     restored = LiveRuntimeState.from_dict(raw)
 
@@ -660,10 +803,10 @@ def test_the_version_before_it_loads_its_orders_as_no_roll():
     assert restored.entered_groups == ["pair"]
 
 
-def test_the_version_before_those_loads_without_entered_groups():
+def test_version_37_loads_without_entered_groups():
     """Only a live run's queued groups set them, and none ran live before."""
     raw = _before_live_rolls(_checkpoint_with_decision_times_and_entered_groups())
-    raw["schema_version"] -= 3
+    raw["schema_version"] = 37
     del raw["entered_groups"]
 
     restored = LiveRuntimeState.from_dict(raw)
@@ -673,10 +816,10 @@ def test_the_version_before_those_loads_without_entered_groups():
     assert restored.last_trigger_at == datetime(2025, 1, 2, 1, tzinfo=UTC)
 
 
-def test_the_oldest_loadable_version_loads_without_decision_times_either():
+def test_version_36_loads_without_decision_times_either():
     """Only a run with decide_at writes them, and none ran in sim or live before."""
     raw = _before_live_rolls(_checkpoint_with_decision_times_and_entered_groups())
-    raw["schema_version"] -= 4
+    raw["schema_version"] = 36
     del raw["pending_trigger_at"], raw["last_trigger_at"], raw["entered_groups"]
 
     restored = LiveRuntimeState.from_dict(raw)

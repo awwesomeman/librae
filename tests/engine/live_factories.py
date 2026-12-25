@@ -141,6 +141,7 @@ def make_live_runner(
     )
     kwargs.setdefault("clock", lambda: TEST_CLOCK_NOW)
     kwargs.setdefault("on_ohlcv", None)
+    kwargs.setdefault("on_position_event", None)
     if test_config.mode == "live":
         kwargs.setdefault("runtime_revision", "test-runtime")
         if kwargs["state_store"] is not None:
@@ -170,7 +171,6 @@ def make_live_runner(
             executor.get_cost_model(test_config.symbol) if executor else _zero_cost_model()
         ),
         on_bar=None,
-        on_position_event=None,
         on_heartbeat=None,
         on_signal_outcome=None,
         warmup_fetcher=None,

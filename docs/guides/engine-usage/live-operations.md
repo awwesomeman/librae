@@ -18,9 +18,10 @@ When no order or grouped execution is active, the checks repeat every
 `reconciliation_interval_seconds`. Reconciliation is a no-op in sim mode:
 
 - **Orders**: restore the checkpoint first, recover placement-attempted orders
-  by deterministic client id, poll tracked orders, then compare the broker's
-  open orders on configured symbols. An untracked order is treated as an
-  orphan: do not guess ownership or invent a fill; halt for operator review.
+  by the client order id it holds, unique to each order, poll tracked orders,
+  then compare the broker's open orders on configured symbols. An untracked
+  order is treated as an orphan: do not guess ownership or invent a fill; halt
+  for operator review.
 - **Positions**: `get_position(PositionRequest)` is called only for this strategy's
   configured symbols; it is not described as a complete account snapshot. A
   restored checkpoint keeps its entry time and accumulated costs, while broker
@@ -88,7 +89,8 @@ During a run, `ExecutionReport` is the only source that changes the local
 position ledger. `execution_runtime_state` atomically checkpoints the cycle
 timestamp, per-symbol bar watermarks, pending intent, cash, positions, last
 prices, equity peak, halt and entry-pause flags, risk counters,
-target-rebalance lifecycle, funding watermarks, and active order queue. The
+target-rebalance lifecycle, funding watermarks and the bars unread funding is
+charged on, and active order queue. The
 current runtime-state schema persists scalar account state, the caller-owned `runtime_revision`, and exact/rolling contract
 identity nested in active `OrderRequest` values. Only the current
 checkpoint is accepted; every older schema requires an explicit external
@@ -96,6 +98,25 @@ migration or removal.
 Pending strategy decisions use an explicit `order_intents` or
 `portfolio_weights` type tag so simulation checkpoints preserve the public
 decision variant exactly across JSON storage and restart.
+
+A simulation cycle that raises goes back to its last checkpoint before the
+next poll retries it, so a retry in the same process does what a restart
+would: a queued decision is still queued, and no fill, charge or decision
+counts twice. A cycle that failed before its decision was checkpointed calls
+`Strategy.on_bar` again for the same bar. A live cycle that raises keeps what
+it did, since its orders went out: the next poll goes on with its queue. In
+both modes a checkpoint the store did not take is written again on every poll,
+and no new bar is processed until it lands.
+
+The checkpoint that queues a live decision's orders, or registers its target
+rebalance, also moves the watermark past the bar, before any order goes out. A
+restart, a poll after a failed one, or a halt reset therefore never decides
+again a bar whose orders may have gone out. An order recorded as sent is
+looked up at the venue; the rest of the queue goes out, except the entries a
+restart drops (below); and an unfinished target rebalance, which **State
+Recovered** then names, goes on at the next bar. Only a process that dies
+before that checkpoint, with nothing sent, decides the bar again.
+
 The strategy instance itself is deliberately outside this checkpoint. If
 `Strategy.on_bar` raises, the same data event can be retried in the same
 process with any instance mutation from the failed call still present. A
@@ -121,7 +142,18 @@ from fresh bars. Exits are never dropped, nor the legs of a roll
 ([live roll](instruments-and-futures.md#rolling-a-position-on-the-schedule)). A group whose entry already went
 out keeps its other entries, which hedge it; any other group keeps only its
 exits. The groups that have sent an entry are checkpointed at placement. A
-drop the store does not take fails the start, recording nothing. The row's `error` keeps what a
+drop the store does not take fails the start, recording nothing.
+
+A running process drops the same entries (reason `held_by_store_outage`) when a
+state store outage held them back until their symbol, by its calendar, had
+completed a newer bar for the strategy to decide on; the unsent entries of a
+group go together once one of them is outdated. The first poll whose store
+answers drops them before it sends anything, and one whose drop the store does
+not take sends nothing. An entry the outage did not hold back is never dropped
+for its age: over a closed market, behind an order still working, for a
+contract switch or between slow polls it waits its turn.
+
+The `broker_orders` row's `error` keeps what a
 failed placement raised: the venue's reason for a definite refusal, which is
 `rejected`, or the error of an unknown outcome, whose status stays unresolved
 because the order may still rest at the venue; an unknown outcome's error is
@@ -272,10 +304,10 @@ and writes `run_bars`; a retry never re-runs a strategy decision or a broker
 order, because it is a persistence concern only.
 
 Each decision also offers, for each symbol it advances, the bars of its
-window that no earlier decision of that symbol read: the whole window at a
+window that no earlier decision of that symbol recorded: the whole window at a
 start, bars that arrived while warmup was short, catch-up bars a live run
-stepped over. It does so after the decision's orders go out, so recording
-never delays one. After a restart, the fetch offers the window the last
+stepped over, the bar of a live cycle that failed after its decision. It does
+so after the decision's orders go out, so recording never delays one. After a restart, the fetch offers the window the last
 decision before it read, to backfill rows a crash kept from the table; older
 bars it fetched are left out, since a fetch can reach further back than any
 decision read and a crash can lose only that last window. Neither is

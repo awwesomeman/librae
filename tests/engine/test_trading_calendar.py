@@ -22,7 +22,9 @@ from librae.core.trading_calendar import (
     _session_table,
     bar_close,
     bar_start_problem,
+    calendar_range,
     execution_session_label,
+    first_close_after,
     intraday_lookback_start,
     next_segment_open_after,
     period_close,
@@ -110,6 +112,80 @@ def test_unknown_calendar_fails_explicitly() -> None:
 def test_calendars_reach_back_past_the_library_default(calendar_id: str, instant: str) -> None:
     """exchange_calendars builds only the last 20 years unless given a start."""
     assert session_label(pd.Timestamp(instant), calendar_id) == date(2000, 1, 5)
+
+
+@pytest.mark.parametrize(
+    ("calendar_id", "first"),
+    [
+        ("XNYS", date(1970, 1, 2)),
+        ("XHKG", date(2000, 1, 3)),
+        ("XTAI", date(2000, 1, 4)),
+        (TAIFEX_INDEX_CALENDAR, date(2000, 1, 4)),
+        (SIFMA_US_CALENDAR, date(1997, 1, 2)),
+    ],
+)
+def test_calendar_range_is_every_session_the_calendar_holds(calendar_id: str, first: date) -> None:
+    start, end = calendar_range(calendar_id)
+    assert start == first
+    sessions = _exchange_calendar(calendar_id).sessions
+    assert sessions_in_range(start, end, calendar_id) == tuple(day.date() for day in sessions)
+
+
+def test_an_always_open_calendar_has_no_range() -> None:
+    with pytest.raises(ValueError, match="no first or last session"):
+        calendar_range("24/7")
+
+
+# Closures the NYSE did not schedule: a funeral of a former president
+# (1972, 1973 and 1994), the New York City blackout and Hurricane Gloria.
+_XNYS_UNSCHEDULED_CLOSURES = ["1972-12-28", "1973-01-25", "1977-07-14", "1985-09-27", "1994-04-27"]
+
+
+@pytest.mark.parametrize("day", _XNYS_UNSCHEDULED_CLOSURES)
+def test_xnys_is_closed_on_an_unscheduled_closure(day: str) -> None:
+    closed = date.fromisoformat(day)
+    around = sessions_in_range(closed - timedelta(days=1), closed + timedelta(days=4), "XNYS")
+    assert around[0] == closed - timedelta(days=1)
+    assert closed not in around
+
+
+def test_xnys_holds_every_day_the_nyse_traded_from_1970() -> None:
+    """The count of days in the CRSP daily market return, 1970 through 1999
+    (daily Fama/French factors, read 2026-12-25; the days matched one by one)."""
+    assert len(sessions_in_range(date(1970, 1, 2), date(1999, 12, 31), "XNYS")) == 7582
+
+
+def test_a_daily_bar_before_2000_is_stamped_at_the_open_the_calendar_gives() -> None:
+    opened, closed = session_bounds(date(1977, 7, 13), "XNYS")
+    assert opened == pd.Timestamp("1977-07-13 13:30Z")
+    assert session_label(opened, "XNYS") == date(1977, 7, 13)
+    assert period_start(opened, "D1", "XNYS") == opened
+    assert period_close(opened, "D1", "XNYS") == closed
+
+
+def test_a_session_label_does_not_build_every_trading_minute() -> None:
+    session_label(pd.Timestamp("2024-06-03 10:00Z"), "XLON")
+    assert "minutes" not in vars(_exchange_calendar("XLON"))
+
+
+@pytest.mark.parametrize(
+    ("instant", "expected"),
+    [
+        ("2024-06-03 01:29:59Z", None),
+        ("2024-06-03 01:30Z", date(2024, 6, 3)),
+        # The lunch break belongs to the session around it.
+        ("2024-06-03 04:30Z", date(2024, 6, 3)),
+        ("2024-06-03 07:59:59Z", date(2024, 6, 3)),
+        ("2024-06-03 08:00Z", None),
+        ("1999-12-31 03:00Z", None),
+    ],
+)
+def test_session_label_on_a_calendar_with_a_break(instant: str, expected: date | None) -> None:
+    if expected is None:
+        with pytest.raises(ValueError, match="outside the XHKG trading session"):
+            session_label(pd.Timestamp(instant), "XHKG")
+    else:
+        assert session_label(pd.Timestamp(instant), "XHKG") == expected
 
 
 def test_a_calendar_that_cannot_reach_back_that_far_starts_at_its_own_bound() -> None:
@@ -532,11 +608,11 @@ def test_every_override_is_sourced_and_unique() -> None:
         assert all(source.startswith("https://") for source in row.sources), row
 
 
-@pytest.mark.parametrize("calendar_id", ["XNYS", "XHKG"])
-def test_a_calendar_without_overrides_is_upstreams(calendar_id: str) -> None:
+@pytest.mark.parametrize(("calendar_id", "start"), [("XNYS", "1970-01-01"), ("XHKG", "2000-01-01")])
+def test_a_calendar_without_overrides_is_upstreams(calendar_id: str, start: str) -> None:
     import exchange_calendars as xcals
 
-    upstream = xcals.get_calendar(calendar_id, start="2000-01-01")
+    upstream = xcals.get_calendar(calendar_id, start=start)
     assert _exchange_calendar(calendar_id).schedule.equals(upstream.schedule)
 
 
@@ -1072,3 +1148,57 @@ def test_sessions_in_range_refuses_a_reversed_range_or_a_timestamp() -> None:
         sessions_in_range(date(2026, 1, 2), date(2026, 1, 1), "XNYS")
     with pytest.raises(TypeError):
         sessions_in_range(pd.Timestamp("2026-01-02"), date(2026, 1, 5), "XNYS")
+
+
+@cache
+def _closes(calendar_id: str, session_mode: str, timeframe: str) -> list[pd.Timestamp]:
+    """Every bar close of the autumn of 2026, laid out from the sessions' segments."""
+    ends: dict[object, pd.Timestamp] = {}
+    for label in sessions_in_range(date(2026, 9, 1), date(2026, 12, 31), calendar_id):
+        for opened, closed in _session_segments(calendar_id, label, session_mode):
+            if timeframe.startswith("H"):
+                step = pd.Timedelta(hours=int(timeframe[1:]))
+                bars = pd.date_range(opened, closed, freq=step, inclusive="left")
+                ends.update((start, min(start + step, closed)) for start in bars)
+            else:
+                frequency = {"D1": "D", "W1": "W-SUN", "MN1": "M"}[timeframe]
+                ends[pd.Period(label, freq=frequency)] = closed
+    return sorted(ends.values())
+
+
+@pytest.mark.parametrize("timeframe", ["H1", "H4", "D1", "W1", "MN1"])
+@pytest.mark.parametrize(
+    ("calendar_id", "session_mode"),
+    [
+        ("24/7", "extended"),
+        ("XNYS", "regular"),
+        ("XNYS", "extended"),
+        ("XHKG", "regular"),
+        ("CMES", "extended"),
+        (SIFMA_US_CALENDAR, "extended"),
+        *(
+            (calendar_id, mode)
+            for calendar_id in (TAIFEX_INDEX_CALENDAR, TAIFEX_LATE_OPEN_CALENDAR)
+            for mode in ("extended", "regular", "overnight")
+        ),
+    ],
+)
+def test_the_first_close_after_an_instant_is_the_next_one_of_any_bar(
+    calendar_id: str, session_mode: str, timeframe: str
+) -> None:
+    """Within a bar, on its boundary, in a segment the mode does not read, over a holiday."""
+    closes = _closes(calendar_id, session_mode, timeframe)
+    start, end = pd.Timestamp("2026-09-22", tz="UTC"), pd.Timestamp("2026-10-06", tz="UTC")
+    instants = [
+        *pd.date_range(start, end, freq="97min"),
+        *(close for close in closes if start <= close <= end),
+    ]
+
+    wrong = {
+        instant: (found, expected)
+        for instant in instants
+        if (found := first_close_after(instant, timeframe, calendar_id, session_mode=session_mode))
+        != (expected := min(close for close in closes if close > instant))
+    }
+
+    assert wrong == {}

@@ -39,7 +39,8 @@ same fill point; live sends the entry only after the close has filled.
   expired, timed out, partly filled), for a grouped position too, halts the
   account and drops the entry; so does any halt before the entry is sent. A
   failed entry halts as any failed ungrouped order does. A restart before
-  the entry is sent drops it, since it was decided before the restart
+  the entry is sent drops it, since it was decided before the restart, and so
+  does a state store outage that holds it back until a newer bar has closed
   ([restart](live-operations.md#reconciliation-live-only)); the position
   ends flat once the close fills.
 - An entry refused because the opposite position is still open, whether no
@@ -145,6 +146,19 @@ account is in margin call, a group's entry legs are refused and each of its
 [the grouped-decisions ADR](../../decisions/2026-08-05-grouped-decisions-no-engine-side-waiting.md)
 and [its follow-up on close legs](../../decisions/2026-09-07-grouped-close-legs-and-loud-preflight.md).
 
+A simulation keeps a decision queued while it retries the poll that raised
+filling it. Three such failures in a row drop the decision and halt the
+account with **Persistent Poll Error**, until `reset_halt()`. So a group whose
+leg's bar is late fills whole only if the bar arrives before then: the event
+first [waits `LiveTrader.COHORT_HOLD`](../../architecture/data-ownership.md#data-acquisition-and-ownership-boundary)
+for it, and every poll after that fails until it does. Some errors every retry
+repeats, for a decision on one symbol as well as a group:
+
+- a group, or target weights, with a leg that has no bar to fill on
+- an entry of a set quantity whose opening price takes it past
+  `max_order_notional`, `max_gross_exposure` or `max_net_exposure`
+- a limit that adds to a position on the bar that triggers its stop or target
+
 A position carries the group that opened it through every add, close, trade,
 and financing record, so it can only be scaled by an intent of that same
 identity. That is checked when the order is planned, over the whole batch and
@@ -209,8 +223,10 @@ OHLCV caches are sorted and deduplicated. Of two versions of a bar the later
 since a source can revise a closed bar in place; a new version of a bar
 already decided is recorded beside the old one (`run_bars` in
 [timestamp naming rules](../../architecture/database.md#timestamp-naming-rules)). Mode-specific backlog handling is
-defined under [data readiness and staleness](live-operations.md#data-readiness-and-staleness-live-and-sim). Both modes advance a durable per-symbol
-watermark only after successful processing. A late symbol at the same
+defined under [data readiness and staleness](live-operations.md#data-readiness-and-staleness-live-and-sim). Both modes save a per-symbol
+watermark in one checkpoint with the decision on its bar, so a cycle that fails
+or dies decides the bar again only if it had not saved its decision
+([checkpoints](live-operations.md#reconciliation-live-only)). A late symbol at the same
 timestamp is processed with any same-timestamp bars already present in cache,
 so a waiting target basket can become executable; in sim that decision
 replaces what the earlier one on those bars left pending, since a backtest
@@ -263,7 +279,22 @@ an early-close day included; its first session is 1997-01-02<!-- date-ok -->. It
 are stamped at the 07:00 ET session open; those hours come from
 pandas_market_calendars and are unverified, as SIFMA publishes none.
 `sessions_in_range(start, end, calendar_id)` lists any calendar's sessions
-between two dates.
+between two dates, and `calendar_range(calendar_id)` gives the first and last
+session a calendar holds. A bar outside that range is refused as out of
+session. Which date a calendar starts from is in `_CALENDAR_START` and
+`_CALENDAR_STARTS` in `librae/core/trading_calendar.py`.
+
+`XNYS` reaches further back than the other exchange calendars, but
+`exchange_calendars` gives it today's 09:30-16:00 hours throughout. The NYSE
+traded 10:00-15:30 in 1970
+([NYSE special closings](https://s3.amazonaws.com/armstrongeconomics-wp/2013/07/NYSE-Closings.pdf),
+entry for May 1970), closed at 16:00 from October 1974 and opened at 09:30 from
+September 1985
+([hours history](https://www.davemanuel.com/stock-market-trading-hours-history.php)).
+A daily bar from before then is stamped at 09:30 ET, earlier than the real
+open, and completes at 16:00. Early closes and late opens of those years are
+only partly in the calendar, so do not read intraday times from it there.
+
 Shioaji's clock correction remains adapter-specific and is not a calendar:
 `librae.brokers.shioaji_time.shioaji_kbar_starts` turns its raw kbar stamp, a
 Taipei wall clock posing as UTC that marks the minute's end, into the UTC

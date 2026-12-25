@@ -57,12 +57,20 @@ EXCHANGE_TRADING_DAYS_PER_YEAR = 252
 ALWAYS_OPEN_DAYS_PER_YEAR = 365
 
 # First date a calendar is built from, or its bound_min if that is later;
-# SIFMA_US is built from its own start, _SIFMA_US_START.
-# Without it exchange_calendars builds only the last 20 years, counted from
-# the day the process starts, so a bar older than that reads as out of
-# session and the cutoff moves daily. Not earlier: a calendar keeps every
-# trading minute in memory, in every process that uses it.
+# _CALENDAR_STARTS holds the calendars built from another date, and SIFMA_US
+# has its own start, _SIFMA_US_START.
+# Without a start exchange_calendars builds only the last 20 years, counted
+# from the day the process starts, so a bar older than that reads as out of
+# session and the cutoff moves daily. A calendar moves into _CALENDAR_STARTS
+# once its earlier sessions are checked against a record of the days traded.
 _CALENDAR_START = pd.Timestamp("2000-01-01")
+_CALENDAR_STARTS = {
+    # The sessions are the days of the CRSP daily market return
+    # (https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html,
+    # daily Fama/French factors). Not earlier: before 1970 exchange_calendars
+    # has the NYSE trading on holidays such as New Year's Day.
+    "XNYS": pd.Timestamp("1970-01-01"),
+}
 
 
 def _timestamp(value: object) -> pd.Timestamp:
@@ -86,14 +94,15 @@ def _exchange_calendar(calendar_id: str) -> ExchangeCalendar:
     exchange_id = "XTAI" if calendar_id in _TAIFEX_CALENDARS else calendar_id
     if exchange_id == "XTAI":
         return _xtai_calendar()
+    start = _CALENDAR_STARTS.get(exchange_id, _CALENDAR_START)
     try:
-        return xcals.get_calendar(exchange_id, start=_CALENDAR_START)
+        return xcals.get_calendar(exchange_id, start=start)
     except InvalidCalendarName as exc:
         raise ValueError(f"unknown calendar_id={calendar_id!r}") from exc
     except ValueError:
         # The only way to learn a calendar's bound_min through the public API.
         earliest = type(xcals.get_calendar(exchange_id)).bound_min()
-        if earliest is None or earliest <= _CALENDAR_START:
+        if earliest is None or earliest <= start:
             raise
         return xcals.get_calendar(exchange_id, start=earliest)
 
@@ -560,14 +569,14 @@ def session_label(value: object, calendar_id: str) -> date:
     if calendar_id in _TAIFEX_CALENDARS:
         return _taifex_session_label(timestamp, calendar_id)
 
+    # Not exchange_calendars' minute lookups: the first one builds every trading
+    # minute of the calendar and keeps it in memory.
     calendar = _exchange_calendar(calendar_id)
-    minute = timestamp.floor("min")
-    try:
-        return calendar.minute_to_session(minute, direction="none").date()
-    except ValueError as exc:
-        raise ValueError(
-            f"{timestamp.isoformat()} is outside the {calendar_id} trading session"
-        ) from exc
+    instant = _epoch_ns(timestamp)
+    position = int(calendar.opens_nanos.searchsorted(instant, side="right")) - 1
+    if position < 0 or instant >= calendar.closes_nanos[position]:
+        raise ValueError(f"{timestamp.isoformat()} is outside the {calendar_id} trading session")
+    return calendar.sessions[position].date()
 
 
 def execution_session_label(value: object, calendar_id: str) -> date:
@@ -767,6 +776,18 @@ def validate_calendar_id(calendar_id: str) -> None:
     """Resolve a calendar identifier without requiring an in-session timestamp."""
     if calendar_id != ALWAYS_OPEN_CALENDAR:
         _exchange_calendar(calendar_id)
+
+
+def calendar_range(calendar_id: str) -> tuple[date, date]:
+    """The first and last session the calendar holds.
+
+    ``sessions_in_range`` over it lists every session, so a caller needs no
+    start date of its own. Raises ``ValueError`` for ``24/7``, which has no end.
+    """
+    if calendar_id == ALWAYS_OPEN_CALENDAR:
+        raise ValueError(f"the {calendar_id} calendar has no first or last session")
+    calendar = _exchange_calendar(calendar_id)
+    return calendar.first_session.date(), calendar.last_session.date()
 
 
 def sessions_in_range(start: date, end: date, calendar_id: str) -> tuple[date, ...]:
@@ -1373,6 +1394,23 @@ def period_close(
             _exchange_calendar(calendar_id).previous_session(pd.Timestamp(final_label)).date()
         )
     return _segments_in_mode(calendar_id, final_label, session_mode)[-1][1]
+
+
+def first_close_after(
+    value: object, timeframe: str, calendar_id: str, *, session_mode: str = "extended"
+) -> pd.Timestamp:
+    """When the first bar to complete after ``value``, any instant, does."""
+    try:
+        start = period_start(value, timeframe, calendar_id, session_mode=session_mode)
+        close = period_close(start, timeframe, calendar_id, session_mode=session_mode)
+        if close > _timestamp(value):
+            return close
+        # In a segment the mode does not read: the overnight bar of a TAIFEX
+        # session has closed by its day segment.
+    except ValueError:  # between sessions
+        pass
+    start = next_segment_open_after(value, calendar_id, session_mode=session_mode)
+    return period_close(start, timeframe, calendar_id, session_mode=session_mode)
 
 
 def _final_period_label(label: date, canonical: str, calendar_id: str) -> date:

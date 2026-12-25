@@ -15,11 +15,13 @@ from math import isfinite
 from typing import Literal, Protocol
 
 from librae.core import EPSILON
+from librae.core.executor import PositionEvent
 from librae.core.market_data import MarketDataSubscription
 from librae.core.run_config import LiveMode
 from librae.core.strategy import (
     OrderIntent,
     PortfolioWeights,
+    PositionSide,
     PositionState,
     StrategyDecision,
 )
@@ -50,7 +52,7 @@ def _timestamps_from_dict(raw: dict, *, field: str) -> dict[str, datetime]:
 # Bump whenever this document or a persisted nested dataclass changes shape
 # or meaning. Old checkpoints are deliberately rejected instead of silently
 # defaulted.
-_STATE_SCHEMA_VERSION = 40
+_STATE_SCHEMA_VERSION = 42
 # The one exception: previous versions that lack only fields no build writing
 # them recorded, which load empty, as that build's own restart would. Each bump
 # decides afresh which of its previous versions are additive in the same way.
@@ -61,8 +63,13 @@ _STATE_SCHEMA_VERSION = 40
 # tracked order's ``not_before``, ``roll`` and ``roll_group_id``, which only a
 # live roll sets, and none of them ran one. Versions 36 to 39 lack
 # ``owed_roll_opens``, which none of them recorded; loaded empty, a series a
-# roll left flat stays flat, as their own restart leaves it.
-_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS: tuple[int, ...] = (36, 37, 38, 39)
+# roll left flat stays flat, as their own restart leaves it. Versions 36 to 40
+# lack ``funding_bars``, which none of them recorded and only a sim has; loaded
+# empty, a settlement unpaid at the restart is charged on the first bar after
+# it, as their own restart charges it. Versions 36 to 41 lack
+# ``pending_position_events``, which none of them recorded; loaded empty, an
+# event undelivered at the restart is lost, as their own restart loses it.
+_ADDITIVE_PREVIOUS_SCHEMA_VERSIONS: tuple[int, ...] = (36, 37, 38, 39, 40, 41)
 
 
 def normalize_runtime_revision(
@@ -83,13 +90,41 @@ def normalize_runtime_revision(
     return normalized
 
 
-def _is_positive_quantity(value: object) -> bool:
+def describe_checkpoint_book(raw: Mapping[str, object]) -> str:
+    """What a checkpoint document holds, for a refusal to say what giving it up would drop.
+
+    It reads only what every document version has, so it also describes one
+    this build cannot load.
+    """
+    positions = raw.get("positions")
+    held = (
+        ", ".join(
+            f"{symbol} {item.get('side')} {item.get('quantity')}"
+            for symbol, item in positions.items()
+            if isinstance(item, Mapping)
+        )
+        if isinstance(positions, Mapping)
+        else ""
+    )
+    text = f"The checkpoint of run {raw.get('run_id')} holds cash {raw.get('cash')} and " + (
+        f"positions {held}" if held else "no positions"
+    )
+    if raw.get("mode") == "sim":
+        text += "; --reset-state drops them and starts a new run from the configured cash"
+    return text + "."
+
+
+def _is_positive_number(value: object) -> bool:
     return (
         not isinstance(value, bool)
         and isinstance(value, (int, float))
         and isfinite(value)
-        and value > EPSILON
+        and value > 0
     )
+
+
+def _is_positive_quantity(value: object) -> bool:
+    return _is_positive_number(value) and value > EPSILON  # type: ignore[operator]
 
 
 def _validate_quantities(symbol: str, raw: Mapping[str, object]) -> None:
@@ -114,6 +149,17 @@ def _validate_quantities(symbol: str, raw: Mapping[str, object]) -> None:
             f"position {symbol!r} queues an exit of {queued!r}, which is not a positive "
             f"quantity up to its {held!r}"
         )
+
+
+def _position_event_to_dict(event: PositionEvent) -> dict:
+    return asdict(event) | {
+        "ts": event.ts.isoformat(),
+        "entry_at": event.entry_at.isoformat() if event.entry_at else None,
+    }
+
+
+def _position_event_from_dict(raw: dict) -> PositionEvent:
+    return PositionEvent(**raw | {"ts": _to_utc(raw["ts"]), "entry_at": _to_utc(raw["entry_at"])})
 
 
 def _pending_decision_to_dict(decision: StrategyDecision) -> dict:
@@ -386,6 +432,58 @@ class OwedRollOpen:
         )
 
 
+# The bars a sim keeps for funding settlements it has not read yet, per
+# perpetual. A minute run holds 480 between settlements 8 hours apart, and this
+# rides out more than a day without the venue's funding history; past it the
+# oldest is dropped, so a history that never answers cannot grow the checkpoint
+# without limit.
+MAX_FUNDING_BARS = 2_000
+
+
+@dataclass(frozen=True, slots=True)
+class FundingBar:
+    """What a funding settlement in one bar is charged on, however late it is read.
+
+    The position the bar's fills left and the bar's price. ``payments`` counts
+    what the bar has been charged, which tells its payments' times apart.
+    """
+
+    side: PositionSide
+    quantity: float
+    mark_price: float
+    entry_at: datetime
+    group_id: str | None = None
+    payments: int = 0
+
+    def __post_init__(self) -> None:
+        if self.side not in ("long", "short"):
+            raise ValueError(f"a funding bar is long or short, not {self.side!r}")
+        if not _is_positive_quantity(self.quantity) or not _is_positive_number(self.mark_price):
+            raise ValueError(
+                f"a funding bar of {self.quantity!r} at {self.mark_price!r} is not a "
+                "positive quantity at a positive price"
+            )
+        if type(self.payments) is not int or self.payments < 0:
+            raise ValueError(f"a funding bar cannot have been charged {self.payments!r} times")
+
+    def to_dict(self) -> dict:
+        return {**asdict(self), "entry_at": self.entry_at.isoformat()}
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> FundingBar:
+        entry_at = _to_utc(raw["entry_at"])
+        if entry_at is None:
+            raise ValueError("a funding bar requires its position's entry_at")
+        return cls(
+            side=raw["side"],
+            quantity=raw["quantity"],
+            mark_price=raw["mark_price"],
+            entry_at=entry_at,
+            group_id=str(raw["group_id"]) if raw["group_id"] is not None else None,
+            payments=raw["payments"],
+        )
+
+
 @dataclass
 class LiveRuntimeState:
     """One restartable strategy deployment checkpoint."""
@@ -406,11 +504,15 @@ class LiveRuntimeState:
     last_feature_as_of: datetime | None = None
     last_bar_ts: dict[str, datetime] = field(default_factory=dict)
     last_financing_ts: dict[str, datetime] = field(default_factory=dict)
-    # Every funding settlement at or before this time has been paid, or came
-    # before the first bar the run charged. The settlements themselves are
-    # not kept: a restart fetches them again, and this alone keeps any from
-    # being paid twice.
+    # Every funding settlement at or before this time has been paid, came
+    # before the first bar the run charged, or fell in a bar dropped from
+    # ``funding_bars``. The settlements themselves are not kept: a restart
+    # fetches them again, and this alone keeps any from being paid twice.
     last_funding_settled_at: dict[str, datetime] = field(default_factory=dict)
+    # Simulation only. Each perpetual's bars, by start, that end after that
+    # time, None where the bar left no position: a settlement read bars late
+    # is charged on its own bar.
+    funding_bars: dict[str, dict[datetime, FundingBar | None]] = field(default_factory=dict)
     pending_decision: StrategyDecision = field(default_factory=list)
     # Bar timestamp each pending intent FIRST rested on, keyed by symbol
     # (validate_strategy_decision allows one intent per symbol, or a reversal
@@ -453,7 +555,12 @@ class LiveRuntimeState:
     pending_traded_notional: float = 0.0
     status_window_equity: float = 0.0
     trade_count: int = 0
+    # The number of the last position event of a fill this checkpoint holds.
     event_sequence: int = 0
+    # Live only: those events a sink that takes one twice has not accepted, each
+    # with its number, oldest first. Lands with the fills themselves, so a crash
+    # before the sink has them offers them again rather than losing them.
+    pending_position_events: list[tuple[PositionEvent, int]] = field(default_factory=list)
     period_index: int = 0
     status_period_count: int = 0
     halted: bool = False
@@ -550,6 +657,13 @@ class LiveRuntimeState:
                 symbol: timestamp.isoformat()
                 for symbol, timestamp in self.last_funding_settled_at.items()
             },
+            "funding_bars": {
+                symbol: {
+                    start.isoformat(): bar.to_dict() if bar is not None else None
+                    for start, bar in bars.items()
+                }
+                for symbol, bars in self.funding_bars.items()
+            },
             "pending_decision": _pending_decision_to_dict(self.pending_decision),
             "pending_ohlcv": [pending.to_dict() for pending in self.pending_ohlcv],
             "pending_resting_since": {
@@ -584,6 +698,10 @@ class LiveRuntimeState:
             "status_window_equity": self.status_window_equity,
             "trade_count": self.trade_count,
             "event_sequence": self.event_sequence,
+            "pending_position_events": [
+                {"sequence": sequence, "event": _position_event_to_dict(event)}
+                for event, sequence in self.pending_position_events
+            ],
             "period_index": self.period_index,
             "status_period_count": self.status_period_count,
             "halted": self.halted,
@@ -605,6 +723,14 @@ class LiveRuntimeState:
 
     @classmethod
     def from_dict(cls, raw: dict) -> LiveRuntimeState:
+        try:
+            return cls._parse(raw)
+        except ValueError as exc:
+            reason = str(exc).rstrip(".")
+            raise ValueError(f"{reason}. {describe_checkpoint_book(raw)}") from exc
+
+    @classmethod
+    def _parse(cls, raw: dict) -> LiveRuntimeState:
         schema_version = raw.get("schema_version")
         if (
             schema_version != _STATE_SCHEMA_VERSION
@@ -662,6 +788,19 @@ class LiveRuntimeState:
             last_funding_settled_at=_timestamps_from_dict(
                 raw["last_funding_settled_at"], field="last_funding_settled_at"
             ),
+            funding_bars=(
+                {
+                    str(symbol): {
+                        start: FundingBar.from_dict(bars[at]) if bars[at] is not None else None
+                        for at, start in _timestamps_from_dict(
+                            {at: at for at in bars}, field="funding_bars"
+                        ).items()
+                    }
+                    for symbol, bars in raw["funding_bars"].items()
+                }
+                if schema_version > 40
+                else {}
+            ),
             pending_decision=_pending_decision_from_dict(raw["pending_decision"]),
             pending_ohlcv=[PendingOhlcvDelivery.from_dict(item) for item in raw["pending_ohlcv"]],
             pending_resting_since=_timestamps_from_dict(
@@ -702,6 +841,14 @@ class LiveRuntimeState:
             status_window_equity=float(raw["status_window_equity"]),
             trade_count=int(raw["trade_count"]),
             event_sequence=int(raw["event_sequence"]),
+            pending_position_events=(
+                [
+                    (_position_event_from_dict(item["event"]), int(item["sequence"]))
+                    for item in raw["pending_position_events"]
+                ]
+                if schema_version > 41
+                else []
+            ),
             period_index=int(raw["period_index"]),
             status_period_count=int(raw["status_period_count"]),
             halted=bool(raw["halted"]),

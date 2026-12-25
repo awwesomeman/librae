@@ -7,8 +7,9 @@ Portfolio state is updated by ``LiveTrader`` only from confirmed fills.
 
 from __future__ import annotations
 
-import hashlib
 import logging
+import re
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -54,27 +55,23 @@ REQUIRED_ORDER_ADAPTER_METHODS = (
     "get_position",
 )
 
-# Tightest client_order_id length among librae's live brokers (Binance's
-# newClientOrderId): the readable strategy-symbol-event-timestamp-sequence
-# id alone already exceeds this for common 6-7 char symbols, regardless of
-# strategy_name — see _build_client_order_id.
+# Tightest client_order_id length among librae's live brokers: Binance's
+# newClientOrderId, `^[\.A-Z\:/a-z0-9_-]{1,36}$` for futures (its New Order
+# page). What spot takes besides letters, digits, - and _ is unverified.
 _MAX_CLIENT_ORDER_ID_LENGTH = 36
 
 
-def _build_client_order_id(
-    strategy_name: str, symbol: str, event_type: str, ts: datetime, sequence: int
-) -> str:
-    """Build a broker-safe, unique client order id.
+def _new_client_order_id(symbol: str, effect: str, sequence: int) -> str:
+    """Name an order for a reader, with a random end that no other order has.
 
-    Prefers the readable ``strategy-symbol-event-timestamp-sequence`` form;
-    falls back to a shortened id with a content hash suffix when the
-    readable form would exceed the tightest broker limit.
+    The symbol, effect and place in its plan do not identify it: two plans on
+    one bar can make equal orders, and the lookup of an unanswered placement
+    would find the other one. Nothing derives the id again, since the
+    checkpoint that queues the order keeps it.
     """
-    readable = f"{strategy_name}-{symbol}-{event_type}-{ts:%Y%m%dT%H%M%S%f}-{sequence}"
-    if len(readable) <= _MAX_CLIENT_ORDER_ID_LENGTH:
-        return readable
-    digest = hashlib.sha256(readable.encode()).hexdigest()[:10]
-    return f"{symbol}-{event_type[:1]}{sequence}-{digest}"[:_MAX_CLIENT_ORDER_ID_LENGTH]
+    end = f"-{effect[:1]}{sequence}-{secrets.token_hex(8)}"
+    name = re.sub(r"[^A-Za-z0-9_]", "", symbol)
+    return name[: _MAX_CLIENT_ORDER_ID_LENGTH - len(end)] + end
 
 
 def _reports_no_fees(adapter: object) -> bool:
@@ -446,7 +443,6 @@ class LiveExecutor:
         cost_model: CostModel | Mapping[str, CostModel],
         *,
         simulation: bool = True,
-        strategy_name: str = "",
         order_adapter: OrderAdapter | Mapping[str, OrderAdapter] | None = None,
         instruments: Mapping[str, SymbolInfo] | None = None,
     ) -> None:
@@ -476,7 +472,6 @@ class LiveExecutor:
             dict(cost_model) if isinstance(cost_model, Mapping) else {"__default__": cost_model}
         )
         self._simulation = simulation
-        self._strategy_name = strategy_name
         self._order_adapters = order_adapters
         self._instruments = dict(instruments or {})
         self._dated_symbols: dict[tuple[str, str], str] = {}
@@ -502,10 +497,6 @@ class LiveExecutor:
     @property
     def simulation(self) -> bool:
         return self._simulation
-
-    @property
-    def strategy_name(self) -> str:
-        return self._strategy_name
 
     def get_order_adapter(self, symbol: str) -> OrderAdapter | None:
         if self._simulation:
@@ -590,16 +581,10 @@ class LiveExecutor:
         ts: datetime,
         sequence: int,
     ) -> OrderRequest:
-        """One market leg of an engine roll of ``symbol``, on ``contract_month``.
-
-        Its client order id names the roll, so it never equals a strategy
-        order's.
-        """
+        """One market leg of an engine roll of ``symbol``, on ``contract_month``."""
         instrument = self._instruments[symbol]
         request = OrderRequest(
-            client_order_id=_build_client_order_id(
-                self._strategy_name, symbol, f"roll{position_effect}", ts, sequence
-            ),
+            client_order_id=_new_client_order_id(symbol, position_effect, sequence),
             symbol=symbol,
             side=side,
             quantity=quantity,
@@ -630,12 +615,9 @@ class LiveExecutor:
             side = "buy" if is_entry else "sell"
         else:
             side = "sell" if is_entry else "buy"
-        client_order_id = _build_client_order_id(
-            self._strategy_name, event.symbol, event.event_type, event.ts, sequence
-        )
         instrument = self._instruments.get(event.symbol)
         return OrderRequest(
-            client_order_id=client_order_id,
+            client_order_id=_new_client_order_id(event.symbol, event.event_type, sequence),
             symbol=event.symbol,
             side=side,
             quantity=event.fill_quantity,
@@ -829,7 +811,7 @@ class LiveExecutor:
         return report
 
     def find_order(self, request: OrderRequest) -> ExecutionReport | None:
-        """Find a prior placement by deterministic client id."""
+        """Find a prior placement by the client order id saved before it was sent."""
         adapter = self.get_order_adapter(request.symbol)
         raw = adapter.find_order(
             request.client_order_id,

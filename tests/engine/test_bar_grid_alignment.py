@@ -376,8 +376,8 @@ class _Runtime:
     bars published by then, as a feed serves them."""
 
     def __init__(self, strategy: Strategy, data: pd.DataFrame, polls=None, **kwargs) -> None:
-        symbols = ["A", "B"]
-        calendars = {"A": "24/7", "B": "XNYS"}
+        symbols = sorted(data.index.unique("symbol"))
+        calendars = {"A": "24/7", "B": "XNYS", "C": "24/7"}
         frames = {
             symbol: data.xs(symbol, level="symbol")
             .reset_index()
@@ -388,7 +388,7 @@ class _Runtime:
         batch_feature_fn = kwargs.pop("batch_feature_fn", None)
         feature_fn = kwargs.pop("feature_fn", lambda frame: frame)
         state_store = kwargs.pop("state_store", None)
-        live: dict = {}
+        live: dict = kwargs.pop("trader", {})
         if (order_adapter := kwargs.pop("order_adapter", None)) is not None:
             state_store = MemoryLiveStateStore(restart_durable_for_tests=True)
             live = {
@@ -407,7 +407,7 @@ class _Runtime:
             state_store=state_store,
             **live,
             config=make_test_cfg(
-                mode="live" if live else "sim",
+                mode="live" if "order_adapter" in live else "sim",
                 symbols=symbols,
                 timeframe="D1",
                 session_mode="regular",
