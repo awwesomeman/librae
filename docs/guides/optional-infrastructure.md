@@ -511,9 +511,9 @@ table header keeps Streamlit's native help marker and tooltip, which cannot be r
 own tables of figures mark a header as an inline label. A table wider than its place fades at its right edge.
 
 Titles, tiles and columns are named in sentence case. A chart or table has a bold title, whose hover says how to read it and what its marks mean, and
-at most one line under it (`ui.Finding`): what the figures say, with what adds to it muted.
-Nothing is written below a chart. A finding is worded from the figures, whichever way they go, and
-is muted as a whole where they cannot tell. A table that only repeats the chart above it folds
+at most one line under it (`ui.Finding`): its main figure, with what adds to it muted. The line
+gives figures and leaves the verdict to the reader; where there is none to give it says why, muted.
+Nothing is written below a chart. A table that only repeats the chart above it folds
 behind **Table** (`ui.folded_table`); one choice opens or closes all of them, and it stays through
 another signal, strategy or run. Text sizes are the five of `style.css`, in charts too.
 
@@ -573,13 +573,13 @@ reason. Long and short signals that cannot be told apart are not measured: a ris
 and bad for the other, so any figure of both would hide what they do.
 
 - **Average price change after a signal**, against the average bar: every bar of the run
-  since its first decision, with a signal or without. The line under the title says whether the
-  difference at the last bar followed is clear, and where it likely is: price can rise after a signal and still be lower than after
-  the average bar. The shorter lengths only show the way there, as the more of them are looked at,
+  since its first decision, with a signal or without. The line under the title has the average at
+  the last bar followed, its 95% range and the average bar's: price can rise after a signal and
+  still be lower than after the average bar. The shorter lengths only show the way there, as the more of them are looked at,
   the likelier one differs by chance. The 95% range widens with the length because price moves
   more over more bars.
-- **MFE ÷ MAE after a signal**: how far price went at most the signals' way (maximum favorable
-  excursion) over how far it went against it (maximum adverse excursion), each averaged, from the
+- **Average MFE ÷ average MAE after a signal**: how far price went at most the signals' way (maximum favorable
+  excursion) over how far it went against it (maximum adverse excursion), from the
   next bar's open. For a sell signal a fall is favorable. The definitions are those of the
   Strategy page's MAE / MFE, over a fixed number of bars here and over the time a trade was held
   there. The chart compares the ratio with the average bar's and leaves the sizes to the table:
@@ -607,9 +607,7 @@ that goes up and down names the favorable way. **Over time** is for whether the 
   The line under the title is about the average difference, and not how much it adds up to.
 - The chart below it, on the same time axis, and the table have the average difference by calendar
   month, quarter or year, in the console's time zone. A bar is dark where the difference is clear
-  and pale where it is not. The line under the title counts the periods that went the signals'
-  way, above the average bar for buys and below it for sells, and those that did so clearly;
-  clear ones the other way are counted too. A period with too few signals has no bar, is not
+  and pale where it is not. The line under the title counts the periods above zero. A period with too few signals has no bar, is not
   counted, and only says how many it has.
 - The period is the shortest of the three in which at least half of those with any signals, and two
   or more, have `queries.FEW_SIGNALS` separate ones (`queries.calendar_periods`), so more
@@ -618,9 +616,9 @@ that goes up and down names the favorable way. **Over time** is for whether the 
   Where not even years qualify, there is no chart and no table by period.
 
 Every range on the page, the shade and the bars' whiskers are a 95% confidence interval, 1.96
-standard errors either side. A difference is clear where all of its range is on one side of the
-average bar; otherwise the page says that it can't tell, and how large the difference could be.
-The line under a chart's title reads the range at the chosen number of bars alone; the
+standard errors either side. A difference is clear, and drawn dark or filled, where all of its range is
+on one side of the average bar.
+The line under a chart's title has the range at the chosen number of bars alone; the
 shorter lengths in the table do not change it. Signals closer together than a length share most of its bars, so the standard
 error divides by the signals that do not overlap: taken in order, each window starting
 after the last one counted has ended. Where one of those stands for a streak of signals and
