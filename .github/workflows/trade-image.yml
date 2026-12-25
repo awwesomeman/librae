@@ -574,6 +574,20 @@ jobs:
               connection.close()
           PY
 
+      - name: Verify the Signal page's measurements against their reference
+        run: |
+          set -a
+          source .env.example
+          source .env.secrets
+          set +a
+          docker run --rm \
+            --network quant_network \
+            --volume "${PWD}/tests:/checks/tests:ro" \
+            --env PYTHONPATH=/checks \
+            --env TIMESCALE_DSN="${TRADE_TIMESCALE_DSN}" \
+            librae-trade:ci \
+            python -m tests.console.signal_sql_check
+
       - name: Verify backtest saves leave engine runs alone
         run: |
           set -a

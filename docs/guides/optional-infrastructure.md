@@ -223,8 +223,8 @@ and the whole-page Refresh. A run's description, when it stores one, follows as
 written. The selected account applies to Performance and Positions.
 Runtime Events and Settings cover the whole run.
 
-In sim and live, Performance has two groups. **Deployment** covers the
-deployment the selected run belongs to: the runs of the same account and mode,
+In sim and live, Performance opens with **Deployment**: the
+runs of the same account and mode,
 among the latest `queries.DEPLOYMENT_RUNS`, since the starting capital last
 changed. A run whose configured initial cash (`strategy_performance.initial_cash`)
 differs from the previous run's starts a new deployment, as a track record
@@ -235,7 +235,8 @@ A run without a performance row, or whose deployment goes back beyond those
 runs, has no deployment figures: its card, its
 Overview row and the group leave them blank and say why, rather than show
 another deployment's.
-The group is a results row and a cumulative P&L chart sampled at each UTC day's
+The group is a five-tile results row (Total Return, Net P&L, Max Drawdown,
+Sharpe (ann.), Sortino (ann.)) and a cumulative P&L chart sampled at each UTC day's
 last point (each run's latest 365 days). Each run's
 P&L counts from its own first equity, and runs are summed, so a restart whose
 equity starts over does not move earlier results. A restarted run can record its first
@@ -245,24 +246,26 @@ bar, comes after a later run's start, two runs shared the account and the group
 shows an error instead; a run that stopped without recording its end is judged
 by its last bar alone, which misses an overlap shorter than a bar.
 
-Equity in sim and live, on the card and in this group, is the deployment's: the
+Equity in sim and live, on the card and in the Deployment section's caption beside
+starting capital (`capital → equity`), is the deployment's: the
 first run's starting equity plus the net P&L of every run, so Equity over
 starting capital is always one plus Total Return. A run's own equity starts over
 at each redeployment. Net P&L includes unrealized P&L and is split in three
-(`queries.split_net_pnl`):
+(`queries.split_net_pnl`), shown as one quiet line under the row with a single
+tooltip whenever more than one part is non-zero (zero parts are omitted):
 
 | Part | What it holds |
 |---|---|
-| Closed P&L | Every exit's result: price P&L, exit costs, and its quantity's share of the entry costs and of the financing accrued so far. A partial exit counts its part, and each leg of a multi-leg order counts when it closes |
-| Open P&L | The positions the newest run holds: price P&L, less the entry costs of the quantity still held, plus the financing accrued on it |
-| Left Open P&L | The same for each run that a later one replaced while it held a position: valued at that run's last price, never closed, and held by no run now |
+| closed | Every exit's result: price P&L, exit costs, and its quantity's share of the entry costs and of the financing accrued so far. A partial exit counts its part, and each leg of a multi-leg order counts when it closes |
+| open | The positions the newest run holds: price P&L, less the entry costs of the quantity still held, plus the financing accrued on it |
+| left open at redeploys | The same for each run that a later one replaced while it held a position: valued at that run's last price, never closed, and held by no run now |
 
 The engine's equity is cash plus positions at their last price, so the two open
 parts are what a run's closed trades leave unexplained of its equity change.
-They need no stored bar: a missing price blanks Unrealized P&L only. A run that
+They need no stored bar. A run that
 held nothing must be explained by its closed trades to within rounding; where it
 is not (a fill that was never stored, say), or the trades cannot be read, the
-three parts are blank and a caption says why. Fills and financing count up to
+parts line is omitted and a caption says why. Fills and financing count up to
 the end of the bar of the run's last equity point (`queries.recorded_before`),
 so a fill of a bar still being processed waits for that bar's equity.
 
@@ -275,11 +278,12 @@ financing rows, because a cut could split a trade. Dark lines on the chart mark 
 version updates; hover for the old and new config hashes, image revisions and
 versions, plus the new run's period and return. A deployment that follows a
 capital change marks its start with a dark line that gives the old and new
-starting capital. **Current run** holds the selected run's open positions,
-unrealized P&L (price only, before costs) and initial margin at its last equity
-point. Their percentages are of that run's own equity, not the deployment's: the
-engine sizes positions and checks margin on it, and the weights under Positions
-use it too. A live fill newer than that point shows under Positions first. A backtest has no Deployment group: its results
+starting capital. The selected run's open position count and initial margin at its
+last equity point appear in the Exposure section's caption (or on their own when
+there is no Exposure section), with the bar time and that the share is of that run's
+own equity — not the deployment's — in a help tooltip: the engine sizes positions and
+checks margin on that equity, and the weights under Positions use it too. Per-position
+unrealized P&L stays on the Positions tab. A live fill newer than that point shows under Positions first. A backtest has no Deployment group: its results
 row covers the whole run whatever its chart draws. Return and net P&L compare
 the latest equity with the first equity point; max drawdown comes from the
 stored summary, which covers every equity point; the trade figures come from
@@ -289,7 +293,9 @@ the stored summary's); Sharpe and Sortino use the daily returns of each UTC day'
 equity, since per-bar returns of minute bars read 0.00 whatever the strategy
 earned.
 
-The trade figures sit on a row of their own below the account's. Trade Sharpe is
+The trade figures sit on a row of their own below the account's. When no trade has
+closed, the trade tiles, Trade Returns and MAE / MFE sections are omitted and one
+line reads "No closed trades yet." (for both deployments and backtests). Trade Sharpe is
 the mean over the sample standard deviation of the closed trades' net returns
 (financing included, a multi-leg order's legs as one trade), per trade and not
 annualized. Its hover gives the t-statistic, Trade Sharpe times the square root
@@ -432,22 +438,114 @@ header and a widget label keep Streamlit's native help marker and tooltip, which
 cannot be restyled.
 
 **Signal** uses the same list and header over runs with recorded signals,
-without the account control, and shares the chosen strategy and mode with Strategy. **View Signals** in Strategy opens
+without the account control or the cards' return and equity, and shares the chosen strategy and mode with Strategy. **View Signals** in Strategy opens
 the same run in Signal. Analysis names come from the saved `strategy_name`;
 they can label a standalone analysis without a portfolio backtest.
 `save_signal_results()` needs a `run_id` to appear in the console and
 `store_bars=True` for charts and forward outcomes. Ad-hoc signals saved
 without a run ID are not selectable in the console.
 
+The page measures every signal of the chosen kind and says how many of them it could and
+over which dates. **Look ahead** starts at the median holding time of the run's closed
+trades, or 24 bars where there are none. From the top:
+
+- **Price around a signal**: the candles around one signal, the latest whose whole
+  look-ahead is known, with buttons to the ones before and after it. The look-ahead is
+  shaded and the hours the market was closed are marked. A long look-ahead is drawn in
+  coarser candles, which a caption says.
+- **Which way does price go?** The average change after a signal, against the average
+  bar: every bar of the run since its first decision, with a signal or without. The answer
+  is about the difference: price can rise after a signal and still be lower than after the
+  average bar.
+- **How much does price move?** The average distance between the highest and lowest
+  price on the way, against every bar at the same time of day, with a signal or
+  without, in the time zone of the symbol's calendar. Each time of day is averaged by
+  itself and counts as often as signals fired at it. The note under the chart repeats
+  the ratio over only those bars whose average range before was in the same fifth, over
+  as many bars as the look-ahead within `queries.VOLATILITY_BARS`, so a signal that
+  merely follows recent volatility falls back toward 1.00×. The match is coarse and
+  leaves some of it.
+- **Latest signals**: the last five and what became of each. In a sim or live run, one
+  whose look-ahead has not passed shows the price so far.
+
+**Over time** splits the signals into equal groups, oldest first, and shows each group's
+difference from the average bar and its ratio to the same time of day in its own period.
+The ratio is left out, and the page says why, where what is usual comes from a sample: that is
+too small to share out over the groups.
+
+Two things can make **How much does price move?** answer without the signal telling anything:
+
+- Signals that come in streaks, while volatility lasts too, are easily called more or less
+  than usual: the interval counts streaks close to each other as separate observations.
+- Where trading hours change partway through the run, as when a night session starts, the same
+  time of day before and after the change is not alike. Judge such a run over time, or with a
+  run over a shorter period.
+
+A heading answers from the 95% interval at the chosen look-ahead alone, 1.96 standard
+errors either side of the signals' average; the shorter lengths in the table do not
+change it. Signals closer together than a length share most of its bars, so the standard
+error divides by the signals that do not overlap: taken in order, each window starting
+after the last one counted has ended. Where one of those stands for a streak of signals and
+others for one each, the average is mostly the streak's, and it divides by fewer: by as
+many as would tell as much if all counted alike. With fewer than `queries.FEW_SIGNALS`
+signals that do not overlap the page gives no answer, interval or chart. An interval that
+takes in no difference does not show there is none, only that these signals cannot tell.
+
+A signal's sign is the side of the position it opens or closes, as
+[the schema](../architecture/database.md#signal-inputs) says. A run that stores both
+signs has a button for each, such as **Entry (buy)** and **Entry (sell)**. One that
+stores only 1.0 is named after the side it traded, and one that traded both sides that
+way says that its long and short signals are mixed. Charts and tables always show the
+change in price: for a sell signal, a fall is what it wants.
+
+Bars from before the run's first decision, `queries.FIRST_DECISION`, are left out: a
+sim or live run stores the history it warms up on, where no signal was looked for.
+That history still says how volatile it was before a signal. Bars a halted run went on
+storing are not told apart and count.
+
+A TAIFEX index futures series jumps where it goes over to its next contract, and
+stored bars do not name theirs. A look-ahead that crosses the change is left out, for
+signals and for the bars they are compared with, and the page says how many signals
+that was. The run's newest bar counts as ending one bar after it starts. The time comes from the exchange calendar: the start of the roll session for a
+series librae rolls, which its fills show by naming their contract, and the
+expiring month's last trade for a venue's alias. A rolled series that has not
+filled yet is read as an alias, and other markets' futures are not checked, nor
+are bars from before the calendar starts in 2000.
+
+The console holds a run of up to `queries.MOST_BARS` bars whole and measures it in
+memory. A longer one stays in the database: `queries.SIGNAL_WINDOWS` reads the prices of
+each window through the index, `queries.AVERAGE_BAR` passes over the bars once, and the
+console works out the same figures from their rows. Two of them are then samples, which
+the page says:
+
+- The average bar counts one bar in so many, by the run's length.
+- Signals at many times of day have too many other bars at those times to read each. Up
+  to `queries.MOST_OTHERS` are drawn at random, each time of day as often as signals fired
+  at it. A time with fewer than `queries.FEW_SIGNALS` draws shares an average with the ones
+  beside it. The comparison over bars that were as volatile before is left out.
+
+What each average can be off by for being a sample is added to the interval. For the average
+bar that counts where many signals look a few bars ahead, and hardly at a long look-ahead.
+
+The newest signals are measured first, so the price chart and the latest signals of a
+long run are drawn before its averages. The more signals and the longer the look-ahead,
+the longer those take; at the statement timeout the page says that they are missing.
+
+Do not collect a run's bars into an array in the database: the planner can copy it for
+every signal, and a long run then exhausts the server's memory.
+`tests/console/signal_sql_check.py` holds the queries to a plain loop on a TimescaleDB, and
+the two ways of measuring a run to each other.
+
 - `LIBRAE_CONSOLE_DSN` must name a role that can only `SELECT`: the reference
   schema's `console_reader` (password `POSTGRES_CONSOLE_PASSWORD`). The
   console also opens its session read-only, and it never writes.
-- Status panels (run status, strategy cards, sim and live results with their
-  current run, open positions, runtime events and latest signals) rerun every `LIBRAE_CONSOLE_REFRESH_SECONDS` (default 30) as
-  Streamlit fragments. The cards and the Deployment and Current run groups read
+- Status panels (run status, strategy cards, sim and live results and exposure,
+  open positions and runtime events) rerun every `LIBRAE_CONSOLE_REFRESH_SECONDS` (default 30) as
+  Streamlit fragments. The cards and the sim or live Performance fragment read
   the same query on the same interval, so their figures are of one moment.
   Backtest results, the other performance charts, fills and signal analysis
-  refresh every five minutes. The header's whole-page Refresh button reloads every
+  refresh every five minutes; what the signal measurements read of a backtest, whose rows
+  no longer change, is read once. The header's whole-page Refresh button reloads every
   section; the data's age and check time are in the header's hover text.
   Queries are cached for a few seconds so open tabs share database reads.
 - A run's state (Running, Market closed, Stalled, Stopped, Halted, Bankrupt) comes from one
@@ -458,7 +556,9 @@ without a run ID are not selectable in the console.
   `execution_runtime_state`; a backtest has none.
 - Query results are bounded: recent runs, pages of fills, and the newest
   history rows behind the closed-trade table and its chart (a caption
-  identifies truncation), with a 30 s statement timeout. Drawdown,
+  identifies truncation), with a 30 s statement timeout. Where a read of the
+  strategy cards, the run header or the Signal page is cancelled at it, that part
+  says what is missing and the rest of the page still draws. Drawdown,
   in the chart and as Max Equity Drawdown, is computed over the equity rows
   loaded with the same definition as the stored summary
   (`drawdown_from_peak`).
@@ -478,11 +578,11 @@ without a run ID are not selectable in the console.
   of each. A sim or live run stores the bars behind its decisions (see
   [data ownership](../architecture/data-ownership.md#data-acquisition-and-ownership-boundary));
   a backtest only when saved with `store_bars=True`, so one saved without it
-  has no price chart, no mark for its open positions, and no forward-return
-  statistics.
-- Signal forward returns, MFE and MAE come from
-  `librae.compute_signal_outcomes()`, so the console and an offline report
-  measure the same thing.
+  has no price chart, no mark for its open positions, and no signal
+  measurements.
+- Signal returns and ranges follow `librae.compute_signal_outcomes()`, so the
+  console and an offline report measure the same thing; the range is its MFE
+  plus its MAE.
 
 To look at the pages before running a real strategy, load the bundled fake
 rows into a development database:

@@ -10,6 +10,8 @@ import pandas as pd
 from librae.console import queries
 from librae.core.trading_calendar import period_start
 
+from tests.console import signal_reference
+
 # Each run's latest equity on its main account; the signal-only run has none.
 FINAL_EQUITY = {
     "run-trend": 113200.0,
@@ -166,11 +168,20 @@ def _closed_market(minute: pd.Timestamp) -> tuple[str, str, pd.Timestamp]:
     raise AssertionError("no sample calendar is closed")
 
 
+# Each query over the newest run of every strategy and mode: the query it narrows and the runs
+# it picks them from.
 _LATEST_QUERIES = {
-    queries.ACCOUNT_OVERVIEW_LATEST: queries.ACCOUNT_OVERVIEW,
-    queries.RECENT_DRAWDOWNS_LATEST: queries.RECENT_DRAWDOWNS,
-    queries.RECENT_MARKS_LATEST: queries.RECENT_MARKS,
+    queries.ACCOUNT_OVERVIEW_LATEST: (queries.ACCOUNT_OVERVIEW, queries.RUNS),
+    queries.RECENT_DRAWDOWNS_LATEST: (queries.RECENT_DRAWDOWNS, queries.RUNS),
+    queries.RECENT_MARKS_LATEST: (queries.RECENT_MARKS, queries.RUNS),
+    queries.ACCOUNT_OVERVIEW_SIGNALS: (queries.ACCOUNT_OVERVIEW, queries.SIGNAL_RUNS),
+    queries.RECENT_MARKS_SIGNALS: (queries.RECENT_MARKS, queries.SIGNAL_RUNS),
 }
+_OVERVIEWS = (
+    queries.ACCOUNT_OVERVIEW,
+    queries.ACCOUNT_OVERVIEW_LATEST,
+    queries.ACCOUNT_OVERVIEW_SIGNALS,
+)
 
 
 def _buckets(ts: pd.Series, step: pd.Timedelta) -> pd.Series:
@@ -251,8 +262,9 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
     """The sample's rows for ``sql``; a run directory Latest query keeps each strategy and
     mode's newest run, as its SQL does."""
     if sql in _LATEST_QUERIES:
-        rows = _query(_LATEST_QUERIES[sql], params)
-        runs = _query(queries.RUNS).sort_values(["run_at", "run_id"], ascending=[False, True])
+        whole, runs_sql = _LATEST_QUERIES[sql]
+        rows = _query(whole, params)
+        runs = _query(runs_sql).sort_values(["run_at", "run_id"], ascending=[False, True])
         newest = runs.drop_duplicates(["strategy_name", "mode"])["run_id"]
         return rows[rows["run_id"].isin(newest)].reset_index(drop=True)
     return _query(sql, params)
@@ -396,7 +408,7 @@ def _long_query(sql: str, params: tuple) -> pd.DataFrame | None:
                 }
             ]
         )
-    if sql in (queries.ACCOUNT_OVERVIEW, queries.ACCOUNT_OVERVIEW_LATEST):
+    if sql in _OVERVIEWS:
         row = _long_query(queries.RUNS, ()).iloc[0].to_dict()
         first, last = long_equity(pd.DatetimeIndex([LONG_START, end]))
         return pd.DataFrame(
@@ -527,7 +539,7 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
     long = _long_query(sql, params)
     if long is not None and not (
         sql in (queries.RUNS, queries.SIGNAL_RUNS)
-        or sql in (queries.ACCOUNT_OVERVIEW, queries.ACCOUNT_OVERVIEW_LATEST)
+        or sql in _OVERVIEWS
         or sql in (queries.RECENT_DRAWDOWNS, queries.RECENT_DRAWDOWNS_LATEST)
     ):
         return long
@@ -581,7 +593,7 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
         frame = pd.concat([frame, long], ignore_index=True)
     if sql in (queries.RUNS, queries.RUN_INFO, queries.STRATEGY_RUNS):
         frame.loc[frame.run_id.isin(latest), "started_at"] = end
-    if sql in (queries.ACCOUNT_OVERVIEW, queries.ACCOUNT_OVERVIEW_LATEST):
+    if sql in _OVERVIEWS:
         fresh = frame.run_id.isin(latest)
         frame.loc[fresh, "first_equity"] = frame.loc[fresh, "equity"]
         frame.loc[fresh, "open_positions"] = 0
@@ -1074,7 +1086,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
             marks = marks.assign(ts=newest, calendar_id=calendar_id, session_mode=session_mode)
         return marks
 
-    if sql in (queries.LATEST_MARKS, queries.LATEST_MARKS_BEFORE):
+    if sql == queries.LATEST_MARKS:
         return marks_of(params[0])
     if sql == queries.RECENT_MARKS:
         polling = runs.loc[runs["mode"] != "backtest", "run_id"]
@@ -1099,7 +1111,17 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
     if sql == queries.FINANCING_CASH_FLOWS:
         return financing.iloc[::-1].reset_index(drop=True)
     if sql == queries.SIGNAL_SYMBOLS:
-        return pd.DataFrame({"symbol": ["BTCUSDT"]})
+        return pd.DataFrame(
+            {
+                "signal_type": ["entry"],
+                "symbol": ["BTCUSDT"],
+                "positive": [len(times[10::3])],
+                "negative": [0],
+                "rolled": [False],
+            }
+        )
+    if sql == queries.SIGNAL_TRADES:
+        return pd.DataFrame({"median_held": [None], "long": [False], "short": [False]})
     if sql == queries.RUN_BARS_BUCKETS:
         series = eth_bars if params[3] == "ETHUSDT" else long_bars
         return bar_buckets(series, params)
@@ -1111,24 +1133,12 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
         series = eth_bars if params[1] == "ETHUSDT" else long_bars
         window = series[(series["ts"] >= start) & (series["ts"] <= end)]
         return window.iloc[::-1].reset_index(drop=True)
-    if sql == queries.RUN_BARS:
-        return bars.iloc[::-1].reset_index(drop=True)
-    if sql == queries.SIGNALS:
-        return (
-            pd.DataFrame({"ts": times[10::3], "signal_value": 1.0})
-            .iloc[::-1]
-            .reset_index(drop=True)
-        )
-    if sql == queries.SIGNAL_SUMMARY:
-        return pd.DataFrame(
-            {
-                "signal_count": [len(times[10::3])],
-                "last_ts": [times[10::3][-1]],
-                "last_value": [1.0],
-            }
-        )
-    if sql == queries.SIGNAL_REFERENCE:
-        return bars.loc[bars["ts"] > params[2]].head(1)
+    fired = pd.DataFrame({"ts": times[10::3], "signal_value": 1.0})
+    read = signal_reference.answers(sql, params, bars, fired)
+    if read is not None:
+        return read
+    if sql == queries.FIRST_DECISION:
+        return pd.DataFrame({"ts": [pd.NaT if params[0] == "run-signals" else times[0]]})
     if sql == queries.RUNTIME_EVENTS:
         called = {
             "equity": 9400.0,

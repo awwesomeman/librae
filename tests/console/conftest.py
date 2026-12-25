@@ -26,3 +26,4 @@ def _fresh_settled_cache() -> None:
     from librae.console import db
 
     db.settled_query.clear()
+    db.backtest_query.clear()

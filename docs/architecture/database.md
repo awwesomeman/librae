@@ -135,8 +135,13 @@ console alike; no derived outcome table is maintained.
 #### Signal inputs
 
 A row is a nonzero `entry_signal` or `exit_signal` feature value, in a backtest
-save and in sim/live alike. To record why, a strategy sets the same bar's
-`signal_inputs` feature column to a dict of the values the signal was decided
+save and in sim/live alike. `signal_type` says which of the two columns it came
+from, not what it proved good for: a signal that sizes positions or filters
+trades is stored in `entry_signal` too. `signal_value` keeps the value as given, and
+its sign is the side of the position the signal opens or closes: positive for long,
+negative for short. A strategy that trades both sides stores its short signals as
+negative values, or the console cannot measure the two apart. To record why, a
+strategy sets the same bar's `signal_inputs` feature column to a dict of the values the signal was decided
 from, for example `df["signal_inputs"] = df[["zscore", "atr"]].to_dict("records")`.
 
 - It is stored as given in `signal_events.inputs` (JSONB); a bar with no dict

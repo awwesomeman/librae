@@ -9,16 +9,19 @@ own, so a refresh re-reads the status and leaves the rest of the page alone.
 
 from __future__ import annotations
 
+import functools
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from html import escape
 from typing import Literal
 
 import pandas as pd
 import streamlit as st
+from psycopg2.errors import QueryCanceled
 from streamlit.delta_generator import DeltaGenerator
 
-from librae.console import charts, db, queries, tz, ui
+from librae.console import db, queries, tz, ui
 from librae.core.run_config import HEARTBEAT_STALE_AFTER_POLLS
 
 REFRESH_ENV = "LIBRAE_CONSOLE_REFRESH_SECONDS"
@@ -86,6 +89,27 @@ def sidebar() -> None:
         )
 
 
+def says_when_unread(what: str) -> Callable:
+    """Make a part of a page say that ``what`` is missing when one of its reads times out.
+
+    The rest of the page still draws. It goes under ``st.fragment``, which would show the
+    timeout as a program error.
+    """
+
+    def decorate(draw: Callable) -> Callable:
+        @functools.wraps(draw)
+        def drawn(*args: object, **kwargs: object) -> object:
+            try:
+                return draw(*args, **kwargs)
+            except QueryCanceled:
+                st.error(f"{what} are not shown: reading them took too long.")
+                return None
+
+        return drawn
+
+    return decorate
+
+
 def _remember(name: str | None = None, mode: str | None = None) -> None:
     """Keep the chosen strategy and mode for both pages, which share them."""
     if name is not None:
@@ -106,11 +130,14 @@ def _choose_mode(widget_key: str) -> None:
 
 
 def _cards(mode: str, *, signal: bool) -> pd.DataFrame:
-    """The cards of one mode, a sim or live one with its deployment's figures."""
+    """The cards of one mode, a sim or live one with its deployment's figures.
+
+    The signal page's cards show no figures, so it does not read the deployments.
+    """
     # A strategy card shows the strategy's newest run of the mode, which the _LATEST reads
-    # cover. A signal card shows its newest run with signals, which can be older.
+    # cover. A signal card shows its newest run with signals, which can be older: _SIGNALS.
     runs_sql, overview, marks = (
-        (queries.SIGNAL_RUNS, queries.ACCOUNT_OVERVIEW, queries.RECENT_MARKS)
+        (queries.SIGNAL_RUNS, queries.ACCOUNT_OVERVIEW_SIGNALS, queries.RECENT_MARKS_SIGNALS)
         if signal
         else (queries.RUNS, queries.ACCOUNT_OVERVIEW_LATEST, queries.RECENT_MARKS_LATEST)
     )
@@ -121,10 +148,13 @@ def _cards(mode: str, *, signal: bool) -> pd.DataFrame:
         now(),
         mode,
     )
+    if signal:
+        return cards
     return queries.with_deployment_returns(cards, deployment_histories(cards))
 
 
 @st.fragment(run_every=REFRESH_SECONDS)
+@says_when_unread("The strategy cards")
 def _strategy_cards(mode: str, name_key: str, run_key: str, *, signal: bool) -> None:
     """The strategies of the chosen mode as one card each in a sideways-scrolling row.
 
@@ -138,14 +168,18 @@ def _strategy_cards(mode: str, name_key: str, run_key: str, *, signal: bool) -> 
     with st.container(horizontal=True, gap="small", key="librae_strategy_cards"):
         for index, card in cards.iterrows():
             with st.container(key=f"librae_cardbox_{card['mode']}_{index}", width="content"):
-                st.html(ui.strategy_card(card, selected=card["strategy_name"] == chosen))
+                st.html(
+                    ui.strategy_card(
+                        card, selected=card["strategy_name"] == chosen, figures=not signal
+                    )
+                )
                 st.button(
                     str(card["strategy_name"]),
                     key=f"librae_cardpick_{card['mode']}_{index}",
                     on_click=_choose_strategy,
                     args=(card["strategy_name"], card["run_id"], run_key),
                     # The button covers the card, so a name the card may cut is its hover text.
-                    help=ui.card_help(card),
+                    help=ui.card_help(card, figures=not signal),
                 )
 
 
@@ -535,6 +569,7 @@ def _health_detail(
 
 
 @st.fragment(run_every=REFRESH_SECONDS)
+@says_when_unread("The strategy name and status")
 def title_line(
     run_id: str,
     name: str,
@@ -575,6 +610,7 @@ def title_line(
 
 
 @st.fragment(run_every=REFRESH_SECONDS)
+@says_when_unread("The update times")
 def freshness_line(run_id: str, mode: str) -> None:
     """How long ago the run updated, its newest stored bar and the bar its signals were last checked on.
 
@@ -744,22 +780,3 @@ def history(sql: str, params: tuple) -> pd.DataFrame:
     if len(frame) == queries.HISTORY_ROWS:
         st.caption(f"Showing the latest {queries.HISTORY_ROWS:,} rows of this run.")
     return frame
-
-
-def recent(bars: pd.DataFrame) -> pd.DataFrame:
-    """The last bars, as many as the reader asks for; a full run can be too many to send."""
-    if len(bars) <= 50:
-        return bars
-    count = st.number_input(
-        "Bars Loaded",
-        min_value=50,
-        max_value=len(bars),
-        value=min(1000, len(bars)),
-        step=50,
-        help=ui.help_tip(
-            "How many recent bars to load into the chart",
-            f"Shown first: the latest {charts.RECENT_POINTS}; drag for older",
-        ),
-        width=200,
-    )
-    return bars.tail(int(count))
