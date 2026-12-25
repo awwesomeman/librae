@@ -30,7 +30,7 @@ _MAX_DRAWDOWN = ui.tip(
 _BANKRUPT = ui.tip(
     "Equity fell to zero or below",
     "Return and drawdown: can go below −100%",
-    "Backtest Sharpe and Sortino stop at the last positive equity",
+    "Sharpe and Sortino stop at the last positive equity",
 )
 _PER_TRADE = "Each partial or full exit counts as one trade"
 _LEGS = "Legs of one multi-leg order count as one trade"
@@ -66,7 +66,7 @@ def _ratio_tip(name: str, kpi: dict, *, deployment: bool) -> str:
     """The hover of an annualized Sharpe or Sortino tile: its definition and its sample."""
     period, count = kpi["return_period"], kpi.get("risk_returns")
     often = {"day": "daily", "week": "weekly", "month": "monthly"}.get(period.unit, "")
-    what = f"{often} {'P&L' if deployment else 'returns'}".strip()
+    what = f"{often} returns".strip()
     spread = "its standard deviation" if name == "Sharpe" else "downside deviation"
     if not period.per_year:
         scale = f"{period.unknown}, so not annualized"
@@ -90,7 +90,7 @@ def _ratio_tip(name: str, kpi: dict, *, deployment: bool) -> str:
 
 _CAPITAL = "Starting capital is the first run’s starting equity"
 _SEGMENT = "A change in starting capital begins a new deployment"
-_DEPLOYMENT_RETURNS = "each {}'s P&L change on fixed capital"
+_DEPLOYMENT_RETURNS = "each {}'s last equity, linked over redeploys"
 _DEPLOYMENT_RETURN = ui.tip("Deployment net P&L ÷ starting capital", _CAPITAL, _SEGMENT)
 _DEPLOYMENT_PNL = ui.tip(
     "Sum of each run’s last equity minus its first equity",

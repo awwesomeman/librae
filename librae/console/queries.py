@@ -419,6 +419,9 @@ def deployment_history(rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     Each run also keeps ``net_pnl``, its last equity minus its first, and those two points' own
     times, ``first_equity_at`` and ``last_equity_at``, where the chart's points may have moved.
     ``origin`` is the first run of its account: itself, or that of the run it continues.
+
+    The curve has the cumulative ``pnl``, and ``growth``: what one unit of money would have become
+    had each run gone on with all that the one before it left, so that a restart is no return.
     """
     ordered = rows.sort_values(["started_at", "run_id", "ts"])
     if not np.isfinite(ordered["equity"].astype(float)).all():
@@ -442,7 +445,15 @@ def deployment_history(rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
         origins[run_id] = origins.get(earlier, run_id)
     runs["origin"] = pd.Series(origins)
     # Points sharing a time keep the last cumulative P&L, which includes all of them.
-    curve = ordered[["ts"]].assign(pnl=by_run["equity"].diff().fillna(0).cumsum())
+    first, last = by_run["equity"].first(), by_run["equity"].last()
+    # A run without equity to start with has no return, and what one lost for good stays lost.
+    grew = (last / first).where(first > 0, 0.0).clip(lower=0.0)
+    start = grew.cumprod().shift(fill_value=1.0).where(first > 0, 0.0)
+    growth = ordered["equity"] / ordered["run_id"].map(first.where(first > 0, 1.0))
+    curve = ordered[["ts"]].assign(
+        pnl=by_run["equity"].diff().fillna(0).cumsum(),
+        growth=growth * ordered["run_id"].map(start),
+    )
     return curve.drop_duplicates("ts", keep="last"), runs
 
 
@@ -452,27 +463,24 @@ def deployment_result(curve: pd.DataFrame, runs: pd.DataFrame) -> dict[str, floa
     ``equity`` is that base, ``capital``, plus the net P&L: what the account would hold had no
     restart reset it. It is ``capital`` times one plus ``total_return``. The max drawdown needs
     every equity point, which ``curve`` does not hold: ``EQUITY_DRAWDOWNS``.
+
+    The ratios are of the daily returns a backtest's are (``daily_risk``), each run's on its own
+    equity, linked over restarts by ``growth``. So a deployment of one run reads as that run does.
     """
     capital = float(runs["equity"].iloc[0])
     pnl = curve["pnl"]
-    # A restart can give a day several samples. Its last one includes every run.
+    # A restart can give a day several samples. Its last one includes every run. The first point
+    # stays beside its day's last, as the start of the first return.
     days = pd.to_datetime(curve["ts"], utc=True).dt.normalize()
-    closes = pnl.groupby(days).last()
-    daily = closes.diff()
-    # P&L starts at zero on the first point. Its day is a change only if it holds more points.
-    if (days == days.iloc[0]).sum() > 1:
-        daily.iloc[0] = closes.iloc[0]
-    daily = daily.dropna()
-    volatility = daily.std(ddof=1)
-    downside = np.sqrt(daily.clip(upper=0).pow(2).mean())
+    kept = ~days.duplicated(keep="last")
+    kept.iloc[0] = True
+    daily = curve.loc[kept, ["ts"]].assign(equity=curve.loc[kept, "growth"])
     return {
         "capital": capital,
         "equity": capital + pnl.iloc[-1],
         "net_pnl": pnl.iloc[-1],
         "total_return": pnl.iloc[-1] / capital if capital > 0 else np.nan,
-        "period_sharpe": daily.mean() / volatility if volatility > 0 else np.nan,
-        "period_sortino": daily.mean() / downside if downside > 0 else np.nan,
-        "risk_returns": len(daily),
+        **daily_risk(daily),
     }
 
 
@@ -2377,26 +2385,12 @@ def period_risk(curve: pd.DataFrame) -> dict[str, float]:
     return {name: float(summary.loc[name, "equity"]) for name in nan}
 
 
-def equity_result(curve: pd.DataFrame, first_equity: float | None) -> dict[str, float]:
-    """Total return, net P&L and worst drawdown of an account, from its equity curve.
-
-    ``curve`` is the account's equity rows as loaded, in time order, with the
-    columns ``with_drawdown`` adds. Return and net P&L compare its latest point
-    with ``first_equity``, the account's first equity point, which stays the
-    account's own when the rows loaded were cut; the drawdown covers only the
-    rows loaded. Unknown inputs leave NaN.
-    """
-    nan = float("nan")
-    if curve.empty:
-        return dict.fromkeys(("total_return", "net_pnl", "max_drawdown"), nan)
-    latest = float(curve["equity"].iloc[-1])
-    base = float(first_equity) if first_equity is not None and pd.notna(first_equity) else nan
-    base = base if base > 0 else nan
-    return {
-        "total_return": latest / base - 1.0,
-        "net_pnl": latest - base,
-        "max_drawdown": float(curve["drawdown"].min()),
-    }
+def daily_risk(daily: pd.DataFrame) -> dict[str, float]:
+    """``period_risk`` of the first equity point and each day's last, and how many
+    ``risk_returns`` it is over."""
+    values = daily["equity"].astype(float).to_numpy()
+    solvent = solvent_length(values) if np.isfinite(values).all() else 0
+    return {**period_risk(daily), "risk_returns": max(solvent - 1, 0)}
 
 
 def backtest_result(
@@ -2409,25 +2403,20 @@ def backtest_result(
 
     ``daily`` is ``EQUITY_BUCKETS`` at D1 over the whole run. Return and net P&L compare
     ``latest_equity`` (``LATEST_EQUITY``) with ``first_equity``; the worst drawdown is the
-    stored summary's, over every equity point, else that of the daily closes; Period Sharpe
-    and Sortino come from daily returns, ``risk_returns`` of them (see ``annualized``). Per-bar
+    stored summary's, over every equity point, and unknown without one, as daily closes would
+    give a smaller one under the same name; Period Sharpe and Sortino come from daily returns, ``risk_returns`` of them (see ``annualized``). Per-bar
     returns of minute bars put the mean so close to zero against their spread that both
     ratios read 0.00 whatever the strategy earned.
     """
     nan = float("nan")
     latest = float(latest_equity) if latest_equity is not None else nan
-    result = equity_result(with_drawdown(daily), first_equity)
-    result["total_return"] = (
-        latest / first_equity - 1.0 if first_equity and first_equity > 0 else nan
-    )
-    result["net_pnl"] = latest - first_equity if first_equity is not None else nan
-    if stored_drawdown is not None and pd.notna(stored_drawdown):
-        result["max_drawdown"] = float(stored_drawdown)
-    result.update(period_risk(daily))
-    values = daily["equity"].astype(float).to_numpy()
-    solvent = solvent_length(values) if np.isfinite(values).all() else 0
-    result["risk_returns"] = max(solvent - 1, 0)
-    return result
+    stored = stored_drawdown is not None and pd.notna(stored_drawdown)
+    result = {
+        "total_return": latest / first_equity - 1.0 if first_equity and first_equity > 0 else nan,
+        "net_pnl": latest - first_equity if first_equity is not None else nan,
+        "max_drawdown": float(stored_drawdown) if stored else nan,
+    }
+    return result | daily_risk(daily)
 
 
 def position_snapshot(

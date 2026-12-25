@@ -293,8 +293,13 @@ is measured against the first run's starting equity. Max drawdown is a backtest'
 measure, the worst fall from the highest equity so far as a share of that high, over
 every equity point of the runs (`queries.EQUITY_DRAWDOWNS`); the chart, at daily
 closes, can miss it. Sharpe and Sortino
-use the daily changes of that cumulative P&L, daily P&L on a fixed capital (zero
-risk-free rate and target); trades, win rate, profit factor and Trade Sharpe pool every
+use daily returns, as a backtest's do (zero risk-free rate and target). Each run's are on
+its own equity and are linked over redeploys, so capital a new run starts with is no return: a
+time-weighted return treats money paid in or out the same way (CFA Institute, [*GIPS Guidance
+Statement on Calculation Methodology*](https://www.gipsstandards.org/wp-content/uploads/2021/03/calculation_methodology_gs_2011.pdf)).
+A deployment of one run has the ratios Settings gives that run. They stop at the last
+positive equity. Total return is on the starting capital instead, so where runs reset their
+capital the two do not describe one path of equity. Trades, win rate, profit factor and Trade Sharpe pool every
 run's closed trades, never an open or left-open position (Trades notes how many
 redeploys left open), and are left out above `queries.TRADE_ROWS` event or
 financing rows, because a cut could split a trade. Dark lines on the chart mark settings changes and faint lines mark
@@ -309,7 +314,7 @@ checks margin on that equity, and the weights under Positions use it too. Per-po
 unrealized P&L stays on the Positions tab. A live fill newer than that point shows under Positions first. A backtest has no Deployment group: its results
 row covers the whole run whatever its chart draws. Return and net P&L compare
 the latest equity with the first equity point; max drawdown comes from the
-stored summary, which covers every equity point; the trade figures come from
+stored summary, which covers every equity point, and is blank for a run stored without one; the trade figures come from
 every closed trade of the run, read whole as for a deployment (above
 `queries.TRADE_ROWS` rows the count, win rate and profit factor fall back to
 the stored summary's); Sharpe and Sortino use the daily returns of each UTC day's last

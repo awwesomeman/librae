@@ -79,8 +79,8 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
     app.run()
     assert not app.exception
     # The earlier run closed −3,000 and 6,000 and stopped holding a position worth 2,000.
-    # The runs since the capital change chain: UTC daily changes in thousands are −3 and +8;
-    # the first day holds only the starting point, so it is no observation.
+    # The runs since the capital change chain: UTC daily returns are −3% and
+    # +8.2%; the first day holds only the starting point, so it is no observation.
     # The trades' prices come from the sample's bars, which move with the clock, so their
     # quality and excursion figures are worked out here from the same rows.
     current = "run-trend" if mode == "sim" else "run-carry"
@@ -96,9 +96,9 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
         "Total Return": "+5.00%",
         "Net P&L (USD)": "+5,000",
         "Max Drawdown": "-3.00%",
-        # Daily ratios of 0.32 and 1.18, times √365 for a market open every day.
-        "Sharpe (ann.)": "6.14",
-        "Sortino (ann.)": "22.52",
+        # Daily ratios of 0.33 and 1.24, times √365 for a market open every day.
+        "Sharpe (ann.)": "6.30",
+        "Sortino (ann.)": "23.63",
         "Trades": "2",
         "Win Rate": "50.0%",
         "Profit Factor": "2.00",

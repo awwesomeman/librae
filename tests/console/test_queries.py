@@ -1814,28 +1814,6 @@ def test_period_risk_matches_what_the_stored_summary_computes() -> None:
     assert all(np.isnan(v) for v in queries.period_risk(curve.assign(equity=0.0)).values())
 
 
-def test_equity_result_measures_return_against_the_accounts_first_equity() -> None:
-    ts = pd.date_range("2026-01-01", periods=4, freq="h", tz="UTC")
-    curve = queries.with_drawdown(pd.DataFrame({"ts": ts, "equity": [100.0, 120.0, 90.0, 110.0]}))
-
-    result = queries.equity_result(curve, 100.0)
-
-    assert result == {
-        "total_return": pytest.approx(0.10),
-        "net_pnl": pytest.approx(10.0),
-        "max_drawdown": pytest.approx(-0.25),
-    }
-    # The base is the account's own first point, not the first row loaded.
-    assert queries.equity_result(curve, 80.0)["net_pnl"] == pytest.approx(30.0)
-    for unknown in (None, float("nan"), 0.0, -5.0):
-        result = queries.equity_result(curve, unknown)
-        assert np.isnan(result["total_return"]) and np.isnan(result["net_pnl"])
-        assert result["max_drawdown"] == pytest.approx(-0.25)
-    empty = queries.equity_result(curve.iloc[0:0], 100.0)
-    assert set(empty) == {"total_return", "net_pnl", "max_drawdown"}
-    assert all(np.isnan(value) for value in empty.values())
-
-
 def test_the_bar_window_reaches_back_to_a_position_still_open() -> None:
     latest = pd.Timestamp("2026-12-05 12:00", tz="UTC")
     hour = pd.Timedelta(hours=1) - pd.Timedelta(microseconds=1)
@@ -2531,9 +2509,58 @@ def test_deployment_result_measures_every_run_against_the_first_runs_capital() -
     # Run a +100, run b −300, run c has not moved: −200 on 1,000 of initial capital.
     assert result["net_pnl"] == pytest.approx(-200)
     assert result["total_return"] == pytest.approx(-0.2)
-    # Each UTC day's last cumulative P&L gives daily changes of +100, −300 and 0.
-    assert result["period_sharpe"] == pytest.approx(-200 / 3 / np.std([100, -300, 0], ddof=1))
-    assert result["period_sortino"] == pytest.approx(-200 / 3 / np.sqrt(30000))
+    # Each run's daily returns are on its own equity: +10%, −6% and 0. The 5,000 that run b
+    # starts with is no return.
+    daily = np.array([0.1, -0.06, 0.0])
+    assert result["period_sharpe"] == pytest.approx(daily.mean() / daily.std(ddof=1))
+    assert result["period_sortino"] == pytest.approx(daily.mean() / np.sqrt(0.06**2 / 3))
+    assert result["risk_returns"] == 3
+
+
+def _single_run(equity: list[float]) -> pd.DataFrame:
+    """A run with an equity point at the start of its first day, then one near each day's end."""
+    first = pd.Timestamp("2026-01-05", tz="UTC")
+    ts = [first, *(first + pd.Timedelta(hours=23 + 24 * day) for day in range(len(equity) - 1))]
+    return pd.DataFrame(
+        {
+            "run_id": "a",
+            "continued_from": None,
+            "started_at": first,
+            "ended_at": pd.NaT,
+            "ts": ts,
+            "equity": equity,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("equity", "returns"),
+    [
+        # Doubling and halving: a fixed capital would count 100, −100, 100 as the same size.
+        ([100.0, 200.0, 100.0, 150.0, 90.0], 4),
+        # Bankrupt on the third day, whatever the equity does after it.
+        ([100.0, 120.0, 90.0, -10.0, 50.0], 2),
+        ([100.0, 0.0, 0.0], 0),
+    ],
+)
+def test_a_deployment_of_one_run_has_that_runs_own_ratios(equity, returns) -> None:
+    rows = _single_run(equity)
+    deployment = queries.deployment_result(*queries.deployment_history(rows))
+    own = queries.backtest_result(rows[["ts", "equity"]], equity[0], equity[-1], None)
+    for name in ("period_sharpe", "period_sortino", "risk_returns"):
+        assert deployment[name] == pytest.approx(own[name], nan_ok=True)
+    assert own["risk_returns"] == returns
+
+
+def test_what_a_bankrupt_run_lost_stays_lost_after_a_redeploy() -> None:
+    rows = _single_run([100.0, 110.0, 99.0, -20.0])
+    later = pd.Timedelta(days=5)
+    again = rows.assign(run_id="b", started_at=rows["started_at"] + later, ts=rows["ts"] + later)
+    curve, runs = queries.deployment_history(pd.concat([rows, again], ignore_index=True))
+    assert (curve["growth"].iloc[4:] == 0).all()
+    # The days up to it are all that has a return: +10% and −10%.
+    result = queries.deployment_result(curve, runs)
+    assert result["risk_returns"] == 2 and result["period_sharpe"] == pytest.approx(0)
 
 
 def _capital_change_rows() -> pd.DataFrame:
@@ -2664,9 +2691,10 @@ def test_deployment_daily_changes_skip_a_first_day_with_only_the_starting_point(
         }
     )
     result = queries.deployment_result(*queries.deployment_history(rows))
-    # Daily changes are +100 and −50; a zero for the starting day would lower both figures' spread.
-    assert result["period_sharpe"] == pytest.approx(25 / np.std([100, -50], ddof=1))
-    assert result["period_sortino"] == pytest.approx(25 / np.sqrt(1250))
+    # Two daily returns; a zero for the starting day would lower both figures' spread.
+    daily = np.array([0.1, 1050 / 1100 - 1])
+    assert result["period_sharpe"] == pytest.approx(daily.mean() / daily.std(ddof=1))
+    assert result["period_sortino"] == pytest.approx(daily.mean() / np.sqrt(daily[1] ** 2 / 2))
 
 
 def test_buckets_start_where_time_bucket_puts_them() -> None:
@@ -2821,9 +2849,9 @@ def test_backtest_ratios_come_from_daily_returns_of_the_whole_run() -> None:
     assert result["period_sharpe"] > 0.3 and result["period_sortino"] > 0.3
     assert result["max_drawdown"] == -0.05
     assert result["total_return"] == pytest.approx(minutes["equity"].iloc[-1] / 1e6 - 1)
-    # Without a stored drawdown, the daily closes give one.
+    # The daily closes would give a smaller one, so without a stored drawdown there is none.
     unstored = queries.backtest_result(daily, 1e6, minutes["equity"].iloc[-1], None)
-    assert result["max_drawdown"] != unstored["max_drawdown"]
+    assert np.isnan(unstored["max_drawdown"])
     # Return is the latest equity point's, not the last daily sample's.
     assert queries.backtest_result(daily.iloc[:-1], 1e6, 1.5e6, None)["total_return"] == 0.5
 
