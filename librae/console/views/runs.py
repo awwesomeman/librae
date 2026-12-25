@@ -27,7 +27,7 @@ _COLUMNS = {
             "Run state, the same as in the strategy header",
             "Stalled: no report for 3 check intervals, or data late",
             "Market closed: running, waiting for the open",
-            "Not Polling: a backtest, which does not run live",
+            "Finished: a backtest",
         ),
     ),
     # Percent figures are stored in percent points so the KPIs' signed format applies.
@@ -35,14 +35,14 @@ _COLUMNS = {
         "Return",
         format="%+.2f%%",
         help=ui.help_tip(
-            "Return, as Total Return on the Strategy page",
+            "Return, as Total return on the Strategy page",
             f"Sim and live: {_DEPLOYMENT}",
             f"Sim and live blank: {_NO_DEPLOYMENT}",
             "Backtest: latest equity ÷ initial cash − 1",
         ),
     ),
     "max_drawdown_pct": st.column_config.NumberColumn(
-        "Max Drawdown",
+        "Max drawdown",
         format="%.2f%%",
         help=ui.help_tip(
             "Largest fall from a previous high, as on the Strategy page",
@@ -57,14 +57,15 @@ _COLUMNS = {
         format=tz.DATE_FORMAT,
         timezone=tz.NAME,
         help=ui.help_tip(
-            "Start of what Return, Max Drawdown and Equity cover",
+            "Start of what Return, Max drawdown and Equity cover",
             "Sim and live: when the deployment's first run started",
             f"Sim and live blank: {_NO_DEPLOYMENT}",
-            "Backtest: when the run started",
+            "Backtest: the first bar of its data",
         ),
     ),
     "equity_text": st.column_config.TextColumn(
         "Equity",
+        alignment="right",
         help=ui.help_tip(
             "Equity, in the account's currency",
             "Sim and live: starting capital + the whole deployment's net P&L, as on the "
@@ -73,9 +74,14 @@ _COLUMNS = {
             "Backtest: the run's latest equity",
         ),
     ),
-    "positions": st.column_config.TextColumn(
+    "positions": st.column_config.NumberColumn(
         "Positions",
-        help=ui.help_tip("Open positions at the latest equity point", "flat: none open"),
+        format="%d",
+        help=ui.help_tip(
+            "Open positions at the latest equity point",
+            "Fills up to the end of its bar; a newer live fill shows under Positions first",
+            "Blank: no equity yet",
+        ),
     ),
     "freshness": st.column_config.TextColumn(
         "Data",
@@ -83,7 +89,7 @@ _COLUMNS = {
             "Whether the latest price bar arrived on time",
             "Current: on time, or the market is closed",
             "Delayed: next bar overdue while the market is open",
-            "Historical: backtest or stopped run; No Data: no equity yet",
+            "Historical: backtest or stopped run; No data: no equity yet",
         ),
     ),
     "last_heartbeat_at": st.column_config.DatetimeColumn(
@@ -107,10 +113,11 @@ _COLUMNS = {
         ),
     ),
 }
-# The All view's: a row is one run, so its results are that run's alone.
+# The All view's: a row is one run, so its results are that run's alone, and are named so: the
+# same run can show others in the Latest view.
 _RUN_COLUMNS = _COLUMNS | {
     "return_pct": st.column_config.NumberColumn(
-        "Return",
+        "Run return",
         format="%+.2f%%",
         help=ui.help_tip(
             "This run's own return",
@@ -119,7 +126,7 @@ _RUN_COLUMNS = _COLUMNS | {
         ),
     ),
     "max_drawdown_pct": st.column_config.NumberColumn(
-        "Max Drawdown",
+        "Run drawdown",
         format="%.2f%%",
         help=ui.help_tip(
             "This run's own largest fall from a previous high",
@@ -129,14 +136,15 @@ _RUN_COLUMNS = _COLUMNS | {
         ),
     ),
     "since": st.column_config.DatetimeColumn(
-        "Since",
+        "Run start",
         width=tz.DATE_WIDTH,
         format=tz.DATE_FORMAT,
         timezone=tz.NAME,
-        help=ui.help_tip("When this run started"),
+        help=ui.help_tip("When this run started", "Backtest: the first bar of its data"),
     ),
     "equity_text": st.column_config.TextColumn(
-        "Equity",
+        "Run equity",
+        alignment="right",
         help=ui.help_tip(
             "This run's own latest equity, in the account's currency",
             "Cash plus open positions at the latest close",
@@ -150,12 +158,13 @@ def render() -> None:
     ui.page_topline("Overview")
     ui.page_title(
         "Overview",
-        "Monitor strategy runs and accounts. Open a strategy to inspect its performance and activity.",
+        "Where each strategy stands. Click its name to open it.",
     )
     _overview()
 
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
+@common.says_when_unread("The runs")
 def _overview() -> None:
     # The choice is drawn above the table but read first: the counts above follow it.
     latest = st.session_state.get(_SCOPE_KEY, LATEST) == LATEST
@@ -197,7 +206,7 @@ def _overview() -> None:
     )
     attention = table["status"].isin(["stalled", "halted", "bankrupt"]) | table["behind"]
     cols[2].metric(
-        "Needs Attention",
+        "Needs attention",
         table.loc[attention, "run_id"].nunique(),
         help=ui.help_tip(
             "Runs to check now",
@@ -214,11 +223,18 @@ def _overview() -> None:
             f"Of: {counted}",
         ),
     )
-    ui.section_header(
-        "Run Directory",
-        ("Newest run of each strategy and mode" if latest else f"Latest {queries.RECENT_RUNS} runs")
-        + " · Open a strategy name",
-    )
+    if latest:
+        shown = ui.Finding(
+            "Newest run of each strategy and mode",
+            "sim and live results cover the whole deployment",
+        )
+    else:
+        full = table["run_id"].nunique() >= queries.RECENT_RUNS
+        shown = ui.Finding(
+            f"Latest {queries.RECENT_RUNS} runs" if full else "Every run",
+            "results are each run's own",
+        )
+    ui.section_header("Run directory", shown)
     with st.container(horizontal=True, vertical_alignment="center", gap="small", width="content"):
         ui.control_label(
             "Show",
@@ -285,7 +301,7 @@ def directory_rows(
 ) -> pd.DataFrame:
     """The run directory's cells, from ``with_health`` rows in directory order.
 
-    Return, Max Drawdown, Equity and Since of a row share one scope. In sim and live that is
+    Return, Max drawdown, Equity and Since of a row share one scope. In sim and live that is
     the deployment holding the run (``by_deployment``), as on the Strategy page, or the run
     alone; ``histories`` is ``common.deployment_histories``. A backtest is one run either way.
     ``drawdowns`` holds each row's in the same scope: ``RECENT_DRAWDOWNS`` for the backtests and
@@ -318,11 +334,8 @@ def directory_rows(
         else f"{equity:,.0f}" + (f" {currency}" if isinstance(currency, str) else "")
         for equity, currency in zip(out["equity"], out["currency"], strict=True)
     ]
-    out["positions"] = [
-        None if pd.isna(count) else ("flat" if int(count) == 0 else str(int(count)))
-        for count in out["open_positions"]
-    ]
-    out["status"] = out["status"].map(lambda status: ui.STATE_LABELS.get(status, "Not Polling"))
+    out["positions"] = out["open_positions"].astype("Int64")
+    out["status"] = out["status"].map(lambda status: ui.STATE_LABELS.get(status, "Finished"))
     out["freshness"] = [freshness_label(row) for _, row in out.iterrows()]
     out["mode"] = out["mode"].str.title()
     out["version"] = out["strategy_version"].map(queries.version_label)
@@ -339,7 +352,7 @@ def clicked_run(row: int | None, shown: list[str]) -> str | None:
 def freshness_label(row: pd.Series) -> str:
     """Describe a run's data freshness without treating missing data as current."""
     if pd.isna(row["last_equity_at"]):
-        return "No Data"
+        return "No data"
     if row["mode"] == "backtest" or queries.is_stopped(
         row.get("stopped_at"), row["last_heartbeat_at"]
     ):

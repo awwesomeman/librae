@@ -210,19 +210,22 @@ Times display in `LIBRAE_CONSOLE_TIMEZONE` (an IANA name such as
 UTC.
 
 Use **Overview** for the recent run directory; clicking a strategy name opens
-**Strategy** with that run and account. Its Return, Max Drawdown, Equity and
+**Strategy** with that run and account. Its Return, Max drawdown, Equity and
 Since share one scope per view. Under **Latest** a sim or live row stands for its
 strategy: the four cover the whole deployment, match the Strategy page and are
 blank where the run has no deployment figures. Under **All** a row is one run
-and the four are that run's own; a run older than the deployment history read
-has no drawdown. A backtest reads the same in both. **Strategy** has two surfaces: the list
+and the four are that run's own, named Run return, Run drawdown, Run equity and Run start as
+they can differ from the same run's under Latest; a run older than the deployment history read
+has no drawdown. A backtest reads the same in both, and its Status is Finished. Below the
+table are the time of the newest equity point among the rows and of the last read. **Strategy**
+has two surfaces: the list
 of strategies, then the chosen strategy's own panel. The panel's header holds
 everything that belongs to the whole run, once: the name, timeframe and one
 status chip; the Mode, Run and Account controls; when the run last updated, its
-newest stored bar and the bar its signals were last checked on; and View Signals
+newest stored bar and the bar its signals were last checked on; and View signals
 and the whole-page Refresh. A run's description, when it stores one, follows as
 written. The selected account applies to Performance and Positions.
-Runtime Events and Settings cover the whole run.
+Runtime events and Settings cover the whole run.
 
 In sim and live, Performance opens with **Deployment**: the
 runs of the same account and mode,
@@ -232,7 +235,8 @@ differs from the previous run's starts a new deployment, as a track record
 starts over after a change in capital; the values come from the configuration,
 not from equity, so they are compared exactly. The newest run shows the latest
 deployment, and choosing an earlier run under Run shows the one it belongs to,
-with a line saying that its results are the same for each of its runs. The Run list
+whose results are the same for each of its runs; what covers the chosen run alone,
+Exposure and everything on Positions, says "this run only". The Run list
 can count more runs than the deployment does; its hover says why.
 A run without a performance row, or whose deployment goes back beyond those
 runs, has no deployment figures: its card, its
@@ -249,9 +253,9 @@ over is unknown: the parts line below is left out with its reason, the other
 results count from the equity it took over, and a trade it took over lacks the
 earlier run's costs and financing.
 
-The group is a five-tile results row (Total Return, Net P&L, Max Drawdown,
+The group is a five-tile results row (Total return, Net P&L, Max drawdown,
 Sharpe (ann.), Sortino (ann.)) and a cumulative P&L chart sampled at each UTC day's
-last point (each run's latest 365 days). Each run's
+last point over the whole of every run. Each run's
 P&L counts from its own first equity, and runs are summed, so a restart whose
 equity starts over does not move earlier results. A restarted run can record its first
 points on bars older than its predecessor's last bar; those points are drawn at
@@ -260,10 +264,10 @@ bar, comes after a later run's start, two runs shared the account and the group
 shows an error instead; a run that stopped without recording its end is judged
 by its last bar alone, which misses an overlap shorter than a bar.
 
-Equity in sim and live, on the card and in the Deployment section's caption beside
+Equity in sim and live, on the card and in the line under the Deployment heading beside
 starting capital (`capital → equity`), is the deployment's: the
 first run's starting equity plus the net P&L of every run, so Equity over
-starting capital is always one plus Total Return. A run's own equity starts from
+starting capital is always one plus Total return. A run's own equity starts from
 the configured cash unless it continues another. Net P&L includes unrealized P&L
 and is split in three
 (`queries.split_net_pnl`), shown as one quiet line under the row with a single
@@ -286,30 +290,42 @@ the end of the bar of the run's last equity point (`queries.recorded_before`),
 so a fill of a bar still being processed waits for that bar's equity.
 When a sim is replaced while one symbol's bar is late, the old run's last point
 does not count that bar; the new run decides it again, and the old point stays
-in Max Drawdown.
+in Max drawdown.
 
 Total return
 is measured against the first run's starting equity. Max drawdown is a backtest's
 measure, the worst fall from the highest equity so far as a share of that high, over
 every equity point of the runs (`queries.EQUITY_DRAWDOWNS`); the chart, at daily
 closes, can miss it. Sharpe and Sortino
-use the daily changes of that cumulative P&L, daily P&L on a fixed capital (zero
-risk-free rate and target); trades, win rate, profit factor and Trade Sharpe pool every
+use daily returns, as a backtest's do (zero risk-free rate and target). Each run's are on
+its own equity and are linked over redeploys, so neither capital a new run starts with nor a day
+with only its first equity point is a return: a
+time-weighted return treats money paid in or out the same way (CFA Institute, [*GIPS Guidance
+Statement on Calculation Methodology*](https://www.gipsstandards.org/wp-content/uploads/2021/03/calculation_methodology_gs_2011.pdf)).
+A deployment of one run has the ratios Settings gives that run. They stop at the last
+positive equity. Total return is on the starting capital instead, so where runs reset their
+capital the two do not describe one path of equity. Trades, win rate, profit factor and Trade Sharpe pool every
 run's closed trades, never an open or left-open position (Trades notes how many
 redeploys left open), and are left out above `queries.TRADE_ROWS` event or
-financing rows, because a cut could split a trade. Dark lines on the chart mark settings changes and faint lines mark
-version updates; hover for the old and new config hashes, image revisions and
-versions, plus the new run's period and return. A deployment that follows a
-capital change marks its start with a dark line that gives the old and new
+financing rows, because a cut could split a trade. Vertical lines on the chart, named in its
+legend, mark settings changes and version updates; hover over one for what changed of the config
+hash, image revision and version, plus the new run's period and return. A deployment that follows a
+capital change marks its start with a line that gives the old and new
 starting capital. The selected run's open position count and initial margin at its
-last equity point appear in the Exposure section's caption (or on their own when
-there is no Exposure section), with the bar time and that the share is of that run's
-own equity — not the deployment's — in a help tooltip: the engine sizes positions and
+last equity point are the line over the Exposure chart (which is left out where no
+bar closed with a position), with the bar time and that the share is of that run's
+own equity — not the deployment's — in its hover: the engine sizes positions and
 checks margin on that equity, and the weights under Positions use it too. Per-position
-unrealized P&L stays on the Positions tab. A live fill newer than that point shows under Positions first. A backtest has no Deployment group: its results
-row covers the whole run whatever its chart draws. Return and net P&L compare
+unrealized P&L stays on the Positions tab. An equity point has the fills up to the end of its
+bar, and the Overview counts open positions at the same moment. That end is when the stored
+bar could first be read (`run_bars.available_at`), not a timeframe's length after its start: a
+day bar can last over a weekend and a session's last bar an hour of four. A point without
+stored bars has the fills stamped with its own time. A live fill newer than that
+shows under Positions first. A backtest has no Deployment group: its results
+row covers the whole run whatever its chart draws, under a line with the first and last
+date of its equity, the time between them, and the equity then and now. Return and net P&L compare
 the latest equity with the first equity point; max drawdown comes from the
-stored summary, which covers every equity point; the trade figures come from
+stored summary, which covers every equity point, and is blank for a run stored without one; the trade figures come from
 every closed trade of the run, read whole as for a deployment (above
 `queries.TRADE_ROWS` rows the count, win rate and profit factor fall back to
 the stored summary's); Sharpe and Sortino use the daily returns of each UTC day's last
@@ -317,34 +333,51 @@ equity, since per-bar returns of minute bars read 0.00 whatever the strategy
 earned.
 
 The trade figures sit on a row of their own below the account's. When no trade has
-closed, the trade tiles, Trade Returns and MAE / MFE sections are omitted and one
-line reads "No closed trades yet." (for both deployments and backtests). Trade Sharpe is
+closed, the trade tiles, Trade returns and MAE / MFE sections are omitted and one
+line reads "No closed trades" (for both deployments and backtests). Trade Sharpe is
 the mean over the sample standard deviation of the closed trades' net returns
 (financing included, a multi-leg order's legs as one trade), per trade and not
 annualized. Its hover gives the t-statistic, Trade Sharpe times the square root
 of the number of trades, and that number, to say whether the mean trade is
-reliably above zero (t of 2 or more). The Trade Returns chart covers the same
+reliably above zero (t of 2 or more). The Trade returns chart covers the same
 trades: a backtest's whole run, or a deployment's runs, under Deployment P&L.
 With fewer than five distinct returns its bars are narrow and its axis includes
 zero, so a single trade does not fill the chart.
 
-The MAE / MFE section, at the end of Performance, rests on each
-single-leg closed trade's maximum adverse and favourable excursion: MAE is the
-worst move against the trade while held and MFE the best move for it, as
-fractions of its average entry price, from the run's stored bars at their last
-version and the two fills (`queries.TRADE_EXCURSIONS`, one index range read per
-trade, and a second from the table only where a bar was stored in several
-versions). Inside a bar the order of prices is unknown, so a bar holding the entry
-fill counts only its close, one holding the exit fill only its open, and one
-holding both nothing but the fills; an entry at a bar's open, as a market order
-on the next bar is, leaves that bar whole. Backtest and sim stamp a limit or stop
-reached inside a bar with the bar's start too, so an entry is at the open only
-when its fill price is the bar's open. A trade of a rolled series ends at its
+The MAE / MFE section, at the end of Performance, rests on each single-leg closed
+trade's maximum adverse and favourable excursion: its largest open loss and largest
+open profit while held, as fractions of its entry value, the average entry price times the
+quantity closed, as
+[TradingView](https://www.tradingview.com/pine-script-docs/concepts/strategies/) defines
+them. The trade's return is a fraction of the same value. For a position opened once they are
+the worst and best price's distance from the entry price.
+
+Every exit is a trade of its own, so what others of the position realized is in neither
+figure. Where a position was added to, open P&L goes by the quantity and the average
+entry price of the time: for a unit bought at 100 that falls to 90 and one added at 110, the
+loss before the addition is 10 of an entry value of 210. An exit closes each entry's
+units in proportion, as the average entry price does. `compute_trade_lifecycle_outcomes()`
+follows the same rule for a position opened once. For one added to it reports the largest
+move as a percent of the average entry price of the time, whatever the quantity.
+
+Prices come from the run's stored bars at their last version and the fills
+(`queries.TRADE_EXCURSIONS`, one index range read per time between two entries or up to an
+exit, and a second from the table only where a bar was stored in several versions). Inside a
+bar the order of prices is unknown, so a bar holding an entry counts only its open for the
+time before it and only its close for the time after, and a bar holding the exit only its
+open. A bar holding both ends of such a time adds nothing to the fills, and an entry at a
+bar's open, as a market order on the next bar is, leaves that bar whole. Which bars those are
+goes by when each stored bar ended, by the same time as an equity point's, so a fill whose own
+bar is not stored falls in none. Backtest and
+sim stamp a limit or stop reached inside a bar with the bar's start too, so an entry is at the
+open only when its fill price is the bar's open. A trade of a rolled series ends at its
 contract's last bar: an exit on the switch bar trades the expiring contract, and
-that bar's prices are the next one's. `compute_trade_lifecycle_outcomes()`
-follows the same rule. A multi-leg trade, or one with no stored bars, has
-none: the section is left out where every trade has several legs, and gives the reason
-where no bar is stored. Its tiles are Avg MAE, Worst MAE and Edge Ratio, average MFE over average
+that bar's prices are the next one's.
+
+A multi-leg trade, one with no stored bars for a time between two of its fills, or one held by
+several runs of which one stored none of the bars it decided on, has
+none: the section gives the reason in place of figures where every trade has several legs
+or no bar is stored. Its tiles are Avg MAE, Worst MAE, Avg MFE and Edge ratio, average MFE over average
 MAE with both in its hover; unlike Faith's e-ratio it is not normalized by
 volatility (ATR) and runs to the exit, not over a fixed number of bars. Its
 chart plots each trade's MAE against its net return, winners and losers apart,
@@ -353,30 +386,39 @@ deployment's runs, and draws in a fragment of its own after the rest of the
 page, as reading every held bar of a long backtest takes seconds. A closed
 trade's excursions do not change, so they are cached for an hour; trades held
 for more than `queries.MAX_EXCURSION_BARS` bar lengths in all are not measured.
-Max Drawdown is
+Max drawdown is
 measured on equity marked to market at each bar's close, unrealized P&L
 included.
 
-Sharpe (ann.) and Sortino (ann.) are the daily ratio times the square root of
-the daily returns in a year: 252 for a run on exchange calendars (TAIFEX, US),
+Sharpe (ann.) and Sortino (ann.) are the ratio of daily returns times the square root of
+how many of them a year holds: 252 for a run on exchange calendars (TAIFEX, US),
 365 when any of its markets trades every day (24/7 crypto), from the trading
-calendars of the run's primary subscriptions
-(`trading_calendar.trading_days_per_year`). The square-root rule holds for
+calendars of the run's primary subscriptions, or of all a deployment's runs
+(`trading_calendar.trading_days_per_year`). Days are UTC days: a market whose session crosses
+00:00 UTC, such as US after-hours trading in winter, gets more of them than it has trading days,
+so its ratios count too many returns, which are partly of the same session. The square-root rule holds for
 returns independent from one period to the next (Lo, "The Statistics of Sharpe
 Ratios", *Financial Analysts Journal* 58(4), 2002); an intraday run's per-bar
 returns are not, so scaling their ratio by bars per year misstates it. Daily
-aggregation is what makes runs of any timeframe comparable. The hover gives the
-days used; under `queries.MIN_RATIO_DAYS` of them the tile says so instead of a ratio. The Overview's Max Drawdown of a backtest is the stored one
-too; a sim or live run's is its deployment's Max Drawdown, the worst drop in
+aggregation is what makes runs of any timeframe comparable. A run on weekly or
+monthly bars has one equity point a week or a month, so its returns are that long and
+annualized by 52 or 12; other bars longer than a day, or a deployment whose runs changed
+between such lengths or between markets of 252 and 365 days, get no annualized ratio
+(`queries.return_period`), and the tile does not count what is missing. The hover gives the
+number of returns used; under `queries.MIN_RATIO_DAYS` days, or `queries.MIN_RATIO_LONGER`
+weeks or months, the tile says so instead of a ratio. Both limits are the console's own
+choices. The Overview's Max drawdown of a backtest is the stored one
+too; a sim or live run's is its deployment's Max drawdown, the worst drop in
 equity from its highest so far, or under **All** the run's own.
 
 A backtest whose
 history source reported trading sessions without bars (`HistorySource`) saved
 them in `backtest_runs.data_gaps`; the row then carries a warning chip with
 their dates, and the equity curve shades each one. Settings groups the run's configuration, params and
-policies; Bar Sessions is the sessions the bars cover, not when the strategy
+policies; Bar sessions is the sessions the bars cover, not when the strategy
 trades, which Decides shows: every bar, or the `decide_at` times as clock
-times of the calendar's time zone.
+times of the calendar's time zone. Under them the run can be compared with another of its
+strategy, which is read once **Results and settings** is opened.
 The list's mode filter (Live, Sim, Backtest, each with its strategy count)
 limits one sideways-scrolled row of strategy cards to that mode, newest start
 first, and the heading counts the cards. A card shows the strategy's name in
@@ -388,11 +430,12 @@ run, and the hover says when that deployment started and how many runs it
 covers, which the footer also counts;
 it stands for the strategy's newest run of the chosen mode, so a strategy with
 live and sim runs has a card under each, and choosing it opens that run. The
-chosen card is marked with the accent and its panel's top edge shares it, and the
-row opens scrolled to it. The
+chosen card is marked with the accent, and the row scrolls to it when it is chosen,
+here or on another page. While another run is read, a box takes the place of the last
+one's figures. The
 header's Mode control (the strategy's own modes) and Run list narrow to any
-other run of the strategy; a run is named by when it started, not by its last
-restart. A control with a single choice (the mode, the account, the symbol, the
+other run of the strategy; a sim or live run is named by when it started, not by its last
+restart, and a backtest by when it was run, as its recorded start is the first bar of its data. A control with a single choice (the mode, the account, the symbol, the
 run) reads as a read-only value pill of the same size as the control. Lists cover the most recent runs, bounded by `queries.RECENT_RUNS`.
 
 The chip is Running, Market closed (with the next open), Stalled, Stopped, Halted or
@@ -411,22 +454,23 @@ blue for a long entry, orange for a short entry and grey for an exit, each with 
 size (`Long 1`, `Short 1`, `Close 1`) where it fits; the exact price is in the tooltip. A thin
 ribbon along the bottom of the chart marks the bars a position was held in, in the same blue
 (long) and orange (short). When bars are too narrow to tell markers apart, only the ribbon
-stays; zooming in brings the markers back. Position Events reads the symbol's
+stays; zooming in brings the markers back. Position events reads the symbol's
 fills from the database one page at a time, newest first, with a choice of page
 size and the total count, so every fill of a run is reachable.
-In a run that continues another, Open Positions and Closed Trades include what it
+In a run that continues another, Open positions and Closed trades include what it
 took over, and a symbol's latest price is the earlier run's until it stores a bar
-of that symbol. Its price chart draws its own bars, and Position Events lists its own
+of that symbol. Its price chart draws its own bars, and Position events lists its own
 fills.
-Performance shows a bankrupt account, and Runtime Events spell out each margin call.
+Performance shows a bankrupt account, and Runtime events spell out each margin call.
 
 Time-series charts use TradingView Lightweight Charts, bundled in the package
 with its license and notice, so the browser loads no chart code from the
 network. A candle chart opens on its newest bars and a performance chart on the
 whole curve. Dragging pans, scrolling zooms, the price axis fits the visible
-range, and **Latest** returns to the newest bars.
+range, and **Latest** returns to the newest bars. A curve that runs to thousands is labelled
+without decimals, and a run of a few bars leaves its candles at most a set width.
 
-Account Equity and Price And Fills load their bars as the reader moves, as a
+Account equity and Price and fills load their bars as the reader moves, as a
 TradingView chart's datafeed does (`getBars` for the visible range): when the
 view nears the end of the bars loaded, or is short enough to draw at finer bars, the
 chart sends the span in view back as the component's value, and the page reads
@@ -434,7 +478,7 @@ it with `queries.view_window`, the view and as much again either side, at the
 finest resolution whose buckets fit `queries.MAX_POINTS`. The new bars replace
 the old with the view kept on the same times, once a drag has ended, and **Latest** and **All** read
 the newest bars or the whole series where they are not loaded. A view in
-Account Equity measures its drawdown from the highest daily close before it.
+Account equity measures its drawdown from the highest daily close before it.
 Choosing bars under **Bars** fixes the resolution and opens the chart afresh;
 zooming then reads that resolution for the span in view.
 
@@ -446,11 +490,11 @@ own timeframe up that holds a whole number of its bars. The console infers
 Auto, as below; a strategy does not declare a display resolution. Bucket lengths go to
 the database in seconds and the console's session runs in UTC, because a day
 or week interval is stepped in the session's time zone and would move every
-bucket by its offset. Account Equity and Exposure take each bucket's last equity
+bucket by its offset. Account equity and Exposure take each bucket's last equity
 point, one index seek per bucket, so a backtest of years of minute bars is drawn
 whole on daily bars; the drawdown pane is then at bucket closes, while the Max
-Drawdown figure covers every point. A resolution finer than the span allows
-shows its latest `queries.MAX_POINTS` buckets. Price And Fills builds each bar
+drawdown figure covers every point. A resolution finer than the span allows
+shows its latest `queries.MAX_POINTS` buckets. Price and fills builds each bar
 from the run's bars in it (first open, highest high, lowest low, last close),
 in a window of whole buckets, at most `queries.MAX_POINTS` of them and
 `queries.MAX_SOURCE_BARS` stored bars, ending at the newest bar or around the
@@ -461,15 +505,20 @@ bars is drawn on hourly ones, and each fill sits on the bar that holds it.
 Help text follows three tiers, one CSS class each in `style.css`. A KPI tile
 marks its definition with an ⓘ (`help-icon`). An inline label with help is
 underlined with dots and has no icon (`help-label`). A status chip, tag or chart
-element shows its text on plain hover with no marker (`help-plain`); a chart
-keeps a short "Hover over … to see …" caption where hover carries information.
-Streamlit's own `help=` on a metric is restyled to the KPI tile's ⓘ. A table
-header and a widget label keep Streamlit's native help marker and tooltip, which
-cannot be restyled; the page's own tables of figures mark a header as an inline
-label.
+element shows its text on plain hover with no marker (`help-plain`).
+Streamlit's own `help=` on a metric or a control's label is restyled to the KPI tile's ⓘ. A
+table header keeps Streamlit's native help marker and tooltip, which cannot be restyled; the page's
+own tables of figures mark a header as an inline label. A table wider than its place fades at its right edge.
+
+Titles, tiles and columns are named in sentence case. A chart or table has a bold title, whose hover says how to read it and what its marks mean, and
+at most one line under it (`ui.Finding`): its main figure, with what adds to it muted. The line
+gives figures and leaves the verdict to the reader; where there is none to give it says why, muted.
+Nothing is written below a chart. A table that only repeats the chart above it folds
+behind **Table** (`ui.folded_table`); one choice opens or closes all of them, and it stays through
+another signal, strategy or run. Text sizes are the five of `style.css`, in charts too.
 
 **Signal** uses the same list and header over runs with recorded signals,
-without the account control or the cards' return and equity, and shares the chosen strategy and mode with Strategy. **View Signals** in Strategy opens
+without the account control or the cards' return and equity, and shares the chosen strategy and mode with Strategy. **View signals** in Strategy opens
 the same run in Signal. Analysis names come from the saved `strategy_name`;
 they can label a standalone analysis without a portfolio backtest.
 `save_signal_results()` needs a `run_id` to appear in the console and
@@ -478,20 +527,31 @@ without a run ID are not selectable in the console.
 
 **Bars after signal** is how many bars after a signal the page follows price for. It starts at
 the median holding time of the run's closed trades, or `queries.DEFAULT_BARS_AFTER` where
-there are none, and the page says which. A change counts from the open of the bar after the
-signal, the earliest price a trade could get. The rest of the page is in two sections, chosen
-as the Strategy page's are.
+there are none, and the note after it says which on hover, with how long the bars last. A change counts from the open of the bar after the
+signal, the earliest price a trade could get, to the open N bars later, so a market closure
+between two bars is in it. That is price's move over a trade with market orders whose
+`periods_held` is N, and windows one after another leave no time out. Forward returns are
+usually taken this way, from one price to the same kind of price N bars on:
+[Alphalens](https://github.com/stefan-jansen/alphalens-reloaded/blob/main/src/alphalens/utils.py)
+has the next price available as the buy price and the one N periods after it as the sell price,
+and [Qlib](https://github.com/microsoft/qlib/blob/main/docs/component/data.rst) labels a day by
+the change from the next day's close to that of the day after. The highest and lowest price on
+the way are those of the N bars and of the open it ends at. The rest of the page is
+in two sections, chosen as the Strategy page's are.
 
 **Signals** is for checking that signals appear where the strategy means them to. One example
 says nothing about whether they work.
 
 - The run's bars with a mark on every candle that has a signal: an arrow up for a buy and down
   for a sell, or a dot where the two are mixed. One signal is chosen: its mark is larger and
-  the bars after it shaded. Dashed lines mark closures and contract changes, and only the longer
-  closures where they would crowd.
-- It opens on the latest signal with that many bars after it. A click on a mark chooses
-  that signal where it is; Previous and Next, or a date's first signal, move the chart to it.
-- Dragging and zooming load bars and signals as in Price And Fills, but a view is measured in
+  the bars after it shaded, and the line under the title says what became of it. Dashed lines mark
+  where the market opened again and contract changes, and only the longer closures where they
+  would crowd.
+- It opens on the latest signal with that many bars after it, and says so where newer ones exist.
+  A click on a mark chooses that signal where it is; Previous and Next, or a date's first
+  signal, move the chart to it.
+  **Reset view** goes back to where the chart opened, and **Zoom out** shows all bars loaded.
+- Dragging and zooming load bars and signals as in Price and fills, but a view is measured in
   bars, as `countBack` does in TradingView's `getBars`, so a drag across a weekend is filled.
   It comes with `queries.SPARE_VIEWS` more on either side, and the chart asks for the next
   while two are left. A long run's candles are read in blocks at fixed times
@@ -501,73 +561,77 @@ says nothing about whether they work.
   read, one mark per candle.
 - Under the chart, the list has every signal, newest first, with what became of it. It sorts
   by any column, and a click on a row takes the chart to that signal; the one in the chart is
-  marked. A signal without all of its bars says why: the run ended, or a futures contract
-  changed. In a sim or live run it shows the price so far. A page holds `signals.LIST_ROWS`.
+  marked. A signal whose window is not whole says why: the run ended before the open it ends at,
+  or a futures contract changed. In a sim or live run it shows the last close so far, and the
+  window is whole once the run has stored the bar after it. A page holds `signals.LIST_ROWS`.
   A long run's list starts with what became of the newest, and the rest follows.
 
 **Effectiveness** is for whether the signals work: what price did after them, against all bars.
 It measures every signal of the chosen kind once it is opened, and says how many of
 them it could and over which dates; why the others are left out is on hover, with a count for each
-reason. The page itself says little: how each figure is worked out is on hover too.
+reason. Long and short signals that cannot be told apart are not measured: a rise is good for one
+and bad for the other, so any figure of both would hide what they do.
 
 - **Average price change after a signal**, against the average bar: every bar of the run
-  since its first decision, with a signal or without. The line under the title reads the
-  difference at the last bar followed: price can rise after a signal and still be lower than after
-  the average bar. The shorter lengths only show the way there, as the more of them are looked at,
-  the likelier one differs by chance. The interval widens with the length because price moves
+  since its first decision, with a signal or without. The line under the title has the average at
+  the last bar followed, its 95% range and the average bar's: price can rise after a signal and
+  still be lower than after the average bar. The shorter lengths only show the way there, as the more of them are looked at,
+  the likelier one differs by chance. The 95% range widens with the length because price moves
   more over more bars.
-- **MFE ÷ MAE after a signal**: how far price went at most the signals' way (maximum favorable
-  excursion) over how far it went against it (maximum adverse excursion), each averaged, from the
+- **Average MFE ÷ average MAE after a signal**: how far price went at most the signals' way (maximum favorable
+  excursion) over how far it went against it (maximum adverse excursion), from the
   next bar's open. For a sell signal a fall is favorable. The definitions are those of the
   Strategy page's MAE / MFE, over a fixed number of bars here and over the time a trade was held
   there. The chart compares the ratio with the average bar's and leaves the sizes to the table:
   busy hours move more both ways, which changes the sizes but not the ratio.
 - **Distribution of price changes after a signal**: the share of signals in each range of change at
   the last bar followed, against the share of all bars, as Lo, Mamaysky and Wang (2000,
-  *Foundations of Technical Analysis*) compare the two. An average, in the table above, far from the
+  *Foundations of Technical Analysis*) compare the two. An average far from the
   median says that a few large moves pull it. The outermost ranges hold all that lies beyond them, and are marked
   where any does.
 
 The dashed lines are the average over all bars, those with a signal among them. The two charts
 follow the averages bar by bar (**Time after signal**), for whether a difference builds up or
-fades. **Over time** is for whether the change was there all along, or only for a while:
+fades, and end in a dot, filled where the difference there is clear. For sell signals each chart
+that goes up and down names the favorable way. **Over time** is for whether the change was there all along, or only for a while:
 
 - Each signal's change over the bars followed, less the average bar's until then, is added up in
-  the order the signals came. Until then means the windows that had ended with the signal's own
-  bar, so nothing that came later moves an earlier point. A signal is left out until as much of
+  the order the signals came. Until then means the windows that had ended by the open of the
+  signal's own bar, so nothing that came later moves an earlier point. A signal is left out until as much of
   the run has passed as `queries.FEW_SIGNALS` windows that do not overlap.
 - The line plots a forecast's gain over the average so far, as studies of
   return prediction do. It keeps going one way where the difference was there all along, and one
   steep stretch says it came from that stretch. The sign is of price: for sell signals a falling
   line is what they want.
 - The line is not a profit: windows of nearby signals overlap, and nothing is traded or paid.
-  The line under the title says whether the difference is clear, and not how much it adds up to.
+  The line under the title is about the average difference, and not how much it adds up to.
 - The chart below it, on the same time axis, and the table have the average difference by calendar
-  month, quarter or year, in the console's time zone. The line under the title counts the periods
-  above the average bar and those whose difference is clear, larger than its ±, either way. One
-  with too few signals has no bar, is not counted, and only says how many it has.
+  month, quarter or year, in the console's time zone. A bar is dark where the difference is clear
+  and pale where it is not. The line under the title counts the periods above zero. A period with too few signals has no bar, is not
+  counted, and only says how many it has.
 - The period is the shortest of the three in which at least half of those with any signals, and two
-  or more, have `queries.FEW_SIGNALS` that do not overlap (`queries.calendar_periods`), so more
+  or more, have `queries.FEW_SIGNALS` separate ones (`queries.calendar_periods`), so more
   bars after a signal can make it longer. Months and quarters are used up to
   `queries.MOST_PERIODS`. The half and that limit are the console's own choices, not conventions.
-  Where not even years qualify, the table has all the signals in one row and there is no chart by
-  period.
+  Where not even years qualify, there is no chart and no table by period.
 
-Every ± on the page, the shade and the bars' whiskers are half a 95% confidence interval, 1.96
-standard errors. The line under a chart's title reads it at the chosen number of bars alone; the
+Every range on the page, the shade and the bars' whiskers are a 95% confidence interval, 1.96
+standard errors either side. A difference is clear, and drawn dark or filled, where all of its range is
+on one side of the average bar.
+The line under a chart's title has the range at the chosen number of bars alone; the
 shorter lengths in the table do not change it. Signals closer together than a length share most of its bars, so the standard
 error divides by the signals that do not overlap: taken in order, each window starting
 after the last one counted has ended. Where one of those stands for a streak of signals and
 others for one each, the average is mostly the streak's, and it divides by fewer: by as
-many as would tell as much if all counted alike. With fewer than `queries.FEW_SIGNALS`
-signals that do not overlap the page gives no reading, interval or chart. An interval that
-takes in no difference does not show there is none, only that these signals cannot tell.
+many as would tell as much if all counted alike, the separate signals. With fewer than
+`queries.FEW_SIGNALS` of those the page says so and gives no figure or chart, however many
+signals there are and even where that many do not overlap.
 
 A signal's sign is the side of the position it opens or closes, as
 [the schema](../architecture/database.md#signal-inputs) says. A run that stores both
 signs has a button for each, such as **Entry (buy)** and **Entry (sell)**. One that
 stores only 1.0 is named after the side it traded, and one that traded both sides that
-way says that its long and short signals are mixed. Charts and tables always show the
+way has signals that cannot be told apart. Charts and tables always show the
 change in price: for a sell signal, a fall is what it wants.
 
 Bars from before the run's first decision, `since` in `queries.SIGNAL_SYMBOLS`, are left out: a
@@ -576,7 +640,8 @@ Bars a halted run went on
 storing are not told apart and count.
 
 A TAIFEX index futures series jumps where it goes over to its next contract, and
-stored bars do not name theirs. A signal whose bars after it cross the change is left out, as
+stored bars do not name theirs. A signal whose window crosses the change, or ends at the next
+contract's first open, is left out, as
 is a bar it is compared with. The run's newest
 bar counts as ending one bar after it starts. The time comes from the exchange calendar: the
 start of the roll session for a series librae rolls, which its fills show by naming their contract, and the
@@ -594,14 +659,17 @@ the page says on hover:
 - Its MFE and MAE, which take every price on the way, and its distribution are of the bars trading
   at `queries.EXCURSION_TIMES` random times.
 
-What each of them can be off by for being a sample is added to the intervals of **Time after
-signal**. For the average change that counts where many signals are followed for a few bars, and hardly over many bars.
+What each of them can be off by for being a sample is added to the ranges of **Time after
+signal**, except where every bar has a signal and nothing is compared with the average bar.
+For the average change that counts where many signals are followed for a few bars, and hardly
+over many bars.
 
 The newest signals are measured first, so a long run's chart is drawn before the rest of the
 list or Effectiveness. Those are measured on a thread of their own: Streamlit draws one part of
 a page at a time for a reader, so measured by the page itself they would keep a drag waiting.
-The more signals and the more bars after each, the longer they take; at the statement timeout
-the page says that they are missing.
+The more signals and the more bars after each, the longer they take. Many windows are read a
+part at a time (`queries.WINDOW_BARS`), so that no one statement comes near the statement
+timeout; after `signals._MOST_MEASURING` seconds in all the page says that they are missing.
 
 The page keeps what it has read of the run shown with the reader's session, so a drag or a
 click on what is loaded asks the database for nothing. A sim or live run's is read again once
@@ -617,7 +685,9 @@ looks whether the run has gone on. The whole page is drawn again only where the 
 or to show what was measured on the other thread.
 
 Reads that do not need one another's answer go out together (`db.at_once`), as every one that
-waits its turn adds a round trip to the database.
+waits its turn adds a round trip to the database. A console opens at most
+`db.MOST_CONNECTIONS` connections for all of its readers together; a read past them waits for
+one to come free.
 
 Do not collect a run's bars into an array in the database: the planner can copy it for
 every signal, and a long run then exhausts the server's memory.
@@ -626,7 +696,9 @@ the two ways of measuring a run to each other.
 
 - `LIBRAE_CONSOLE_DSN` must name a role that can only `SELECT`: the reference
   schema's `console_reader` (password `POSTGRES_CONSOLE_PASSWORD`). The
-  console also opens its session read-only, and it never writes.
+  console also opens its session read-only, and it never writes. A `CONNECTION LIMIT` on the
+  role must leave room for `db.MOST_CONNECTIONS` per console process, and for whatever else
+  signs in as it.
 - Status panels (run status, strategy cards, sim and live results and exposure,
   open positions and runtime events) rerun every `LIBRAE_CONSOLE_REFRESH_SECONDS` (default 30) as
   Streamlit fragments. The cards and the sim or live Performance fragment read
@@ -638,15 +710,16 @@ the two ways of measuring a run to each other.
   Queries are cached for a few seconds so open tabs share database reads.
 - A run's state (Running, Market closed, Stalled, Stopped, Halted, Bankrupt) comes from one
   function, `queries.run_health`, so the header chip, the strategy cards and the
-  Overview's Status and Data Freshness columns always agree. Alerting stays
+  Overview's Status and Data freshness columns always agree. Alerting stays
   with the notifier and health checks, not the console.
 - The halt flag and last decided event come from the run's checkpoint in
   `execution_runtime_state`; a backtest has none.
 - Query results are bounded: recent runs, pages of fills, and the newest
   history rows behind the closed-trade table and its chart (a caption
-  identifies truncation), with a 30 s statement timeout. Where a read of the
-  strategy cards, the run header or the Signal page is cancelled at it, that part
-  says what is missing and the rest of the page still draws. Drawdown,
+  identifies truncation), with a 30 s statement timeout. Where a read is
+  cancelled at it, or the database does not answer, that part says what is
+  missing and why, the rest of the page still draws, and the console logs
+  the error. Drawdown,
   in the chart and as Max Equity Drawdown, is computed over the equity rows
   loaded with the same definition as the stored summary
   (`drawdown_from_peak`).
@@ -668,9 +741,9 @@ the two ways of measuring a run to each other.
   a backtest only when saved with `store_bars=True`, so one saved without it
   has no price chart, no mark for its open positions, and no signal
   measurements.
-- Signal returns and ranges follow `librae.compute_signal_outcomes()`, so the
-  console and an offline report measure the same thing; the range is its MFE
-  plus its MAE.
+- Signal returns end at an open, where `librae.compute_signal_outcomes()`
+  [ends at a close](signal-outcome-analysis.md#interpretation), so the two differ by the step
+  from that close to the next open.
 
 To look at the pages before running a real strategy, load the bundled fake
 rows into a development database:

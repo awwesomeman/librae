@@ -12,6 +12,7 @@ def render(selected: common.Selection) -> None:
 
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
+@common.says_when_unread("The runtime events")
 def _events(run_id: str, mode: str) -> None:
     events = db.query(queries.RUNTIME_EVENTS, (run_id, queries.RECENT_EVENTS))
     if events.empty:
@@ -21,10 +22,12 @@ def _events(run_id: str, mode: str) -> None:
             else "No runtime events: the run has not restarted, skipped a decision or halted."
         )
         return
-    ui.section_header("Event Log", f"Run-wide · Latest {len(events):,} events")
+    ui.section_header(
+        "Event log", ui.Finding(f"Latest {len(events):,} events", "all accounts of this run")
+    )
     events = queries.readable_events(events)
     kinds = sorted(events["event_type"].unique())
-    chosen = st.multiselect("Event Types", kinds, default=kinds)
+    chosen = st.multiselect("Event types", kinds, default=kinds)
     shown = events[events["event_type"].isin(chosen)]
     st.dataframe(
         shown,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from itertools import pairwise
 
 import numpy as np
@@ -15,10 +16,9 @@ from librae.core.metrics import compute_trade_lifecycle_outcomes
 from librae.core.utils import interval_to_timedelta
 
 from tests.console import signal_reference
-from tests.console.sample_data import equity_drawdowns
+from tests.console.sample_data import equity_drawdowns, subscriptions
 from tests.console.signal_samples import sample
 from tests.signal_outcome_contract import (
-    SIGNAL_OUTCOME_LONG_FRACTIONS,
     make_signal_outcome_contract_ohlcv,
 )
 from tests.sql_schema_check import (
@@ -27,7 +27,23 @@ from tests.sql_schema_check import (
     strip_non_columns,
     unknown_columns,
 )
-from tests.trade_excursion_contract import TRADE_EXCURSION_CASES, trade_excursion_bars
+from tests.trade_excursion_contract import (
+    HOURS,
+    MISSING_BAR_CASES,
+    MONTH_BARS,
+    MONTH_EXCURSION,
+    MONTH_FILLS,
+    RESIZED_CASES,
+    SESSION_BARS,
+    SESSION_CASES,
+    TRADE_EXCURSION_CASES,
+    as_parameters,
+    minute,
+    position_events,
+    session_time,
+    stored,
+    trade_excursion_bars,
+)
 
 NOW = pd.Timestamp("2026-03-01 12:00", tz="UTC")
 STATEMENTS = {
@@ -414,47 +430,64 @@ def _bars(start: str, opens: list[float], highs: list[float], lows: list[float])
     )
 
 
+def _continued(events: pd.DataFrame) -> pd.DataFrame:
+    """The runs of ``events``, each continuing the one before it."""
+    return pd.DataFrame({"origin": "r"}, index=events["run_id"].unique())
+
+
+def _measured(events: pd.DataFrame, bars_of, timeframe: str = "H1") -> pd.DataFrame:
+    """One account's trades with their excursions over the bars ``bars_of`` reads."""
+    from tests.console.sample_data import trade_excursions
+
+    trades = queries.pooled_trades(events, pd.DataFrame(), _continued(events))
+    timeframes = pd.DataFrame({"run_id": events["run_id"].unique(), "timeframe": timeframe})
+    params, _ = queries.excursion_params(trades, timeframes)
+    return queries.with_excursions(trades, trade_excursions(params, bars_of))
+
+
 def test_excursions_count_whole_bars_and_only_what_follows_a_fill_inside_a_bar() -> None:
     from tests.console.sample_data import trade_excursions
 
     bars = _bars("2026-03-01 00:00", [100, 101, 99, 102], [110, 104, 103, 130], [90, 95, 80, 60])
     at = pd.Timestamp("2026-03-01", tz="UTC")
-    params = _excursion_params(
+    # Epoch seconds from the first bar's start.
+    entries, exits, prices = zip(
         # At a bar's open, as a next-bar market order fills: bars 0 to 2 are whole.
+        (0, 3 * 3600, 100.0),
         # Inside bar 0 and inside bar 3: bar 0 counts its close, bars 1-2 whole, bar 3 its open.
+        (30 * 60, 3.5 * 3600, 100.0),
         # Inside one bar from entry to exit: nothing but the fills is known.
+        (10 * 60, 50 * 60, 100.0),
         # A limit reached inside bar 0, stamped with its start: the close alone follows it.
-        [at, at + pd.Timedelta(minutes=30), at + pd.Timedelta(minutes=10), at],
-        [
-            at + pd.Timedelta(hours=3),
-            at + pd.Timedelta(hours=3, minutes=30),
-            at + pd.Timedelta(minutes=50),
-            at + pd.Timedelta(hours=1),
-        ],
-        [100.0, 100.0, 100.0, 95.0],
+        (0, 3600, 95.0),
+        strict=True,
     )
-    rows = trade_excursions(params, lambda *_: bars).set_index("trade")
+    entries, exits = ([at.timestamp() + second for second in each] for each in (entries, exits))
+    params = [0, 1, 2, 3], [1] * 4, entries, exits, prices, [False] * 4, ["r"], ["A"]
+    rows = trade_excursions(params, lambda *_: stored(bars, "H1")).set_index("stretch")
     assert rows.loc[0, ["low", "high"]].tolist() == [80, 110]
     assert rows.loc[1, ["low", "high"]].tolist() == [80, 104]
     assert rows.loc[1, "bars"] == 4
     assert rows.loc[2, "bars"] == 1 and rows.loc[2, ["low", "high"]].isna().all()
     assert rows.loc[3, ["low", "high"]].tolist() == [101, 101]
     sql = " ".join(queries.TRADE_EXCURSIONS.split())
-    assert "to_timestamp(entry_s) - make_interval(secs => step) AS after" in sql
     assert "interval '1 microsecond' ELSE interval '0' END AS until" in sql
-    # Each trade's bars by the index alone, and at their last version where one has several.
+    # The bars the fills fell in are those stored, a session's short last one included.
+    assert "COALESCE(start_bar, start_at) AS since" in sql
+    assert "COALESCE(end_bar - interval '1 microsecond', until) AS whole_to" in sql
+    # Each stretch's bars by the index alone, and at their last version where one has several.
     for bars in (
         "SELECT ts, open, high, low, close FROM run_bars WHERE run_id = t.run_id "
-        "AND symbol = t.symbol AND ts > t.after AND ts <= t.until ORDER BY ts, available_at",
+        "AND symbol = t.symbol AND ts >= t.since AND ts <= t.until ORDER BY ts, available_at",
         "SELECT DISTINCT ON (ts) ts, open, high, low, close FROM run_bars WHERE run_id = t.run_id "
-        "AND symbol = t.symbol AND ts > t.after AND ts <= t.until AND once.versions > once.bars "
+        "AND symbol = t.symbol AND ts >= t.since AND ts <= t.until AND once.versions > once.bars "
         "ORDER BY ts, observed_at DESC NULLS LAST, available_at DESC",
     ):
         assert bars in sql
     for price, whole in (("min", "low"), ("max", "high")):
         assert (
             sql.count(
-                f"{price}(CASE WHEN ts > t.entry_at OR (ts = t.entry_at AND open = t.opening_price) "
+                f"{price}(CASE WHEN ts > t.start_at OR (ts = t.start_at AND open = t.start_price) "
                 f"THEN CASE WHEN ts <= t.whole_to THEN {whole} ELSE open END "
                 f"WHEN ts <= t.whole_to THEN close END) AS {whole}"
             )
@@ -463,42 +496,121 @@ def test_excursions_count_whole_bars_and_only_what_follows_a_fill_inside_a_bar()
         assert f"WHEN once.versions > once.bars THEN last.{whole} ELSE once.{whole} END" in sql
 
 
-def _excursion_params(entry_at: list, exit_at: list, prices: list[float]) -> tuple:
-    """``excursion_params`` of trades of one run and symbol with hourly bars, none at a switch."""
-    n = len(entry_at)
-    entries, exits = ([at.timestamp() for at in times] for times in (entry_at, exit_at))
-    return [*range(n)], [1] * n, entries, exits, prices, [False] * n, ["r"], ["A"], [3600]
-
-
 def test_excursion_params_name_a_run_and_symbol_once_and_keep_times_exact() -> None:
     at = pd.Timestamp("2026-11-10 07:00:00.123457", tz="UTC")
-    exits = [("r1", "A"), ("r2", "A"), ("r1", "A"), ("r1", "B")]
-    trades = pd.DataFrame(exits, columns=["run_id", "symbol"]).assign(
-        entry_at=at, exit_at=at + pd.Timedelta(hours=2), entry_price=1.0, opening_price=1.0
+    hours = [at + pd.Timedelta(hours=hour) for hour in range(4)]
+    resized = zip(hours, ["open", "add", "reduce", "close"], [1, 1, 1, 1], strict=True)
+    plain = [(at, "open", 1, 1.0), (hours[2], "close", 1, 1.0)]
+    events = pd.concat(
+        [
+            position_events([(*fill, 1.0) for fill in resized]),
+            position_events(plain, symbol="B"),
+            position_events(plain).assign(run_id="s"),
+        ]
     )
-    trades["contract"] = None
-    trades["held_by"] = [[run_id] for run_id in trades["run_id"]]
-    timeframes = pd.DataFrame({"run_id": ["r1", "r2"], "timeframe": ["M1", "H1"]})
+    trades = queries.pooled_trades(events, pd.DataFrame())
+    timeframes = pd.DataFrame({"run_id": ["r", "s"], "timeframe": ["M1", "H1"]})
     params, _ = queries.excursion_params(trades, timeframes)
 
-    assert params[:2] == ([0, 1, 2, 3], [1, 2, 1, 3])
-    assert params[6:] == (["r1", "r2", "r1"], ["A", "A", "B"], [60, 3600, 60])
+    # The stretch before the add belongs to both exits and is asked for once.
+    assert params[:2] == ([0, 1, 2, 3, 4], [1, 1, 1, 2, 3])
+    assert params[6:] == (["r", "r", "s"], ["A", "B", "A"])
     # A stored time has microseconds, which to_timestamp rounds a float's seconds to.
-    assert {round(1e6 * entry) for entry in params[2]} == {at.value // 1000}
+    starts = [round(1e6 * start) for start in params[2]]
+    assert starts == [hours[number].value // 1000 for number in (0, 1, 1, 0, 0)]
 
 
-@pytest.mark.parametrize(("entry", "exit_", "rows", "mfe", "mae"), TRADE_EXCURSION_CASES)
+@pytest.mark.parametrize(
+    ("entry", "exit_", "rows", "mfe", "mae"), **as_parameters(TRADE_EXCURSION_CASES)
+)
 def test_excursions_are_the_librarys_for_the_same_fills(entry, exit_, rows, mfe, mae) -> None:
-    from tests.console.sample_data import trade_excursions
-
     bars = trade_excursion_bars(rows)
     at = [bars.index[0] + pd.Timedelta(minutes=minutes) for minutes, _ in (entry, exit_)]
-    params = _excursion_params([at[0]], [at[1]], [entry[1]])
-    read = trade_excursions(params, lambda *_: bars.rename_axis("ts").reset_index())
-    trades = pd.DataFrame({"side": ["long"], "entry_price": [entry[1]], "exit_price": [exit_[1]]})
+    events = position_events([(at[0], "open", 2.0, entry[1]), (at[1], "close", 2.0, exit_[1])])
 
-    out = queries.with_excursions(trades, read).iloc[0]
+    out = _measured(events, lambda *_: stored(bars, "H1")).iloc[0]
     assert [100 * out["mfe"], 100 * out["mae"]] == pytest.approx([mfe, mae])
+
+
+@pytest.mark.parametrize(("entry", "exit_", "mfe", "mae"), **as_parameters(SESSION_CASES))
+@pytest.mark.parametrize("closer", ["r", "s"])
+def test_excursions_go_by_the_stored_bars_where_a_session_ends_in_a_short_one(
+    closer, entry, exit_, mfe, mae
+) -> None:
+    at = [session_time(clock) for clock, _ in (entry, exit_)]
+    events = position_events(
+        [(at[0], "open", 1.0, entry[1], "r"), (at[1], "close", 1.0, exit_[1], closer)]
+    )
+
+    def bars_of(run_id, *_):
+        # A second run that took the trade over stored only what came after, and changes nothing.
+        night = SESSION_BARS["ts"] >= session_time("15:00")
+        bars = SESSION_BARS if closer == "r" else SESSION_BARS[night == (run_id == "s")]
+        return stored(bars, "H4", "XTAIFEX")
+
+    out = _measured(events, bars_of, "H4").iloc[0]
+    assert [100 * out["mfe"], 100 * out["mae"]] == pytest.approx([mfe, mae])
+
+
+@pytest.mark.parametrize(("entry", "exit_", "mfe", "mae"), **as_parameters(MISSING_BAR_CASES))
+def test_a_fill_whose_bar_is_not_stored_is_not_put_in_the_one_before(
+    entry, exit_, mfe, mae
+) -> None:
+    fills = [
+        (session_time(entry[0]), "open", 1, entry[1]),
+        (session_time(exit_[0]), "close", 1, exit_[1]),
+    ]
+    bars = SESSION_BARS[SESSION_BARS["ts"] != session_time("15:00")]
+    out = _measured(position_events(fills), lambda *_: stored(bars, "H4", "XTAIFEX"), "H4").iloc[0]
+    assert [100 * out["mfe"], 100 * out["mae"]] == pytest.approx([mfe, mae])
+
+
+def test_a_months_bar_lasts_the_month_whatever_its_days() -> None:
+    out = _measured(position_events(MONTH_FILLS), lambda *_: stored(MONTH_BARS, "MN1"), "MN1")
+    assert out.loc[0, ["mae", "mfe"]].tolist() == pytest.approx(list(MONTH_EXCURSION))
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize(("fills", "rows", "wanted"), **as_parameters(RESIZED_CASES))
+def test_a_resized_positions_excursions_are_its_open_losses_and_profits(
+    fills, rows, wanted, side
+) -> None:
+    """A short's figures are a long's with its losses and profits the other way round."""
+    bars = pd.DataFrame(rows, columns=["open", "high", "low", "close"], dtype=float)
+    bars["ts"] = HOURS[: len(rows)]
+    out = _measured(position_events(fills, side), lambda *_: stored(bars, "H1"))
+
+    found = out[["mae", "mfe"] if side == "long" else ["mfe", "mae"]].to_numpy()
+    expected = [(loss / value, profit / value) for loss, profit, value in wanted]
+    assert found == pytest.approx(np.array(expected))
+
+
+def test_a_position_reversed_inside_a_bar_leaves_each_side_its_own_prices() -> None:
+    long = position_events([(HOURS[0], "open", 1, 100), (minute(1, 20), "close", 1, 104)])
+    short = position_events([(minute(1, 20), "open", 1, 104), (HOURS[3], "close", 1, 100)], "short")
+    bars = _bars("2026-03-01 00:00", [100, 103, 102, 100], [105, 150, 110, 101], [98, 50, 97, 99])
+    out = _measured(pd.concat([long, short]), lambda *_: stored(bars, "H1"))
+    assert out.loc[0, ["mae", "mfe"]].tolist() == pytest.approx([0.02, 0.05])
+    assert out.loc[1, ["mae", "mfe"]].tolist() == pytest.approx([6 / 104, 7 / 104])
+
+
+def test_a_position_added_to_and_then_rolled_is_a_trade_of_each_contract() -> None:
+    from tests.engine.test_futures_roll import BEFORE, HOLD, NOV_ROLLED, _backtest, _long
+
+    rolled = NOV_ROLLED.copy()
+    held, added = rolled.index[1:3]
+    # Two units bought at 20,000 fall 400, a third is added at 20,300, and the three, at 20,100 on
+    # average, are up 300 each at best. The next contract opens 450 lower.
+    rolled.loc[held, ["low", "high"]] = [19_600.0, 20_100.0]
+    rolled.loc[added:BEFORE, ["open", "high", "low", "close"]] += 300.0
+    rolled.loc[BEFORE, "high"] = 20_400.0
+    backtest, _, _ = _backtest(rolled, HOLD | {held: [_long(1.0)]})
+    events = pd.DataFrame(backtest.build_output().position_events).assign(run_id="r")
+    out = _measured(events, lambda *_: stored(rolled, "D1", "XTAIFEX"), "D1")
+
+    assert out.loc[0, "mae"] == pytest.approx(2 * 400 / (3 * 20_100))
+    assert out.loc[0, "mfe"] == pytest.approx(3 * 300 / (3 * 20_100))
+    assert out.loc[1, ["mae", "mfe"]].tolist() == pytest.approx([30 / 19_850] * 2)
 
 
 def test_a_switch_bars_prices_are_not_an_expiring_contracts() -> None:
@@ -512,7 +624,7 @@ def test_a_switch_bars_prices_are_not_an_expiring_contracts() -> None:
     params, _ = queries.excursion_params(
         trades, pd.DataFrame({"run_id": ["r"], "timeframe": ["D1"]})
     )
-    bars = NOV_ROLLED.rename_axis("ts").reset_index()
+    bars = stored(NOV_ROLLED, "D1", "XTAIFEX")
     out = queries.with_excursions(trades, trade_excursions(params, lambda *_: bars))
 
     assert params[5] == [True, False]
@@ -543,30 +655,28 @@ def test_a_regular_session_bar_before_the_switch_counts_whole() -> None:
     assert params[5] == [True, False]
     assert last < pd.Timestamp(params[3][0], unit="s", tz="UTC") < last + pd.Timedelta(days=1)
 
-    bars = rolled.rename_axis("ts").reset_index()
+    bars = stored(rolled, "D1", "XTAIFEX")
     out = queries.with_excursions(trades, trade_excursions(params, lambda *_: bars))
     assert out.loc[0, ["mae", "mfe"]].tolist() == pytest.approx([0.005, 0.01])
     library = compute_trade_lifecycle_outcomes(records, {SYMBOL: rolled})
     assert (100 * out["mae"]).tolist() == pytest.approx(library["mae"].tolist())
     assert (100 * out["mfe"]).tolist() == pytest.approx(library["mfe"].tolist())
-    sql = " ".join(queries.TRADE_EXCURSIONS.split())
-    assert (
-        "to_timestamp(exit_s) - CASE WHEN switched THEN interval '1 microsecond' "
-        "ELSE make_interval(secs => step) END AS whole_to" in sql
-    )
 
 
 def test_excursions_read_fills_that_name_a_contract_beside_fills_that_do_not() -> None:
     """An account's earlier run traded a venue's alias, its next one a series librae rolls."""
     at = pd.Timestamp("2026-11-10 07:00", tz="UTC")
     switch = pd.Timestamp("2026-11-16 07:00", tz="UTC")
-    alias = _exit_event(switch, "MXFR1", 5.0) | {"run_id": "alias"}
-    rolled = _exit_event(switch, "TXR1", 5.0) | {"run_id": "rolled", "contract": "TX202611"}
+    alias, rolled = (
+        position_events(
+            [(at, "open", 1.0, 1.0, run_id), (switch, "close", 1.0, 1.0, run_id)], symbol=symbol
+        )
+        for run_id, symbol in (("alias", "MXFR1"), ("rolled", "TXR1"))
+    )
     # As the database reader builds them, so that a NULL beside text reads back as NaN.
-    rows = [event | {"entry_at": at} for event in (alias, rolled)]
-    events = pd.DataFrame([tuple(row.values()) for row in rows], columns=list(alias))
+    rows = pd.concat([alias.assign(contract=None), rolled.assign(contract="TX202611")])
+    events = pd.DataFrame(list(rows.itertuples(index=False, name=None)), columns=rows.columns)
     trades = queries.pooled_trades(events, pd.DataFrame())
-    assert trades["contract"].isna().tolist() == [True, False]
 
     params, _ = queries.excursion_params(
         trades, pd.DataFrame({"run_id": ["alias", "rolled"], "timeframe": ["D1", "D1"]})
@@ -575,80 +685,87 @@ def test_excursions_read_fills_that_name_a_contract_beside_fills_that_do_not() -
 
 
 def test_mae_and_mfe_are_moves_against_and_for_the_side_in_entry_price_terms() -> None:
-    trades = pd.DataFrame(
-        {
-            "side": ["long", "short", "long", "long"],
-            "entry_price": [100.0, 100.0, 100.0, np.nan],
-            "exit_price": [104.0, 103.0, 70.0, np.nan],
-            "net_pnl": [4.0, -3.0, -30.0, 1.0],
-        }
+    at = NOW - pd.Timedelta(hours=2)
+    events = pd.concat(
+        [
+            *(
+                position_events(
+                    [(at, "open", 1.0, 100.0), (NOW, "close", 1.0, price)], side, symbol
+                )
+                for symbol, side, price in (
+                    ("A", "long", 104.0),
+                    ("B", "short", 103.0),
+                    ("C", "long", 90.0),
+                    ("D", "long", 70.0),
+                )
+            ),
+            pd.DataFrame([_exit_event(NOW, "E", 1.0) | {"run_id": "r"}]),
+            pd.DataFrame([_exit_event(NOW, "F", 1.0, group_id="pair") | {"run_id": "r"}]),
+        ]
     )
+    trades = queries.pooled_trades(events, pd.DataFrame())
+    # D's run stored no bars.
     rows = pd.DataFrame(
-        {
-            "trade": [0, 1, 2],
-            "bars": [5, 5, 0],
-            "low": [95.0, 95.0, np.nan],
-            "high": [108.0, 108.0, np.nan],
-        }
+        {"stretch": range(4), "bars": [5, 5, 5, 0], "missing": False, "low": 95.0, "high": 108.0}
     )
-    out = queries.with_excursions(trades, rows)
+    out = queries.with_excursions(trades, rows).set_index("symbol")
     # A long's adverse move is down and a short's up; MFE is the other way.
-    assert out.loc[0, ["mae", "mfe"]].tolist() == pytest.approx([0.05, 0.08])
-    assert out.loc[1, ["mae", "mfe"]].tolist() == pytest.approx([0.08, 0.05])
-    # No stored bars, or no single entry price (a multi-leg trade): no excursion.
-    assert out.loc[2:, ["mae", "mfe"]].isna().all().all()
+    assert out.loc["A", ["mae", "mfe"]].tolist() == pytest.approx([0.05, 0.08])
+    assert out.loc["B", ["mae", "mfe"]].tolist() == pytest.approx([0.08, 0.05])
     # The exit fill is a price the trade reached, whatever the bars say.
-    deeper = queries.with_excursions(trades.assign(exit_price=[90.0, 103.0, 70.0, np.nan]), rows)
-    assert deeper.loc[0, "mae"] == pytest.approx(0.10)
-    stats = queries.excursion_stats(out)
+    assert out.loc["C", "mae"] == pytest.approx(0.10)
+    # No stored bars, no opening fill to say what else entered the position, or several legs.
+    blank = out.drop(index=["A", "B", "C"])
+    assert len(blank) == 3 and blank[["mae", "mfe"]].isna().all().all()
+    stats = queries.excursion_stats(out.drop(index="C"))
     assert stats["avg_mae"] == pytest.approx(0.065) and stats["worst_mae"] == pytest.approx(0.08)
     assert stats["edge_ratio"] == pytest.approx(0.065 / 0.065)
     assert stats["excursion_trades"] == 2
 
 
-def test_pooled_trades_carry_the_price_of_the_fill_that_opened_them() -> None:
-    entry_at = _exit_event(NOW, "A", 5.0)["entry_at"]
-    opened = {"event_type": "open", "ts": entry_at, "price": 9.0, "realized_pnl": 0.0}
-    added = {"event_type": "add", "ts": NOW - pd.Timedelta(minutes=30), "price": 11.0}
-    events = pd.DataFrame(
-        [
-            # The run that opened A stopped; the next one of the deployment closed it.
-            _exit_event(NOW, "A", 5.0) | opened | {"run_id": "r1"},
-            _exit_event(NOW, "A", 5.0) | added | {"run_id": "r2"},
-            _exit_event(NOW, "A", 5.0) | {"run_id": "r2"},
-            _exit_event(NOW, "B", 5.0) | {"run_id": "r2"},
-        ]
+def test_a_trade_with_a_stretch_no_bars_are_stored_for_has_no_excursion() -> None:
+    fills = [(HOURS[0], "open", 1, 100), (HOURS[1], "add", 1, 110), (HOURS[3], "close", 2, 115)]
+    trades = queries.pooled_trades(position_events(fills), pd.DataFrame())
+    rows = pd.DataFrame(
+        {"stretch": [0, 1], "bars": [0, 3], "missing": False, "low": 95.0, "high": 120.0}
     )
-    trades = queries.pooled_trades(events, pd.DataFrame()).set_index("symbol")
+    assert queries.with_excursions(trades, rows)[["mae", "mfe"]].isna().all().all()
 
-    # The average entry price is 10; B's opening fill is in no run read.
-    assert trades.loc["A", ["entry_price", "opening_price"]].tolist() == [10.0, 9.0]
-    assert np.isnan(trades.loc["B", "opening_price"])
-    params, _ = queries.excursion_params(
-        trades.loc[["A"]].reset_index(), pd.DataFrame({"run_id": ["r2"], "timeframe": ["M5"]})
+
+def test_excursions_start_at_the_fill_that_opened_the_position_whatever_run_made_it() -> None:
+    fills = [
+        (minute(0, 0), "open", 1.0, 9.0, "r1"),
+        (minute(0, 30), "add", 1.0, 11.0, "r2"),
+        (minute(1, 0), "reduce", 1.0, 10.0, "r2"),
+        (minute(2, 0), "close", 1.0, 10.0, "r3"),
+    ]
+    events = position_events(fills)
+    trades = queries.pooled_trades(events, pd.DataFrame(), _continued(events))
+    params, bars = queries.excursion_params(
+        trades, pd.DataFrame({"run_id": ["r1", "r2", "r3"], "timeframe": ["M5"] * 3})
     )
-    assert params[4] == [9.0]
+
+    # Open to add, add to the first exit, add to the second.
+    assert params[:2] == ([0, 0, 1, 2, 2], [1, 2, 2, 2, 3])
+    assert params[4] == [9.0, 9.0, 11.0, 11.0, 11.0]
+    # Two half hours and one of an hour and a half, and the bars at their ends.
+    assert bars == 6 + 6 + 18 + 3 * 2
 
 
-def test_excursions_read_single_leg_trades_and_stop_at_the_bar_bound(monkeypatch) -> None:
+def test_excursions_read_single_leg_trades() -> None:
+    at = NOW - pd.Timedelta(hours=1)
     hedge = [
         _exit_event(NOW, "B", 10.0, group_id="hedge"),
         _exit_event(NOW, "C", -6.0, group_id="hedge"),
     ]
-    events = pd.DataFrame([{**e, "run_id": "r"} for e in (_exit_event(NOW, "A", 5.0), *hedge)])
+    alone = position_events([(at, "open", 1.0, 10.0), (NOW, "close", 1.0, 10.0)])
+    events = pd.concat([alone, pd.DataFrame(hedge).assign(run_id="r")])
     trades = queries.pooled_trades(events, pd.DataFrame())
-    exit_row = events.iloc[0]
-    assert trades.loc[0, ["entry_price", "exit_price"]].tolist() == [
-        exit_row["entry_price"],
-        exit_row["price"],
-    ]
-    assert trades.loc[1, ["entry_price", "exit_price"]].isna().all()
     params, bars = queries.excursion_params(
         trades, pd.DataFrame({"run_id": ["r"], "timeframe": ["M5"]})
     )
-    held = (NOW - pd.Timestamp(exit_row["entry_at"])) / pd.Timedelta(minutes=5)
-    assert params[:2] == ([0], [1]) and params[6:] == (["r"], ["A"], [300])
-    assert bars == int(held + 2)
+    assert params[:2] == ([0], [1]) and params[6:] == (["r"], ["A"])
+    assert bars == 12 + 2
     assert (
         queries.excursion_params(trades, pd.DataFrame(columns=["run_id", "timeframe"]))[0] is None
     )
@@ -740,39 +857,128 @@ def _contract_bars() -> pd.DataFrame:
     return make_signal_outcome_contract_ohlcv().rename_axis("ts").reset_index()
 
 
-def test_the_measured_moves_follow_the_golden_signal_contract() -> None:
-    bars = _contract_bars()
-    for horizon in (1, 2, 3):
-        moves = _every_window(bars, horizon)
-        expected = {k: v[horizon - 1] for k, v in SIGNAL_OUTCOME_LONG_FRACTIONS.items()}
-        assert moves.changes[0, -1] == pytest.approx(expected["forward_return"])
-        assert moves.highs[0, -1] == pytest.approx(expected["mfe"])
-        assert -moves.lows[0, -1] == pytest.approx(expected["mae"])
+def test_bars_after_a_signal_count_from_the_next_open_to_the_open_that_many_bars_later() -> None:
+    """However many bars are followed, that many are measured: from memory and from the database."""
+    ts = pd.date_range("2026-03-01", periods=6, freq="h", tz="UTC")
+    bars = pd.DataFrame({"ts": ts, "open": [90.0, 100, 101, 104, 105, 107]})
+    bars = bars.assign(close=[100.0, 102, 103, 105, 108, 109])
+    bars = bars.assign(high=bars["close"] + 2, low=bars["open"] - 1)
+    at, none = ts[:1], ts[:0]
+    for count, price, high in ((1, 101, 104), (2, 104, 105), (3, 105, 107)):
+        params = queries.signal_window_params("run", "S", at, count, "H1")
+        for windows in (
+            queries.measure_windows(bars, at, none, count, "H1"),
+            queries.read_windows(signal_reference.signal_windows(bars, params), none, count),
+        ):
+            assert windows.steps[-1] == count and windows.steps[0] == 1
+            assert windows.changes[0, -1] == pytest.approx(price / 100 - 1)
+            assert windows.highs[0, -1] == pytest.approx(high / 100 - 1)
+            assert windows.lows[0, -1] == pytest.approx(-0.01)
+            assert pd.Timestamp(windows.ends[0, -1], tz="UTC") == ts[count + 1]
+        # The average bar is every bar measured the same way, and as many are left out at the end.
+        read, _ = _read_average(bars, count)
+        moves = bars["open"].shift(-count - 1) / bars["open"].shift(-1) - 1
+        assert read["change"][count] == pytest.approx(moves.mean())
+        assert read["count"][count] == moves.count() == 5 - count
+
+
+def test_a_window_without_the_open_it_ends_at_goes_to_the_last_close() -> None:
+    ts = pd.date_range("2026-03-01", periods=4, freq="h", tz="UTC")
+    bars = pd.DataFrame({"ts": ts, "open": 100.0, "high": 103.0, "low": 99.0, "close": 102.0})
+    for horizon in (3, 5):  # with all of its bars, and without
+        params = queries.signal_window_params("run", "S", ts[:1], horizon, "H1")
+        for windows in (
+            queries.measure_windows(bars, ts[:1], ts[:0], horizon, "H1"),
+            queries.read_windows(signal_reference.signal_windows(bars, params), ts[:0], horizon),
+        ):
+            assert not windows.measured.any() and np.isnat(windows.ends[0, -1])
+            assert windows.rows[["end_price", "end_range"]].iloc[0].tolist() == [102.0, 0.04]
+
+
+@pytest.mark.parametrize(
+    ("signal", "held"),
+    [(1, 4), (1, 5), (5, 1), (4, 1), (2, 8)],
+    ids=["to a session's open", "over the closure", "in a session", "the closure", "two closures"],
+)
+def test_price_moves_as_much_as_a_market_trade_of_that_length_makes(signal, held) -> None:
+    """A trade in at the open after its signal and out at the open N bars on, closures and all."""
+    from librae import Backtest
+
+    from tests.engine.test_backtest_engine import (
+        SignalDrivenStrategy,
+        _make_multiindex_df,
+        _zero_cost,
+    )
+
+    frame = _make_multiindex_df([100.0 + 2 * (bar % 3) for bar in range(14)])
+    # Three sessions, each opening far from the last close.
+    session = np.searchsorted([6, 10], np.arange(14), side="right")
+    frame[["open", "high", "low", "close"]] *= np.array([1.0, 0.9, 1.05])[session][:, None]
+    frame["open"] -= 0.3
+    frame["low"] -= 0.3
+    ts = frame.index.get_level_values("datetime") + pd.to_timedelta(15 * session, unit="h")
+    frame.index = pd.MultiIndex.from_arrays(
+        [frame.index.get_level_values("symbol"), ts], names=frame.index.names
+    )
+    frame.iloc[signal, frame.columns.get_loc("entry_signal")] = True
+    frame.iloc[signal + held, frame.columns.get_loc("exit_signal")] = True
+    settings = {"cost_model": _zero_cost(), "data_source": "test", "currency": "USDT"}
+    backtest = Backtest(frame, SignalDrivenStrategy(), initial_balance=10_000, **settings)
+    (trade,) = backtest.run().trades
+    assert trade.periods_held == held
+
+    bars = frame.droplevel("symbol").rename_axis("ts").reset_index()
+    at, horizon = pd.DatetimeIndex(bars["ts"].iloc[[signal]]), queries.bars_after(held)
+    params = queries.signal_window_params("run", "S", at, horizon, "H1")
+    outcome = compute_trade_lifecycle_outcomes(
+        backtest.build_output().position_events, {"BTCUSDT": frame.droplevel("symbol")}
+    ).iloc[0]
+    for windows in (
+        queries.measure_windows(bars, at, at[:0], horizon, "H1"),
+        queries.read_windows(signal_reference.signal_windows(bars, params), at[:0], horizon),
+    ):
+        assert windows.changes[0, -1] == pytest.approx(trade.exit_price / trade.entry_price - 1)
+        assert 100 * windows.highs[0, -1] == pytest.approx(outcome["mfe"])
+        assert -100 * windows.lows[0, -1] == pytest.approx(outcome["mae"])
+        assert pd.Timestamp(windows.rows["starts"][0], tz="UTC") == trade.entry_at
+        assert pd.Timestamp(windows.ends[0, -1], tz="UTC") == trade.exit_at
+
+
+def _to_next_open(bars: pd.DataFrame) -> pd.DataFrame:
+    """``bars`` as if each went on to the open of the next: what the library's function, which
+    ends at a close, has to be given to end where a window does."""
+    after = bars["open"].shift(-1)
+    held = bars.assign(
+        close=after,
+        high=np.maximum(bars["high"], after),
+        low=np.minimum(bars["low"], after),
+    )
+    return held.iloc[:-1]
 
 
 def test_the_measured_moves_agree_with_the_library_on_every_bar() -> None:
-    """An offline report measures with the library's own function."""
+    """The library's offsets count the bars after the first one a window holds."""
     bars, _ = sample("run-signal-random")
     # Every other bar, so that prices jump between one bar's close and the next one's open.
     bars = bars.head(600).iloc[::2].reset_index(drop=True)
     library = compute_signal_outcomes(
-        pd.DatetimeIndex(bars["ts"]), bars.set_index("ts"), 24, "long", "open"
+        pd.DatetimeIndex(bars["ts"]), _to_next_open(bars.set_index("ts")), 24, "long", "open"
     )
-    for horizon in (1, 5, 24):
-        ours = _every_window(bars, horizon)
+    for offset in (1, 5, 24):
+        ours = _every_window(bars, offset + 1)
         known = ours.measured
-        theirs = library[library["bar_offset"] == horizon]
+        theirs = library[library["bar_offset"] == offset]
         assert bars["ts"][known].tolist() == pd.to_datetime(theirs["ts"]).tolist()
         assert 100 * ours.changes[known, -1] == pytest.approx(theirs["forward_return"].to_numpy())
         assert 100 * ours.highs[known, -1] == pytest.approx(theirs["mfe"].to_numpy())
         assert -100 * ours.lows[known, -1] == pytest.approx(theirs["mae"].to_numpy())
 
 
-def _days(rows: list[tuple[float, float, float]]) -> pd.DataFrame:
-    """Daily bars opening at 100, from their high, low and close."""
+def _days(rows: list[tuple[float, float, float]], opens: object = 100.0) -> pd.DataFrame:
+    """Daily bars from their high, low and close."""
     ts = pd.date_range("2026-03-01", periods=len(rows), freq="D", tz="UTC")
     high, low, close = zip(*rows, strict=True)
-    return pd.DataFrame({"ts": ts, "open": 100.0, "high": high, "low": low, "close": close})
+    return pd.DataFrame({"ts": ts, "open": opens, "high": high, "low": low, "close": close})
 
 
 def _every_window(bars: pd.DataFrame, horizon: int, changes: list = ()) -> queries.Windows:
@@ -806,36 +1012,39 @@ def _average(bars: pd.DataFrame, horizon: int, *, sells: bool = False, **how: ob
 
 
 def test_the_signal_figures_match_ones_worked_out_by_hand() -> None:
-    """One bar ahead from the next open, 100: the close two bars on, and how far both bars went.
+    """From the next bar's open to the open two bars on, and how far price went on the way.
 
-    ====  ======  ===========  ========  =======
-    bar   signal  change       highest   lowest
-    ====  ======  ===========  ========  =======
-    0     yes     102: +2%     103: +3%  98: -2%
-    1             101: +1%     103: +3%  98: -2%
-    2     yes     104: +4%     106: +6%  96: -4%
-    3             99: -1%      106: +6%  96: -4%
-    4             101: +1%     102: +2%  99: -1%
-    ====  ======  ===========  ========  =======
+    ====  ======  =============  ===========  ===========
+    bar   signal  opens          highest      lowest
+    ====  ======  =============  ===========  ===========
+    0     yes     100, 102: +2%  103: +3%     98: -2%
+    1             100, 101: +1%  103: +3%     98: -2%
+    2     yes     100, 104: +4%  106: +6%     96: -4%
+    3             100, 99: -1%   107.05: +7%  96.95: -3%
+    4             100, 101: +1%  101: +1%     94.26: -6%
+    ====  ======  =============  ===========  ===========
 
-    Bars 5 and 6 have no close two bars on.
+    The highest after bar 4 is the open it ends at. Bars 5 to 7 have no open two bars on. The
+    prices after bars 2 to 4 are multiples of what they start at: 102, 101 and 106.08.
     """
     bars = _days(
         [
             (100, 100, 100),
             (101, 99, 100),
             (103, 98, 102),
-            (101, 99, 101),
-            (106, 96, 104),
-            (102, 99, 99),
-            (101, 100, 101),
-        ]
+            (102, 100, 101),
+            (1.06 * 102, 0.96 * 102, 104),
+            (1.04 * 102, 104, 105),
+            (101, 0.99 * 101, 101),
+            (108, 107, 107),
+        ],
+        opens=[100, 100, 100, 102, 101, 1.04 * 102, 0.99 * 101, 1.01 * 1.04 * 102],
     )
-    moves = _moves(bars["ts"].iloc[[0, 2, 6]], bars, 1)
+    moves = _moves(bars["ts"].iloc[[0, 2, 6]], bars, 2)
     assert moves.measured.tolist() == [True, True, False]
-    row, average = queries.signal_summary(moves).iloc[-1], _average(bars, 1)
+    row, average = queries.signal_summary(moves).iloc[-1], _average(bars, 2)
 
-    assert row["count"] == 2 and row["apart"] == 2 and row["rises"] == 1.0
+    assert row["count"] == 2 and row["separate"] == 2 and row["rises"] == 1.0
     assert row["change"] == pytest.approx(0.03)  # (2 + 4) / 2
     # 1.96 standard errors: the deviation of 2 and 4 is √2, over √2 of them.
     assert row["change_error"] == pytest.approx(0.0196)
@@ -847,14 +1056,18 @@ def test_the_signal_figures_match_ones_worked_out_by_hand() -> None:
     # To buy, up is favorable: (3 + 6) / 2 over (2 + 4) / 2.
     assert (row["mfe"], row["mae"]) == pytest.approx((0.045, 0.03))
     assert row["edge"] == pytest.approx(1.5)
-    assert (average["mfe"], average["mae"]) == pytest.approx((0.20 / 5, 0.13 / 5))
-    assert average["edge"] == pytest.approx(20 / 13)
+    rose = [0.03, 0.03, 0.06, 1.06 * 102 / 101 - 1, 0.01]
+    fell = [0.02, 0.02, 0.04, 1 - 0.96 * 102 / 101, 1 - 0.99 * 101 / (1.04 * 102)]
+    assert (average["mfe"], average["mae"]) == pytest.approx((sum(rose) / 5, sum(fell) / 5))
+    assert average["edge"] == pytest.approx(sum(rose) / sum(fell))
     # Both signals went 1.5 times as far up as down, so nothing says the ratio could be another.
     assert row["edge_error"] == pytest.approx(0.0, abs=1e-12)
     # To sell, down is, and nothing else changes.
-    sell, usual = queries.signal_summary(moves, sells=True).iloc[-1], _average(bars, 1, sells=True)
+    sell, usual = queries.signal_summary(moves, sells=True).iloc[-1], _average(bars, 2, sells=True)
     assert (sell["mfe"], sell["mae"]) == pytest.approx((0.03, 0.045))
-    assert sell["edge"] == pytest.approx(2 / 3) and usual["edge"] == pytest.approx(13 / 20)
+    assert sell["edge"] == pytest.approx(2 / 3) and usual["edge"] == pytest.approx(
+        1 / average["edge"]
+    )
     assert sell["change"] == row["change"] and sell["rises"] == row["rises"]
 
 
@@ -868,7 +1081,7 @@ def test_the_ratio_of_excursions_is_as_uncertain_as_its_draws_are_apart() -> Non
         bars = pd.DataFrame({"ts": ts, "open": 100.0, "close": 100.0})
         bars = bars.assign(high=100 * (1 + up), low=100 * (1 - down))
         row = queries.signal_summary(_moves(bars["ts"].iloc[: 2 * count - 1 : 2], bars, 1)).iloc[-1]
-        assert row["apart"] == count
+        assert row["separate"] == count
         ratios.append(row["edge"])
         said.append(row["edge_error"])
     assert np.mean(ratios) == pytest.approx(1.0, abs=0.01)
@@ -891,16 +1104,16 @@ def test_a_signal_the_bars_cannot_measure_is_kept_but_not_averaged() -> None:
 
 def test_bars_from_before_the_run_decided_are_not_compared_with() -> None:
     """A sim stores the history it warms up on; no signal was looked for there."""
-    calm, moved = (100.5, 99.5, 100.0), (110.0, 100.0, 110.0)
-    bars = _days([calm] * 14 + [moved] * 2 + [calm] * 10)
+    opens = [100.0] * 14 + [110.0] + [121.0] * 11
+    bars = _days([(price + 1, price - 1, price) for price in opens], opens)
     fired, since = bars["ts"].iloc[[4, 18]], bars["ts"][16]
 
-    # The two rises follow bars from before the run decided on any.
+    # The two rises are over before the first bar the run decided on.
     assert _average(bars, 1)["change"] > 0.005
     assert _average(bars, 1, since=since)["change"] == 0.0
     assert len(_moves(fired, bars, 1).rows) == 2
     assert _moves(fired, bars, 1, since=since).rows["ts"].tolist() == [fired.iloc[1]]
-    # Bar 16 is the first decided on, and it and all but the last two others are measured.
+    # Bar 16 is the first decided on, and it and all others but the last two are measured.
     assert _average(bars, 1, since=since)["count"] == 8
 
 
@@ -943,18 +1156,20 @@ def test_only_windows_that_share_no_bar_count() -> None:
         [True, False, False, True, False, True, False]
     )
 
-    bars = _days([(101, 99, 100 + day % 2) for day in range(60)])
+    bars = _days([(101, 99, 100)] * 60, opens=100 + np.arange(60) % 2)
     burst = queries.signal_summary(_moves(bars["ts"].iloc[10:20], bars, 24)).iloc[-1]
     # Ten signals that share their bars are one observation, which has no error to tell.
-    assert burst["count"] == 10 and burst["apart"] == 1 and np.isnan(burst["change_error"])
-    # One bar ahead, a window is the bar after the signal and the one that follows.
-    apart = queries.signal_summary(_moves(bars["ts"].iloc[10:20], bars, 1)).iloc[-1]
-    assert apart["apart"] == 5
-    two = _moves(bars["ts"].iloc[[0, 1, 24, 25]], bars, 24)
+    assert burst["count"] == 10 and burst["separate"] == 1 and np.isnan(burst["change_error"])
+    # One bar after each is a bar of its own; two bars are shared with the next signal.
+    for horizon, count in ((1, 10), (2, 5)):
+        apart = queries.signal_summary(_moves(bars["ts"].iloc[10:20], bars, horizon)).iloc[-1]
+        assert apart["separate"] == count
+    two = _moves(bars["ts"].iloc[[0, 1, 23, 24]], bars, 24)
     row = queries.signal_summary(two).iloc[-1]
-    assert row["apart"] == 2
     changes = two.changes[:, -1]
-    # One stands for three signals and the other for one: as sure as 4² / (3² + 1²) that count alike.
+    # Two do not overlap. One stands for three signals and the other for itself, so they are as
+    # sure as 4² / (3² + 1²) that count alike.
+    assert row["separate"] == pytest.approx(1.6)
     assert row["change_error"] == pytest.approx(1.96 * changes.std(ddof=1) / 1.6**0.5)
 
 
@@ -975,22 +1190,44 @@ def test_a_streak_of_signals_does_not_make_the_average_look_surer_than_it_is() -
     assert called <= 10  # 5 are expected
 
 
+def test_a_streak_beside_lone_signals_is_worth_few_of_them() -> None:
+    """Thirty windows that do not overlap, one of which stands for a hundred signals in a row."""
+    bars = _days([(102, 99, 100)] * 3_300, opens=100 + np.arange(3_300) % 3)
+    places = [*range(0, 2_900, 100), *range(3_000, 3_100)]
+    windows = _moves(bars["ts"].iloc[places], bars, 100)
+    worth = 129**2 / (29 + 100**2)
+    assert queries.signal_summary(windows)["separate"].iloc[-1] == pytest.approx(worth)
+    # One bar after each shares nothing.
+    assert queries.signal_summary(windows)["separate"].iloc[0] == 129
+    # The periods to compare are picked, and each judged, by the same count.
+    halves = queries.Periods(
+        "part", pd.DatetimeIndex(bars["ts"].iloc[[0, 2_950, 3_299]]), ["lone", "streak"]
+    )
+    everything = np.ones(len(places), dtype=bool)
+    assert queries.separate_by_period(windows, everything, halves).tolist() == [29, 1]
+
+
 def test_signals_that_stand_for_as_many_each_all_count() -> None:
-    bars = _days([(101, 99, 100 + day % 3) for day in range(400)])
+    bars = _days([(102, 99, 100)] * 400, opens=100 + np.arange(400) % 3)
     for places in (np.arange(0, 300, 7), np.arange(300)):  # apart, and on every bar
         moves = _moves(bars["ts"].iloc[places], bars, 5)
         row, changes = queries.signal_summary(moves).iloc[-1], moves.changes[:, -1]
-        assert row["apart"] == len(places) / (1 if places[1] > 5 else 6)
+        assert row["separate"] == len(places) / (1 if places[1] > 5 else 5)
         assert row["change_error"] == pytest.approx(
-            1.96 * changes.std(ddof=1) / np.sqrt(row["apart"])
+            1.96 * changes.std(ddof=1) / np.sqrt(row["separate"])
         )
+
+
+def _counted(observed: object) -> Callable[[queries.Periods], np.ndarray]:
+    """How many of the times ``observed`` each of some periods has."""
+    return lambda periods: np.bincount(periods.of(observed), minlength=len(periods.labels))
 
 
 def _periods(first: str, last: str, *observed: pd.DatetimeIndex) -> tuple[str, list[str]]:
     found = queries.calendar_periods(
         *(pd.Timestamp(ts, tz="UTC") for ts in (first, last)),
         "UTC",
-        pd.DatetimeIndex(np.concatenate(observed), tz="UTC"),
+        _counted(pd.DatetimeIndex(np.concatenate(observed), tz="UTC")),
         30,
     )
     assert len(found.edges) == max(len(found.labels), 1) + 1
@@ -1033,7 +1270,7 @@ def test_a_period_starts_at_midnight_where_the_reader_is(zone) -> None:
     """Havana sets its clocks back at midnight, onto the hour that ends the day before."""
     first, last = (pd.Timestamp(ts, tz="UTC") for ts in ("2026-06-10", "2026-12-20"))
     days = pd.date_range(first, last, freq="h")
-    periods = queries.calendar_periods(first, last, zone, days, 30)
+    periods = queries.calendar_periods(first, last, zone, _counted(days), 30)
     local = periods.edges.tz_convert(zone)
     assert local.strftime("%Y-%m").tolist() == [*periods.labels, "2027-01"]
     assert set(local.hour) == {0}
@@ -1054,48 +1291,54 @@ def _differences(
 
 
 def test_each_signal_is_added_up_against_the_average_known_by_then(monkeypatch) -> None:
-    """One bar ahead: the change after a bar is known two bars on.
+    """Two bars after: the change after a bar is known at the open three bars on.
 
     ====  ======  ===========================  ==================
     bar   change  known by then                less their average
     ====  ======  ===========================  ==================
     0     +1%     none
     1     +3%     none
-    2     +2%     bar 0: +1%                   +1%
-    3     -1%     bars 0 and 1: +2%            -3%
-    4     +6%     bars 0 to 2: +2%             +4%
+    2     +2%     none
+    3     -1%     bar 0: +1%                   -2%
+    4     +6%     bars 0 and 1: +2%            +4%
+    5     +1%     bars 0 to 2: +2%             -1%
     ====  ======  ===========================  ==================
     """
-    closes = [100, 100, 101, 103, 102, 99, 106]
-    bars = _days([(110, 90, close) for close in closes])
+    opens = [100, 100, 100, 101, 103, 1.02 * 101, 0.99 * 103]
+    opens += [1.06 * opens[5], 1.01 * opens[6]]
+    bars = _days([(110, 90, 100)] * 9, opens)
     monkeypatch.setattr(queries, "FEW_SIGNALS", 0.5)  # one bar is enough of an average
 
-    line, windows, until, enough = _differences(bars, [1, 2, 3, 4, 5], 1)
+    line, windows, until, enough = _differences(bars, [2, 3, 4, 5, 6], 2)
     assert until["count"].tolist() == [0, 1, 2, 3, 4]
     assert until["average"].tolist()[1:4] == pytest.approx([0.01, 0.02, 0.02])
-    # Bar 1 has nothing before it to be compared with, and bar 5 no close two bars on.
-    assert line["ts"].tolist() == bars["ts"].iloc[[2, 3, 4]].tolist()
-    assert line["difference"].tolist() == pytest.approx([0.01, -0.03, 0.04])
-    assert line["total"].tolist() == pytest.approx([0.01, -0.02, 0.02])
+    # Bar 2 has nothing before it to be compared with, and bar 6 no open two bars on.
+    assert line["ts"].tolist() == bars["ts"].iloc[[3, 4, 5]].tolist()
+    assert line["difference"].tolist() == pytest.approx([-0.02, 0.04, -0.01])
+    assert line["total"].tolist() == pytest.approx([-0.02, 0.02, 0.01])
 
-    edges = pd.DatetimeIndex(bars["ts"].iloc[[0, 3, 6]])
+    edges = pd.DatetimeIndex(bars["ts"].iloc[[0, 4, 8]])
     periods = queries.Periods("month", edges, ["early", "late"])
     rows = queries.period_differences(windows, until, enough, periods)
     assert rows.index.tolist() == ["early", "late", "All"]
     assert rows["count"].tolist() == [1, 2, 3]
-    assert rows["difference"].tolist() == pytest.approx([0.01, 0.005, 0.02 / 3])
-    # The windows of bars 3 and 4 share a bar, so they are one observation, and say no error.
-    assert rows["apart"].tolist() == [1, 1, 2] and np.isnan(rows["error"].iloc[1])
+    assert rows["difference"].tolist() == pytest.approx([-0.02, 0.015, 0.01 / 3])
+    # The windows of bars 4 and 5 share a bar, so they are one observation, and say no error.
+    assert rows["separate"].tolist() == pytest.approx([1, 1, 3**2 / (1 + 2**2)]) and np.isnan(
+        rows["error"].iloc[1]
+    )
 
 
 def test_a_periods_error_is_half_its_95_percent_interval() -> None:
     bars, _ = sample("run-signal-random")
     line, windows, until, enough = _differences(bars, np.arange(0, 8_000, 10), 5)
     first, last = bars["ts"].iloc[[0, -1]]
-    periods = queries.calendar_periods(first, last, "UTC", line["ts"], queries.FEW_SIGNALS)
+    periods = queries.calendar_periods(
+        first, last, "UTC", _counted(line["ts"]), queries.FEW_SIGNALS
+    )
     assert periods.unit == "month"
     rows = queries.period_differences(windows, until, enough, periods)
-    # Six bars each, ten apart: every signal is an observation of its own.
+    # Five bars each, ten apart: every signal is an observation of its own.
     by_period = line["difference"].groupby(periods.of(line["ts"]))
     expected = 1.96 * by_period.std() / np.sqrt(by_period.count())
     assert rows["error"].iloc[:-1].dropna().tolist() == pytest.approx(expected.tolist())
@@ -1155,7 +1398,7 @@ def test_what_happens_later_does_not_move_the_line_before(horizon) -> None:
     places = np.sort(np.random.default_rng(2).choice(3_900, 300, replace=False))
     whole, *_ = _differences(bars.head(4_000), places, horizon)
     for known in (1_500, 2_345, 3_001):
-        # Another future: prices double and stay there from this bar on.
+        # Another future: every bar from this one on is at twice the price.
         other = bars.head(4_000).copy()
         prices = ["open", "high", "low", "close"]
         other.loc[known:, prices] = 2 * other.loc[known:, prices]
@@ -1183,10 +1426,10 @@ def test_a_contract_change_is_in_no_average_a_signal_is_held_to() -> None:
 
 def test_signals_are_left_out_until_the_run_knows_its_average() -> None:
     bars = _days([(101, 99, 100)] * 200)
-    line, _, until, enough = _differences(bars, np.arange(0, 190, 2), 3)
-    # Thirty windows of four bars are 120 bars: as many windows have ended by bar 123.
-    assert until["count"][enough].iloc[0] == 121 and not enough[:62].any()
-    assert line["ts"].iloc[0] == bars["ts"][124]
+    line, _, until, enough = _differences(bars, np.arange(1, 190, 2), 3)
+    # Thirty windows of three bars are 90 bars: as many windows have ended by bar 93's open.
+    assert until["count"][enough].iloc[0] == 90 and not enough[:46].any()
+    assert line["ts"].iloc[0] == bars["ts"][93]
     assert queries.enough_before(until.assign(count=until["count"] / 7), 3, 7).tolist() == (
         enough.tolist()
     )
@@ -1235,9 +1478,7 @@ def _read_average(
     """The average bar of a run too long to hold, read from the reference's rows."""
     changes, fired = (pd.DatetimeIndex(ts, tz="UTC") for ts in (changes, fired))
     first, last = bars["ts"].iloc[0] if since is None else since, bars["ts"].iloc[-1]
-    params = queries.average_bar_params(
-        "run", "S", since, changes, horizon, timeframe, fired, every
-    )
+    params = queries.average_bar_params("run", "S", since, changes, horizon, fired, every)
     at = queries.bars_at_params("run", "S", first, last, timeframe)
     at = pd.DatetimeIndex(signal_reference.bars_at(bars, at)["ts"])
     drawn = queries.measure_windows(bars, at, changes, horizon, timeframe)
@@ -1261,7 +1502,7 @@ def test_a_long_runs_average_bar_is_the_one_measured_from_its_bars(every, sells)
     held_until = queries.average_until(every_bar, fired)
     lengths = queries.signal_lengths(horizon)
     assert read["change"].dropna().index.tolist() == lengths
-    # The first window ends with the 25th bar after the first decided on.
+    # The first window ends at the open of the 25th bar after the first decided on.
     assert held_until["count"].tolist()[:3] == [0, 2, 6]
     if every == 1:
         same = {"check_names": False, "check_dtype": False}
@@ -1296,7 +1537,7 @@ def test_bars_drawn_from_a_long_run_are_spread_over_its_trading_time() -> None:
 
 def test_an_average_over_some_bars_says_how_far_off_it_is() -> None:
     """Beside the average over every bar, counting from another bar each time."""
-    every, horizon, off, said = 7, 24, [], []
+    every, horizon, off, said = 7, 27, [], []
     lengths = queries.signal_lengths(horizon)
     for seed in range(12):
         move = np.random.default_rng(seed).normal(0, 0.001, 2_000)
@@ -1311,9 +1552,9 @@ def test_an_average_over_some_bars_says_how_far_off_it_is() -> None:
             off.append(read["change"] - exact["change"])
             said.append(read["change_error"])
     found, told = pd.DataFrame(off).pow(2).mean() ** 0.5 * 1.96, pd.DataFrame(said).mean()
-    assert (found / told)[[1, 12, 24]].tolist() == pytest.approx([1.0] * 3, abs=0.25)
-    # Six bars ahead is seven bars held: one window in seven has every bar in as many of them.
-    assert told[6] == 0 and found[6] < 0.2 * found[1]
+    assert (found / told)[[1, 27]].tolist() == pytest.approx([1.0] * 2, abs=0.25)
+    # Of windows of seven bars, one in seven has every bar in as many of them.
+    assert told[7] == 0 and found[7] < 0.2 * found[1]
 
 
 def test_the_average_bar_skips_more_bars_the_longer_the_run() -> None:
@@ -1329,11 +1570,11 @@ def test_the_average_bar_skips_more_bars_the_longer_the_run() -> None:
 
 
 def test_nothing_is_averaged_over_a_run_with_no_whole_window() -> None:
-    bars = _days([(101, 99, 100)] * 3)
+    bars = _days([(101, 99, 100)] * 4)
     read, until = _read_average(bars, 5, timeframe="D1", fired=bars["ts"])
     read = read.loc[queries.signal_lengths(5)]
-    assert read["count"].tolist() == [1, 0, 0] and read["change"].isna().tolist() == [0, 1, 1]
-    assert until["count"].tolist() == [0, 0, 0] and until["average"].isna().all()
+    assert read["count"].tolist() == [2, 1, 0] and read["change"].isna().tolist() == [0, 0, 1]
+    assert until["count"].tolist() == [0] * 4 and until["average"].isna().all()
     pd.testing.assert_frame_equal(
         until,
         queries.average_until(_every_window(bars, 5), pd.DatetimeIndex(bars["ts"])),
@@ -1450,62 +1691,63 @@ def test_a_futures_contract_change_is_not_a_move(change, rolled) -> None:
     bars = bars.assign(high=price + 10, low=price - 10)
     assert queries.contract_changes(bars["ts"], "XTAIFEX", rolled=rolled).tolist() == [change]
 
-    unaware, moves = _every_window(bars, 2).changes[:, -1], _every_window(bars, 2, [change])
-    # Bar 5 opens the next contract. The windows of bars 2 and 3 cross into it, both from a
-    # start bar before it; bar 4's starts at bar 5 itself.
-    assert unaware[[2, 3]].tolist() == pytest.approx([-0.0075] * 2)
-    assert moves.measured.tolist() == (
-        [True, True, False, False, True, True, True, False, False, False]
-    )
+    unaware, moves = _every_window(bars, 3).changes[:, -1], _every_window(bars, 3, [change])
+    # Bar 5 opens the next contract. The windows of bars 1 to 3 start before it and end at its open
+    # or later; bar 4's starts at bar 5 itself.
+    assert unaware[[1, 2, 3]].tolist() == pytest.approx([-0.0075] * 3)
+    assert moves.measured.tolist() == [True, *[False] * 3, True, True, *[False] * 4]
     assert np.isnan(moves.highs[~moves.measured, -1]).all()
     assert np.isnan(moves.lows[~moves.measured, -1]).all()
-    assert moves.changes[moves.measured, -1].tolist() == [0.0] * 5
+    assert moves.changes[moves.measured, -1].tolist() == [0.0] * 3
     # Signals and the average bar leave the same windows out.
-    kept = _moves(bars["ts"].iloc[[0, 2, 3]], bars, 2, calendar_id="XTAIFEX", rolled=rolled)
+    kept = _moves(bars["ts"].iloc[[0, 2, 3]], bars, 3, calendar_id="XTAIFEX", rolled=rolled)
     assert kept.measured.tolist() == [True, False, False]
     assert kept.rows["crosses"].tolist() == [False, True, True]
-    average = _average(bars, 2, calendar_id="XTAIFEX", rolled=rolled)
-    assert average["count"] == 5 and average["change"] == 0.0
+    average = _average(bars, 3, calendar_id="XTAIFEX", rolled=rolled)
+    assert average["count"] == 3 and average["change"] == 0.0
     # The next contract is 150 points lower, which is no adverse move: both went 10 either way.
     signals = queries.signal_summary(kept).iloc[-1]
     assert (signals["mfe"], signals["mae"]) == pytest.approx((10 / 20_000, 10 / 20_000))
     assert average["edge"] == pytest.approx(1.0)
-    assert -np.nanmin(_every_window(bars, 2).lows) > 150 / 20_000
+    assert -np.nanmin(_every_window(bars, 3).lows) > 150 / 20_000
     # Any other market's bars are one instrument throughout.
     assert queries.contract_changes(bars["ts"], "24/7", rolled=rolled).empty
 
 
 @pytest.mark.parametrize(
-    ("last_start", "freq", "timeframe", "crosses"),
+    ("last_start", "freq", "timeframe"),
     [
-        (_LAST_TRADE, "10min", "M10", True),  # the next contract's first bar
-        (_LAST_TRADE - pd.Timedelta(minutes=45), "h", "H1", True),  # on both contracts
-        (_LAST_TRADE - pd.Timedelta(minutes=10), "10min", "M10", False),  # ends as it changes
+        (_LAST_TRADE, "10min", "M10"),  # the next contract's first bar
+        (_LAST_TRADE - pd.Timedelta(minutes=45), "h", "H1"),  # on both contracts
+        (_LAST_TRADE - pd.Timedelta(minutes=10), "10min", "M10"),  # ends as it changes
     ],
 )
 def test_a_contract_change_at_the_newest_bar_is_not_a_move_either(
-    last_start, freq, timeframe, crosses
+    last_start, freq, timeframe
 ) -> None:
-    """No later bar shows when that one ends."""
+    """No later bar shows when that one ends. A window that goes on from it ends on the next
+    contract, whatever comes, and one that ends at its open does where the contract is new there."""
     ts = pd.date_range(end=last_start, periods=6, freq=freq)
-    price = np.where(np.arange(6) < 5, 20_000.0, 19_850.0 if crosses else 20_000.0)
+    new = last_start == _LAST_TRADE
+    price = np.where((np.arange(6) < 5) | (not new), 20_000.0, 19_850.0)
     bars = pd.DataFrame({"ts": ts, "open": price, "high": price, "low": price, "close": price})
+    bars.loc[5, ["low", "close"]] = 19_850.0
     changes = queries.contract_changes(bars["ts"], "XTAIFEX", rolled=False)
-    params = queries.signal_window_params("run", "S", ts, 2, timeframe)
+    params = queries.signal_window_params("run", "S", ts, 3, timeframe)
     for windows in (
-        queries.measure_windows(bars, ts, changes, 2, timeframe),
-        queries.read_windows(signal_reference.signal_windows(bars, params), changes, 2),
+        queries.measure_windows(bars, ts, changes, 3, timeframe),
+        queries.read_windows(signal_reference.signal_windows(bars, params), changes, 3),
     ):
-        assert windows.measured.tolist() == [True, True, not crosses, False, False, False]
-        assert windows.rows["crosses"].tolist()[2:4] == [crosses, crosses]
+        assert windows.measured.tolist() == [True, not new, *[False] * 4]
+        assert windows.rows["crosses"].tolist() == [False, new, True, True, not new, False]
         assert np.nanmax(abs(windows.changes)) == 0.0
     held = queries.signal_summary(
-        queries.measure_windows(bars, ts, changes, 2, timeframe), whole=True
+        queries.measure_windows(bars, ts, changes, 3, timeframe), whole=True
     )
-    read, _ = _read_average(bars, 2, changes=changes, timeframe=timeframe)
+    read, _ = _read_average(bars, 3, changes=changes, timeframe=timeframe)
     for average in (held, read):
-        assert average["change"].tolist() == [0.0, 0.0]
-        assert average["count"].tolist() == ([3, 2] if crosses else [4, 3])
+        assert average["change"].dropna().tolist() == [0.0] * 3
+        assert average["count"].tolist() == ([3, 2, 1] if new else [4, 3, 2])
 
 
 @pytest.mark.parametrize("rolled", [True, False])
@@ -1519,15 +1761,19 @@ def test_futures_bars_older_than_the_calendar_are_measured_without_its_changes(r
     assert moves.changes[:, -1].tolist() == [0.0] * 3
 
 
-@pytest.mark.parametrize("horizon", [1, 2, 3])
-def test_a_rolled_series_moves_are_the_librarys_where_bars_name_their_contract(horizon) -> None:
+@pytest.mark.parametrize("offset", [1, 2])
+def test_a_rolled_series_moves_are_the_librarys_where_bars_name_their_contract(offset) -> None:
     from tests.engine.test_futures_roll import NOV_ROLLED
 
     bars = NOV_ROLLED.rename_axis("ts").reset_index()
-    library = compute_signal_outcomes(bars["ts"].tolist(), NOV_ROLLED, max_periods=horizon)
-    library = library[library["bar_offset"] == horizon]
+    # A contract's last bar goes on to an open of the next one's, so no window ends there.
+    same = NOV_ROLLED["contract"].eq(NOV_ROLLED["contract"].shift(-1))
+    own = _to_next_open(NOV_ROLLED)[same.iloc[:-1]]
+    signals = bars["ts"][bars["ts"].shift(-1).isin(own.index)]
+    library = compute_signal_outcomes(signals.tolist(), own, max_periods=offset)
+    library = library[library["bar_offset"] == offset]
     changes = queries.contract_changes(bars["ts"], "XTAIFEX", rolled=True)
-    ours = _every_window(bars, horizon, changes)
+    ours = _every_window(bars, offset + 1, changes)
     known = ours.measured
 
     assert known.any() and bars["ts"][known].tolist() == library["ts"].tolist()
@@ -1605,11 +1851,11 @@ def test_run_info_rows_show_a_live_run_and_dash_what_is_missing() -> None:
         "Symbols": "AAA, BBB",
         "Timeframe": "H1",
         "Decides": "every bar",
-        "Bar Sessions": "Regular hours only",
-        "Data Source": queries.EMPTY,
-        "Data Source By Symbol": "BBB: other",
-        "Primary Subscriptions": queries.EMPTY,
-        "Check Interval": "every 30s",
+        "Bar sessions": "Regular hours only",
+        "Data source": queries.EMPTY,
+        "Data source by symbol": "BBB: other",
+        "Primary subscriptions": queries.EMPTY,
+        "Check interval": "every 30s",
         "Started": "2026-03-01 12:00:00 UTC",
         "Ended": queries.EMPTY,
         "Run ID": "r1",
@@ -1619,8 +1865,8 @@ def test_run_info_rows_show_a_live_run_and_dash_what_is_missing() -> None:
     backtest["poll_seconds"] = None
     backtest["ended_at"] = NOW
     rows = dict(queries.run_info_rows(backtest))
-    assert "Data Source By Symbol" not in rows
-    assert rows["Check Interval"] == queries.EMPTY
+    assert "Data source by symbol" not in rows
+    assert rows["Check interval"] == queries.EMPTY
     assert rows["Ended"] == "2026-03-01 12:00:00 UTC"
 
 
@@ -1671,7 +1917,7 @@ def test_run_info_rows_keep_the_values_of_subscription_objects() -> None:
         }
     )
 
-    assert dict(queries.run_info_rows(row))["Primary Subscriptions"] == (
+    assert dict(queries.run_info_rows(row))["Primary subscriptions"] == (
         "symbol=AAA timeframe=H1, symbol=BBB"
     )
 
@@ -1730,28 +1976,6 @@ def test_period_risk_matches_what_the_stored_summary_computes() -> None:
     assert risk["period_sortino"] == pytest.approx(stored.period_sortino)
     assert all(np.isnan(v) for v in queries.period_risk(curve.iloc[:1]).values())
     assert all(np.isnan(v) for v in queries.period_risk(curve.assign(equity=0.0)).values())
-
-
-def test_equity_result_measures_return_against_the_accounts_first_equity() -> None:
-    ts = pd.date_range("2026-01-01", periods=4, freq="h", tz="UTC")
-    curve = queries.with_drawdown(pd.DataFrame({"ts": ts, "equity": [100.0, 120.0, 90.0, 110.0]}))
-
-    result = queries.equity_result(curve, 100.0)
-
-    assert result == {
-        "total_return": pytest.approx(0.10),
-        "net_pnl": pytest.approx(10.0),
-        "max_drawdown": pytest.approx(-0.25),
-    }
-    # The base is the account's own first point, not the first row loaded.
-    assert queries.equity_result(curve, 80.0)["net_pnl"] == pytest.approx(30.0)
-    for unknown in (None, float("nan"), 0.0, -5.0):
-        result = queries.equity_result(curve, unknown)
-        assert np.isnan(result["total_return"]) and np.isnan(result["net_pnl"])
-        assert result["max_drawdown"] == pytest.approx(-0.25)
-    empty = queries.equity_result(curve.iloc[0:0], 100.0)
-    assert set(empty) == {"total_return", "net_pnl", "max_drawdown"}
-    assert all(np.isnan(value) for value in empty.values())
 
 
 def test_the_bar_window_reaches_back_to_a_position_still_open() -> None:
@@ -2183,7 +2407,7 @@ def test_version_differences_list_only_what_differs_with_the_code_revision_first
 
     assert queries.version_differences(this, same) == []
     assert queries.version_differences(this, other) == [
-        ("Code Revision", "sha256:aaaa", "sha256:bbbb"),
+        ("Code revision", "sha256:aaaa", "sha256:bbbb"),
         ("params.lookback", "20", "30"),
         ("params.stop", queries.EMPTY, "1"),
     ]
@@ -2193,7 +2417,7 @@ def test_differing_code_revisions_are_shortened_to_be_read_side_by_side() -> Non
     this, other = (_version_run("sha256:" + digit * 64, {}) for digit in "ab")
 
     assert queries.version_differences(this, other) == [
-        ("Code Revision", "sha256:" + "a" * 12, "sha256:" + "b" * 12)
+        ("Code revision", "sha256:" + "a" * 12, "sha256:" + "b" * 12)
     ]
 
 
@@ -2202,7 +2426,7 @@ def test_a_run_without_version_settings_is_compared_by_its_code_revision_only() 
     new = _version_run("sha256:aaaa", {"params": {"lookback": 20}})
 
     assert queries.version_differences(old, new) == [
-        ("Code Revision", queries.EMPTY, "sha256:aaaa")
+        ("Code revision", queries.EMPTY, "sha256:aaaa")
     ]
     assert queries.version_differences(old, old) == []
 
@@ -2234,15 +2458,15 @@ def test_environment_differences_cover_mode_window_source_broker_and_cash() -> N
         "Mode",
         "Start",
         "End",
-        "Data Source",
-        "Data Source By Symbol",
+        "Data source",
+        "Data source by symbol",
         "Broker",
-        "Initial Cash",
+        "Initial cash",
     ]
     assert shown["Mode"] == ("sim", "backtest")
-    assert shown["Initial Cash"] == ("USD-main: 100,000.00 USD", "USD-main: 1,000,000.00 USD")
+    assert shown["Initial cash"] == ("USD-main: 100,000.00 USD", "USD-main: 1,000,000.00 USD")
     assert shown["Broker"] == ("paper-broker", queries.EMPTY)
-    assert shown["Data Source By Symbol"] == (queries.EMPTY, "ETHUSDT: other")
+    assert shown["Data source by symbol"] == (queries.EMPTY, "ETHUSDT: other")
 
 
 def test_identical_environments_have_no_differences() -> None:
@@ -2253,7 +2477,7 @@ def test_identical_environments_have_no_differences() -> None:
     # The account list is part of the environment.
     assert [row[0] for row in queries.environment_differences(run, cash, run, cash.head(1))] == [
         "Account",
-        "Initial Cash",
+        "Initial cash",
     ]
 
 
@@ -2326,7 +2550,11 @@ def test_deployment_filters_only_account_and_mode_before_limiting_and_sampling()
     assert "sp.initial_cash" in runs and "m.initial_cash" in samples
     assert samples.count("e.account_id = m.account_id") == 2
     assert "generate_series" in samples and "interval '24 hours'" in samples
-    assert "UTC" in samples and "/ 365" not in samples and "8760 hours" in samples
+    # Every day of a run, however long: a stretch left out would read as one day's change.
+    days = (
+        "generate_series( date_trunc('day', m.first_ts, 'UTC'), date_trunc('day', latest.ts, 'UTC')"
+    )
+    assert days in samples
     # One run more than the limit is read, which tells a cut history from a full one.
     assert samples.startswith(" + 1 )")
 
@@ -2445,9 +2673,97 @@ def test_deployment_result_measures_every_run_against_the_first_runs_capital() -
     # Run a +100, run b −300, run c has not moved: −200 on 1,000 of initial capital.
     assert result["net_pnl"] == pytest.approx(-200)
     assert result["total_return"] == pytest.approx(-0.2)
-    # Each UTC day's last cumulative P&L gives daily changes of +100, −300 and 0.
-    assert result["period_sharpe"] == pytest.approx(-200 / 3 / np.std([100, -300, 0], ddof=1))
-    assert result["period_sortino"] == pytest.approx(-200 / 3 / np.sqrt(30000))
+    # Each run's daily returns are on its own equity: +10% and −6%. What a run starts with is no
+    # return: not the 5,000 of run b, and not the only point of run c.
+    daily = np.array([0.1, -0.06])
+    assert result["period_sharpe"] == pytest.approx(daily.mean() / daily.std(ddof=1))
+    assert result["period_sortino"] == pytest.approx(daily.mean() / np.sqrt(0.06**2 / 2))
+    assert result["risk_returns"] == 2
+
+
+@pytest.mark.parametrize(("step", "gap"), [("D", 0), ("D", 1), ("7D", 0)])
+@pytest.mark.parametrize("continued", [False, True])
+def test_a_restart_adds_no_return_of_its_own(step, gap, continued) -> None:
+    """A run on daily or weekly bars has one point a bar, so a later run's first is alone."""
+    moves = [0.02, -0.01, 0.04, 0.03]
+    bar = pd.Timedelta(step if step[0].isdigit() else f"1{step}")
+    first = pd.Timestamp("2026-01-05", tz="UTC")
+    left = [100.0, 102.0, 102.0 * 0.99]
+    if continued:
+        # From the equity and the bar the first run ended on, as ``save_run_continuation`` writes.
+        opening, start = left[-1], first + 2 * bar - pd.Timedelta(microseconds=1)
+        times = [start, *(first + (3 + gap + number) * bar for number in range(2))]
+    else:
+        opening = 100.0
+        times = [first + (3 + gap + number) * bar for number in range(3)]
+    taken = [opening, opening * 1.04, opening * 1.04 * 1.03]
+    rows = pd.DataFrame(
+        {
+            "run_id": ["a"] * 3 + ["b"] * 3,
+            "continued_from": [None] * 3 + ["a" if continued else None] * 3,
+            "started_at": [first] * 3 + [first + 3 * bar] * 3,
+            "ended_at": pd.NaT,
+            "ts": [first, first + bar, first + 2 * bar, *times],
+            "equity": left + taken,
+        }
+    )
+    result = queries.deployment_result(*queries.deployment_history(rows))
+    returns = np.array(moves)
+    assert result["risk_returns"] == 4
+    assert result["period_sharpe"] == pytest.approx(returns.mean() / returns.std(ddof=1))
+
+
+def test_the_bar_a_run_took_over_on_and_decided_again_is_no_return() -> None:
+    bar = pd.Timestamp("2026-01-05", tz="UTC")
+    times = [bar - pd.Timedelta(microseconds=1), bar, bar + pd.Timedelta(days=1)]
+    daily = pd.DataFrame({"ts": times, "equity": [100.0, 100.0, 104.0]})
+    assert queries.daily_risk(daily)["risk_returns"] == 1
+
+
+def _single_run(equity: list[float]) -> pd.DataFrame:
+    """A run with an equity point at the start of its first day, then one near each day's end."""
+    first = pd.Timestamp("2026-01-05", tz="UTC")
+    ts = [first, *(first + pd.Timedelta(hours=23 + 24 * day) for day in range(len(equity) - 1))]
+    return pd.DataFrame(
+        {
+            "run_id": "a",
+            "continued_from": None,
+            "started_at": first,
+            "ended_at": pd.NaT,
+            "ts": ts,
+            "equity": equity,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("equity", "returns"),
+    [
+        # Doubling and halving: a fixed capital would count 100, −100, 100 as the same size.
+        ([100.0, 200.0, 100.0, 150.0, 90.0], 4),
+        # Bankrupt on the third day, whatever the equity does after it.
+        ([100.0, 120.0, 90.0, -10.0, 50.0], 2),
+        ([100.0, 0.0, 0.0], 0),
+    ],
+)
+def test_a_deployment_of_one_run_has_that_runs_own_ratios(equity, returns) -> None:
+    rows = _single_run(equity)
+    deployment = queries.deployment_result(*queries.deployment_history(rows))
+    own = queries.backtest_result(rows[["ts", "equity"]], equity[0], equity[-1], None)
+    for name in ("period_sharpe", "period_sortino", "risk_returns"):
+        assert deployment[name] == pytest.approx(own[name], nan_ok=True)
+    assert own["risk_returns"] == returns
+
+
+def test_what_a_bankrupt_run_lost_stays_lost_after_a_redeploy() -> None:
+    rows = _single_run([100.0, 110.0, 99.0, -20.0])
+    later = pd.Timedelta(days=5)
+    again = rows.assign(run_id="b", started_at=rows["started_at"] + later, ts=rows["ts"] + later)
+    curve, runs = queries.deployment_history(pd.concat([rows, again], ignore_index=True))
+    assert (curve["growth"].iloc[4:] == 0).all()
+    # The days up to it are all that has a return: +10% and −10%.
+    result = queries.deployment_result(curve, runs)
+    assert result["risk_returns"] == 2 and result["period_sharpe"] == pytest.approx(0)
 
 
 def _capital_change_rows() -> pd.DataFrame:
@@ -2578,9 +2894,10 @@ def test_deployment_daily_changes_skip_a_first_day_with_only_the_starting_point(
         }
     )
     result = queries.deployment_result(*queries.deployment_history(rows))
-    # Daily changes are +100 and −50; a zero for the starting day would lower both figures' spread.
-    assert result["period_sharpe"] == pytest.approx(25 / np.std([100, -50], ddof=1))
-    assert result["period_sortino"] == pytest.approx(25 / np.sqrt(1250))
+    # Two daily returns; a zero for the starting day would lower both figures' spread.
+    daily = np.array([0.1, 1050 / 1100 - 1])
+    assert result["period_sharpe"] == pytest.approx(daily.mean() / daily.std(ddof=1))
+    assert result["period_sortino"] == pytest.approx(daily.mean() / np.sqrt(daily[1] ** 2 / 2))
 
 
 def test_buckets_start_where_time_bucket_puts_them() -> None:
@@ -2735,40 +3052,76 @@ def test_backtest_ratios_come_from_daily_returns_of_the_whole_run() -> None:
     assert result["period_sharpe"] > 0.3 and result["period_sortino"] > 0.3
     assert result["max_drawdown"] == -0.05
     assert result["total_return"] == pytest.approx(minutes["equity"].iloc[-1] / 1e6 - 1)
-    # Without a stored drawdown, the daily closes give one.
+    # The daily closes would give a smaller one, so without a stored drawdown there is none.
     unstored = queries.backtest_result(daily, 1e6, minutes["equity"].iloc[-1], None)
-    assert result["max_drawdown"] != unstored["max_drawdown"]
+    assert np.isnan(unstored["max_drawdown"])
     # Return is the latest equity point's, not the last daily sample's.
     assert queries.backtest_result(daily.iloc[:-1], 1e6, 1.5e6, None)["total_return"] == 0.5
 
 
 def test_ratios_annualize_daily_figures_by_the_trading_days_of_the_runs_calendars() -> None:
-    info = pd.DataFrame(
-        {"primary_subscriptions": [[{"calendar_id": "XTAIFEX"}, {"calendar_id": "SIFMA_US"}]]}
-    )
-    assert queries.days_per_year(queries.run_calendars(info)) == 252
+    assert queries.days_per_year(["XTAIFEX", "SIFMA_US"]) == 252
     # A market open every day gives the run a daily return every day of the year.
     assert queries.days_per_year(["XTAIFEX", "24/7"]) == 365
     assert queries.days_per_year([]) is None
     daily = {"period_sharpe": 0.1, "period_sortino": 0.2}
-    assert queries.annualized(daily, 252) == pytest.approx(
+    exchange = queries.return_period(
+        subscriptions(("H1", "XTAIFEX"), ("M5", "XNYS"), ("D1", "XTAIFEX"))
+    )
+    assert (exchange.unit, exchange.per_year, exchange.fewest) == ("day", 252, 60)
+    assert queries.annualized(daily, exchange) == pytest.approx(
         {"sharpe": 0.1 * np.sqrt(252), "sortino": 0.2 * np.sqrt(252)}
     )
-    assert all(np.isnan(v) for v in queries.annualized(daily, None).values())
+    unknown = queries.return_period(subscriptions(("H1", None)))
+    assert unknown.per_year is None and unknown.unknown == "No trading calendar recorded"
+    assert all(np.isnan(v) for v in queries.annualized(daily, unknown).values())
     # Under sixty days both are withheld, and one place says so.
-    assert queries.annualized(daily | {"risk_days": 60}, 252)["sharpe"] > 0
-    assert queries.too_few_days(60) is None and queries.too_few_days(None) is None
-    assert all(np.isnan(v) for v in queries.annualized(daily | {"risk_days": 59}, 252).values())
-    assert queries.too_few_days(59) == "59 days, needs 60"
-    assert queries.too_few_days(1) == "1 day, needs 60"
+    assert queries.annualized(daily | {"risk_returns": 60}, exchange)["sharpe"] > 0
+    few = queries.annualized(daily | {"risk_returns": 59}, exchange)
+    assert all(np.isnan(v) for v in few.values())
+    assert queries.too_few_returns(60, exchange) is None
+    assert queries.too_few_returns(None, exchange) is None
+    assert queries.too_few_returns(59, exchange) == "59 days, needs 60"
+    assert queries.too_few_returns(1, exchange) == "1 day, needs 60"
+    # A deployment whose runs trade by different years has no one of them, whichever is chosen.
+    mixed = queries.return_period(subscriptions(("H1", "XTAIFEX"), ("H1", "24/7")))
+    assert mixed.per_year is None and "different number of days" in mixed.unknown
+    assert np.isnan(queries.annualized(daily, mixed)["sharpe"])
+    assert queries.too_few_returns(10, mixed) is None
     # The days a ratio rests on: daily returns after the first point, or daily P&L changes.
     times = pd.date_range("2026-11-01", periods=5, freq="D", tz="UTC")
     curve = pd.DataFrame({"ts": times, "equity": [100.0, 101, 99, 102, 103]})
-    assert queries.backtest_result(curve, 100.0, 103.0, None)["risk_days"] == 4
+    assert queries.backtest_result(curve, 100.0, 103.0, None)["risk_returns"] == 4
     runs = curve.assign(run_id="r", started_at=times[0], ended_at=pd.NaT, initial_cash=100.0)
     runs["continued_from"] = None
     result = queries.deployment_result(*queries.deployment_history(runs))
-    assert result["risk_days"] == 4
+    assert result["risk_returns"] == 4
+
+
+@pytest.mark.parametrize(
+    ("timeframe", "days", "per_year", "short"),
+    [("W1", 7, 52, "29 weeks, needs 30"), ("MN1", 30, 12, "29 months, needs 30")],
+)
+def test_weekly_and_monthly_returns_are_annualized_as_what_they_are(
+    timeframe, days, per_year, short
+) -> None:
+    """A run on such bars has no equity from one day to the next, whatever its market trades."""
+    moves = np.random.default_rng(0).normal(0.01, 0.02, 104)
+    ts = pd.date_range("2024-01-01", periods=105, freq=f"{days}D", tz="UTC")
+    curve = pd.DataFrame({"ts": ts, "equity": 100 * np.cumprod(np.r_[1, 1 + moves])})
+    result = queries.backtest_result(curve, 100.0, curve["equity"].iloc[-1], None)
+    period = queries.return_period(subscriptions((timeframe, "24/7")))
+    assert result["risk_returns"] == 104
+    expected = moves.mean() / moves.std(ddof=1) * np.sqrt(per_year)
+    assert queries.annualized(result, period)["sharpe"] == pytest.approx(expected)
+    assert queries.too_few_returns(29, period) == short
+    assert queries.too_few_returns(30, period) is None
+    # Neither other lengths over a day nor a mix of lengths has one number of returns a year.
+    for mixed in ([timeframe, "H1"], ["W2"], ["D3"]):
+        period = queries.return_period(subscriptions(*((each, "24/7") for each in mixed)))
+        assert np.isnan(queries.annualized(result, period)["sharpe"])
+        # And no number of them would do, so none is asked for.
+        assert queries.too_few_returns(10, period) is None
 
 
 def test_buckets_are_fixed_lengths_in_seconds_whatever_the_session_time_zone() -> None:
@@ -2852,6 +3205,6 @@ def test_the_console_session_reads_in_utc(monkeypatch) -> None:
         def cursor(self):
             return Cursor()
 
-    monkeypatch.setattr(psycopg2, "connect", lambda dsn: Connection())
+    monkeypatch.setattr(psycopg2, "connect", lambda dsn, **params: Connection())
     db._connect("dbname=fake")
     assert "SET TIME ZONE 'UTC'" in executed

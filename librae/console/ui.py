@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+from streamlit.delta_generator import DeltaGenerator
 
 from librae.console import queries, tz
 
@@ -72,29 +73,105 @@ def few_note(finding: str, detail: str) -> None:
     st.html(f'<p class="few-note"><strong>{escape(finding)}</strong> {escape(detail)}</p>')
 
 
+@dataclass(frozen=True)
+class Finding:
+    """What the figures under a heading say, on the line below it: the finding, then what adds to
+    it, ``more``, muted. All of it is muted where the figures cannot tell (``clear`` False).
+    ``explanation`` is its hover text."""
+
+    text: str
+    more: str = ""
+    clear: bool = True
+    explanation: str = ""
+
+
+def finding_line(line: str | Finding) -> str:
+    """The line itself, as HTML; a plain string is a finding with nothing to add."""
+    said = line if isinstance(line, Finding) else Finding(line)
+    if not said.text:
+        return ""
+    more = f'<span class="more">{escape(said.more)}</span>' if said.more else ""
+    unsure = "" if said.clear else " unsure"
+    text = hint(said.text, said.explanation) if said.explanation else escape(said.text)
+    return f'<p class="section-line{unsure}">{text}{more}</p>'
+
+
+def finding(line: str | Finding) -> None:
+    """The line on its own, below a heading that shares its row with a control."""
+    st.html(finding_line(line))
+
+
+def loading(text: str) -> str:
+    """A box, as HTML, that holds a page's height while what goes there is read."""
+    return f'<div class="loading" role="status"><p class="measuring">{escape(text)}</p></div>'
+
+
+# Brings the chosen card into view, clear of the row's edge fades, once the row shows it: only
+# along the row, so that the page stays where the reader left it.
+_SHOW_CHOSEN = """<script>
+(() => {
+  const until = performance.now() + 3000;
+  const look = () => {
+    const row = document.querySelector(".st-key-librae_strategy_cards");
+    const card = row && row.querySelector('[class*="st-key-librae_cardbox_%s"] .is-selected');
+    if (!card) {
+      if (performance.now() < until) requestAnimationFrame(look);
+      return;
+    }
+    const [seen, box] = [row.getBoundingClientRect(), card.getBoundingClientRect()];
+    const [before, after] = [box.left - seen.left - 56, box.right - seen.right + 56];
+    if (before < 0) row.scrollBy(before, 0);
+    else if (after > 0) row.scrollBy(after, 0);
+  };
+  requestAnimationFrame(look);
+})();
+</script>"""
+
+
+def show_chosen_card(place: str) -> None:
+    """Scroll the row of cards to the chosen one, at ``place`` in it (``mode_index``).
+
+    The browser runs it again only for another place, so a refresh leaves a row that the reader
+    has scrolled alone.
+    """
+    st.html(_SHOW_CHOSEN % place, unsafe_allow_javascript=True)
+
+
 def section_header(
     title: str,
-    note: str = "",
+    line: str | Finding = "",
     *,
     inline: bool = False,
     level: int = 2,
-    under: str = "",
     explanation: str = "",
 ) -> None:
-    """A section's heading and, muted beside it, what it covers.
+    """A heading and, under it, one line on what is below: a chart's or a table's finding.
 
-    ``inline`` sizes it to its text, for a heading that shares a row with a control. ``level`` is
-    3 for a section within another. ``under`` is a line below the heading, in the same
-    element, and ``explanation`` its hover text.
+    How to read it and what its marks mean is the title's hover text, ``explanation``, so nothing
+    is written beside or below a chart. ``inline`` sizes it to its text, for a heading that shares
+    a row with a control. ``level`` is 3 for a section within another.
     """
     heading = hint(title, explanation) if explanation else escape(title)
     st.html(
-        f'<div class="section-heading{" inline" if inline else ""}">'
-        f"<h{level}>{heading}</h{level}>"
-        f"<span>{escape(note)}</span></div>"
-        + (f'<p class="section-line">{escape(under)}</p>' if under else ""),
+        f'<div><div class="section-heading{" inline" if inline else ""}">'
+        f"<h{level}>{heading}</h{level}></div>{finding_line(line)}</div>",
         width="content" if inline else "stretch",
     )
+
+
+# Whether the reader has the tables below the charts open: one choice for all of them, kept while
+# another signal, strategy or run is shown.
+_TABLES_KEY = "librae_tables_open"
+
+
+def _open_tables(key: str) -> None:
+    st.session_state[_TABLES_KEY] = st.session_state[key]
+
+
+def folded_table(key: str) -> DeltaGenerator:
+    """Where a table goes that only has the figures of the chart right above it."""
+    st.session_state[key] = st.session_state.get(_TABLES_KEY, False)
+    return st.expander("Table", key=key, type="compact", on_change=_open_tables, args=(key,))
 
 
 def tip(summary: str, *bullets: str) -> str:
@@ -104,9 +181,9 @@ def tip(summary: str, *bullets: str) -> str:
     about 60 characters or fewer, no trailing period, then at most three bullets, the most
     important first; no paragraphs. Where the marker sits follows three tiers:
     ``label_hint`` for a KPI tile, ``hint`` for an
-    inline label, ``plain_hint`` for a status chip or chart element. A table header and a
-    widget label keep Streamlit's own help marker, which cannot be restyled; ``figure_table``'s
-    headers are inline labels.
+    inline label, ``plain_hint`` for a status chip or chart element. ``style.css`` gives a
+    metric's and a widget label's ``help=`` the first tier's marker. A table header keeps
+    Streamlit's own, which cannot be restyled; ``figure_table``'s headers are inline labels.
     """
     return "\n".join([summary, *(f"\u2022 {bullet}" for bullet in bullets)])
 
@@ -206,8 +283,8 @@ def field(label: str, value: str, *, stacked: bool = False, explanation: str | N
 def control_label(text: str, explanation: str | None = None) -> None:
     """The label of a control drawn beside it, at the size every field label has.
 
-    ``explanation`` adds a dotted underline with the help on hover: Streamlit hides a widget's own ``help=`` with its
-    collapsed label.
+    ``explanation`` adds a dotted underline with the help on hover: Streamlit hides a
+    widget's own ``help=`` with its collapsed label.
     """
     label = escape(text) if explanation is None else hint(text, explanation)
     st.html(f'<span class="field-label">{label}</span>', width="content")
@@ -220,6 +297,21 @@ def control_note(text: str, explanation: str | None = None) -> None:
     """
     note = escape(text) if explanation is None else hint(text, explanation)
     st.html(f'<span class="field-note">{note}</span>', width="content")
+
+
+def number_format(most: int, *columns: pd.Series) -> str:
+    """The format of a table's numbers: the fewest decimals, ``most`` or fewer, that show each."""
+    known = pd.concat(columns).dropna().astype(float)
+    exact = known.round(most)
+    decimals = next((n for n in range(most) if (known.round(n) == exact).all()), most)
+    return f"%,.{decimals}f"
+
+
+def price_format(*columns: pd.Series) -> str:
+    """``number_format`` of prices, with no more decimals than the price chart gives them."""
+    known = pd.concat(columns).dropna().astype(float)
+    smallest = known.abs().min() if len(known) else 0
+    return number_format(2 if smallest >= 10 else 4 if smallest >= 0.1 else 8, *columns)
 
 
 def list_heading(title: str, count: int) -> None:
@@ -272,10 +364,10 @@ def card_help(card: pd.Series, *, figures: bool = True) -> str | None:
         runs = _card_runs(card)
         blank = card.get("deployment_note")
         if isinstance(blank, str):
-            return help_tip(name, f"Total Return and Equity: blank, as {blank}")
+            return help_tip(name, f"Total return and Equity: blank, as {blank}")
         return help_tip(
             name,
-            f"Total Return: since the deployment started{since}, "
+            f"Total return: since the deployment started{since}, "
             f"over {runs} run{'s' if runs != 1 else ''}",
             "Equity: starting capital + net P&L over the same runs, unrealized included",
         )
@@ -298,7 +390,7 @@ def strategy_card(card: pd.Series, *, selected: bool, figures: bool = True) -> s
     ``card`` is one row of ``queries.strategy_cards``, with a sim or live card's return and
     equity over its deployment (``queries.with_deployment_returns``). The name takes the card's width
     and wraps to a second line, even inside one long word (``card_help`` carries what
-    still does not fit). Total Return, the only coloured figure, and Equity are labelled
+    still does not fit). Total return, the only coloured figure, and Equity are labelled
     rows, a dash where there is no equity yet; ``figures`` False leaves both out. The footer
     holds one tag, a polling run's state or else the mode, which the list's filter names for
     every card, then, muted, ``card_notes``, which wrap between notes.
@@ -318,7 +410,7 @@ def strategy_card(card: pd.Series, *, selected: bool, figures: bool = True) -> s
         equity = '<span class="card-equity none">\u2014</span>'
     rows = (
         '<div class="card-figures">'
-        f'<div class="card-row"><span class="card-label">Total Return</span>{total_return}</div>'
+        f'<div class="card-row"><span class="card-label">Total return</span>{total_return}</div>'
         f'<div class="card-row"><span class="card-label">Equity</span>{equity}</div></div>'
     )
     notes = card_notes(card)
@@ -353,7 +445,7 @@ def run_summary(rows: list[list[tuple[str, ...]]]) -> None:
     what it leaves out, or why there is none.
     """
     st.html(
-        '<div class="kpis" aria-label="Performance Summary">'
+        '<div class="kpis" aria-label="Performance summary">'
         + "".join(
             '<div class="kpi-row">'
             + "".join(
@@ -371,24 +463,23 @@ def run_summary(rows: list[list[tuple[str, ...]]]) -> None:
 
 @dataclass(frozen=True)
 class Figure:
-    """A table figure with a muted note after it, coloured by ``tone`` (``gain`` or ``loss``)."""
+    """A cell of a table of figures, with a muted note after it. ``clear`` sets it heavier, as the
+    one kind of figure in the table that can be read as a difference."""
 
     value: str
     note: str = ""
-    tone: str = ""
+    clear: bool = False
 
 
 def figure_table(
     columns: list[str],
     rows: list[list[str | Figure]],
     *,
-    answer: int,
     chosen: int | None = None,
     hints: dict[str, str] | None = None,
 ) -> None:
     """A small table of figures read as text: a row label, then one figure per column.
 
-    ``answer`` is the column the table is read for, set heavier than the ones that support it;
     ``chosen`` is the row the charts beside the table follow. ``hints`` defines columns by name,
     shown on hover, focus or touch. A data grid would hide columns behind a scroll of its own.
     """
@@ -399,7 +490,7 @@ def figure_table(
     )
     body = "".join(
         f"<tr{' class=chosen' if index == chosen else ''}>"
-        + "".join(_figure(cell, column, answer) for column, cell in enumerate(row))
+        + "".join(_figure(cell, column) for column, cell in enumerate(row))
         + "</tr>"
         for index, row in enumerate(rows)
     )
@@ -408,14 +499,13 @@ def figure_table(
     )
 
 
-def _figure(cell: str | Figure, column: int, answer: int) -> str:
+def _figure(cell: str | Figure, column: int) -> str:
     figure = cell if isinstance(cell, Figure) else Figure(cell)
     note = f'<span class="note"> {escape(figure.note)}</span>' if figure.note else ""
     text = f"{escape(figure.value)}{note}"
     if column == 0:
         return f'<th scope="row">{text}</th>'
-    classes = " ".join(filter(None, ("answer" if column == answer else "", figure.tone)))
-    return f"<td{f' class={chr(34)}{classes}{chr(34)}' if classes else ''}>{text}</td>"
+    return f"<td{' class=clear' if figure.clear else ''}>{text}</td>"
 
 
 # A line's leading label: up to 24 characters ending in a colon that is followed by a space,
@@ -437,7 +527,7 @@ def strategy_description(text: str) -> None:
     """
     body = "\n".join(_description_line(line) for line in text.strip().split("\n"))
     st.html(
-        f'<section class="description" aria-label="Strategy Description"><p>{body}</p></section>'
+        f'<section class="description" aria-label="Strategy description"><p>{body}</p></section>'
     )
 
 

@@ -181,7 +181,9 @@ def check(cursor: object, case: Case, seed: int) -> int:
     drawn = read(queries.BARS_AT, queries.bars_at_params(RUN, SYMBOL, first, last, case.timeframe))
     drawn = queries.measure_windows(held, pd.DatetimeIndex(drawn["ts"]), changes, *how)
 
-    params = queries.average_bar_params(RUN, SYMBOL, since, changes, *how, fired, case.every)
+    params = queries.average_bar_params(
+        RUN, SYMBOL, since, changes, case.horizon, fired, case.every
+    )
     ahead, until = queries.read_average_bar(
         read(queries.AVERAGE_BAR, params, ["length", "before"]),
         drawn,

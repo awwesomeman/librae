@@ -48,10 +48,10 @@ def test_deployment_marks_changes_only_and_emphasizes_settings() -> None:
     assert settings["kind"] == "Settings change"
     assert settings["width"] > image["width"] == 1
     assert settings["color"] != image["color"] == "#8a9aa4"
-    assert image["lines"][:2] == [
-        "Config aaaaaaaa → aaaaaaaa",
-        "Image sha256:111111111111 → sha256:222222222222",
-    ]
+    # Only what differs is listed, however the two are shortened.
+    assert image["lines"][0] == "Image sha256:111111111111 → sha256:222222222222"
+    assert image["lines"][1].startswith("Start ")
+    assert settings["lines"][0] == "Version Unversioned → v1"
     assert image["lines"][-2].startswith("End ")
     assert image["lines"][-1] == "Return -2.00%"
     assert settings["lines"][-1] == "Return +5.00%"
@@ -573,8 +573,8 @@ def test_a_zoomable_chart_asks_for_its_view_and_keeps_it_on_new_bars(monkeypatch
     assert charts.requested_view({"from": "x"}) is None
 
 
-def _played(*steps: tuple[str, object]) -> tuple[list[dict], list[list[float]]]:
-    """What the chart script sends for these steps, and the bars in view after each."""
+def _drawn(*steps: tuple[str, object]) -> dict:
+    """What the chart script does for these steps, as ``chart_harness.js`` prints it."""
     node = shutil.which("node")
     if node is None:
         pytest.skip("needs node")
@@ -585,8 +585,13 @@ def _played(*steps: tuple[str, object]) -> tuple[list[dict], list[list[float]]]:
         text=True,
         check=True,
     )
-    result = json.loads(done.stdout)
-    return result["sent"], result["ranges"]
+    return json.loads(done.stdout)
+
+
+def _played(*steps: tuple[str, object]) -> tuple[list[dict], list[list[float]]]:
+    """What the chart script sends for these steps, and the bars in view after each."""
+    done = _drawn(*steps)
+    return done["sent"], done["ranges"]
 
 
 def _hours(first: str, count: int) -> pd.DataFrame:
@@ -675,6 +680,61 @@ def test_bars_that_arrive_during_a_drag_are_drawn_once_it_ends() -> None:
     assert ranges[3:] == [[0, 40], [-5, 35], [235, 275]]
 
 
+def test_the_signal_chart_goes_back_to_where_it_opened() -> None:
+    opened = _signals_spec(_hours("2026-03-02", 120))
+    sent, ranges = _played(("render", opened), ("view", [60, 100]), ("button", "latest"))
+    assert ranges[0] == ranges[-1] == [79.5, 119.5] and sent == [sent[0]]
+
+    # Dragged so far that its bars are no longer loaded, it asks for them.
+    earlier = _signals_spec(_hours("2026-02-01", 100))
+    lazy = opened["lazy"] | {"request": None}
+    away = earlier | {"lazy": lazy}
+    first, last = lazy["opens"]
+    sent, _ = _played(("render", opened), ("render", away), ("button", "latest"))
+    assert (sent[-1]["from"], sent[-1]["to"]) == (first, last)
+    answer = opened | {"lazy": lazy | {"request": sent[-1]}}
+    _, ranges = _played(
+        ("render", opened), ("render", away), ("button", "latest"), ("render", answer)
+    )
+    assert ranges[-1] == [80, 119]
+
+
+def test_a_few_candles_are_not_drawn_as_blocks() -> None:
+    no_fills = pd.DataFrame(columns=["ts", "price", "label"])
+    candles = charts.candles_with_markers(_hours("2026-03-02", 5), no_fills)
+    assert _drawn(("render", candles))["options"]["timeScale"]["maxBarSpacing"] == 40
+    # A curve is as wide as its chart, however few its points.
+    curve = charts.lines(pd.DataFrame({"ts": [NOW], "pnl": [1.0]}), {"pnl": "P&L"})
+    assert "maxBarSpacing" not in _drawn(("render", curve))["options"]["timeScale"]
+
+
+@pytest.mark.parametrize(
+    ("values", "latest"),
+    [
+        ([0.0, 12_500.25], "12,500"),
+        ([-4_000.0, 35.5], "36"),
+        ([0.0, 35.5], "35.50"),
+        ([0.0], "0.00"),
+    ],
+)
+def test_a_curve_of_thousands_is_labelled_without_cents(values, latest) -> None:
+    ts = pd.date_range(NOW, periods=len(values), freq="D")
+    curve = charts.lines(pd.DataFrame({"ts": ts, "pnl": values}), {"pnl": "P&L"})
+    assert f"P&L <b>{latest}</b>" in _drawn(("render", curve))["readout"]
+
+
+def test_the_lines_on_the_deployment_chart_are_in_its_legend_once() -> None:
+    times = pd.date_range(NOW, periods=4, freq="D")
+    spec = charts.lines(pd.DataFrame({"ts": times, "pnl": 1.0}), {"pnl": "P&L"})
+    kinds = ("Settings change", "Version update", "Version update")
+    spec["boundaries"] = [
+        {"time": at, "kind": kind, "color": "#33454f", "width": 1, "lines": []}
+        for (at, _), kind in zip(spec["series"][0]["data"], kinds, strict=False)
+    ]
+    legend = _drawn(("render", spec))["legend"]
+    assert legend.count("Settings change") == legend.count("Version update") == 1
+
+
 def test_a_click_on_a_signals_mark_sends_its_time_and_the_span_last_asked_for() -> None:
     opened = _signals_spec(_hours("2026-03-02", 100))
     other, chosen = (mark["pick"] for mark in opened["markers"])
@@ -714,15 +774,42 @@ def test_an_average_is_drawn_in_the_form_asked_for_without_the_steps_that_have_n
     ratio = pd.Series([np.nan, 2.0, 1.5], index=[1, 2, 3])
     error = pd.Series([np.nan, 0.6, 0.4], index=[1, 2, 3])
     usual = pd.Series([1.0, 1.1], index=[1, 3])
-    fig = charts.signal_path(ratio, error, usual, form=".2f")
+    times = ["1 h", "2 h", "3 h"]
+    fig = charts.signal_path(ratio, error, usual, form=".2f", times=times)
     shade, dashed, line = fig.data
     assert list(line.x) == [2, 3] and list(shade.y) == pytest.approx([2.6, 1.9, 1.1, 1.4])
     assert dashed.line.dash == "dash" and list(dashed.y) == [1.0, 1.1]
+    said = ["2 bars (2 h)", "<br>95% range: 1.40 to 2.60"]
+    assert list(line.customdata[0]) == said and list(dashed.customdata[1]) == ["3 bars (3 h)", ""]
     assert "%{y:.2f}" in line.hovertemplate and fig.layout.yaxis.tickformat == ".2~f"
     # The axis holds the shade and the dashed line, not zero, and every step.
     low, high = fig.layout.yaxis.range
     assert 0.5 < low < 1.0 and high > 2.6
     assert list(fig.layout.xaxis.range) == [1, 3]
+    # It ends in a dot, filled only where the difference there is clear.
+    ends = [
+        charts.signal_path(ratio, error, usual, form=".2f", times=times, clear=clear).data[-1]
+        for clear in (True, False)
+    ]
+    assert [(*end.x, *end.y) for end in ends] == [(3, 1.5)] * 2
+    assert [end.marker.color for end in ends] == [line.line.color, "#ffffff"]
+
+
+@pytest.mark.parametrize(
+    ("last", "ticks"),
+    [
+        (1, [1]),
+        (2, [1, 2]),
+        (7, [1, 3, 5, 7]),
+        (11, [1, 5, 8, 11]),
+        (24, [1, 6, 12, 18, 24]),
+        (840, [1, 210, 420, 630, 840]),
+    ],
+)
+def test_the_bars_after_a_signal_are_marked_evenly_back_from_the_last(last, ticks) -> None:
+    line = pd.Series(1.0, index=range(1, last + 1))
+    fig = charts.signal_path(line, 0 * line, line, form=".2f", times=[""] * last)
+    assert list(fig.layout.xaxis.tickvals) == ticks
 
 
 _YEAR = (pd.Timestamp("2024-01-01", tz="UTC"), pd.Timestamp("2025-01-01", tz="UTC"))
@@ -734,6 +821,8 @@ _QUARTERS = pd.DataFrame(
         "difference": [0.01, -0.02],
         "error": [0.03, 0.01],
         "count": [40, 50],
+        "clear": [False, True],
+        "likely": ["-2.000% to +4.000%", "-3.000% to -1.000%"],
     },
     index=["2024 Q1", "2024 Q3"],
 )
@@ -750,6 +839,11 @@ def test_the_periods_bars_show_their_interval_under_the_same_dates_as_the_line()
     fig = charts.signal_periods(_QUARTERS, _YEAR, decimals=3, height=200)
     (bars,) = fig.data
     assert list(bars.y) == [0.01, -0.02] and list(bars.error_y.array) == [0.03, 0.01]
+    # What cannot be told from zero is paler than what can, and hovering gives the range.
+    pale, dark = bars.marker.color
+    assert pale.endswith(", 0.25)") and dark.startswith("#")
+    assert [row[1] for row in bars.customdata] == list(_QUARTERS["likely"])
+    assert "±" not in bars.hovertemplate
     assert pd.DatetimeIndex(bars.x).strftime("%Y-%m").tolist() == ["2024-02", "2024-08"]
     low, high = fig.layout.yaxis.range
     assert low < -0.03 and high > 0.04
@@ -780,3 +874,34 @@ def test_a_distribution_names_its_bars_and_outline_and_marks_what_lies_beyond() 
 
     alone = charts.signal_distribution(queries.distribution(signals, usual[:0]), compared=False)
     assert [each.name for each in alone.data] == ["With signal"]
+
+
+def test_exposure_lines_that_coincide_are_one_line_that_names_them_all() -> None:
+    def drawn(gross: list[float], net: list[float], largest: list[float]) -> list[str]:
+        ts = pd.date_range("2026-03-01", periods=len(gross), freq="h", tz="UTC")
+        frame = pd.DataFrame(
+            {"ts": ts, "gross_exposure": gross, "net_exposure": net, "concentration": largest}
+        )
+        spec = charts.exposure(frame)
+        return [] if spec is None else [series["name"] for series in spec["series"]]
+
+    assert drawn([0.0, 0.5], [0.0, 0.5], [0.0, 0.5]) == ["Gross = Net = Largest"]
+    assert drawn([0.0, 0.5], [0.0, -0.5], [0.0, 0.5]) == ["Gross = Largest", "Net"]
+    assert drawn([0.6, 0.5], [0.2, 0.1], [0.4, 0.3]) == ["Gross", "Net", "Largest"]
+    # Nothing was held at any of these closes, so there is nothing to draw.
+    assert drawn([0.0, 0.0], [0.0, 0.0], [0.0, 0.0]) == []
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "labels"),
+    [
+        (-0.04, 0.05, ["-4%", "-2.5%", "-1%", "-0.5%"]),
+        (-0.0012, 0.0004, ["-0.1%", "-0.05%"]),
+        (-3.2, 0.4, ["-300%", "-50%"]),
+    ],
+)
+def test_an_axis_writes_negative_numbers_as_the_tables_do(low, high, labels) -> None:
+    names = charts._hyphens(low, high)
+    assert {names[label.replace("-", "\u2212")] for label in labels} == set(labels)
+    assert len(names) < 300
+    assert charts._hyphens(0.0, high) == {}

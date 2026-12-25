@@ -10,6 +10,7 @@ own, so a refresh re-reads the status and leaves the rest of the page alone.
 from __future__ import annotations
 
 import functools
+import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -17,12 +18,15 @@ from html import escape
 from typing import Literal
 
 import pandas as pd
+import psycopg2
 import streamlit as st
 from psycopg2.errors import QueryCanceled
 from streamlit.delta_generator import DeltaGenerator
 
 from librae.console import db, queries, tz, ui
 from librae.core.run_config import HEARTBEAT_STALE_AFTER_POLLS
+
+_logger = logging.getLogger(__name__)
 
 REFRESH_ENV = "LIBRAE_CONSOLE_REFRESH_SECONDS"
 REFRESH_SECONDS = int(os.environ.get(REFRESH_ENV) or 30)
@@ -49,7 +53,9 @@ SIGNAL_HEAD_MODE_KEY = "librae_head_mode_signal"
 SIGNAL_RUN_KEY = "librae_signal_run_id"
 _PENDING_SIGNAL_KEY = "librae_pending_signal_run_id"
 _CARD_PICKED_KEY = "librae_card_picked"
-# The mode and run the signal page last drew, and what it holds of that run (``signals._Held``).
+# The mode and run each page last drew, and what the signal page holds of its run
+# (``signals._Held``).
+_STRATEGY_DRAWN_KEY = "librae_strategy_drawn"
 _SIGNAL_DRAWN_KEY = "librae_signal_drawn"
 SIGNAL_HELD_KEY = "librae_signal_held"
 
@@ -96,11 +102,20 @@ def sidebar() -> None:
         )
 
 
+def _why_unread(error: psycopg2.OperationalError) -> str:
+    if isinstance(error, QueryCanceled):
+        return "reading them took too long"
+    if isinstance(error, db.ConsoleBusy):
+        return "the console was busy with other reads"
+    return "the database did not answer or refused the connection"
+
+
 def says_when_unread(what: str) -> Callable:
-    """Make a part of a page say that ``what`` is missing when one of its reads times out.
+    """Make a part of a page say that ``what`` is missing, why, and what the reader can do, when
+    one of its reads times out or gets no answer.
 
     The rest of the page still draws. It goes under ``st.fragment``, which would show the
-    timeout as a program error.
+    failure as a program error.
     """
 
     def decorate(draw: Callable) -> Callable:
@@ -108,8 +123,12 @@ def says_when_unread(what: str) -> Callable:
         def drawn(*args: object, **kwargs: object) -> object:
             try:
                 return draw(*args, **kwargs)
-            except QueryCanceled:
-                st.error(f"{what} are not shown: reading them took too long.")
+            except psycopg2.OperationalError as error:
+                _logger.warning("%s are not shown", what, exc_info=True)
+                st.error(
+                    f"{what} are not shown: {_why_unread(error)}. "
+                    "Press Refresh, or reload the page, to try again."
+                )
                 return None
 
         return drawn
@@ -191,6 +210,8 @@ def _strategy_cards(mode: str, name_key: str, run_key: str, *, signal: bool) -> 
                     # The button covers the card, so a name the card may cut is its hover text.
                     help=ui.card_help(card, figures=not signal),
                 )
+    for index in cards.index[cards["strategy_name"] == chosen]:
+        ui.show_chosen_card(f"{mode}_{index}")
 
 
 @dataclass(frozen=True)
@@ -211,10 +232,11 @@ class Header:
 
 # A sim or live strategy's cards and Deployment group count its deployment's runs instead.
 _RUN_COUNT = ui.tip(
-    "Every run of this strategy in this mode that you can choose",
+    "The recent runs of this strategy in this mode",
     "Its deployment can count fewer: only the runs its results chain together",
     "Not chained: runs before a change in starting capital, or without equity",
 )
+_SIGNAL_RUN_COUNT = ui.tip("The recent runs of this strategy in this mode that have signals")
 
 
 def _read_signal_page(run_id: str | None) -> None:
@@ -246,18 +268,18 @@ def run_selectors(*, signal: bool = False) -> Header | None:
     """
     name_key, run_key = (SIGNAL_NAME_KEY, SIGNAL_RUN_KEY) if signal else (STRATEGY_KEY, RUN_KEY)
     strategies = cleared = None
+    pending_key = _PENDING_SIGNAL_KEY if signal else _PENDING_RUN_KEY
+    drawn_key = _SIGNAL_DRAWN_KEY if signal else _STRATEGY_DRAWN_KEY
+    asked = st.session_state.get(pending_key) or st.session_state.get(run_key)
+    drawn = st.session_state.pop(drawn_key, None)
+    if drawn is not None and drawn != (st.session_state.get(MODE_KEY), asked):
+        # Streamlit leaves the last run's header in place until this one's is drawn.
+        strategies, cleared = st.container(key="librae_strategies"), st.empty()
+        cleared.html(ui.loading("Reading the run…"))
     if signal:
-        asked = st.session_state.get(_PENDING_SIGNAL_KEY) or st.session_state.get(run_key)
-        drawn = st.session_state.pop(_SIGNAL_DRAWN_KEY, None)
-        if drawn is not None and drawn != (st.session_state.get(MODE_KEY), asked):
-            # Streamlit leaves the last run's header in place until this one's is drawn.
-            strategies, cleared = st.container(key="librae_strategies"), st.empty()
-            with cleared, st.spinner("Reading the run…"):
-                _read_signal_page(asked)
-        else:
-            _read_signal_page(asked)
+        _read_signal_page(asked)
     runs = db.query(queries.SIGNAL_RUNS if signal else queries.RUNS, (queries.RECENT_RUNS,))
-    pending = st.session_state.pop(_PENDING_SIGNAL_KEY if signal else _PENDING_RUN_KEY, None)
+    pending = st.session_state.pop(pending_key, None)
     if pending is not None:
         match = runs[runs["run_id"] == pending]
         if not match.empty:
@@ -312,10 +334,10 @@ def run_selectors(*, signal: bool = False) -> Header | None:
     run_ids = shown["run_id"].tolist()
     with_timeframe = shown["timeframe"].nunique() > 1
     labels = {
-        row.run_id: f"started {tz.local(row.start):%Y-%m-%d %H:%M}"
-        + (f" \u00b7 {row.timeframe}" if with_timeframe else "")
-        + f" \u00b7 {_version_text(row.strategy_version)}"
-        for row in shown.itertuples()
+        row["run_id"]: run_when(row)
+        + (f" \u00b7 {row['timeframe']}" if with_timeframe else "")
+        + f" \u00b7 {version_text(row['strategy_version'])}"
+        for _, row in shown.iterrows()
     }
     duplicate_labels = pd.Series(labels, dtype=str).duplicated(keep=False)
     for run_id in duplicate_labels[duplicate_labels].index:
@@ -326,11 +348,10 @@ def run_selectors(*, signal: bool = False) -> Header | None:
         m for m in modes if m in set(runs.loc[runs["strategy_name"] == strategy, "mode"])
     ]
     head_widget = SIGNAL_HEAD_MODE_KEY if signal else STRATEGY_HEAD_MODE_KEY
-    if signal:
-        chosen = st.session_state[run_key]
-        st.session_state[_SIGNAL_DRAWN_KEY] = (st.session_state.get(MODE_KEY), chosen)
-        if chosen != asked:  # as another mode's, or on the first visit
-            _read_signal_page(chosen)
+    chosen = st.session_state[run_key]
+    st.session_state[drawn_key] = (st.session_state.get(MODE_KEY), chosen)
+    if signal and chosen != asked:  # as another mode's, or on the first visit
+        _read_signal_page(chosen)
     panel = (cleared or st).container(key="librae_detail")
     with panel:
         title = st.container(key="librae_strategy_head")
@@ -372,8 +393,12 @@ def run_selectors(*, signal: bool = False) -> Header | None:
                         width=340,
                     )
                     ui.control_note(
-                        f"{len(run_ids)} runs",
-                        _RUN_COUNT if mode in ("sim", "live") and not signal else None,
+                        f"{len(run_ids)} to choose from",
+                        _SIGNAL_RUN_COUNT
+                        if signal
+                        else _RUN_COUNT
+                        if mode in ("sim", "live")
+                        else None,
                     )
     return Header(panel, title, controls, facts)
 
@@ -413,7 +438,15 @@ def equity_drawdowns(
     return pd.concat(found[1:] or found, ignore_index=True)
 
 
-def _version_text(version: object) -> str:
+def run_when(run: pd.Series) -> str:
+    """How a list tells a run from others of its strategy: when a sim or live run started, or
+    when a backtest was run. A backtest's recorded start is the first bar of its data."""
+    if run["mode"] == "backtest":
+        return f"ran {tz.local(run['run_at']):%Y-%m-%d %H:%M}"
+    return f"started {tz.local(queries.started(run.to_frame().T).iloc[0]):%Y-%m-%d %H:%M}"
+
+
+def version_text(version: object) -> str:
     """A run's version as a run-list label: ``version`` and its code, or ``unversioned``."""
     code = queries.version_code(version)
     return "unversioned" if code is None else f"version {code}"
@@ -533,19 +566,23 @@ def read_at(states: pd.DataFrame) -> pd.Timestamp:
 
 
 def as_of(ts: object) -> None:
-    """Caption a page with the time of its newest data; only the overview, which has no header."""
+    """Caption the overview, which has no run's header, with the time of its newest equity point
+    and of this read. Not the point's age: that grows while the markets are closed."""
     if ts is None or pd.isna(ts):
         st.caption("No data yet.")
         return
     stamp = pd.Timestamp(ts)
-    current = now()
     st.html(
         '<div class="data-timestamp">'
         + ui.hint(
-            f"Latest Data {queries.format_age(current - stamp)} ago",
-            ui.tip("Newest equity update across all runs", f"At: {tz.label(stamp)}"),
+            f"Newest equity point {tz.local(stamp):%Y-%m-%d %H:%M}",
+            ui.tip(
+                "Latest bar for which a run shown here recorded equity",
+                "Does not move while the markets are closed",
+                "Updated, in the table: when a run last reported, bar or not",
+            ),
         )
-        + f"<span>Checked {tz.label(current, '%H:%M:%S')}</span></div>"
+        + f"<span>Checked {tz.label(now(), '%H:%M:%S')}</span></div>"
     )
 
 
@@ -721,7 +758,7 @@ def freshness_line(run_id: str, mode: str) -> None:
         check_tip = ui.tip(
             "Latest bar the strategy evaluated",
             f"Bar start: {tz.label(decision)}",
-            "Resulting orders: see Positions and Runtime Events",
+            "Resulting orders: see Positions and Runtime events",
         )
     elif db.query(queries.RUN_ACCOUNTS, (run_id,)).empty:
         last_check = "No signal check yet"
@@ -772,6 +809,18 @@ def data_gaps_line(run_id: str) -> None:
     label = f"Data: {len(gaps)} session{'s' if len(gaps) > 1 else ''} missing"
     meta = ui.hint(label, ui.tip(queries.DATA_GAP_NOTE, *listed))
     st.html(f'<div class="strategy-head-meta">{meta}</div>', width="content")
+
+
+def no_equity(run: pd.Series) -> None:
+    """Say that an account has no equity to show, and whether any may still come."""
+    if run["mode"] == "backtest":
+        st.info("This backtest stored no equity.")
+        return
+    state = db.query(queries.RUN_STATE, (run["run_id"],))
+    stopped = not state.empty and queries.is_stopped(
+        state["stopped_at"].iloc[0], state["last_heartbeat_at"].iloc[0]
+    )
+    st.info("This run stopped before it recorded any equity." if stopped else "No equity yet.")
 
 
 def _no_bars_tip(mode: str) -> str:
@@ -840,22 +889,24 @@ AUTO = "Auto"
 
 def resolution_control(key: str, options: list[str], auto: str) -> str:
     """A chart's resolution: Auto, which is ``auto``, or one of ``options`` the reader picks."""
-    ui.control_label(
-        "Bars",
-        ui.tip(
-            "Resolution the chart draws; the run's own bars are the finest",
-            f"{AUTO}: {auto}, chosen for what the chart shows",
-            "Each bar spans a UTC-aligned bucket",
-        ),
-    )
     st.session_state.setdefault(key, AUTO)
-    chosen = st.segmented_control(
-        "Bars",
-        [AUTO, *options],
-        key=key,
-        required=True,
-        label_visibility="collapsed",
-    )
+    # One item of the caller's row, so that the label wraps with its buttons.
+    with st.container(horizontal=True, vertical_alignment="center", gap="medium", width="content"):
+        ui.control_label(
+            "Bars",
+            ui.tip(
+                "Resolution the chart draws; the run's own bars are the finest",
+                f"{AUTO}: {auto}, chosen for what the chart shows",
+                "Each bar spans a UTC-aligned bucket",
+            ),
+        )
+        chosen = st.segmented_control(
+            "Bars",
+            [AUTO, *options],
+            key=key,
+            required=True,
+            label_visibility="collapsed",
+        )
     return auto if chosen in (None, AUTO) else chosen
 
 

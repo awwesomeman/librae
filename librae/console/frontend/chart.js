@@ -29,6 +29,8 @@
   const GLYPHS = { arrowUp: "▲", arrowDown: "▼", circle: "●", square: "■" };
   // Below this many pixels per bar, fill markers run together and only the held ribbon is drawn.
   const MIN_MARKER_SPACING = 5;
+  // The widest a candle's place gets: a run of a few bars would otherwise draw them as blocks.
+  const MOST_CANDLE_SPACING = 40;
   // A fill's text runs past its marker into the neighbouring bars, so it is drawn only when bars
   // are at least this wide.
   const MIN_TEXT_SPACING = 20;
@@ -100,8 +102,18 @@
     return 8;
   }
 
+  // Worked out once for a series, as every label asks for it.
   function precision(series) {
-    return series.percent ? 2 : precisionFor(series.data, series.type === "candlestick" ? 4 : 1);
+    series.digits ??= digitsOf(series);
+    return series.digits;
+  }
+
+  function digitsOf(series) {
+    if (series.percent) return 2;
+    if (series.type === "candlestick") return precisionFor(series.data, 4);
+    // Cents say nothing on a curve of an account's money that runs to thousands.
+    const most = series.data.reduce((largest, [, value]) => Math.max(largest, Math.abs(value)), 0);
+    return most >= 1_000 ? 0 : precisionFor(series.data, 1);
   }
 
   function format(series, value) {
@@ -219,6 +231,11 @@
     const position = current.position;
     if (position) {
       items.push(`<span><span class="mark" style="color:${position.color}">&#9548;</span>${escape(position.label)}</span>`);
+    }
+    // The kinds of change marked by a line, each once.
+    const kinds = new Map((current.boundaries ?? []).map(({ kind, color }) => [kind, color]));
+    for (const [kind, color] of kinds) {
+      items.push(`<span><span class="mark" style="color:${color}">&#9474;</span>${escape(kind)}</span>`);
     }
     legend.innerHTML = items.join("");
   }
@@ -748,7 +765,7 @@
         background: { type: "solid", color: "#ffffff" },
         textColor: "#47606d",
         fontFamily: 'Inter, system-ui, -apple-system, "Segoe UI", sans-serif',
-        fontSize: 12,
+        fontSize: 12.5,
         attributionLogo: true,
         panes: { separatorColor: "#e3e9ed" },
       },
@@ -756,6 +773,8 @@
       grid: { vertLines: { color: "#f1f4f6" }, horzLines: { color: "#f1f4f6" } },
       rightPriceScale: {
         borderColor: "#e3e9ed",
+        // A label at the top or the bottom edge is drawn whole or not at all.
+        entireTextOnly: true,
         // The names above and below the candles around a signal need room of their own.
         ...(spec.breaks && { scaleMargins: { top: 0.16, bottom: 0.16 } }),
       },
@@ -766,6 +785,7 @@
         // A chart that opens on its whole curve can hold more points than the default fit of
         // two per pixel: daily points across many runs, or years of daily buckets.
         ...(spec.boundaries || spec.fit_all ? { minBarSpacing: 0.001 } : {}),
+        ...(spec.series[0].type === "candlestick" && { maxBarSpacing: MOST_CANDLE_SPACING }),
       },
       crosshair: { mode: LWC.CrosshairMode.Normal },
       // A vertical swipe scrolls the page; a horizontal one pans the chart.
@@ -775,7 +795,7 @@
     if (document.fonts && document.fonts.load) {
       const created = chart;
       document.fonts.load("500 12px Inter").then(() => {
-        if (chart === created) chart.applyOptions({ layout: { fontSize: 12 } });
+        if (chart === created) chart.applyOptions({ layout: { fontSize: 12.5 } });
       });
     }
     for (const series of spec.series) {
@@ -788,8 +808,14 @@
     handles[0].api.attachPrimitive(gapBands);
     signalWindow = signalPrimitive();
     handles[0].api.attachPrimitive(signalWindow);
-    // The signals' chart has the page's own buttons to go to one.
-    document.getElementById("latest").hidden = Boolean(spec.breaks);
+    // The signals' chart opens around one of them, not on the newest bars, and reaches back a
+    // long way: it can show the bars loaded, not all there are.
+    const [latest, all] = [document.getElementById("latest"), document.getElementById("all")];
+    const signals = Boolean(spec.breaks);
+    latest.textContent = signals ? "Reset view" : "Latest";
+    latest.title = signals ? "Back to where the chart opened" : "Scroll to the newest data";
+    all.textContent = signals ? "Zoom out" : "All";
+    all.title = signals ? "Show every bar loaded so far, and load more" : "Fit all loaded data";
     chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
       placeMarkers();
       if (countsBars() && handles[0].data.length) lastReadout();
@@ -819,12 +845,13 @@
     // New bars for a zoomable chart can start elsewhere or have another step, so the view is
     // kept by its times: the reader's own, or the one a button asked for.
     const lazy = !fresh && spec.lazy && current.lazy;
-    const ends = lazy && countsBars() ? viewEnds() : null;
+    let ends = lazy && countsBars() ? viewEnds() : null;
     const answered = spec.lazy && spec.lazy.request && JSON.stringify([spec.lazy.request.from, spec.lazy.request.to]);
     if (flying && flying.key === answered) flying = null;
     let view = lazy ? viewTimes() : null;
     if (pendingView && pendingView.key === answered) {
       view = pendingView.view;
+      ends = null;
       pendingView = null;
     }
     current = spec;
@@ -910,6 +937,13 @@
   document.getElementById("latest").addEventListener("click", () => {
     if (!chart) return;
     const data = handles[0].data;
+    if (countsBars()) {
+      const [first, last] = current.lazy.opens;
+      if (!data.length) return;
+      if (data[0].time <= first && data[data.length - 1].time >= last) showOpening();
+      else ask([first, last], [first, last]);
+      return;
+    }
     const end = current.lazy && current.lazy.bounds[1];
     const view = current.lazy && viewTimes();
     if (view && end !== null && data.length && data[data.length - 1].time < end) {

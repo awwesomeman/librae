@@ -10,6 +10,8 @@ from collections.abc import Callable
 from datetime import date
 from html import unescape
 from pathlib import Path
+from types import SimpleNamespace
+from xml.etree.ElementTree import Element, fromstring
 
 import numpy as np
 import pandas as pd
@@ -21,7 +23,7 @@ from tests.console.signal_samples import RUNS, sample, with_signal_runs
 
 APP = Path(__file__).resolve().parents[2] / "librae" / "console" / "app.py"
 PAGES = ("runs", "strategy", "signal")
-SECTIONS = ("Performance", "Positions", "Runtime Events")
+SECTIONS = ("Performance", "Positions", "Runtime events")
 
 
 def _marks() -> pd.DataFrame:
@@ -52,7 +54,7 @@ def test_the_stylesheet_sets_type_only_from_the_scale_and_the_font_ships_inline(
     import re
     from pathlib import Path
 
-    from librae.console import ui
+    from librae.console import charts, ui
 
     css = (Path(ui.__file__).with_name("style.css")).read_text(encoding="utf-8")
     sizes = re.findall(r"(?<!-)font-size:\s*([^;}]+)", css)
@@ -60,6 +62,17 @@ def test_the_stylesheet_sets_type_only_from_the_scale_and_the_font_ships_inline(
     # Only the scale's own definitions (--fs-*: 24px) carry a literal size.
     assert len(scale) == len(sizes) and "font-size: var(--fs-body)" in css
     assert not re.search(r"font-size:\s*[\d.]+(px|rem|em)", css)
+    # The markup, the charts and the frame around them add no size of their own.
+    console = Path(ui.__file__).parent
+    literal = re.compile(r"font-size:\s*[\d.]+|font_size\s*=\s*[\d.]+|font=\{[^}]*\"size\": [\d.]")
+    for source in (*console.rglob("*.py"), *console.glob("frontend/*.*")):
+        assert not literal.search(source.read_text(encoding="utf-8")), source.name
+    label = re.search(r"--fs-label: ([\d.]+)px", css)[1]
+    assert float(label) == charts.TEXT_SIZE
+    frame = (console / "frontend" / "index.html").read_text(encoding="utf-8")
+    assert re.findall(r"font: \d+ ([\d.]+)px", frame) == [label]
+    script = (console / "frontend" / "chart.js").read_text(encoding="utf-8")
+    assert set(re.findall(r"fontSize: ([\d.]+)", script)) == {label}
     face = ui._font_face()
     assert face.startswith("@font-face { font-family: Inter;") and "base64," in face
     assert ui.THEME_DEFAULTS["STREAMLIT_THEME_FONT"].startswith("Inter,")
@@ -157,12 +170,10 @@ def test_strategy_sections_keep_account_data_and_charts_available(section, monke
     assert _title(app)
     assert app.dataframe or app.get("component_instance")
     if section == "Performance":
-        pos = next(c for c in app.caption if "open position" in c.value)
-        assert "this run's own equity, 113,200 USD" in pos.proto.help
+        assert "this run's own equity, 113,200 USD" in _finding(app, "Exposure").tip
         app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
         assert not app.exception
-        pos = next(c for c in app.caption if "open position" in c.value)
-        assert "this run's own equity, 25,000 USD" in pos.proto.help
+        assert "this run's own equity, 25,000 USD" in _finding(app, "Exposure").tip
 
 
 @pytest.mark.parametrize("signal", [False, True])
@@ -343,19 +354,19 @@ def test_settings_are_the_last_section_and_grouped(monkeypatch) -> None:
     app.radio(key=common.SECTION_KEY).set_value("Settings").run()
     assert not app.exception
     groups = _settings(app)
-    assert list(groups) == ["Run", "Params", "Execution Policy", "Risk Policy"]
+    assert list(groups) == ["Run", "Params", "Execution policy", "Risk policy"]
     assert groups["Run"]["Mode"] == "sim"
     assert groups["Run"]["Symbols"] == "BTCUSDT, ETHUSDT"
     assert groups["Run"]["Ended"] == "\u2014"
     assert groups["Params"]["bands.upper"] == "2"
-    assert groups["Risk Policy"]["max_position_weight"] == "0.5"
+    assert groups["Risk policy"]["max_position_weight"] == "0.5"
 
     app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY).set_value("backtest").run()
     app.radio(key=common.SECTION_KEY).set_value("Settings").run()
     assert not app.exception
     groups = _settings(app)
     assert list(groups) == ["Run", "Params"]
-    assert groups["Run"]["Check Interval"] == "\u2014"
+    assert groups["Run"]["Check interval"] == "\u2014"
 
 
 def test_a_long_settings_group_shows_its_head_and_folds_the_rest(monkeypatch) -> None:
@@ -473,7 +484,7 @@ def test_switching_sections_preserves_run_and_account_scope(monkeypatch) -> None
     app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY).set_value("backtest").run()
     app.segmented_control(key=common.ACCOUNT_KEY).set_value("USD-secondary").run()
     calls.clear()
-    app.radio(key=common.SECTION_KEY).set_value("Runtime Events").run()
+    app.radio(key=common.SECTION_KEY).set_value("Runtime events").run()
     assert not app.exception
     # The account is chosen once, in the header, whichever section shows.
     assert app.segmented_control(key=common.ACCOUNT_KEY).value == "USD-secondary"
@@ -542,6 +553,44 @@ def _figure_rows(app: AppTest) -> list[list[list[str]]]:
     ]
 
 
+def _findings(app: AppTest) -> list[SimpleNamespace]:
+    """Every heading's line and every line on its own, in page order: the heading's ``title``
+    (None on its own) and its hover ``about``, then the line's ``text``, its hover ``tip``, the
+    muted ``more``, and whether it is ``clear``."""
+
+    def hovered(node: Element | None) -> tuple[str | None, str]:
+        if node is None:
+            return None, ""
+        button, tip = node.find(".//button"), node.find(".//span[@role='tooltip']")
+        return (node if button is None else button).text, "" if tip is None else tip.text
+
+    lines = []
+    for element in app.get("html"):
+        body = element.proto.body
+        if '<div class="section-heading' in body or body.startswith('<p class="section-line'):
+            tree = fromstring(body)
+            line = tree if tree.tag == "p" else tree.find("p")
+            title, about = hovered(next((n for n in tree.iter() if n.tag in ("h2", "h3")), None))
+            text, tip = hovered(line)
+            lines.append(
+                SimpleNamespace(
+                    title=title,
+                    about=about,
+                    text=text or "",
+                    tip=tip,
+                    more="" if line is None else line.findtext("span[@class='more']", ""),
+                    clear=line is not None and "unsure" not in line.get("class"),
+                )
+            )
+    return lines
+
+
+def _finding(app: AppTest, title: str) -> SimpleNamespace:
+    """The line under the heading ``title``."""
+    (line,) = [line for line in _findings(app) if line.title == title]
+    return line
+
+
 def _page_text(app: AppTest) -> str:
     html = " ".join(e.proto.body for e in app.get("html"))
     return " ".join([html, *(c.value for c in app.caption)])
@@ -563,7 +612,7 @@ def _signal_page(monkeypatch, run_id: str, section: str = "Signals", **changes) 
         "import streamlit as st\n"
         "from librae.console import common\n"
         "from librae.console.views import signal\n"
-        # Once, as View Signals does: a card opened later stays open.
+        # Once, as View signals does: a card opened later stays open.
         "if not st.session_state.get('asked'):\n"
         f"    common.request_signal('{run_id}')\n"
         "st.session_state['asked'] = True\n"
@@ -604,21 +653,21 @@ def test_the_signal_page_prints_the_figures_the_queries_work_out(run_id, monkeyp
     )
 
     change, excursions = _figure_rows(app)
-    lengths = {"1 bar": 1, "6 bars": 6, "12 bars": 12, "24 bars": 24}
+    lengths = {"1 bar 1 h": 1, "6 bars 6 h": 6, "12 bars 12 h": 12, "24 bars 1 day": 24}
     assert [row[0] for row in change] == [row[0] for row in excursions] == list(lengths)
 
     def numbers(cells: list[str]) -> list[float]:
-        return [float(n) for n in re.findall(r"[-\d.]+", " ".join(cells).replace("−", "-"))]
+        return [float(n) for n in re.findall(r"[-\d.]+", " ".join(cells))]
 
     for moved, reached in zip(change, excursions, strict=True):
         want, usual = (rows.loc[lengths[moved[0]]] for rows in (summary, average))
-        figures = [want["change"], usual["change"], want["change"] - usual["change"]]
-        figures.append(want["change_error"])
+        difference, error = want["change"] - usual["change"], want["change_error"]
+        figures = [want["change"], usual["change"], difference - error, difference + error]
         assert numbers(moved[1:]) == pytest.approx([100 * f for f in figures], abs=0.0051)
-        figures = [100 * want["mfe"], 100 * want["mae"], want["edge"], want["edge_error"]]
-        assert numbers(reached[1:]) == pytest.approx([*figures, usual["edge"]], abs=0.0051)
-    text = unescape(_page_text(app))
-    assert f"{summary['rises'][24]:.0%} of the signals were followed by a rise" in text
+        ratio = [want["edge"] - want["edge_error"], want["edge"] + want["edge_error"]]
+        figures = [100 * want["mfe"], 100 * want["mae"], *ratio, usual["edge"]]
+        assert numbers(reached[1:]) == pytest.approx(figures, abs=0.0051)
+    assert f"• Rose after {summary['rises'][24]:.0%} of the signals" in unescape(_page_text(app))
 
 
 @pytest.mark.parametrize("run_id", ["run-signal-direction", "run-signal-rare", "run-signals"])
@@ -637,11 +686,11 @@ def test_a_run_too_long_to_hold_reads_the_same(run_id, monkeypatch) -> None:
     assert _page_text(long_chart) == _page_text(chart)
     assert _signal_chart(long_chart) == _signal_chart(chart)
     pd.testing.assert_frame_equal(_listed(long_chart), _listed(chart))
-    (change, excursions), (held_change, held_excursions) = _figure_rows(long), _figure_rows(held)
-    assert change == held_change
-    # The average bar's ratio is of a sample, whose own error widens the signals'.
-    apart = [[cell.split(" ±")[0] for cell in row] for row in excursions]
-    assert apart == [[cell.split(" ±")[0] for cell in row] for row in held_excursions]
+    tables, held_tables = _figure_rows(long), _figure_rows(held)
+    assert tables[:1] == held_tables[:1]
+    # The average bar's ratio is of a sample, whose own error widens the signals' range.
+    apart = [[row[:3] + row[4:] for row in each] for each in (*tables[1:], *held_tables[1:])]
+    assert apart[:1] == apart[1:]
     figures = [[json.loads(c.proto.spec) for c in app.get("plotly_chart")] for app in (long, held)]
     assert len(figures[0]) == len(figures[1])
     # The average bar's change is read at the lengths of the table alone, the signals' at each.
@@ -652,21 +701,30 @@ def test_a_run_too_long_to_hold_reads_the_same(run_id, monkeypatch) -> None:
         ]
         for each in figures
     )
-    assert ours == theirs and all(ours)
+    assert _lines(ours) == _lines(theirs) and [*map(bool, ours)] == [True] * len(ours)
+
+
+def _lines(figures: list[list[dict]]) -> list[list[tuple]]:
+    """What the traces draw, without the ranges their hover text gives."""
+    return [[(str(trace["x"]), str(trace["y"])) for trace in each] for each in figures]
 
 
 def test_a_long_runs_averages_say_what_they_are_taken_over(monkeypatch) -> None:
     monkeypatch.setattr(queries, "MOST_BARS", 1_000)
     monkeypatch.setattr(queries, "AVERAGE_BARS", 1_000)
+    # Its signals come in bunches: a quarter of them tells as much as 20 to 35 separate ones.
+    monkeypatch.setattr(queries, "FEW_SIGNALS", 20)
     app = _effectiveness_page(monkeypatch, "run-signal-volatility")
     text = unescape(_page_text(app))
     assert "• Worked out from one in every 7 bars" in text
     assert "• Worked out from a random sample of its bars" in text
-    assert "• All bars: with a signal or without, a random sample of them" in text
-    assert text.count("no clear difference<") == 2
+    assert "• Outline: all bars, with a signal or without, a random sample of them" in text
+    for title in ("Average price change", "Average MFE ÷ average MAE"):
+        line = _finding(app, f"{title} after a signal")
+        assert line.text.startswith("24 bars later: ") and "95% range " in line.more
     app.segmented_control(key="librae_signal_view").set_value("Over time").run()
     assert not app.exception
-    assert len(app.get("plotly_chart")) == 2 and len(_figure_rows(app)[0]) == 5
+    assert len(app.get("plotly_chart")) == 2 and len(_figure_rows(app)[0]) == 4
     assert "• Average bar: worked out from one in every 7 bars" in unescape(_page_text(app))
 
 
@@ -705,52 +763,66 @@ def test_an_average_over_some_bars_widens_the_interval_by_its_own_error(monkeypa
     monkeypatch.setattr(queries, "MOST_BARS", 1_000)
     monkeypatch.setattr(queries, "AVERAGE_BARS", 1_000)
     app = _effectiveness_page(monkeypatch, "run-signal-direction")
-    assert ", higher than after the average bar<" in _page_text(app)
+    assert _figure_rows(app)[0][-1][3].count("+") == 2
     db.backtest_query.clear()
     app = _effectiveness_page(monkeypatch, "run-signal-direction", AVERAGE_BAR=far_off)
-    assert "vs average bar, no clear difference<" in _page_text(app)
-    difference, error = (float(n) for n in re.findall(r"[\d.]+", _figure_rows(app)[0][-1][3]))
-    assert error > difference
+    low, high = _figure_rows(app)[0][-1][3].split(" to ")
+    assert low.startswith("-") and high.startswith("+")
     # The shade of the ratio has the same error as the line above it.
     ratio = next(c for c in app.get("plotly_chart") if "%{y:.2f}" in c.proto.spec)
     shade = json.loads(ratio.proto.spec)["data"][0]["y"]
     last = len(shade) // 2
-    assert f"± {(shade[last - 1] - shade[last]) / 2:.2f}" in _figure_rows(app)[1][-1][3]
+    assert f"{shade[last]:.2f} to {shade[last - 1]:.2f}" == _figure_rows(app)[1][-1][3]
 
 
-def test_the_signal_page_reads_the_interval_and_keeps_its_order(monkeypatch) -> None:
+def test_the_signal_page_says_what_it_finds_and_how_to_read_it_in_order(monkeypatch) -> None:
     app = _effectiveness_page(monkeypatch, "run-signal-direction")
     text = unescape(_page_text(app))
+    # The last row of each table has what the line above its chart says.
+    (_, change, every, _), (*_, edge, usual) = (table[-1] for table in _figure_rows(app))
     parts = [
         "strategy-title",
-        "= 1 day · 24-bar default: this run has closed no trades",
+        "= 1 day",
+        "Opens on 24 bars: this run has closed no trades",
         ">All 200 signals, 2026-01-04 to 2026-11-27<",
+        "price moves, not the strategy’s profit<",
         "Average price change after a signal",
-        "• ±: half the width of the 95% confidence interval",
-        "• Judge by the right end, the bars you chose; ",
-        "• The shade widens because price moves more over more bars, ",
-        ">Shaded: 95% confidence interval.<",
-        "MFE ÷ MAE after a signal",
-        "• The ratio, not the sizes, is compared: ",
+        f'>24 bars later: {change}<span class="more">95% range ',
+        f" · average bar {every}<",
+        "Average MFE ÷ average MAE after a signal",
+        "• The ratio is compared, not the sizes: ",
+        f'<span class="more">95% range {edge} · average bar {usual}<',
         "Distribution of price changes after a signal",
     ]
+    assert all(part in text for part in parts), [part for part in parts if part not in text]
     assert [text.find(part) for part in parts] == sorted(text.find(part) for part in parts)
-    assert all(part in text for part in parts)
-    # What the charts say in words is the last row of each table, and only that.
-    (*_, change), (*_, edge, usual) = (table[-1] for table in _figure_rows(app))
-    assert f">At 24 bars: {change}, higher than after the average bar<" in text
-    assert f">At 24 bars: MFE ÷ MAE {edge}, higher than the average bar’s {usual}<" in text
-    assert text.count("Shaded:") == 2 and "?" not in text
+    assert "?" not in text and "±" not in text
     assert len(app.get("plotly_chart")) == 3 and "left out" not in text
     # The page is not about the account, on its cards either.
-    assert "Total Return" not in text and "Equity" not in text
+    assert "Total return" not in text and "Equity" not in text
 
-    app = _effectiveness_page(monkeypatch, "run-signal-volatility")
-    text = unescape(_page_text(app))
-    # Larger moves both ways leave the ratio of the two where it was.
-    *_, edge, usual = _figure_rows(app)[1][-1]
-    assert "vs average bar, no clear difference<" in text
-    assert f"MFE ÷ MAE {edge} vs average bar {usual}, no clear difference<" in text
+
+def test_the_line_under_a_chart_gives_figures_and_no_verdict(monkeypatch) -> None:
+    """Whichever way the figures go, the reader is left to judge them."""
+    for run_id in ("run-signal-direction", "run-signal-volatility", "run-signal-random"):
+        app = _effectiveness_page(monkeypatch, run_id)
+        lines = [line for line in _findings(app) if line.title and "after a signal" in line.title]
+        assert len(lines) == 3
+        for line in lines:
+            assert re.search(r"[-+]?\d+\.\d+", line.text) and line.clear
+            said = f"{line.text} {line.more}".lower()
+            assert not re.search(r"higher|lower|can’t tell|favorable|clearly|likely", said)
+
+
+def test_a_range_that_leaves_out_zero_is_not_rounded_to_reach_it() -> None:
+    from librae.console.views import signals
+
+    assert signals._range(0.0022, 0.0056, 2) == "-0.34% to +0.78%"
+    assert signals._range(0.00031, 0.0003, 2) == "+0.001% to +0.061%"
+    assert signals._range(-0.00031, 0.0003, 2) == "-0.061% to -0.001%"
+    assert signals._range(0.0003, 0.0003, 2) == "0.00% to +0.06%"
+    assert signals._range(0.01, float("nan"), 2) == "–"
+    assert signals._edge_range(0.5, 0.8) == "0.00 to 1.30"  # a ratio is never below zero
 
 
 def test_a_rise_smaller_than_the_average_bars_is_not_called_a_fall(monkeypatch) -> None:
@@ -764,9 +836,9 @@ def test_a_rise_smaller_than_the_average_bars_is_not_called_a_fall(monkeypatch) 
     _sampled(monkeypatch, bars, **signals)
     app = _effectiveness_page(monkeypatch, "run-signal-random")
     (*_, (_, after, _, difference)), _ = _figure_rows(app)
-    assert after.startswith("+") and difference.startswith("−")
-    text = _page_text(app)
-    assert ", lower than after the average bar<" in text and "fall" not in text
+    assert after.startswith("+") and difference.count("-") == 2
+    line = _finding(app, "Average price change after a signal")
+    assert line.text == f"24 bars later: {after}"
 
 
 def test_only_the_chosen_length_decides_the_answer(monkeypatch) -> None:
@@ -775,11 +847,15 @@ def test_only_the_chosen_length_decides_the_answer(monkeypatch) -> None:
     app.number_input(key="librae_signal_after_run-signal-direction_BTCUSDT").set_value(200).run()
     assert not app.exception
     direction, _ = _figure_rows(app)
-    assert [row[0] for row in direction] == ["1 bar", "50 bars", "100 bars", "200 bars"]
-    difference, error = (float(n) for n in re.findall(r"[\d.]+", direction[0][3]))
-    assert difference > error  # one bar ahead, on its own, would be called a rise
-    assert ">At 200 bars: " in _page_text(app)
-    assert "vs average bar, no clear difference<" in _page_text(app)
+    lengths = ["1 bar 1 h", "50 bars 2.1 days", "100 bars 4.2 days", "200 bars 8.3 days"]
+    assert [row[0] for row in direction] == lengths
+    assert direction[0][3].count("+") == 2  # one bar ahead, on its own, would be called a rise
+    (_, change, _, _) = direction[-1]
+    assert f">200 bars later: {change}<" in _page_text(app)
+    # Only the lengths that differ are set heavier.
+    (table, *_) = [e.proto.body for e in app.get("html") if 'class="figures"' in e.proto.body]
+    clear = [" class=clear" in row for row in table.split("<tbody>")[1].split("</tr>")[:-1]]
+    assert clear == [row[3].count("+") == 2 for row in direction] and not clear[-1]
 
 
 def test_the_signals_are_measured_as_far_as_the_run_holds(monkeypatch) -> None:
@@ -789,15 +865,17 @@ def test_the_signals_are_measured_as_far_as_the_run_holds(monkeypatch) -> None:
     app = _effectiveness_page(monkeypatch, "run-signal-direction", SIGNAL_SYMBOLS=held)
     ahead = app.number_input(key="librae_signal_after_run-signal-direction_BTCUSDT")
     assert ahead.value == 40
-    assert [row[0] for row in _figure_rows(app)[0]] == ["1 bar", "10 bars", "20 bars", "40 bars"]
-    assert "= 40 h · typical holding time of this run’s trades" in _page_text(app)
+    lengths = ["1 bar 1 h", "10 bars 10 h", "20 bars 20 h", "40 bars 40 h"]
+    assert [row[0] for row in _figure_rows(app)[0]] == lengths
+    note = "Opens on 40 bars: how long this run typically holds a trade"
+    assert "= 40 h<" in _page_text(app) and note in _page_text(app)
     # Two bars leave no quarter or half to list, and are the reader's own.
     ahead.set_value(2).run()
-    assert [row[0] for row in _figure_rows(app)[0]] == ["1 bar", "2 bars"]
-    assert "= 2 h<" in _page_text(app) and "holding time" not in _page_text(app)
+    assert [row[0] for row in _figure_rows(app)[0]] == ["1 bar 1 h", "2 bars 2 h"]
+    assert "= 2 h<" in _page_text(app) and note in _page_text(app)
     ahead.set_value(1).run()
     assert not app.exception
-    assert [row[0] for row in _figure_rows(app)[1]] == ["1 bar"]
+    assert [row[0] for row in _figure_rows(app)[1]] == ["1 bar 1 h"]
 
 
 def _over_time(monkeypatch, run_id: str, horizon: int) -> AppTest:
@@ -834,38 +912,39 @@ def test_over_time_the_differences_are_added_up_and_listed_by_quarter(most, monk
 
     text = unescape(_page_text(app))
     early = 200 - len(line)
-    assert early == 1 and "Without the first one\n• Too few bars came before" in text
+    assert early == 1 and "1 left out\n• 1: too few bars came before to know the average" in text
     assert "Price change vs average bar, added up over time" in text
-    assert ">A steady slope means the difference was there all along; one steep stretch" in text
-    assert "Not a profit" in text and "Shaded" not in text
+    assert "• A steady slope: the difference was there all along. " in text
+    assert "• Not a return: " in text and "Shaded" not in text
     (table,) = _figure_rows(app)
     # Under three years there would be too few points by year.
-    assert [row[0] for row in table] == ["2026 Q1", "2026 Q2", "2026 Q3", "2026 Q4", "All"]
+    assert [row[0] for row in table] == ["2026 Q1", "2026 Q2", "2026 Q3", "2026 Q4"]
     quarter = line.groupby(line["ts"].dt.quarter)["difference"]
-    assert [row[1] for row in table] == [*map(str, quarter.count()), str(len(line))]
-    listed = [float(re.match(r"[+−]?[\d.]+", row[2])[0].replace("−", "-")) for row in table]
-    expected = [*quarter.mean(), line["difference"].mean()]
-    assert listed == pytest.approx([100 * value for value in expected], abs=0.0051)
+    assert [row[1] for row in table] == [*map(str, quarter.count())]
+    told = [(row, mean) for row, mean in zip(table, quarter.mean(), strict=True) if row[2] != "–"]
+    listed = [float(row[2].rstrip("%")) for row, _ in told]
+    assert listed == pytest.approx([100 * mean for _, mean in told], abs=0.0051)
     # The heading counts the quarters that have enough signals to be drawn, and only those.
-    told = [row for row in table[:-1] if "±" in row[2]]
-    higher = sum(row[2].startswith("+") for row in told)
-    assert told and f">Higher than the average bar in {higher} of {len(told)} quarters, " in text
+    higher = sum(value > 0 for value in listed)
+    assert told and f">Above zero in {higher} of {len(told)} quarters<" in text
     assert (
-        "that do not overlap has no bar and is not counted\n• Clearly: by more than its ±" in text
+        "• No bar under 30 separate signals: signals close together share bars and count as fewer"
+        in text
     )
-    assert "By quarter: the shortest period of which at least half have 30 signals" in text
-    # Each chart has its own head and note, and the table its heading.
+    assert "By quarter: the shortest period of which at least half have 30 separate signals" in text
+    # Each chart has its own head, and the table its heading and no toggle.
     parts = [
         "Price change vs average bar, added up over time",
-        f">Over {len(line)} signals: ",
-        ">A steady slope means",
-        "Price change vs average bar, by quarter",
-        ">Higher than the average bar in ",
-        ">Thin lines: 95% confidence interval.<",
-        "Figures by quarter",
+        f">{len(line)} of 200 signals, ",
+        ">Average difference: +",
+        "Average price change vs average bar, by quarter",
+        ">Above zero in ",
+        "Average difference by quarter",
     ]
-    assert [text.find(part) for part in parts] == sorted(text.find(part) for part in parts)
-    assert len(app.get("plotly_chart")) == 2
+    assert all(part in text for part in parts)
+    assert [text.find(part) for part in parts[2:]] == sorted(text.find(p) for p in parts[2:])
+    assert len(app.get("plotly_chart")) == 2 and not app.expander
+    assert not app.caption and "±" not in text
 
     # The view stays while another signal is measured, when its control is not there.
     done = signals_view._done
@@ -880,28 +959,6 @@ def test_over_time_the_differences_are_added_up_and_listed_by_quarter(most, monk
     assert "Average price change after a signal" in _page_text(app)
 
 
-@pytest.mark.parametrize(
-    ("differences", "said"),
-    [
-        ([1.0, 2.0, -2.0], "Higher than the average bar in 2 of 3 years, clearly in none"),
-        ([1.0, 2.1, -2.0], "Higher than the average bar in 2 of 3 years, clearly in 1"),
-        (
-            [2.1, 2.1, -2.1],
-            "Higher than the average bar in 2 of 3 years, clearly in 2; clearly lower in 1",
-        ),
-        (
-            [1.0, -2.1, -2.1],
-            "Higher than the average bar in 1 of 3 years, clearly in none; clearly lower in 2",
-        ),
-    ],
-)
-def test_the_periods_whose_difference_is_clear_are_counted_either_way(differences, said) -> None:
-    from librae.console.views import signals
-
-    periods = pd.DataFrame({"difference": differences, "error": 2.0})
-    assert signals._by_period(periods, "year") == said
-
-
 def test_a_period_with_few_signals_only_says_how_many(monkeypatch) -> None:
     bars, _ = sample("run-signal-random")
     bars = bars.head(24 * 120)  # January to April, by month
@@ -913,9 +970,9 @@ def test_a_period_with_few_signals_only_says_how_many(monkeypatch) -> None:
     (table,) = _figure_rows(app)
     (bars,) = json.loads(app.get("plotly_chart")[1].proto.spec)["data"]
     assert [each[0] for each in bars["customdata"]] == ["2026-02", "2026-04"]
-    assert " of 2 months, clearly in " in _page_text(app)
-    assert table[0][1:] == ["0", "–"] and "±" in table[1][2]
-    assert table[2][1:] == ["5", "Too few signals"] and "±" in table[-1][2]
+    assert " of 2 months<" in _page_text(app)
+    assert table[0][1:] == ["0", "–", "–"] and " to " in table[1][3]
+    assert table[2][1:] == ["5", "–", "Too few signals"] and " to " in table[3][3]
 
 
 def test_a_longer_window_is_compared_over_longer_periods(monkeypatch) -> None:
@@ -930,9 +987,8 @@ def test_a_longer_window_is_compared_over_longer_periods(monkeypatch) -> None:
     ):
         _sampled(monkeypatch, bars, entry=fired)
         app = _over_time(monkeypatch, "run-signal-random", horizon)
-        ((*periods, everything),) = _figure_rows(app)
-        assert "±" in everything[2]
-        told = sum("±" in row[2] for row in periods)
+        periods = [row for table in _figure_rows(app) for row in table]
+        told = sum(" to " in row[3] for row in periods)
         said.append((_unit(app), len(periods), told * 2 >= len(periods)))
     assert said == [
         ("Month", 6, True),
@@ -943,37 +999,37 @@ def test_a_longer_window_is_compared_over_longer_periods(monkeypatch) -> None:
 
 
 def _unit(app: AppTest) -> str:
-    """What the rows of the table over time are."""
-    return re.findall(r'<th scope="col">(Month|Quarter|Year|Period)</th>', _page_text(app))[-1]
+    """What the bars of the second chart over time are."""
+    return re.findall(r"vs average bar, by (\w+)<", _page_text(app))[-1].title()
 
 
 @pytest.mark.parametrize(
-    ("difference", "apart", "said"),
+    ("difference", "separate", "said"),
     [
-        (0.02, 29, "Over 1,200 signals: too few to judge"),
-        (0.01, 30, "Over 1,200 signals: no clear difference from the average bar"),
-        (0.02, 30, "Over 1,200 signals: higher than after the average bar"),
-        (-0.02, 30, "Over 1,200 signals: lower than after the average bar"),
+        (0.02, 29.9, "Too few to judge"),
+        (0.01, 30, "Average difference: +1.00%"),
+        (-0.02, 30, "Average difference: -2.00%"),
     ],
 )
-def test_the_added_up_line_is_read_without_its_size(difference, apart, said) -> None:
+def test_the_added_up_line_is_read_without_its_size(difference, separate, said) -> None:
     from librae.console.views import signals
 
-    row = pd.Series({"count": 1_200, "apart": apart, "difference": difference, "error": 0.01})
-    assert signals._in_all(row) == said
+    row = pd.Series({"count": 1_200, "separate": separate, "difference": difference})
+    row["error"] = 0.01
+    assert signals._in_all(row, 2).text == said
 
 
 def test_a_run_too_short_to_know_its_average_bar_says_so(monkeypatch) -> None:
     bars, _ = sample("run-signal-random")
-    # Forty signals that do not overlap, of which 21 come once thirty windows' bars have passed.
+    # Forty signals that do not overlap, of which 24 come once thirty windows' bars have passed.
     _sampled(monkeypatch, bars, entry=bars["ts"].iloc[:400:10])
     app = _over_time(monkeypatch, "run-signal-random", 5)
     text = _page_text(app)
-    assert "Too few signals to compare one period with another." in text
-    assert "Price change vs average bar, by period" in text and "Thin lines" not in text
-    assert "Over 21 signals: too few to judge" in text and len(app.get("plotly_chart")) == 1
-    assert _figure_rows(app) == [[["All", "21", "Too few signals"]]]
-    monkeypatch.setattr(queries, "enough_before", lambda until, *_: until["count"] < 0)
+    assert ">Too few signals to compare one period with another<" in text
+    assert "Average price change vs average bar, by period" in text and "Thin lines" not in text
+    assert ">Too few to judge<" in text and len(app.get("plotly_chart")) == 1
+    assert ">24 of 40 signals, " in text and not _figure_rows(app)
+    monkeypatch.setattr(queries, "enough_before", lambda until, *_: until["count"].to_numpy() < 0)
     app = _over_time(monkeypatch, "run-signal-random", 5)
     assert not app.get("plotly_chart") and not _figure_rows(app)
     assert "No signal has enough of the run before it" in _page_text(app)
@@ -984,7 +1040,7 @@ def test_a_signal_on_every_bar_has_no_average_bar_to_compare_with(monkeypatch) -
     _sampled(monkeypatch, bars, entry=bars["ts"])
     app = _effectiveness_page(monkeypatch, "run-signal-random")
     assert "librae_signal_view" not in [each.key for each in app.segmented_control]
-    assert "Every bar of this run has a signal" in _page_text(app)
+    assert _page_text(app).count("every bar has a signal, so there is no other") == 2
     change, excursions = _figure_rows(app)
     assert {row[-1] for row in (*change, *excursions)} == {"–"}
     *_, spread = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
@@ -994,14 +1050,35 @@ def test_a_signal_on_every_bar_has_no_average_bar_to_compare_with(monkeypatch) -
     assert not any(said in text for said in ("over all bars", "Dashed", "dashed", "All bars"))
 
 
-def test_the_distribution_is_of_every_signal_and_says_where_the_averages_are(monkeypatch) -> None:
+def test_an_average_bar_that_is_not_compared_with_adds_no_error(monkeypatch) -> None:
+    bars, _ = sample("run-signal-random")
+    _sampled(monkeypatch, bars, entry=bars["ts"])
+    # Only an average over some of the bars is off by anything.
+    monkeypatch.setattr(queries, "MOST_BARS", 1_000)
+    monkeypatch.setattr(queries, "AVERAGE_BARS", 1_000)
+    read, shades = queries.read_average_bar, []
+    for times in (1, 100):
+
+        def off_by(*args, times=times, **kwargs):
+            average, until = read(*args, **kwargs)
+            errors = {name: times * average[name] for name in ("change_error", "edge_error")}
+            assert all((error > 0).any() for error in errors.values())
+            return average.assign(**errors), until
+
+        monkeypatch.setattr(queries, "read_average_bar", off_by)
+        db.backtest_query.clear()
+        app = _effectiveness_page(monkeypatch, "run-signal-random")
+        assert "every bar has a signal, so there is no other" in _page_text(app)
+        shades.append([chart.proto.spec for chart in app.get("plotly_chart")[:2]])
+    assert shades[0] == shades[1]
+
+
+def test_the_distribution_is_of_every_signal(monkeypatch) -> None:
     app = _effectiveness_page(monkeypatch, "run-signal-direction")
     *_, spread = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
     shares = spread["data"][0]["y"]
     shares = np.frombuffer(base64.b64decode(shares["bdata"]), shares["dtype"])
     assert shares.sum() == pytest.approx(1)
-    where = "The averages are in the table above, under With signal and Average bar"
-    assert where in unescape(_page_text(app))
 
 
 def _choices(positive: int, negative: int, *, long: bool, short: bool) -> list[tuple]:
@@ -1041,10 +1118,11 @@ def test_signals_that_cannot_be_told_apart_are_said_to_be_mixed(monkeypatch) -> 
         return rows.assign(long=True, short=True)
 
     mixed = _effectiveness_page(monkeypatch, "run-signal-direction", SIGNAL_SYMBOLS=both)
-    assert "Long and short signals are mixed here." in _page_text(mixed)
-    # What is favorable to one is adverse to the other, so there is nothing to average.
-    assert "so no move is favorable to all of them" in _page_text(mixed)
-    assert len(_figure_rows(mixed)) == 1 and len(mixed.get("plotly_chart")) == 2
+    assert ">Long and short signals are mixed<" in _page_text(mixed)
+    # A rise after one is as good as a fall after another, so nothing is said of them together.
+    assert not _figure_rows(mixed) and not mixed.get("plotly_chart")
+    text = _page_text(mixed)
+    assert "95% range" not in text and "average bar" not in text
     assert "mixed" not in _page_text(_effectiveness_page(monkeypatch, "run-signal-direction"))
 
 
@@ -1055,22 +1133,74 @@ def test_a_short_run_reads_as_selling_and_its_prices_are_not_turned_over(monkeyp
     sells = _effectiveness_page(monkeypatch, "run-signal-direction", SIGNAL_SYMBOLS=short)
     text = _page_text(sells)
     assert "Entry (sell)" in text and "Entry (buy)" not in text
-    assert "For a sell signal, a fall afterwards is what you want." in text
+    assert "sell signals, so a fall is favorable" in text
     known = _effectiveness_page(
         monkeypatch, "run-signal-direction", SIGNAL_SYMBOLS=lambda rows: rows.assign(long=True)
     )
     unknown = _effectiveness_page(monkeypatch, "run-signal-direction")
     assert _figure_rows(unknown) == _figure_rows(known)
-    note = "This run does not say which way its signals go, so they are read as buys."
+    note = "read as buys, as the run does not say which way they go"
     assert note in _page_text(unknown) and note not in _page_text(known) + text
     # The change is as it was. A fall is what a sell wants, so the two excursions trade places.
     (change, excursions), (bought, reached) = _figure_rows(sells), _figure_rows(known)
     assert change == bought
     assert [row[1:3] for row in excursions] == [[row[2], row[1]] for row in reached]
+    # Which way is favorable is said on every chart that goes up and down, where it can mislead.
+    assert _favorable(sells) == ["↓ Lower is favorable", "↑ Higher is favorable", None]
+    assert _favorable(known) == _favorable(unknown) == [None] * 3
+    sells.segmented_control(key="librae_signal_view").set_value("Over time").run()
+    assert _favorable(sells)[0] == "↓ Lower is favorable"
     chart = _signal_chart(_signal_page(monkeypatch, "run-signal-direction", SIGNAL_SYMBOLS=short))
     assert chart["markers"][0]["shape"] == "arrowDown"
     chart = _signal_chart(_signal_page(monkeypatch, "run-signal-direction"))
     assert chart["markers"][0]["shape"] == "arrowUp"
+
+
+def _favorable(app: AppTest) -> list[str | None]:
+    """The way each chart names as good for the signals, if it does."""
+    figures = [json.loads(chart.proto.spec)["layout"] for chart in app.get("plotly_chart")]
+    notes = [[each["text"] for each in layout.get("annotations", [])] for layout in figures]
+    return [next((note for note in each if "favorable" in note), None) for each in notes]
+
+
+def _toggle(app: AppTest, table: int, opened: bool, monkeypatch) -> None:
+    """Open or close one of the folded parts, which ``AppTest`` has no way to."""
+    from streamlit.proto.WidgetStates_pb2 import WidgetState
+    from streamlit.testing.v1.element_tree import ElementTree
+
+    sent, name = ElementTree.get_widget_states, app.expander[table].proto.id
+
+    def with_the_table(tree):
+        states = sent(tree)
+        states.widgets.append(WidgetState(id=name, bool_value=opened))
+        return states
+
+    with monkeypatch.context() as patched:
+        patched.setattr(ElementTree, "get_widget_states", with_the_table)
+        app.run()
+
+
+def test_the_tables_open_together_and_stay_open_through_another_signal(monkeypatch) -> None:
+    app = _effectiveness_page(monkeypatch, "run-signal-both")
+
+    def opened() -> list[bool]:
+        assert not app.exception and [each.label for each in app.expander] == ["Table"] * 2
+        return [each.proto.expanded for each in app.expander]
+
+    assert opened() == [False, False]
+    _toggle(app, 1, True, monkeypatch)
+    assert opened() == [True, True]
+    app.segmented_control(key="librae_signal_choice_run-signal-both_BTCUSDT").set_value(
+        "Exit"
+    ).run()
+    assert opened() == [True, True]
+    view = "librae_signal_view"
+    app.segmented_control(key=view).set_value("Over time").run()
+    app.segmented_control(key=view).set_value("Time after signal").run()
+    next(b for b in app.button if b.label == "Direction Works").click().run()
+    assert opened() == [True, True]
+    _toggle(app, 0, False, monkeypatch)
+    assert opened() == [False, False]
 
 
 def test_a_run_with_two_signals_lets_you_choose_and_one_with_one_names_it(monkeypatch) -> None:
@@ -1110,23 +1240,26 @@ def test_each_symbol_of_a_run_is_measured_on_its_own_bars(monkeypatch) -> None:
 
 def test_the_price_chart_opens_on_the_latest_signal_it_can_measure(monkeypatch) -> None:
     app = _signal_page(monkeypatch, "run-signals")
-    # The last eight signals of this run have fewer than 24 bars after them.
-    assert ", signal 69 of 77" in _page_text(app)
+    # The last eight signals of this run have fewer than 24 bars after them, and the page says
+    # why it does not open on the newest.
+    why = ", the latest with 24 bars after it"
+    assert f", signal 69 of 77{why}<" in _page_text(app)
     chart = _signal_chart(app)
     assert chart["window"]["label"] == "24 bars after the signal"
     hour = 3600
     assert chart["window"]["from"] - _named(chart)["time"] == hour
-    assert chart["window"]["to"] - chart["window"]["from"] == 24 * hour
+    # From the start of the first of the 24 bars to the start of the last.
+    assert chart["window"]["to"] - chart["window"]["from"] == 23 * hour
     # It opens on the bars around the signal, with more either side to drag to.
     first, last = chart["lazy"]["opens"]
     assert last - first < sum(queries.bars_around(24)) * hour
     assert chart["series"][0]["data"][0][0] < first < _named(chart)["time"] < last
 
     app.button(key="librae_signal_previous").click().run()
-    assert ", signal 68 of 77" in _page_text(app)
+    assert ", signal 68 of 77<" in _page_text(app)
     for _ in range(9):
         app.button(key="librae_signal_next").click().run()
-    assert ", signal 77 of 77" in _page_text(app)
+    assert ", signal 77 of 77<" in _page_text(app)
     assert app.button(key="librae_signal_next").disabled
     assert re.fullmatch(r"\d of 24 bars after the signal", _signal_chart(app)["window"]["label"])
 
@@ -1215,7 +1348,7 @@ def test_dragging_loads_that_stretch_with_its_signals(most, monkeypatch) -> None
     assert chart["lazy"]["step"] == 24 * 3600 and chart["lazy"]["finer_below"] == 240 * 4 * 3600
     picks = [mark["pick"] for mark in chart["markers"]]
     assert len({mark["time"] for mark in chart["markers"]}) == len(picks) < len(fired)
-    assert any("Some marks stand for several signals" in c.value for c in app.caption)
+    assert "• Pale marks: other signals, or several on one candle" in _page_text(app)
 
 
 def test_dragging_back_and_forth_reads_each_stretch_of_a_long_run_once(monkeypatch) -> None:
@@ -1316,14 +1449,14 @@ def test_a_contract_change_is_marked_with_the_closure_it_falls_on(monkeypatch) -
     at = pd.Timestamp("2026-11-16 15:00", tz="Asia/Taipei").timestamp()
     assert change == {
         "time": at,
-        "label": "Contract change · Market closed 05:45–07:00",
+        "label": "Contract change · Opens 07:00, closed since 05:45",
         "major": True,
     }
     others = [each for each in chart["breaks"] if each != change]
-    assert others and all(each["label"].startswith("Market closed") for each in others)
+    assert others and all(each["label"].startswith("Opens ") for each in others)
     # Only a weekend's is as long as a day.
     assert {each["label"] for each in others if each["major"]} == {
-        "Market closed Fri 21:00–Mon 00:45"
+        "Opens Mon 00:45, closed since Fri 21:00"
     }
 
 
@@ -1377,7 +1510,7 @@ def test_more_signals_than_bars_averaged_still_leaves_bars_to_compare_with(monke
     monkeypatch.setattr(queries, "MOST_BARS", 1_000)
     monkeypatch.setattr(queries, "AVERAGE_BARS", 1_000)
     text = _page_text(_effectiveness_page(monkeypatch, "run-signal-random"))
-    assert "one in every 7 bars" in text and "no other bar to compare" not in text
+    assert "one in every 7 bars" in text and "no other to compare" not in text
 
 
 def test_a_long_runs_newest_signals_are_drawn_before_all_are_measured(monkeypatch) -> None:
@@ -1514,7 +1647,7 @@ def _goes_on(monkeypatch, run_id: str, most: int) -> Callable[[int], None]:
 
 def _told(app: AppTest) -> tuple[list[str], list]:
     """What the page says of its signals, without the header's times, and its figures."""
-    notes = [e.proto.body for e in app.get("html") if 'class="signal-note"' in e.proto.body]
+    notes = [e.proto.body for e in app.get("html") if 'class="section-line' in e.proto.body]
     return notes, _figure_rows(app)
 
 
@@ -1602,7 +1735,7 @@ def test_a_live_run_is_measured_again_in_time_as_a_bar_can_be_corrected(monkeypa
     app.run()
     before = _told(app)
     bars, fired = sample("run-signal-direction")
-    _sampled(monkeypatch, bars.assign(close=bars["close"].mean()), **fired)
+    _sampled(monkeypatch, bars.assign(open=bars["open"].mean()), **fired)
     clock.now += signals._STALE_SECONDS - 1
     app.run()
     assert _told(app) == before and len(begun) == 2
@@ -1730,10 +1863,10 @@ def test_the_newest_measured_signal_is_found_behind_many_that_are_not(monkeypatc
 
 def test_many_bars_after_a_signal_are_drawn_in_coarser_candles(monkeypatch) -> None:
     app = _signal_page(monkeypatch, "run-signal-direction")
-    assert not any("candle" in c.value for c in app.caption)
+    assert "each candle" not in _page_text(app)
     app.number_input(key="librae_signal_after_run-signal-direction_BTCUSDT").set_value(400).run()
     assert not app.exception
-    assert any(c.value.startswith("Each candle covers 4 h.") for c in app.caption)
+    assert ">each candle 4 h<" in _page_text(app)
     chart = _signal_chart(app)
     first, last = chart["lazy"]["opens"]
     assert chart["lazy"]["step"] == 4 * 3600
@@ -1748,21 +1881,26 @@ def test_too_few_signals_get_no_answer_interval_or_chart(mode, monkeypatch) -> N
     text = unescape(_page_text(app))
     count = "6 signals so far" if mode == "sim" else "6 signals"
     assert f"<strong>Too few to judge:</strong> {count}, at least 30 needed." in text
-    assert "At 24 bars" not in text  # nothing is read from so few
-    assert text.count("The chart appears after 30 signals.") == 3
-    assert not app.get("plotly_chart") and "Shaded" not in text
+    # Nothing is read from so few, and no figure of them invites it.
+    assert not app.get("plotly_chart") and not _figure_rows(app) and "Median" not in text
     assert not [w for w in app.segmented_control if w.key == "librae_signal_view"]
-    change, excursions = _figure_rows(app)
-    assert all(row[1] != "–" and row[2] != "–" for row in (*change, *excursions))
-    assert all(row[3] == "–" for row in change)
-    assert "±" not in " ".join(cell for row in excursions for cell in row)
     assert "Too few" not in _page_text(_effectiveness_page(monkeypatch, "run-signal-random"))
 
 
 @pytest.mark.parametrize(
     ("fired", "why"),
     [
-        (slice(500, 540), "only 2 of 40 signals are more than 24 bars apart"),
+        (
+            slice(500, 540),
+            "many of the 40 signals are within 24 bars of one another. Together they tell as much "
+            "as 1 separate",
+        ),
+        # 31 windows that do not overlap, two of which stand for 24 signals each.
+        (
+            [*range(0, 29 * 48, 48), *range(1_500, 1_524), *range(3_000, 3_024)],
+            "many of the 77 signals are within 24 bars of one another. Together they tell as much "
+            "as 5 separate",
+        ),
         (slice(-40, None), "15 of 40 signals can be measured over 24 bars"),
     ],
 )
@@ -1787,7 +1925,7 @@ def test_a_sims_warmup_is_not_what_its_signals_are_compared_with(monkeypatch) ->
     assert all(row[2:4] == ["–", "–"] and row[1] != "–" for row in change)
     assert all(row[4] == "–" and row[1] != "–" for row in excursions)
     text = _page_text(app)
-    assert "Every bar of this run has a signal, so there is no other bar to compare with." in text
+    assert "every bar has a signal, so there is no other to compare with" in text
     assert f"975 of 1,000 signals, {tz.local(decided.iloc[0]):%Y-%m-%d} to " in text
 
 
@@ -1818,8 +1956,8 @@ def test_every_signal_left_out_is_counted_under_one_reason(most, monkeypatch) ->
     crossing, ended, unlisted = reasons
     assert crossing > 0 and (ended, unlisted) == (7, 10)
     text = unescape(_page_text(app))
-    assert ": a futures contract change falls within the 24 bars after" in text
-    assert ": the run ended before the 24 bars after were complete" in text
+    assert ": the futures contract changed by the end of the 24 bars after" in text
+    assert ": the run ended before the open after the 24 bars" in text
 
 
 def test_signals_left_out_for_a_contract_change_are_not_said_to_lack_bars(monkeypatch) -> None:
@@ -1835,7 +1973,7 @@ def test_signals_left_out_for_a_contract_change_are_not_said_to_lack_bars(monkey
 
     text = _page_text(_effectiveness_page(monkeypatch, "run-signal-random", SIGNAL_SYMBOLS=futures))
     assert "0 of 144 signals can be measured over 24 bars, at least 30 needed." in text
-    assert "144: a futures contract change falls within the 24 bars after" in text
+    assert "144: the futures contract changed by the end of the 24 bars after" in text
 
 
 def test_the_list_says_what_became_of_every_signal(monkeypatch) -> None:
@@ -1858,9 +1996,9 @@ def test_the_list_says_what_became_of_every_signal(monkeypatch) -> None:
     assert "note" not in done
     bars, signals = sample("run-signal-direction")
     start = bars["ts"].searchsorted(signals["entry"][-1]) + 1
-    first, last = bars["open"][start], bars["close"][start + 24]
+    first, last = bars["open"][start], bars["close"][start + 23]
     assert done["change"][0] == pytest.approx(100 * (last / first - 1))
-    after = bars.iloc[start : start + 25]
+    after = bars.iloc[start : start + 24]
     assert done["range"][0] == pytest.approx(
         100 * (after["high"].max() - after["low"].min()) / first
     )
@@ -2004,7 +2142,7 @@ def test_a_run_with_hardly_any_bars_still_draws(bars_stored, monkeypatch) -> Non
     _sampled(monkeypatch, bars, entry=bars["ts"].iloc[[0, -1]])
     app = _effectiveness_page(monkeypatch, "run-signal-random")
     assert "2 signals, at least 30 needed." in _page_text(app)
-    assert len(_figure_rows(app)) == 2
+    assert not _figure_rows(app)
     assert len(_listed(_signal_page(monkeypatch, "run-signal-random"))) == 2
 
 
@@ -2094,6 +2232,139 @@ def test_a_timed_out_read_names_what_is_missing_and_leaves_the_rest_of_the_page(
     assert any(message in error.value for error in app.error)
     assert all("took too long" in error.value for error in app.error)
     assert still_drawn in _page_text(app)
+
+
+@pytest.mark.parametrize("lists_read", [False, True])
+@pytest.mark.parametrize("page", ["runs", "signal", *SECTIONS])
+def test_a_page_says_why_it_shows_nothing_where_the_database_refuses(
+    page, lists_read, monkeypatch, caplog
+) -> None:
+    import psycopg2
+
+    from tests.console.sample_data import query
+
+    lists = (queries.RUNS, queries.SIGNAL_RUNS, queries.STRATEGY_RUNS, queries.RUN_ACCOUNTS)
+
+    def read(sql, params=()):
+        if lists_read and sql in lists:
+            return with_signal_runs(query)(sql, params)
+        raise psycopg2.OperationalError('too many connections for role "reader"')
+
+    monkeypatch.setattr(db, "query", read)
+    if page in SECTIONS:
+        app = _strategy_app(page)
+    else:
+        app = AppTest.from_string(f"from librae.console.views import {page}\n{page}.render()")
+    app.run()
+    assert not app.exception and app.error
+    for error in app.error:
+        assert "the database did not answer or refused the connection" in error.value
+        assert "Press Refresh, or reload the page, to try again." in error.value
+    assert "too many connections" in caplog.text  # the cause is the operator's to read
+
+
+def test_a_measurement_that_failed_is_told_at_once_and_begun_again(monkeypatch) -> None:
+    from psycopg2.errors import QueryCanceled
+
+    begun = _measured_by_hand(monkeypatch)
+    app = _effectiveness_page(monkeypatch, "run-signal-direction")
+    assert "Measuring 200 signals…" in _page_text(app) and len(begun) == 2
+    signals, average = (measured for measured, _ in begun)
+    average.set_exception(QueryCanceled("canceling statement due to statement timeout"))
+    app.run()  # the other one is still under way
+    assert not app.exception and "Measuring" not in _page_text(app)
+    (error,) = app.error
+    assert "The averages after a signal are not shown: reading them took too long" in error.value
+    # Only what failed is measured again, and the answer follows.
+    app.run()
+    assert len(begun) == 3 and not signals.done() and "Measuring" in _page_text(app)
+    _measure(begun)
+    app.run()
+    assert not app.exception and not app.error and app.get("plotly_chart")
+
+
+def test_measurements_that_both_failed_are_both_begun_again(monkeypatch) -> None:
+    from psycopg2.errors import QueryCanceled
+
+    begun = _measured_by_hand(monkeypatch)
+    app = _effectiveness_page(monkeypatch, "run-signal-direction")
+    for measured, _ in begun:
+        measured.set_exception(QueryCanceled("canceling statement due to statement timeout"))
+    app.run()
+    assert not app.exception and len(app.error) == 1
+    app.run()
+    assert not app.error and len(begun) == 4 and "Measuring" in _page_text(app)
+
+
+def test_a_part_says_that_the_console_was_busy(monkeypatch) -> None:
+    def read(sql, params=()):
+        raise db.ConsoleBusy("all 3 database connections of the console stayed in use for 30 s")
+
+    monkeypatch.setattr(db, "query", read)
+    app = AppTest.from_string("from librae.console.views import runs\nruns.render()").run()
+    assert not app.exception
+    (error,) = app.error
+    assert "The runs are not shown: the console was busy with other reads." in error.value
+
+
+def test_a_list_that_could_not_be_measured_is_not_read_again_by_the_page(monkeypatch) -> None:
+    import psycopg2
+
+    begun = _measured_by_hand(monkeypatch)
+    app = _signal_page(monkeypatch, "run-signal-direction")
+    ((listed, _),) = begun
+    listed.set_exception(psycopg2.OperationalError("server closed the connection unexpectedly"))
+    app.run()
+    assert not app.exception
+    assert any("The list of signals are not shown" in error.value for error in app.error)
+
+
+def _long_reading(monkeypatch):
+    """What the Signal page asks of a run read as a long one is, without the page."""
+    from librae.console.views import signals
+
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(queries, "MOST_BARS", 1_000)
+    monkeypatch.setattr(db, "query", with_signal_runs(query))
+    held = signals._Held("run-signal-direction", "backtest")
+    symbol = held.recorded()["symbol"].iloc[0]
+    choice = signals.Choice("entry", 0, "Entry")
+    return signals._Reading(held, held.run_id, held.mode, "H1", symbol, choice, horizon=24)
+
+
+def test_many_windows_are_read_in_parts_that_say_the_same(monkeypatch) -> None:
+    from librae.console.views import signals
+
+    from tests.console import signal_reference
+
+    reading = _long_reading(monkeypatch)
+    asked, read, fired = [], db.query, signals._fired(reading)
+    monkeypatch.setattr(db, "query", lambda *each: asked.append(each[0]) or read(*each))
+    whole = signals._windows(reading, fired)
+    assert asked == [queries.SIGNAL_WINDOWS]
+    monkeypatch.setattr(queries, "WINDOW_BARS", 60 * reading.horizon)
+    parts = signals._windows(reading, fired)
+    assert len(fired) == 200 and asked == [queries.SIGNAL_WINDOWS] * 5
+    signal_reference.assert_same_windows(parts, whole)
+
+
+def test_a_measurement_of_many_parts_ends_as_one_statement_would(monkeypatch, clock) -> None:
+    from librae.console.views import signals
+    from psycopg2.errors import QueryCanceled
+
+    reading = _long_reading(monkeypatch)
+    read, fired = db.query, signals._fired(reading)
+
+    def slow(sql, params=()):
+        clock.now += 25
+        return read(sql, params)
+
+    monkeypatch.setattr(db, "query", slow)
+    monkeypatch.setattr(queries, "WINDOW_BARS", 1)
+    with pytest.raises(QueryCanceled):
+        signals._windows(reading, fired)
+    assert clock.now == 75
 
 
 def test_a_deep_link_to_a_run_selects_its_mode_on_both_pages(monkeypatch) -> None:
@@ -2217,7 +2488,7 @@ def test_overview_distinguishes_missing_historical_and_delayed_equity(monkeypatc
     table = _directory(app).set_index("run_id")
     expected = {
         "run-trend": "Current",
-        "run-signals": "No Data",
+        "run-signals": "No data",
         "run-carry": "Current",
         "run-breakout": "Delayed",
         CLOSED_RUN: "Current",
@@ -2232,13 +2503,13 @@ def test_overview_distinguishes_missing_historical_and_delayed_equity(monkeypatc
     assert table["status"]["run-carry"] == table["status"]["run-breakout"] == "Stalled"
     assert table["status"]["run-basis-spread"] == "Bankrupt"
     assert table["status"][STOPPED_RUN] == "Stopped"
-    assert table["status"]["run-backtest"] == "Not Polling"
+    assert table["status"]["run-backtest"] == "Finished"
     assert "behind" not in table.columns
     assert not app.dataframe[0].proto.selection_mode
     # A run waiting for its market is still running; the stalled and bankrupt need attention,
     # and a run that was stopped needs neither.
     values = {m.label: m.value for m in app.metric}
-    assert values["Running"] == "5" and values["Needs Attention"] == "3"
+    assert values["Running"] == "5" and values["Needs attention"] == "3"
 
 
 def test_run_request_replaces_an_unrelated_strategy_mode_and_account(monkeypatch) -> None:
@@ -2293,7 +2564,7 @@ def test_run_options_list_one_mode_newest_first_and_each_mode_has_its_default(mo
     )
     assert len(app.selectbox(key=common.RUN_KEY).options) == 3
     # Several runs are a labelled control and say how many there are.
-    assert ">3 runs</button>" in "".join(e.proto.body for e in app.get("html"))
+    assert ">3 to choose from</button>" in "".join(e.proto.body for e in app.get("html"))
     head = app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY)
     assert head.options == ["Live", "Sim", "Backtest"]
     head.set_value("live").run()
@@ -2302,7 +2573,7 @@ def test_run_options_list_one_mode_newest_first_and_each_mode_has_its_default(mo
     assert not [w for w in app.selectbox if w.key == common.RUN_KEY]
     bodies = "".join(e.proto.body for e in app.get("html"))
     assert '<span class="field-label">Run</span><span class="field-value">started 20' in bodies
-    assert "1 runs" not in bodies and "3 runs" not in bodies
+    assert "to choose from" not in bodies
 
 
 def test_identical_run_labels_still_expose_distinct_ids(monkeypatch) -> None:
@@ -2379,7 +2650,7 @@ def test_title_line_carries_the_tag_and_one_status_chip_and_the_freshness_line_t
     meta = _html(app, 'class="strategy-head-meta"')
     assert "Reported within the last 90 s" in meta and "Checked: " in meta
     assert "Updated " in meta and "Latest bar " in meta and "Signals checked on the " in meta
-    assert "Resulting orders: see Positions and Runtime Events" in meta
+    assert "Resulting orders: see Positions and Runtime events" in meta
     assert meta.count("detail-hint help-label") == 3 and "help-plain" not in meta
     assert not app.metric
 
@@ -2700,7 +2971,7 @@ def test_a_card_with_no_equity_or_a_long_name_keeps_its_rows() -> None:
     short["strategy_name"] = "Short Name"
     assert ui.card_help(short) is None
     assert 'class="card-return none">\u2014<' in html and 'class="card-equity none">\u2014<' in html
-    assert ">Total Return<" in html and ">Equity<" in html and "No equity yet" not in html
+    assert ">Total return<" in html and ">Equity<" in html and "No equity yet" not in html
     assert html.count("card-foot") == 1 and "Backtest" in html
 
 
@@ -2811,7 +3082,7 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     )
     # Two labelled rows, only the return coloured; the footer holds the state tag.
     figures = halted.split('<div class="card-figures">')[1].split('<div class="card-foot">')[0]
-    assert figures.index("Total Return") < figures.index('class="card-return up">+')
+    assert figures.index("Total return") < figures.index('class="card-return up">+')
     assert figures.index("Equity") < figures.index("105,400 USD")
     assert figures.count('class="card-row"') == 2
     top = halted.split('<div class="card-figures">')[0]
@@ -2844,7 +3115,7 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     # A polling card's hover says what its return covers.
     trend = next(b for b in app.button if b.label == "Momentum Trend").help.split("  \n")
     assert trend[0] == "Momentum Trend" and trend[1].endswith("over 2 runs")
-    assert trend[1].startswith("\u2022 Total Return: since the deployment started ")
+    assert trend[1].startswith("\u2022 Total return: since the deployment started ")
     assert trend[2:] == [
         "\u2022 Equity: starting capital + net P&L over the same runs, unrealized included",
     ]
@@ -2876,7 +3147,8 @@ def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch)
     app.run()
     assert not app.exception
     bodies = [e.proto.body for e in app.get("html")]
-    strips = [b for b in bodies if 'class="kpis"' in b and "Avg MAE" not in b]
+    others = ("Avg MAE", "Open positions")
+    strips = [b for b in bodies if 'class="kpis"' in b and not any(tile in b for tile in others)]
     assert not any("results-grid" in b for b in bodies)
     assert app.radio(key=common.SECTION_KEY).value == "Performance"
     assert all("kpi-group" not in strip and "kpi-group-title" not in strip for strip in strips)
@@ -2888,14 +3160,14 @@ def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch)
         if (kpi.get("class") or "").split()[:1] == ["kpi"]
     ]
     assert labels == [
-        "Total Return",
+        "Total return",
         "Net P&L (USD)",
-        "Max Drawdown",
+        "Max drawdown",
         "Sharpe (ann.)",
         "Sortino (ann.)",
         "Trades",
-        "Win Rate",
-        "Profit Factor",
+        "Win rate",
+        "Profit factor",
         "Trade Sharpe",
     ]
     # The account's five figures and the closed trades' four each fill a row of their own.
@@ -2907,21 +3179,14 @@ def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch)
         assert icon.text == "ⓘ" and icon.get("aria-label").startswith(f"Help for {label}. ")
     tips = [tip for tree in trees for tip in tree.findall(".//span[@role='tooltip']")]
     assert len(tips) == len(labels) and all(tip.text for tip in tips)
-    if mode == "backtest":
-        assert [m.label for m in app.metric] == [
-            "Equity (USD)",
-            "Open Positions",
-            "Unrealized P&L",
-            "Initial Margin",
-        ]
-        assert all(metric.help for metric in app.metric)
-    else:
-        assert not app.metric
+    # What a backtest still held at its end is a row of its own; its equity is above the tiles.
+    held = [b for b in bodies if 'class="kpis"' in b and "Open positions" in b]
+    assert len(held) == (1 if mode == "backtest" else 0) and not app.metric
+    if mode != "backtest":
         assert not any(">Current run<" in b for b in bodies)
-        pos = next(c for c in app.caption if "open position" in c.value)
-        assert "initial margin" in pos.value and pos.proto.help
+        line = _finding(app, "Exposure")
+        assert "initial margin" in line.more and line.tip
     assert len(labels) == len(set(labels))
-    assert not [m for m in app.metric if m.label in labels]
 
     app.radio(key=common.SECTION_KEY).set_value("Positions").run()
     assert not any('class="kpis"' in e.proto.body for e in app.get("html"))
@@ -2959,7 +3224,7 @@ def test_run_level_things_sit_in_the_header_once_and_no_section_repeats_them(mon
                 e.proto.body for e in app.get("html") if 'class="strategy-head' not in e.proto.body
             )
             assert "data-timestamp" not in body and "bar</button>" not in body
-            assert "Latest Data" not in body and "Checked " not in body
+            assert "Newest equity point" not in body and "Checked " not in body
     # The one place a run's freshness lives is its header.
     meta = _html(app, 'class="strategy-head-meta"')
     assert "Updated " in meta and "Latest bar " in meta and "Signals checked on the " in meta
@@ -3093,6 +3358,31 @@ def test_amounts_in_the_positions_tables_separate_thousands(monkeypatch) -> None
             assert ",.2f" in _labels(table)[column]["type_config"]["format"], column
 
 
+def test_prices_and_quantities_have_the_decimals_they_need(monkeypatch) -> None:
+    held, _, events = _positions_page(monkeypatch).dataframe
+    (price, quantity) = ("market_price", "remaining_quantity"), ("price", "fill_quantity")
+    for table, columns in ((held, price), (events, quantity)):
+        for column in columns:
+            form = _labels(table)[column]["type_config"]["format"]
+            assert re.fullmatch(r"%,\.\df", form), column
+
+    def whole(sql, frame):
+        if sql == queries.OPEN_POSITIONS:
+            return frame.assign(remaining_quantity=[1.0, 0.0125], entry_price=[21_345.0, 100.0])
+        return frame.assign(close=21_350.0) if sql == queries.LATEST_MARKS else frame
+
+    table = _positions_page(monkeypatch, whole).dataframe[0]
+    labels = _labels(table)
+    assert labels["remaining_quantity"]["type_config"]["format"] == "%,.4f"
+    assert labels["entry_price"]["type_config"]["format"] == "%,.0f"
+    # What an amount gained or cost has a sign; a fill that only opens has gained nothing yet.
+    assert labels["mtm_pnl"]["type_config"]["format"] == "%+,.2f"
+    assert _labels(events)["cash_flow"]["type_config"]["format"] == "%+,.2f"
+    opens = events.value["event_type"] == "open"
+    assert events.value.loc[opens, "realized_pnl"].isna().all()
+    assert events.value.loc[~opens, "realized_pnl"].notna().all()
+
+
 def test_returns_in_the_positions_tables_have_two_decimals(monkeypatch) -> None:
     held, trades, events = _positions_page(monkeypatch).dataframe
     for table, column in ((held, "mtm_return"), (trades, "net_return"), (events, "net_return")):
@@ -3145,7 +3435,7 @@ def test_events_closed_trades_refuse_show_the_reason_and_leave_the_page_readable
         assert any("closed trades cannot be built" in info.value for info in app.info)
         # The equity and exposure charts still draw beside the refused trades.
         assert len(app.get("component_instance")) >= 2
-        assert any("open position" in c.value for c in app.caption)
+        assert "open position" in _finding(app, "Exposure").text
     else:
         assert "event_type" in app.dataframe[-1].value.columns
 
@@ -3177,7 +3467,8 @@ def test_position_events_page_through_every_fill_newest_first(monkeypatch) -> No
     fills = _long_events(LONG_END).iloc[::-1].reset_index(drop=True)
     assert len(fills) > queries.HISTORY_ROWS / 10
     notes = " ".join(e.proto.body for e in app.get("html") if "field-note" in e.proto.body)
-    assert f"1–100 of {len(fills):,}, newest first" in notes
+    assert f"1–100 of {len(fills):,}<" in notes
+    assert _finding(app, "Position events").more == "newest first"
     table = app.dataframe[-1].value
     assert list(table["ts"]) == list(fills["ts"].iloc[:100])
     pages = [(sql, p) for sql, p in reads if sql == queries.POSITION_EVENT_PAGE]
@@ -3276,7 +3567,7 @@ def test_the_run_directory_puts_status_before_the_results(monkeypatch) -> None:
         "Mode",
         "Status",
         "Return",
-        "Max Drawdown",
+        "Max drawdown",
         "Since",
         "Equity",
         "Positions",
@@ -3285,7 +3576,7 @@ def test_the_run_directory_puts_status_before_the_results(monkeypatch) -> None:
         "Version",
     ]
     rows = table.set_index("run_id")
-    # Return and Max Drawdown read as on the Strategy page: a backtest's from its curve and
+    # Return and Max drawdown read as on the Strategy page: a backtest's from its curve and
     # stored summary, a sim run's over its deployment, where run-trend-2 made 2,600 and
     # run-trend 13,200 on 100,000.
     overview = query(queries.ACCOUNT_OVERVIEW).set_index("run_id")
@@ -3301,8 +3592,9 @@ def test_the_run_directory_puts_status_before_the_results(monkeypatch) -> None:
     assert rows.loc["run-trend", "max_drawdown_pct"] == pytest.approx(0.0)
     assert rows.loc["run-trend", "equity_text"] == "115,800 USD"
     assert rows.loc["run-backtest", "equity_text"] == f"{FINAL_EQUITY['run-backtest']:,.0f} USD"
-    assert rows.loc["run-trend", "positions"] == "2"
-    assert rows.loc["run-backtest", "positions"] == "flat"
+    assert rows.loc["run-trend", "positions"] == 2
+    assert rows.loc["run-backtest", "positions"] == 0
+    assert pd.isna(rows.loc["run-signals", "positions"])
     assert pd.isna(rows.loc["run-signals", "equity_text"])
     assert labels["return_pct"]["type_config"]["format"] == "%+.2f%%"
     assert "every equity point" in labels["max_drawdown_pct"]["help"]
@@ -3341,26 +3633,55 @@ def test_each_directory_view_keeps_a_rows_results_to_one_scope(monkeypatch) -> N
         assert "deployment" in helps[0][name]["help"].split("Backtest")[0]
         assert helps[1][name]["help"].startswith("This run's own")
     assert "deployment's first run" in helps[0]["since"]["help"]
-    assert helps[1]["since"]["help"] == "When this run started"
+    assert helps[1]["since"]["help"].startswith("When this run started")
+    # One run's Equity can differ between the views, so their columns are not named alike.
+    named = [[shown[name]["label"] for name in (*names, "since")] for shown in helps]
+    assert named[0] == ["Return", "Max drawdown", "Equity", "Since"]
+    assert named[1] == ["Run return", "Run drawdown", "Run equity", "Run start"]
 
 
 def test_runtime_events_list_the_event_types_the_engine_writes(monkeypatch) -> None:
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
-    app = _strategy_app("Runtime Events").run()
+    app = _strategy_app("Runtime events").run()
     assert not app.exception
     help_ = _labels(app.dataframe[0])["event_type"]["help"]
     for kind in ("state_recovered", "decision_skipped", "halted", "halt_reset", "group_failed"):
         assert kind in help_
 
 
-def _tables(monkeypatch) -> list:
-    """Every table of the Overview page and of the Strategy page's Positions and Runtime Events."""
+def test_titles_tiles_and_columns_are_named_in_sentence_case(monkeypatch) -> None:
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
-    apps = [_overview_app(), _strategy_app("Runtime Events").run()]
+    apps = [_overview_app(), _overview_app("All"), _positions_page(monkeypatch)]
+    apps += [_strategy_app(name).run() for name in ("Performance", "Runtime events", "Settings")]
+    apps += [
+        _signal_page(monkeypatch, "run-signal-direction", name)
+        for name in ("Signals", "Effectiveness")
+    ]
+    names = set()
+    for app in apps:
+        assert not app.exception
+        names |= {line.title for line in _findings(app) if line.title}
+        names |= {tile.label for tile in app.metric}
+        names |= {each.get("label", "") for t in app.dataframe for each in _labels(t).values()}
+        html = " ".join(e.proto.body for e in app.get("html"))
+        names |= set(re.findall(r'<span class="detail-hint help-icon"><span>([^<]+)<', html))
+        names |= set(re.findall(r'<span class="kv-key">(?:<[^>]+>)*([^<]+)<', html))
+    assert {"Run directory", "Max drawdown", "Entry price", "Needs attention"} <= names
+    assert [
+        name for name in names if re.search(r" [A-Z][a-z]", name.replace("Trade Sharpe", ""))
+    ] == []
+
+
+def _tables(monkeypatch) -> list:
+    """Every table of the Overview page and of the Strategy page's Positions and Runtime events."""
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    apps = [_overview_app(), _strategy_app("Runtime events").run()]
     assert not any(app.exception for app in apps)
     return [t for app in (*apps, _positions_page(monkeypatch)) for t in app.dataframe]
 
@@ -3596,14 +3917,43 @@ def test_cards_note_positions_only_where_they_are_monitored(monkeypatch) -> None
     assert "Flat" not in card("Mean Reversion") and " position" not in card("Mean Reversion")
 
 
-def test_card_notes_wrap_and_the_row_opens_on_the_chosen_card() -> None:
+def test_card_notes_wrap() -> None:
     from librae.console import ui
 
     css = (Path(ui.__file__).parent / "style.css").read_text()
     notes = re.search(r"(?m)^\.card-notes \{([^}]*)\}", css).group(1)
     assert "white-space: normal" in notes and "ellipsis" not in notes
-    chosen = re.search(r"(?m)^[^\n]*cardbox_\"\]:has\(\.is-selected\) \{([^}]*)\}", css).group(1)
-    assert "scroll-initial-target: nearest" in chosen
+
+
+def test_the_row_of_cards_scrolls_to_the_chosen_one_and_only_for_another_choice(
+    monkeypatch,
+) -> None:
+    from librae.console import common
+
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+
+    def scroll(app: AppTest) -> str:
+        assert not app.exception
+        (script,) = [e.proto for e in app.get("html") if "scrollBy" in e.proto.body]
+        assert script.unsafe_allow_javascript
+        return script.body
+
+    def place(app: AppTest, mode: str, name: str) -> str:
+        labels = [
+            b.label for b in app.button if (b.key or "").startswith(f"librae_cardpick_{mode}")
+        ]
+        return f'librae_cardbox_{mode}_{labels.index(name)}"]'
+
+    app = _strategy_app().run()
+    first = scroll(app)
+    assert place(app, "sim", "Momentum Trend") in first
+    # The browser runs a script again only where its text differs, so a refresh moves nothing.
+    assert scroll(app.run()) == first
+    app.button(key="librae_cardpick_sim_1").click().run()
+    chosen = app.session_state[common.STRATEGY_KEY]
+    assert chosen != "Momentum Trend" and place(app, "sim", chosen) in scroll(app) != first
 
 
 def test_each_mode_shows_one_card_per_strategy_that_has_a_run_of_it(monkeypatch) -> None:
@@ -3637,7 +3987,7 @@ def test_bar_sessions_name_the_data_not_the_trading_hours(monkeypatch) -> None:
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app().run()
     app.radio(key=common.SECTION_KEY).set_value("Settings").run()
-    assert _settings(app)["Run"]["Bar Sessions"] == "All sessions"
+    assert _settings(app)["Run"]["Bar sessions"] == "All sessions"
     settings = _html(app, 'class="settings"')
     assert "when the strategy trades" in settings
 
@@ -3785,8 +4135,7 @@ def test_a_single_account_is_plain_text_and_several_keep_their_selector(monkeypa
         '<span class="field-label">Account</span><span class="field-value">USD-main · USD</span>'
         in "".join(e.proto.body for e in app.get("html"))
     )
-    pos = next(c for c in app.caption if "open position" in c.value)
-    assert "this run's own equity, 113,200 USD" in pos.proto.help
+    assert "this run's own equity, 113,200 USD" in _finding(app, "Exposure").tip
 
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app().run()
@@ -3852,14 +4201,14 @@ def test_a_bankrupt_account_says_so_on_the_performance_page(monkeypatch) -> None
     assert not app.exception
     note = _html(app, 'class="state-note"')
     assert "state-bankrupt" in note and "Equity reached zero or below." in note
-    assert "can go below \u2212100%" in note
+    assert "can go below -100%" in note
 
 
 def test_margin_calls_are_listed_as_sentences(monkeypatch) -> None:
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
-    app = _strategy_app("Runtime Events").run()
+    app = _strategy_app("Runtime events").run()
     assert not app.exception
     table = app.dataframe[0].value
     calls = table[table["event_type"] == "margin_call"]
@@ -4097,7 +4446,7 @@ def test_a_run_without_runtime_events_says_what_that_means_for_its_mode(monkeypa
         return frame.iloc[:0] if sql == queries.RUNTIME_EVENTS else frame
 
     monkeypatch.setattr(db, "query", without_events)
-    app = _strategy_app("Runtime Events").run()
+    app = _strategy_app("Runtime events").run()
     assert "the run has not restarted" in " ".join(i.value for i in app.info)
     app.session_state[common.MODE_KEY] = "backtest"
     told = " ".join(i.value for i in app.run().info)
@@ -4156,26 +4505,31 @@ def test_settings_compare_with_the_same_versions_backtest_and_show_only_differen
 
     from tests.console.sample_data import query
 
-    monkeypatch.setattr(db, "query", query)
+    asked = []
+    monkeypatch.setattr(db, "query", lambda sql, params=(): asked.append(sql) or query(sql, params))
     app = _strategy_app("Settings").run()
     assert not app.exception
+    # The other run is read only once the reader opens the comparison.
+    assert not app.dataframe and queries.RUN_VERSION not in asked
+    _toggle(app, 0, True, monkeypatch)
+    assert not app.exception and queries.RUN_VERSION in asked
     # The sim of the version compares with that version's backtest by default.
     assert app.selectbox(key="librae_compare_run-trend").value == "run-trend-backtest"
     assert "Same version" in " ".join(c.value for c in app.caption)
     tables = [d.value for d in app.dataframe]
     environment = tables[-1].set_index("Setting")
-    assert list(environment.index) == ["Mode", "Start", "End", "Initial Cash"]
-    assert environment.loc["Mode", "This Run"] == "sim"
-    assert environment.loc["Mode", "Compared Run"] == "backtest"
-    assert "1,000,000.00" in environment.loc["Initial Cash", "Compared Run"]
+    assert list(environment.index) == ["Mode", "Start", "End", "Initial cash"]
+    assert environment.loc["Mode", "This run"] == "sim"
+    assert environment.loc["Mode", "Compared run"] == "backtest"
+    assert "1,000,000.00" in environment.loc["Initial cash", "Compared run"]
 
     # Another run of the strategy, whose image and lookback differ.
     app.selectbox(key="librae_compare_run-trend").set_value("run-trend-2").run()
     assert not app.exception
     version = app.dataframe[1].value.set_index("Setting")
-    assert list(version.index) == ["Code Revision", "params.lookback"]
-    assert version.loc["params.lookback", "This Run"] == "20"
-    assert version.loc["params.lookback", "Compared Run"] == "30"
+    assert list(version.index) == ["Code revision", "params.lookback"]
+    assert version.loc["params.lookback", "This run"] == "20"
+    assert version.loc["params.lookback", "Compared run"] == "30"
     assert common.SECTION_KEY in app.session_state
 
 
@@ -4184,10 +4538,11 @@ def test_the_comparison_puts_both_runs_own_results_side_by_side(monkeypatch) -> 
 
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app("Settings").run()
+    _toggle(app, 0, True, monkeypatch)
     assert not app.exception
     results = app.dataframe[0].value.set_index("Result")
-    assert list(results.columns) == ["This Run", "Compared Run"]
-    assert list(results.index) == ["Total Return", "Max Drawdown", "Sharpe (ann.)", "Trades"]
+    assert list(results.columns) == ["This run", "Compared run"]
+    assert list(results.index) == ["Total return", "Max drawdown", "Sharpe (ann.)", "Trades"]
     # The sim as All on Overview has it, and the backtest as its own Performance does.
     own = _directory(_overview_app("All")).set_index("run_id")
     stored = {
@@ -4198,16 +4553,16 @@ def test_the_comparison_puts_both_runs_own_results_side_by_side(monkeypatch) -> 
         "run-trend": own.loc["run-trend", "max_drawdown_pct"] / 100,
         "run-trend-backtest": stored["run-trend-backtest"]["max_drawdown"],
     }
-    for column, run_id in (("This Run", "run-trend"), ("Compared Run", "run-trend-backtest")):
-        assert results.loc["Total Return", column] == f"{own.loc[run_id, 'return_pct']:+.2f}%"
-        assert results.loc["Max Drawdown", column] == f"{drawdowns[run_id]:.2%}"
+    for column, run_id in (("This run", "run-trend"), ("Compared run", "run-trend-backtest")):
+        assert results.loc["Total return", column] == f"{own.loc[run_id, 'return_pct']:+.2f}%"
+        assert results.loc["Max drawdown", column] == f"{drawdowns[run_id]:.2%}"
         assert results.loc["Sharpe (ann.)", column].endswith("needs 60")
         assert results.loc["Trades", column] == str(stored[run_id]["trades"])
     # Another choice changes only the other column.
     app.selectbox(key="librae_compare_run-trend").set_value("run-trend-2").run()
     other = app.dataframe[0].value.set_index("Result")
-    assert other["This Run"].tolist() == results["This Run"].tolist()
-    assert other["Compared Run"].tolist() != results["Compared Run"].tolist()
+    assert other["This run"].tolist() == results["This run"].tolist()
+    assert other["Compared run"].tolist() != results["Compared run"].tolist()
 
 
 def test_a_strategy_with_one_run_has_nothing_to_compare_in_settings(monkeypatch) -> None:
@@ -4321,6 +4676,8 @@ def _hover_rule_violations(text: str) -> list[str]:
 def test_every_column_and_metric_hover_follows_the_hover_format() -> None:
     from librae.console.views import events, performance, positions, runs
 
+    from tests.console.sample_data import subscriptions
+
     helps = [
         config["help"]
         for module in (events, performance, positions, runs)
@@ -4345,7 +4702,21 @@ def test_every_column_and_metric_hover_follows_the_hover_format() -> None:
             performance._ratio_tip(name, kpi, deployment=deployment)
             for name in ("Sharpe", "Sortino")
             for deployment in (False, True)
-            for kpi in ({"per_year": 365, "risk_days": 12}, {"per_year": None, "risk_days": 900})
+            for runs in (
+                [("H1", "24/7")],
+                [("H1", "XNYS")],
+                [("H1", None)],
+                [("H1", "XNYS"), ("H1", "24/7")],
+                [("W1", None)],
+                [("MN1", None), ("D1", None)],
+            )
+            for kpi in (
+                {
+                    "return_period": queries.return_period(subscriptions(*runs)),
+                    "risk_returns": count,
+                }
+                for count in (12, 900)
+            )
         ),
         *queries.RUN_INFO_HINTS.values(),
     ]
@@ -4421,18 +4792,18 @@ def test_each_help_tier_has_one_class_and_one_marker() -> None:
     ]
     assert all("help-plain" in chip and "hint-icon" not in chip for chip in chips)
     assert all("help-label" not in chip and "help-icon" not in chip for chip in chips)
-    tile = ui.label_hint("Total Return", ui.tip("Return since the run started"))
+    tile = ui.label_hint("Total return", ui.tip("Return since the run started"))
     assert 'class="detail-hint help-icon"' in tile
-    assert '<span>Total Return</span><button type="button" class="hint-icon"' in tile
-    assert 'aria-label="Help for Total Return. Return since the run started"' in tile
+    assert '<span>Total return</span><button type="button" class="hint-icon"' in tile
+    assert 'aria-label="Help for Total return. Return since the run started"' in tile
     assert ">ⓘ</button>" in tile
     label = ui.hint("Updated 1 min ago", ui.tip("Last report"))
     assert 'class="detail-hint help-label"' in label and "hint-icon" not in label
     assert ".detail-hint.help-label > button { text-decoration: underline dotted" in css
-    # Streamlit's own help= on a metric is restyled; widget labels keep the native marker.
+    # Streamlit's own help= on a metric or a control's label is restyled as a tile's.
     assert (
-        '[data-testid="stMetricLabel"] [data-testid="stTooltipHoverTarget"]::after { content: "ⓘ"'
-        in css
+        ':is([data-testid="stMetricLabel"], [data-testid="stWidgetLabel"]) '
+        '[data-testid="stTooltipHoverTarget"]::after { content: "ⓘ"' in css
     )
     assert 'stWidgetLabel"]:has' not in css
 
@@ -4455,14 +4826,29 @@ def test_the_run_directory_shows_each_strategys_newest_run_per_mode_by_default(
     assert "run-trend-2" not in shown["run_id"].tolist()  # an older sim run of Momentum Trend
     assert app.metric[0].value == str(len(newest))
     assert "newest run of each strategy and mode" in app.metric[0].help
-    caption = " ".join(e.proto.body for e in app.get("html") if "Run Directory" in e.proto.body)
-    assert "Newest run of each strategy and mode" in caption
+    line = _finding(app, "Run directory")
+    assert line.text == "Newest run of each strategy and mode"
+    assert line.more == "sim and live results cover the whole deployment"
 
     every = _overview_app("All")
     assert every.metric[0].value == str(len(runs))
     assert f"latest {queries.RECENT_RUNS} runs recorded" in every.metric[2].help
-    caption = " ".join(e.proto.body for e in every.get("html") if "Run Directory" in e.proto.body)
-    assert f"Latest {queries.RECENT_RUNS} runs" in caption
+    # Only a directory that is cut at the limit says so.
+    assert _finding(every, "Run directory").text == "Every run"
+    monkeypatch.setattr(queries, "RECENT_RUNS", len(runs))
+    assert _finding(_overview_app("All"), "Run directory").text == f"Latest {len(runs)} runs"
+
+
+def test_the_overview_dates_its_newest_equity_point(monkeypatch) -> None:
+    """Its age would grow with the markets closed, and read as a fault beside Updated."""
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _overview_app()
+    newest = tz.local(query(queries.ACCOUNT_OVERVIEW_LATEST)["last_equity_at"].max())
+    foot = next(e.proto.body for e in app.get("html") if "data-timestamp" in e.proto.body)
+    assert f">Newest equity point {newest:%Y-%m-%d %H:%M}</button>" in foot
+    assert " ago" not in foot
 
 
 def test_the_latest_view_picks_runs_in_sql_before_the_recent_run_limit() -> None:
