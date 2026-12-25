@@ -15,7 +15,12 @@ from librae import Backtest, splice_contract_bars
 from librae.config import symbols as symbol_registry
 from librae.core.cost_model import CostModel
 from librae.core.executor import RollUnavailableError
-from librae.core.metrics import closed_trades, compute_signal_outcomes, compute_trade_entry_outcomes
+from librae.core.metrics import (
+    closed_trades,
+    compute_signal_outcomes,
+    compute_trade_entry_outcomes,
+    compute_trade_lifecycle_outcomes,
+)
 from librae.core.run_config import (
     AccountConfig,
     DecideAt,
@@ -684,6 +689,49 @@ def test_a_forward_walk_ends_at_its_contracts_last_bar() -> None:
     # is November's last: no horizon is left on its contract.
     before_last = NOV[NOV.get_loc(BEFORE) - 1]
     assert compute_signal_outcomes([before_last], NOV_ROLLED, max_periods=8).empty
+
+
+@pytest.mark.parametrize("named", [True, False])
+@pytest.mark.parametrize("closed", [False, True])
+def test_a_lifecycles_excursion_ends_at_its_contracts_last_bar(
+    named: bool, closed: bool, caplog
+) -> None:
+    """Rolled or closed on the switch bar, the position trades the expiring contract there."""
+    script = {**HOLD, BEFORE: [_close()]} if closed else HOLD
+    backtest, _, _ = _backtest(NOV_ROLLED, script)
+    records = backtest.build_output().position_events
+    bars = NOV_ROLLED if named else NOV_ROLLED[["open", "high", "low", "close"]]
+
+    outcomes = compute_trade_lifecycle_outcomes(records, {SYMBOL: bars})
+
+    # Each contract's bars reach 30 points either way of its own price, 150 apart.
+    held = [20_000.0] if closed else [20_000.0, 19_850.0]
+    assert outcomes["mae"].tolist() == pytest.approx([3_000 / price for price in held])
+    assert outcomes["mfe"].tolist() == pytest.approx([3_000 / price for price in held])
+    assert "lie outside" not in caplog.text
+
+
+def test_a_position_left_on_an_expiring_contract_ends_at_that_contracts_last_bar() -> None:
+    """A halted account does not roll, so its position stays open on the old contract."""
+    opened = _backtest(NOV_ROLLED, HOLD)[0].build_output().position_events[:1]
+
+    (outcome,) = compute_trade_lifecycle_outcomes(opened, {SYMBOL: NOV_ROLLED}).to_dict("records")
+
+    assert [outcome["mae"], outcome["mfe"]] == pytest.approx([0.15, 0.15])
+
+
+def test_a_fill_long_after_the_switch_counts_no_bar_of_the_next_contract() -> None:
+    """A broker's fill comes some time into the switch session, bars after it began."""
+    opened, closed, *_ = _backtest(NOV_ROLLED, HOLD)[0].build_output().position_events
+    late = SWITCH + pd.Timedelta(minutes=3)
+    minutes = pd.date_range(SWITCH, periods=5, freq="min")
+    bars = pd.concat([NOV_ROLLED[NOV_ROLLED.index < SWITCH], _contract(minutes, 19_850.0)])
+
+    (outcome,) = compute_trade_lifecycle_outcomes(
+        [opened, replace(closed, ts=late)], {SYMBOL: bars}
+    ).to_dict("records")
+
+    assert [outcome["mae"], outcome["mfe"]] == pytest.approx([0.15, 0.15])
 
 
 # ── Backtest equals sim ───────────────────────────────────────────────────

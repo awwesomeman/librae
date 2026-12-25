@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 from librae.core import EPSILON
 from librae.core.market_data import CONTRACT_COLUMN
+from librae.core.rolled_series import contract_end
 
 logger = logging.getLogger(__name__)
 
@@ -856,18 +857,24 @@ def _normalize_timestamp(ts: datetime, *, index_is_aware: bool, name: str) -> pd
 
 
 def _walk_forward_matrices(
-    entries: Sequence[tuple[datetime, float, SignalDirection]],
+    entries: Sequence[tuple[datetime, float, SignalDirection, bool]],
     ohlcv: pd.DataFrame,
     max_periods: int,
 ) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray]:
     """Shared kernel: per-entry-point forward-return/MFE/MAE, walking forward.
 
-    For each ``(ts, price, direction)`` entry, walks up to ``max_periods``
-    OHLCV bars strictly after ``ts`` and at each offset T=1..max_periods
-    tracks: forward_return (bar T's close vs. entry price), running MFE
-    (best favorable excursion up to and including bar T), running MAE
-    (worst adverse excursion up to and including bar T) — all
+    For each ``(ts, price, direction, at_open)`` entry, walks up to
+    ``max_periods`` OHLCV bars strictly after ``ts`` and at each offset
+    T=1..max_periods tracks: forward_return (bar T's close vs. entry price),
+    running MFE (best favorable excursion up to and including bar T), running
+    MAE (worst adverse excursion up to and including bar T) — all
     direction-adjusted so a positive value is favorable.
+
+    ``at_open`` says the entry is at the open of the bar at ``ts``: that whole
+    bar then follows it, so its high and low count toward every offset's MFE
+    and MAE. After any other entry the order of prices inside the bar is
+    unknown, and only its close is known to follow. Offsets count the bars
+    after it either way.
 
     This is the walk-forward math shared by trade-entry envelope decay
     (``compute_trade_entry_outcomes``, entries = post-open/add bases,
@@ -900,7 +907,7 @@ def _walk_forward_matrices(
     return_rows: list[np.ndarray] = []
     mfe_rows: list[np.ndarray] = []
     mae_rows: list[np.ndarray] = []
-    for entry_index, (ts, price, direction) in enumerate(entries):
+    for entry_index, (ts, price, direction, at_open) in enumerate(entries):
         validated_direction = _validate_direction(direction)
         if not np.isfinite(price) or price <= 0:
             raise ValueError("entry prices must be finite and positive")
@@ -923,6 +930,11 @@ def _walk_forward_matrices(
         ret_curve = sign * (closes - price) / price * PERCENTAGE_POINTS_PER_FRACTION
         running_max_h = np.maximum.accumulate(highs)
         running_min_l = np.minimum.accumulate(lows)
+        if start_pos > 0:
+            entry_bar = normalized.iloc[start_pos - 1]
+            highest, lowest = ("high", "low") if at_open else ("close", "close")
+            running_max_h = np.maximum(running_max_h, float(entry_bar[highest]))
+            running_min_l = np.minimum(running_min_l, float(entry_bar[lowest]))
         if validated_direction == "short":
             mfe_curve = (price - running_min_l) / price * PERCENTAGE_POINTS_PER_FRACTION
             mae_curve = (running_max_h - price) / price * PERCENTAGE_POINTS_PER_FRACTION
@@ -961,9 +973,12 @@ def compute_signal_outcomes(
 
     Each signal's reference price is the *next* bar's ``price_col``
     (default "open"), not the
-    signal's own bar. Offset T=1 is the first observed bar after that
-    reference bar. Results are gross hypothetical outcomes, not executable
-    fills, and are returned in percentage points.
+    signal's own bar. Offset 1 is the first observed bar after that
+    reference bar, two after the signal's, so an offset ends at the same close
+    whichever price is the reference. From an "open" reference, MFE and MAE
+    include the reference bar's own high and low, as the return includes its
+    move; from any other only its close. Results are gross hypothetical outcomes,
+    not executable fills, and are returned in percentage points.
 
     Args:
         signal_timestamps: Raw signal timestamps (``signal_events.ts``).
@@ -989,7 +1004,7 @@ def compute_signal_outcomes(
     if not len(signal_timestamps) or normalized.empty:
         return pd.DataFrame(columns=columns)
 
-    entries: list[tuple[datetime, float, SignalDirection]] = []
+    entries: list[tuple[datetime, float, SignalDirection, bool]] = []
     resolved_signal_ts: list[datetime] = []
     for sig_ts in signal_timestamps:
         signal_ts = _normalize_timestamp(
@@ -1000,7 +1015,7 @@ def compute_signal_outcomes(
             continue
         reference_ts = normalized.index[reference_pos]
         reference_price = float(normalized.iloc[reference_pos][price_col])
-        entries.append((reference_ts, reference_price, validated_direction))
+        entries.append((reference_ts, reference_price, validated_direction, price_col == "open"))
         resolved_signal_ts.append(sig_ts)
 
     if not entries:
@@ -1025,9 +1040,11 @@ def compute_signal_outcomes(
 
 
 def _normalize_trade_ohlcv(
-    symbols: set[str],
+    lifecycles: Sequence[_PositionLifecycle],
     ohlcv_by_symbol: Mapping[str, pd.DataFrame],
 ) -> dict[str, pd.DataFrame]:
+    """Each traded symbol's validated bars, with a warning when they are not the run's own."""
+    symbols = {lifecycle.symbol for lifecycle in lifecycles}
     if isinstance(ohlcv_by_symbol, pd.DataFrame) or not isinstance(ohlcv_by_symbol, Mapping):
         raise TypeError("ohlcv_by_symbol must be a mapping of symbol to OHLCV DataFrame")
     missing = symbols - set(ohlcv_by_symbol)
@@ -1039,13 +1056,82 @@ def _normalize_trade_ohlcv(
         frame = ohlcv_by_symbol[symbol]
         if not isinstance(frame, pd.DataFrame):
             raise TypeError(f"OHLCV for {symbol} must be a pandas DataFrame")
-        symbol_frame, index_is_aware = _normalize_ohlcv(frame)
+        symbol_frame, index_is_aware = _normalize_ohlcv(frame, price_col="open")
         if not index_is_aware:
             raise ValueError(f"OHLCV index for {symbol} must be timezone-aware")
         if symbol_frame.empty:
             raise ValueError(f"OHLCV for {symbol} must not be empty")
         normalized[symbol] = symbol_frame
+
+    fills = [event for lifecycle in lifecycles for event in lifecycle.events]
+    outside = sum(not _in_its_bar(event, normalized[event.symbol]) for event in fills)
+    if outside:
+        logger.warning(
+            "%d of %d fills lie outside the range of the bar they fall in: these are not the "
+            "bars the run traded on (adjusted, another source, or some missing), so MFE and "
+            "MAE are unreliable",
+            outside,
+            len(fills),
+        )
     return normalized
+
+
+def _bar_of(event: PositionEventRecord, bars: pd.DataFrame) -> int:
+    """Position of the bar ``event`` filled in, the last to start by then; -1 before the first."""
+    ts = _normalize_timestamp(event.ts, index_is_aware=True, name="event timestamp")
+    return int(bars.index.searchsorted(ts, side="right")) - 1
+
+
+def _in_its_bar(event: PositionEventRecord, bars: pd.DataFrame) -> bool:
+    """Whether ``event`` filled within its bar's range; an expiring contract's fill, on a bar of
+    the next one, has no range to check."""
+    if event.contract is not None and contract_end(event.contract, event.ts, event.ts):
+        return True
+    position = _bar_of(event, bars)
+    if position < 0:
+        return False
+    bar = bars.iloc[position]
+    return bar["low"] * (1 - EPSILON) <= event.price <= bar["high"] * (1 + EPSILON)
+
+
+def _filled_at_open(event: PositionEventRecord, bars: pd.DataFrame) -> bool:
+    """Whether ``event`` filled at a bar's open, so that whole bar follows the fill.
+
+    Backtest and sim stamp every fill with its bar's start, a limit or stop
+    reached inside the bar included: the price tells the two apart.
+    """
+    return event.ts in bars.index and float(bars.at[event.ts, "open"]) == event.price
+
+
+def _prices_between(
+    after: PositionEventRecord, until: PositionEventRecord | None, bars: pd.DataFrame
+) -> list[float]:
+    """The extreme prices known to fall between two of a position's fills, the fills aside.
+
+    A bar wholly between them counts its low and high. Inside a bar the order of
+    prices is unknown, so the bar ``after`` filled inside counts only its close and
+    the bar ``until`` filled in only its open; one bar holding both adds nothing.
+    ``until`` is None for a position still open, which runs to the last bar. Bars of
+    a rolled series count up to its switch: an exit on the switch bar trades the
+    expiring contract, and that bar's prices are the next one's.
+    """
+    first = _bar_of(after, bars)
+    last = len(bars) if until is None else _bar_of(until, bars)
+    if after.contract is not None:
+        switch = contract_end(
+            after.contract, after.ts, bars.index[-1] if until is None else until.ts
+        )
+        if switch is not None:
+            last, until = int(bars.index.searchsorted(switch)), None
+    if last < 0:
+        return []  # both fills are older than the bars
+    whole = bars.iloc[first if _filled_at_open(after, bars) else first + 1 : last]
+    prices = [] if whole.empty else [float(whole["low"].min()), float(whole["high"].max())]
+    if 0 <= first < last:
+        prices.append(float(bars["close"].iloc[first]))
+    if until is not None and first < last:
+        prices.append(float(bars["open"].iloc[last]))
+    return prices
 
 
 def _directional_return(mark: float, basis: float, side: SignalDirection) -> float:
@@ -1065,36 +1151,20 @@ def _update_point_excursion(
     return max(mfe, outcome, 0.0), max(mae, -outcome, 0.0)
 
 
-def _update_bar_excursion(
-    mfe: float,
-    mae: float,
-    *,
-    bars: pd.DataFrame,
-    basis: float,
-    side: SignalDirection,
-) -> tuple[float, float]:
-    if bars.empty:
-        return mfe, mae
-    max_high = float(bars["high"].max())
-    min_low = float(bars["low"].min())
-    if side == "short":
-        favorable = (basis - min_low) / basis * PERCENTAGE_POINTS_PER_FRACTION
-        adverse = (max_high - basis) / basis * PERCENTAGE_POINTS_PER_FRACTION
-    else:
-        favorable = (max_high - basis) / basis * PERCENTAGE_POINTS_PER_FRACTION
-        adverse = (basis - min_low) / basis * PERCENTAGE_POINTS_PER_FRACTION
-    return max(mfe, favorable, 0.0), max(mae, adverse, 0.0)
-
-
 def compute_trade_lifecycle_outcomes(
     position_events: Sequence[PositionEventRecord],
     ohlcv_by_symbol: Mapping[str, pd.DataFrame],
 ) -> pd.DataFrame:
     """Return one actual-excursion fact row per complete or incomplete position lifecycle.
 
-    Entry basis changes apply prospectively. Full OHLC ranges are used only for
-    bars strictly between lifecycle events; event bars contribute their explicit
-    fill-price state observations because intrabar ordering is otherwise unknown.
+    Entry basis changes apply prospectively. MFE and MAE cover every price known to
+    fall while the position was held: the fills, the full range of the bars between
+    them and of a bar an event fills at the open of (``_filled_at_open``), the close
+    of a bar filled inside and the open of the bar the next event falls in.
+
+    ``ohlcv_by_symbol`` must be the bars the run traded on, ``open`` included. On
+    others a fill at the open no longer equals its bar's, and that bar's range is
+    dropped; fills outside their bar's range are logged as a warning.
     """
     columns = [
         "symbol",
@@ -1112,9 +1182,7 @@ def compute_trade_lifecycle_outcomes(
     lifecycles = _reconstruct_position_lifecycles(position_events)
     if not lifecycles:
         return pd.DataFrame(columns=columns)
-    normalized = _normalize_trade_ohlcv(
-        {lifecycle.symbol for lifecycle in lifecycles}, ohlcv_by_symbol
-    )
+    normalized = _normalize_trade_ohlcv(lifecycles, ohlcv_by_symbol)
 
     rows: list[dict[str, Any]] = []
     for lifecycle in lifecycles:
@@ -1122,35 +1190,24 @@ def compute_trade_lifecycle_outcomes(
         basis = lifecycle.events[0].entry_price
         mfe = 0.0
         mae = 0.0
-        previous_ts = _normalize_timestamp(
-            lifecycle.events[0].ts, index_is_aware=True, name="event timestamp"
-        )
-
+        previous = lifecycle.events[0]
         for event in lifecycle.events[1:]:
-            event_ts = _normalize_timestamp(event.ts, index_is_aware=True, name="event timestamp")
-            between = frame.loc[(frame.index > previous_ts) & (frame.index < event_ts)]
-            mfe, mae = _update_bar_excursion(
-                mfe, mae, bars=between, basis=basis, side=lifecycle.side
-            )
-            mfe, mae = _update_point_excursion(
-                mfe, mae, mark=event.price, basis=basis, side=lifecycle.side
-            )
+            for mark in (*_prices_between(previous, event, frame), event.price):
+                mfe, mae = _update_point_excursion(
+                    mfe, mae, mark=mark, basis=basis, side=lifecycle.side
+                )
             if event.event_type == "add":
                 basis = event.entry_price
                 mfe, mae = _update_point_excursion(
                     mfe, mae, mark=event.price, basis=basis, side=lifecycle.side
                 )
-            previous_ts = event_ts
+            previous = event
 
         if lifecycle.status == "incomplete":
-            after_last_event = frame.loc[frame.index > previous_ts]
-            mfe, mae = _update_bar_excursion(
-                mfe,
-                mae,
-                bars=after_last_event,
-                basis=basis,
-                side=lifecycle.side,
-            )
+            for mark in _prices_between(previous, None, frame):
+                mfe, mae = _update_point_excursion(
+                    mfe, mae, mark=mark, basis=basis, side=lifecycle.side
+                )
 
         exit_events = [
             event for event in lifecycle.events if event.event_type in {"reduce", "close"}
@@ -1228,6 +1285,10 @@ def compute_trade_entry_outcomes(
 ) -> pd.DataFrame:
     """Return hypothetical fixed-horizon outcomes for each post-open/add entry basis.
 
+    Horizons count the bars after the anchor's bar. MFE and MAE also count the
+    anchor's own bar when it filled at that bar's open (``_filled_at_open``), and
+    otherwise that bar's close. ``ohlcv_by_symbol`` is as
+    ``compute_trade_lifecycle_outcomes`` needs it.
     A symbol whose bars name their contract ends each anchor's horizons at
     its contract's last bar (``_walk_forward_matrices``).
     """
@@ -1246,9 +1307,7 @@ def compute_trade_entry_outcomes(
     lifecycles = _reconstruct_position_lifecycles(position_events)
     if not lifecycles:
         return pd.DataFrame(columns=columns)
-    normalized = _normalize_trade_ohlcv(
-        {lifecycle.symbol for lifecycle in lifecycles}, ohlcv_by_symbol
-    )
+    normalized = _normalize_trade_ohlcv(lifecycles, ohlcv_by_symbol)
 
     anchors_by_symbol: dict[str, list[tuple[_PositionLifecycle, PositionEventRecord]]] = {}
     for lifecycle in lifecycles:
@@ -1258,7 +1317,15 @@ def compute_trade_entry_outcomes(
 
     rows: list[tuple[Any, ...]] = []
     for symbol, anchors in anchors_by_symbol.items():
-        entries = [(event.ts, event.entry_price, lifecycle.side) for lifecycle, event in anchors]
+        entries = [
+            (
+                event.ts,
+                event.entry_price,
+                lifecycle.side,
+                _filled_at_open(event, normalized[symbol]),
+            )
+            for lifecycle, event in anchors
+        ]
         kept_indices, return_mat, mfe_mat, mae_mat = _walk_forward_matrices(
             entries, normalized[symbol], max_periods
         )

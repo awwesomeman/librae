@@ -17,6 +17,8 @@ from librae.core.metrics import (
     summarize_trade_lifecycle_outcomes,
 )
 
+from tests.trade_excursion_contract import TRADE_EXCURSION_CASES, trade_excursion_bars
+
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 
 
@@ -65,7 +67,7 @@ def _ohlcv(
     close_values = np.clip([base] * periods, low_values, high_values)
     return pd.DataFrame(
         {
-            "open": [base] * periods,
+            "open": close_values,
             "high": high_values,
             "low": low_values,
             "close": close_values,
@@ -117,12 +119,12 @@ def test_interleaved_symbols_reconstruct_independent_lifecycles() -> None:
         ),
     ]
     a = _ohlcv(
-        highs=[500, 110, 105, 500, 100, 100, 100, 100], lows=[1, 90, 95, 1, 100, 100, 100, 100]
+        highs=[110, 105, 105, 500, 100, 100, 100, 100], lows=[90, 95, 95, 1, 100, 100, 100, 100]
     )
     b = _ohlcv(
         base=200.0,
-        highs=[900, 210, 205, 900, 200, 200, 200, 200],
-        lows=[1, 180, 190, 1, 200, 200, 200, 200],
+        highs=[210, 205, 205, 900, 200, 200, 200, 200],
+        lows=[180, 190, 190, 1, 200, 200, 200, 200],
     )
 
     outcomes = compute_trade_lifecycle_outcomes(events, {"A": a, "B": b})
@@ -199,29 +201,186 @@ def test_scale_in_basis_applies_prospectively_and_reductions_aggregate() -> None
     assert np.isclose(outcome["mae"], 30.0)
 
 
-def test_short_excursion_uses_direction_and_excludes_event_bar_ranges() -> None:
+@pytest.mark.parametrize(
+    ("price", "minutes", "entry_bar_counts"),
+    [
+        pytest.param(100.0, 0, True, id="at-the-open"),
+        # Backtest and sim stamp a limit reached inside the bar with the bar's start too.
+        pytest.param(98.0, 0, False, id="limit-inside-the-bar"),
+        pytest.param(100.0, 20, False, id="broker-fill-inside-the-bar"),
+    ],
+)
+def test_an_entry_bars_range_counts_only_from_a_fill_at_its_open(
+    price: float, minutes: int, entry_bar_counts: bool
+) -> None:
+    opened = _event("open", 0, "open", side="short", price=price, entry_price=price)
     events = [
-        _event("open", 0, "open", side="short"),
+        replace(opened, ts=opened.ts + timedelta(minutes=minutes)),
         _event(
             "close",
             3,
             "close",
             side="short",
             price=90.0,
+            entry_price=price,
             remaining_quantity=0.0,
             realized_pnl=10.0,
             periods_held=3,
         ),
     ]
+    # The exit bar's range never counts: a stop fills inside it.
     frame = _ohlcv(
-        highs=[1_000, 110, 105, 1_000, 100, 100, 100, 100],
-        lows=[1, 80, 85, 1, 100, 100, 100, 100],
+        highs=[130, 110, 105, 1_000, 100, 100, 100, 100],
+        lows=[70, 80, 85, 1, 100, 100, 100, 100],
     )
+
+    lifecycle = compute_trade_lifecycle_outcomes(events, {"X": frame}).iloc[0]
+    after_entry = compute_trade_entry_outcomes(events, {"X": frame}, max_periods=2)
+
+    high, low = (130.0, 70.0) if entry_bar_counts else (110.0, 80.0)
+    expected = {"mfe": (price - low) / price * 100, "mae": (high - price) / price * 100}
+    for column, value in expected.items():
+        assert np.isclose(lifecycle[column], value)
+        assert np.allclose(after_entry[column], value)
+    # The horizon still counts the bars after the entry bar.
+    closes = frame["close"].iloc[1:3].to_numpy()
+    assert np.allclose(after_entry["forward_return"], (price - closes) / price * 100)
+
+
+def _trade(entry: tuple[int, float], exit_: tuple[int, float]) -> list[PositionEventRecord]:
+    """A long opened and closed at (minutes after T0, price)."""
+    opened = _event("open", 0, "open", price=entry[1], entry_price=entry[1])
+    closed = _event(
+        "close",
+        0,
+        "close",
+        price=exit_[1],
+        entry_price=entry[1],
+        remaining_quantity=0.0,
+        realized_pnl=0.0,
+        periods_held=0,
+    )
+    return [
+        replace(opened, ts=T0 + timedelta(minutes=entry[0])),
+        replace(closed, ts=T0 + timedelta(minutes=exit_[0])),
+    ]
+
+
+@pytest.mark.parametrize(("entry", "exit_", "rows", "mfe", "mae"), TRADE_EXCURSION_CASES)
+def test_excursions_count_every_price_known_to_fall_while_held(
+    entry: tuple[int, float],
+    exit_: tuple[int, float],
+    rows: list[tuple[float, float, float, float]],
+    mfe: float,
+    mae: float,
+) -> None:
+    outcome = compute_trade_lifecycle_outcomes(
+        _trade(entry, exit_), {"X": trade_excursion_bars(rows)}
+    ).iloc[0]
+
+    assert outcome[["mfe", "mae"]].tolist() == pytest.approx([mfe, mae])
+
+
+def test_entry_outcomes_count_the_close_of_a_bar_filled_inside() -> None:
+    # A limit at 95 in a bar that closes at 92; the next bar stays at 95 to 96.
+    bars = trade_excursion_bars([(100, 101, 90, 92), (95, 96, 95, 96)])
+    outcome = compute_trade_entry_outcomes(
+        _trade((0, 95.0), (60, 96.0)), {"X": bars}, max_periods=1
+    ).iloc[0]
+
+    assert outcome["forward_return"] == pytest.approx(100 / 95)
+    assert outcome[["mfe", "mae"]].tolist() == pytest.approx([100 / 95, 300 / 95])
+
+
+def test_an_add_inside_a_bar_splits_it_between_the_two_bases() -> None:
+    events = [
+        _event("open", 0, "open"),
+        _event("add", 1, "add", price=90.0, entry_price=95.0, remaining_quantity=2.0),
+    ]
+    events[1] = replace(events[1], ts=events[1].ts + timedelta(minutes=20))
+    # The add's bar opens at 112, 12% over the first basis, and closes at 76, 20% under the
+    # second. When it reached 150 and 60 is unknown.
+    frame = trade_excursion_bars([(100, 101, 99, 100), (112, 150, 60, 76), (76, 80, 76, 80)])
 
     outcome = compute_trade_lifecycle_outcomes(events, {"X": frame}).iloc[0]
 
-    assert np.isclose(outcome["mfe"], 20.0)
-    assert np.isclose(outcome["mae"], 10.0)
+    assert outcome["status"] == "incomplete"
+    assert outcome[["mfe", "mae"]].tolist() == pytest.approx([12.0, 20.0])
+
+
+def test_fills_older_than_every_bar_have_no_excursion_beyond_their_own_prices() -> None:
+    bars = trade_excursion_bars([(100, 200, 10, 100), (100, 200, 10, 100)])
+    events = _trade((-120, 100.0), (-60, 99.0))
+
+    (outcome,) = compute_trade_lifecycle_outcomes(events, {"X": bars}).to_dict("records")
+
+    assert [outcome["mfe"], outcome["mae"]] == pytest.approx([0.0, 1.0])
+
+
+def test_bars_the_run_did_not_trade_on_are_reported(caplog: pytest.LogCaptureFixture) -> None:
+    rows = [(100, 101, 99, 100), (100, 103, 97, 100), (100, 102, 98, 100)]
+    events, bars = _trade((0, 100.0), (120, 100.0)), trade_excursion_bars(rows)
+    compute_trade_lifecycle_outcomes(events, {"X": bars})
+    assert not caplog.records
+
+    compute_trade_lifecycle_outcomes(events, {"X": bars - 10})
+    assert "2 of 2 fills lie outside the range of the bar" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "analyse",
+    [
+        compute_trade_lifecycle_outcomes,
+        lambda events, bars: compute_trade_entry_outcomes(events, bars, max_periods=1),
+    ],
+)
+def test_trade_outcomes_need_an_open(analyse: Any) -> None:
+    bars = {"X": _ohlcv().drop(columns="open")}
+    with pytest.raises(ValueError, match=r"missing required columns: \['open'\]"):
+        analyse(_trade((0, 100.0), (120, 100.0)), bars)
+
+
+def test_an_add_or_reduction_at_the_open_counts_the_rest_of_its_bar() -> None:
+    events = [
+        _event("open", 0, "open", fill_quantity=2.0, remaining_quantity=2.0),
+        _event(
+            "add",
+            2,
+            "add",
+            fill_quantity=2.0,
+            price=200.0,
+            entry_price=150.0,
+            remaining_quantity=4.0,
+        ),
+        _event(
+            "reduce",
+            4,
+            "reduce",
+            price=180.0,
+            entry_price=150.0,
+            remaining_quantity=3.0,
+            realized_pnl=30.0,
+        ),
+    ]
+    frame = _ohlcv(
+        highs=[100, 100, 210, 150, 240, 150, 150, 150],
+        lows=[100, 100, 120, 150, 90, 150, 150, 150],
+    )
+    frame["open"] = [100, 100, 200, 150, 180, 150, 150, 150]
+    frame["close"] = 150.0
+    frame.iloc[:2, frame.columns.get_loc("close")] = 100.0
+
+    lifecycle = compute_trade_lifecycle_outcomes(events, {"X": frame}).iloc[0]
+    added = compute_trade_entry_outcomes(events, {"X": frame}, max_periods=1)
+    added = added[added["anchor_event_id"] == "add"].iloc[0]
+
+    # The add's fill marks the original basis of 100: 100% up. The reduction's bar
+    # then falls to 90 against the 150 basis.
+    assert np.isclose(lifecycle["mfe"], 100.0)
+    assert np.isclose(lifecycle["mae"], 40.0)
+    # From the add's basis, over its own bar and the next.
+    assert np.isclose(added["mfe"], 40.0)
+    assert np.isclose(added["mae"], 20.0)
 
 
 def test_partial_broker_fills_use_open_then_add_without_new_event_type() -> None:
