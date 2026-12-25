@@ -1,0 +1,118 @@
+"""How often the signal effect's 95% intervals call a signal that has none a clear one.
+
+``uv run python -m tests.engine.signal_effect_null`` prints the rates, which are 5% where the
+intervals are right, for each kind of signal and number of bars later.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from concurrent.futures import ProcessPoolExecutor
+from itertools import repeat
+
+import numpy as np
+import pandas as pd
+from librae.core.signal_effect import measure_signal_effect
+
+BARS = 10_000
+LATER = (1, 5, 20, 60)
+
+
+def random_bars(
+    rng: np.random.Generator, count: int, size: float | np.ndarray = 0.001
+) -> pd.DataFrame:
+    """Hourly bars of a random walk, each made of a few steps so that it has a high and a low.
+    ``size`` is how far price typically goes in a bar, or in each."""
+    steps = rng.normal(0, 1, (count, 6)) * np.reshape(size, (-1, 1)) / np.sqrt(6)
+    within = np.cumsum(steps, axis=1)
+    last = np.cumsum(within[:, -1])
+    opens = np.r_[0.0, last[:-1]]
+    path = np.c_[opens, opens[:, None] + within]
+    return pd.DataFrame(
+        {
+            "ts": pd.date_range("2024-01-01", periods=count, freq="h", tz="UTC"),
+            "open": np.exp(opens),
+            "high": np.exp(path.max(axis=1)),
+            "low": np.exp(path.min(axis=1)),
+            "close": np.exp(path[:, -1]),
+        }
+    )
+
+
+def _dense(rng: np.random.Generator) -> tuple[pd.DataFrame, np.ndarray]:
+    return random_bars(rng, BARS), np.flatnonzero(rng.random(BARS) < 0.3)
+
+
+def _some(rng: np.random.Generator, count: int) -> tuple[pd.DataFrame, np.ndarray]:
+    return random_bars(rng, BARS), np.sort(rng.choice(BARS, count, replace=False))
+
+
+def _sparse(rng: np.random.Generator) -> tuple[pd.DataFrame, np.ndarray]:
+    return _some(rng, 200)
+
+
+def _few(rng: np.random.Generator) -> tuple[pd.DataFrame, np.ndarray]:
+    return _some(rng, 30)
+
+
+def _bursts(rng: np.random.Generator) -> tuple[pd.DataFrame, np.ndarray]:
+    bars, first = _some(rng, 60)
+    fired = np.unique(first[:, None] + np.arange(10))
+    return bars, fired[fired < BARS]
+
+
+def _volatile(rng: np.random.Generator) -> tuple[pd.DataFrame, np.ndarray]:
+    level, noise = np.zeros(BARS), rng.normal(0, 0.12, BARS)
+    for i in range(1, BARS):
+        level[i] = 0.95 * level[i - 1] + noise[i]
+    # It fires while the last day was volatile, which says nothing of where price goes.
+    lately = pd.Series(level).rolling(24).mean().to_numpy()
+    return random_bars(rng, BARS, 0.001 * np.exp(level)), np.flatnonzero(
+        lately > np.nanquantile(lately, 0.9)
+    )
+
+
+KINDS = {
+    "dense, 3 in 10 bars": _dense,
+    "sparse, 200": _sparse,
+    "bursts, 60 of 10 bars": _bursts,
+    "few, 30": _few,
+    "in volatile times": _volatile,
+}
+
+
+def one_run(kind: str, seed: int) -> pd.DataFrame:
+    """Whether each interval leaves out zero, and how many windows do not overlap."""
+    rng = np.random.default_rng([list(KINDS).index(kind), seed])
+    bars, places = KINDS[kind](rng)
+    none = pd.DatetimeIndex([], tz="UTC")
+    fired = pd.DatetimeIndex(bars["ts"].iloc[places])
+    found = measure_signal_effect(bars, fired, none, max(LATER), "H1").by_bars.loc[list(LATER)]
+    return pd.DataFrame(
+        {
+            "change": (found["change"] - found["all_change"]).abs() > found["change_error"],
+            "edge": (found["edge"] - found["all_edge"]).abs() > found["edge_error"],
+            "apart": found["apart"],
+        }
+    )
+
+
+def rates(kind: str, runs: int, pool: ProcessPoolExecutor | None = None) -> pd.DataFrame:
+    """The share of ``runs`` that each interval called clear, by the number of bars later."""
+    each = (pool.map if pool else map)(one_run, repeat(kind), range(runs))
+    return sum(run.astype(float) for run in each) / runs
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runs", type=int, default=2_000)
+    runs = parser.parse_args().runs
+    with ProcessPoolExecutor(4) as pool:
+        table = pd.concat({kind: rates(kind, runs, pool) for kind in KINDS})
+    print(table.to_string(formatters={"change": "{:.1%}".format, "edge": "{:.1%}".format}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
