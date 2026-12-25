@@ -67,6 +67,7 @@ def expected_rows(bars, places, changes, lengths, sells):
             moves = moves[:, [0, 2, 1]]
         measured = np.isfinite(moves[:, 0])
         ours = np.isin(np.arange(len(bars)), places) & measured
+        alone = ours.sum() == measured.sum()
         row, influence = {}, {"change": 0.0, "edge": 0.0}
         for name, among, sign in (("", ours, 1), ("all_", measured, -1)):
             count = among.sum()
@@ -76,6 +77,8 @@ def expected_rows(bars, places, changes, lengths, sells):
             change, mfe, mae = moves[among].mean(axis=0)
             row |= {f"{name}change": change, f"{name}mfe": mfe, f"{name}mae": mae}
             row |= {f"{name}rises": (moves[among, 0] > 0).mean(), f"{name}edge": mfe / mae}
+            if sign < 0 and alone:
+                continue  # nothing to compare with: the intervals are of the signals' averages
             influence["change"] += sign * np.where(among, moves[:, 0] - change, 0) / count
             ratio = (moves[:, 1] - mfe / mae * moves[:, 2]) / mae
             influence["edge"] += sign * np.where(among, ratio, 0) / count
@@ -84,9 +87,7 @@ def expected_rows(bars, places, changes, lengths, sells):
         sides = sides if ours.any() else [[]]
         observed = min(effective(side, reach) for side in sides)
         for name, terms in influence.items():
-            if len(sides) == 1 and ours.any():
-                row[f"{name}_error"] = 0.0
-            elif observed >= 4:
+            if observed >= 4:
                 terms = np.where(np.isfinite(terms), terms, 0)
                 variance = newey_west(terms, reach) * observed / (observed - 1)
                 row[f"{name}_error"] = signal_effect._student(observed - 1) * variance**0.5
@@ -255,12 +256,16 @@ def test_a_run_too_short_for_any_window_has_none() -> None:
     assert found.over_time.empty and not found.early
 
 
-def test_a_signal_on_every_bar_has_nothing_to_differ_from() -> None:
-    bars = random_bars(np.random.default_rng(5), 300)
+def test_a_signal_on_every_bar_has_the_interval_of_its_own_average() -> None:
+    bars = random_bars(np.random.default_rng(5), 3_000)
     fired = pd.DatetimeIndex(bars["ts"])
     rows = measure_signal_effect(bars, fired, NO_CHANGES, range(1, 6), "H1").by_bars
     np.testing.assert_allclose(rows["change"], rows["all_change"])
-    np.testing.assert_allclose(rows[["change_error", "edge_error"]], 0, atol=1e-12)
+    # One bar later no two windows share a bar, so it is close to that of separate observations.
+    moved = bars["open"].pct_change().iloc[2:]
+    apart = 1.96 * moved.std() / len(moved) ** 0.5
+    assert rows["change_error"][1] == pytest.approx(apart, rel=0.1)
+    assert (rows["edge_error"] > 0).all()
 
 
 def test_input_it_cannot_measure_is_refused() -> None:

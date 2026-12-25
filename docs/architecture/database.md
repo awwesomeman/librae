@@ -193,7 +193,7 @@ What the Signal page shows of a chosen number of bars, and where it is:
 
 | Figure | From |
 |---|---|
-| Averages, shares, MFE, MAE and their ratio, of the signals and of all bars, with the interval of the difference, at each number of bars | `signal_effects` |
+| Averages, shares, MFE, MAE and their ratio, of the signals and of all bars, with the interval of the difference, or of the signals' own where every bar has one, at each number of bars | `signal_effects` |
 | Whether the signals are enough to judge | `effective` |
 | Whether every bar has a signal | `count` and `all_count` |
 | Signals measured, the first and the last, and why others are not | `count`, `first_signal_at`, `last_signal_at`, `crosses`, `ended`; those in `signal_events` that are in none of these share a bar with another, or came before the first decision |

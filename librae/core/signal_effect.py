@@ -105,7 +105,7 @@ class SignalEffect:
     and ``edge`` less every bar's. ``effective`` is how many windows that share no bar the averages
     are as sure as, of those with a signal or of those without, whichever are fewer
     (``_effective``): with few, neither interval is to be relied on. Where every bar has a signal
-    there is no difference, and both errors are zero.
+    there is no difference, and both are of the signals' own averages.
 
     ``at`` has what else there is to know at some of those numbers of bars.
     """
@@ -233,9 +233,7 @@ def measure_signal_effect(
         reach = _WINDOWS_WEIGHED * k
         effective, observed = _effective_of_both(at, others[:size], (k, reach))
         errors = (np.nan, np.nan)
-        if ours["count"] == every["count"] > 0:
-            errors = (0.0, 0.0)
-        elif observed >= _FEWEST:
+        if observed >= _FEWEST:
             sums = space[:, : size + 1]
             windows.add_influences(at, ours, every, sums)
             errors = (_half_width(each, reach, observed) for each in sums)
@@ -321,13 +319,16 @@ class _Windows:
         self, at: np.ndarray, ours: dict[str, float], every: dict[str, float], sums: np.ndarray
     ) -> None:
         """Add up each bar's influence on what the averages ``at`` some bars differ by from every
-        bar's, in ``change`` and in ``edge``: the two rows of ``sums`` have it up to each bar."""
+        bar's, in ``change`` and in ``edge``: the two rows of ``sums`` have it up to each bar.
+        Where they are every bar's themselves it is the influence on those averages."""
         sums[:, 0] = 0
         weights = [
             (each["edge"], 1 / each["count"], 1 / (each["count"] * (each["mae"] or np.nan)))
             for each in (ours, every)
         ]
         (our_edge, our_change, our_ratio), (edge, one_change, one_ratio) = weights
+        if ours["count"] == every["count"]:
+            one_change = one_ratio = 0.0
         term = np.empty(_BLOCK)
         for block, (moved, mfe, mae) in self._blocks():
             here = at[slice(*at.searchsorted([block.start, block.stop]))] - block.start

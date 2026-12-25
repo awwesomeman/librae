@@ -788,13 +788,13 @@ def signal_path(
     clear: bool | None = None,
     favorable: Literal["up", "down"] | None = None,
 ) -> go.Figure:
-    """An average after the signals bar by bar, against all bars'.
+    """An average after the signals bar by bar, with its 95% range shaded, against all bars'.
 
     The series are indexed by bars ahead, which last as long as ``times`` say. ``error`` is half
-    the 95% range of the difference between the two, shaded around the signals' own. ``average``
-    may be empty, and no range is then drawn. ``form`` is how a figure reads, such as ``.2%``. The
-    line ends in a dot, filled where the difference there is ``clear`` and hollow where it is not.
-    ``favorable`` is the way that is good for the signals.
+    the 95% range of the difference between the two, shaded around the signals' own; ``average``
+    may be empty, and it is then of theirs alone. ``form`` is how a figure reads, such as ``.2%``.
+    The line ends in a dot, filled where the difference there is ``clear`` and hollow where it is
+    not. ``favorable`` is the way that is good for the signals.
     """
     lasts = pd.Series(times, index=signal.index)
     steps, signal = signal.index, signal.dropna()
@@ -802,22 +802,20 @@ def signal_path(
     low, high = signal - error, signal + error
     edges = pd.concat([low, high, average])
     fig = _signal_figure(edges.min(), edges.max(), f"{form[:-1]}~{form[-1]}")
-    if len(average):
-        fig.add_trace(
-            go.Scatter(
-                x=[*signal.index, *signal.index[::-1]],
-                y=[*high, *low[::-1]],
-                fill="toself",
-                fillcolor="rgba(8, 127, 140, 0.13)",
-                line={"width": 0},
-                mode="lines",
-                hoverinfo="skip",
-            )
+    fig.add_trace(
+        go.Scatter(
+            x=[*signal.index, *signal.index[::-1]],
+            y=[*high, *low[::-1]],
+            fill="toself",
+            fillcolor="rgba(8, 127, 140, 0.13)",
+            line={"width": 0},
+            mode="lines",
+            hoverinfo="skip",
         )
+    )
     form = f"+{form}" if form.endswith("%") else form
     _signal_line(fig, average, "Average bar", form, lasts, dashed=True)
-    ranges = _ranges(low, high, form) if len(average) else None
-    _signal_line(fig, signal, "With signal", form, lasts, ranges)
+    _signal_line(fig, signal, "With signal", form, lasts, _ranges(low, high, form))
     if clear is not None:
         fig.add_trace(
             go.Scatter(

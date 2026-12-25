@@ -1061,7 +1061,16 @@ def test_a_signal_on_every_bar_has_no_average_bar_to_compare_with(monkeypatch) -
     assert _page_text(app).count("every bar has a signal, so there is no other") == 2
     change, excursions = _figure_rows(app)
     assert {row[-1] for row in (*change, *excursions)} == {"–"}
-    *_, spread = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
+    # Their own averages still have a range, in the line under each title and shaded.
+    fired, none = pd.DatetimeIndex(bars["ts"]), pd.DatetimeIndex([], tz="UTC")
+    rows = measure_signal_effect(bars, fired, none, range(1, 25), "H1").by_bars
+    assert (rows[["change_error", "edge_error"]] > 0).all(axis=None)
+    line = _finding(app, "Average MFE ÷ average MAE after a signal")
+    assert line.more.startswith(f"95% range {excursions[-1][3]} · every bar has a signal")
+    *paths, spread = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
+    for path, name in zip(paths, ("change", "edge"), strict=True):
+        ends = [*(rows[name] + rows[f"{name}_error"]), *(rows[name] - rows[f"{name}_error"])[::-1]]
+        assert path["data"][0]["y"] == pytest.approx(ends)
     drawn = [trace["name"].lower() for trace in spread["data"]]
     assert drawn == ["with signal"]
     text = _page_text(app)

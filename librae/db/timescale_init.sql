@@ -522,8 +522,9 @@ CREATE TABLE IF NOT EXISTS signal_effects (
     mfe             DOUBLE PRECISION,
     mae             DOUBLE PRECISION,
     edge            DOUBLE PRECISION,
-    -- Half the 95% interval of the signals' figure less every bar's; NULL
-    -- where too few are apart from each other to say.
+    -- Half the 95% interval of the signals' figure less every bar's, or of the
+    -- figure itself where every bar has a signal; NULL where too few are apart
+    -- from each other to say.
     change_error    DOUBLE PRECISION,
     edge_error      DOUBLE PRECISION,
     effective       DOUBLE PRECISION NOT NULL,
