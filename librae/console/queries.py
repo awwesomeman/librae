@@ -192,8 +192,8 @@ RUN_ACCOUNT_CASH = """
 # the planner takes the ts index and would otherwise scan each of them for every run.
 DEPLOYMENT_HISTORY = """
     WITH deployment_runs AS MATERIALIZED (
-      SELECT r.run_id, r.config_hash, r.strategy_version, r.code_revision, sp.account_id,
-             sp.initial_cash, COALESCE(r.started_at, r.run_at) AS started_at,
+      SELECT r.run_id, r.config_hash, r.strategy_version, r.code_revision, r.timeframe,
+             sp.account_id, sp.initial_cash, COALESCE(r.started_at, r.run_at) AS started_at,
              COALESCE(r.ended_at, CASE WHEN r.last_heartbeat_at IS NULL
                        OR r.stopped_at >= r.last_heartbeat_at THEN r.stopped_at END) AS ended_at
       FROM strategy_performance sp
@@ -211,8 +211,8 @@ DEPLOYMENT_HISTORY = """
       ) first_point ON true
       ORDER BY d.started_at DESC, d.run_id DESC LIMIT %s + 1
     )
-    SELECT m.run_id, m.config_hash, m.strategy_version, m.code_revision, m.initial_cash,
-           m.started_at, m.ended_at, points.ts, points.equity
+    SELECT m.run_id, m.config_hash, m.strategy_version, m.code_revision, m.timeframe,
+           m.initial_cash, m.started_at, m.ended_at, points.ts, points.equity
     FROM matching m
     JOIN LATERAL (
       SELECT ts FROM equity_curve e
@@ -293,6 +293,9 @@ def deployment_history(rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     P&L. Runs overlap when an earlier run's recorded end, or the start of its last bar,
     comes after a later run's start. A run without a recorded end is judged by its last bar
     alone, which misses an overlap shorter than a bar plus the bar's delay.
+
+    Each run also keeps ``net_pnl``, its last equity minus its first, and that last equity's
+    own time, ``last_equity_at``, where the chart's points may have moved.
     """
     ordered = rows.sort_values(["started_at", "run_id", "ts"])
     if not np.isfinite(ordered["equity"].astype(float)).all():
@@ -307,6 +310,8 @@ def deployment_history(rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     by_run = ordered.groupby("run_id", sort=False)
     runs = ordered.drop_duplicates("run_id").set_index("run_id")
     runs["last_ts"] = by_run["ts"].last()
+    runs["last_equity_at"] = last_bar
+    runs["net_pnl"] = by_run["equity"].last() - runs["equity"]
     runs["total_return"] = by_run["equity"].last() / runs["equity"].where(runs["equity"] > 0) - 1
     # Points sharing a time keep the last cumulative P&L, which includes all of them.
     curve = ordered[["ts"]].assign(pnl=by_run["equity"].diff().fillna(0).cumsum())
@@ -314,7 +319,11 @@ def deployment_history(rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
 
 
 def deployment_result(curve: pd.DataFrame, runs: pd.DataFrame) -> dict[str, float]:
-    """Cash changes share a fixed base even when later runs reset capital."""
+    """Cash changes share a fixed base even when later runs reset capital.
+
+    ``equity`` is that base, ``capital``, plus the net P&L: what the account would hold had no
+    restart reset it. It is ``capital`` times one plus ``total_return``.
+    """
     capital = float(runs["equity"].iloc[0])
     pnl = curve["pnl"]
     # A restart can give a day several samples. Its last one includes every run.
@@ -328,12 +337,78 @@ def deployment_result(curve: pd.DataFrame, runs: pd.DataFrame) -> dict[str, floa
     volatility = daily.std(ddof=1)
     downside = np.sqrt(daily.clip(upper=0).pow(2).mean())
     return {
+        "capital": capital,
+        "equity": capital + pnl.iloc[-1],
         "net_pnl": pnl.iloc[-1],
         "total_return": pnl.iloc[-1] / capital if capital > 0 else np.nan,
         "max_drawdown": (pnl - pnl.cummax()).min() / capital if capital > 0 else np.nan,
         "period_sharpe": daily.mean() / volatility if volatility > 0 else np.nan,
         "period_sortino": daily.mean() / downside if downside > 0 else np.nan,
         "risk_days": len(daily),
+    }
+
+
+def recorded_before(last_equity_at: object, timeframe: str) -> pd.Timestamp:
+    """The time before which a run's fills, financing and bars are part of an equity point.
+
+    An equity point is stamped with its bar's start and written once that bar closed, so what
+    happened up to the bar's end is in it. Reading a run's other tables up to here gives
+    figures of the same moment as its equity, whenever each table is read.
+    """
+    return pd.Timestamp(last_equity_at) + interval_to_timedelta(timeframe)
+
+
+def recorded_rows(rows: pd.DataFrame, runs: pd.DataFrame) -> pd.DataFrame:
+    """``TRADE_EVENTS`` or ``TRADE_FINANCING`` rows that are part of their run's last equity.
+
+    ``runs`` is ``deployment_history``'s; see ``recorded_before``.
+    """
+    if rows.empty:
+        return rows
+    ends = {
+        run.Index: recorded_before(run.last_equity_at, run.timeframe) for run in runs.itertuples()
+    }
+    return rows[pd.to_datetime(rows["ts"], utc=True) < rows["run_id"].map(ends)]
+
+
+# The share of capital by which a run without a position may differ from its closed trades:
+# rounding of stored floats, far below one unit of money.
+_UNEXPLAINED = 1e-8
+
+
+def split_net_pnl(
+    runs: pd.DataFrame, events: pd.DataFrame, trades: pd.DataFrame, *, replaced: bool
+) -> dict[str, float]:
+    """A deployment's net P&L as closed trades, positions held now, and positions left open.
+
+    ``runs`` is ``deployment_history``'s, ``events`` its ``TRADE_EVENTS`` in stored order and
+    ``trades`` their ``pooled_trades``, both limited by ``recorded_rows``. ``replaced`` says a
+    newer deployment follows, so its last run was replaced too.
+
+    The engine's equity is cash plus positions at their last price, so the part of a run's P&L
+    its closed trades do not explain is that of the quantity it still held: price P&L from the
+    average entry, minus the entry costs of that quantity, plus the financing accrued on it. An
+    exit takes its share of both (``closed_trades``). For the newest run this is ``open_pnl``;
+    for a run that a later one replaced, ``left_open_pnl``: valued at the run's last price and
+    never closed. The three add up to the net P&L.
+
+    A run that held nothing must be explained by its closed trades alone. Raises ``ValueError``
+    where it is not, such as when a fill was not stored: the parts would be a guess.
+    """
+    closed = trades.groupby("run_id")["net_pnl"].sum().reindex(runs.index).fillna(0.0)
+    rest = runs["net_pnl"].astype(float) - closed.astype(float)
+    last = events.drop_duplicates(["run_id", "symbol"], keep="last")
+    holding = runs.index.isin(last.loc[last["remaining_quantity"].astype(float) > 0, "run_id"])
+    unexplained = ~holding & (rest.abs() > _UNEXPLAINED * runs["equity"].abs()).to_numpy()
+    if unexplained.any():
+        raise ValueError("a run without a position has P&L that its closed trades do not explain")
+    held = rest.where(holding, 0.0)
+    now = 0.0 if replaced else float(held.iloc[-1])
+    left = float(held.sum()) - now
+    return {
+        "closed_pnl": float(runs["net_pnl"].sum()) - now - left,
+        "open_pnl": now,
+        "left_open_pnl": left,
     }
 
 
@@ -379,13 +454,14 @@ def annualized(result: dict, per_year: int | None) -> dict[str, float]:
 def with_deployment_returns(
     table: pd.DataFrame, histories: dict[tuple[str, str], pd.DataFrame]
 ) -> pd.DataFrame:
-    """``table`` with each sim and live row's ``return`` and ``max_drawdown`` over its deployment.
+    """``table`` with each sim and live row's results over its deployment.
 
     ``table`` has ``run_id``, ``account_id``, ``mode`` and ``return`` (and optional
     ``max_drawdown``); ``histories`` maps an account and mode to its ``DEPLOYMENT_HISTORY``
-    rows. Both figures are the Deployment group's for that run; ``deployment_runs`` and
-    ``deployment_start`` say how many runs it covers and when the first started. Where there
-    is none, both are blank and ``deployment_note`` says why (``NOT_IN_HISTORY``,
+    rows. Its ``return``, ``max_drawdown`` and ``deployment_equity`` are the Deployment group's
+    for that run; ``equity``, where the table has one, stays the run's own. ``deployment_runs``
+    and ``deployment_start`` say how many runs it covers and when the first started. Where there
+    is none, the three are blank and ``deployment_note`` says why (``NOT_IN_HISTORY``,
     ``UNCHAINED``), never another deployment's figures. Backtest rows, and rows without an
     account, keep their own figures.
     """
@@ -396,8 +472,8 @@ def with_deployment_returns(
         if "max_drawdown" in out
         else pd.Series(np.nan, index=out.index, dtype=float)
     )
-    counts, starts, notes = {}, {}, {}
-    results: dict[tuple, tuple[float, float, int, pd.Timestamp] | str] = {}
+    equities, counts, starts, notes = {}, {}, {}, {}
+    results: dict[tuple, tuple[float, float, float, int, pd.Timestamp] | str] = {}
     for index, row in out.iterrows():
         rows = histories.get((row["account_id"], row["mode"]))
         if row["mode"] not in ("sim", "live") or rows is None:
@@ -417,6 +493,7 @@ def with_deployment_returns(
                     results[key] = (
                         summary["total_return"],
                         summary["max_drawdown"],
+                        summary["equity"],
                         len(runs),
                         pd.Timestamp(runs["started_at"].iloc[0]),
                     )
@@ -424,13 +501,41 @@ def with_deployment_returns(
         if isinstance(result, str):
             returns[index], drawdowns[index], notes[index] = np.nan, np.nan, result
         else:
-            returns[index], drawdowns[index], counts[index], starts[index] = result
+            returns[index], drawdowns[index], equities[index], counts[index], starts[index] = result
     out["return"] = returns
     out["max_drawdown"] = drawdowns
+    out["deployment_equity"] = pd.Series(equities, index=out.index, dtype=float)
     out["deployment_runs"] = pd.Series(counts, index=out.index, dtype=float)
     out["deployment_start"] = pd.to_datetime(pd.Series(starts, index=out.index), utc=True)
     out["deployment_note"] = pd.Series(notes, index=out.index, dtype=object)
     return out
+
+
+def run_drawdowns(table: pd.DataFrame, histories: dict[tuple[str, str], pd.DataFrame]) -> pd.Series:
+    """``table``'s ``max_drawdown`` with each sim and live row's measured over that run alone.
+
+    From the same ``histories`` and by the same measure as ``with_deployment_returns``, so a
+    deployment of one run has the same drawdown either way. Blank for a run they do not hold.
+    """
+    parts = {}
+    for (account, mode), rows in histories.items():
+        if rows.empty:
+            continue
+        ordered = rows.sort_values(["run_id", "ts"])
+        equity = ordered["equity"].astype(float).groupby(ordered["run_id"])
+        drop = (ordered["equity"].astype(float) - equity.cummax()).groupby(ordered["run_id"]).min()
+        first = equity.first()
+        for run_id, value in (drop / first.where(first > 0)).items():
+            parts[account, mode, run_id] = value
+    own = zip(table["account_id"], table["mode"], table["run_id"], strict=True)
+    return pd.Series(
+        [
+            parts.get(key, np.nan) if key[1] in ("sim", "live") else stored
+            for key, stored in zip(own, table["max_drawdown"], strict=True)
+        ],
+        index=table.index,
+        dtype=float,
+    )
 
 
 def pooled_trades(events: pd.DataFrame, financing: pd.DataFrame) -> pd.DataFrame:
@@ -687,7 +792,7 @@ ACCOUNT_OVERVIEW = """
 
 # The worst drawdown of each recent backtest's accounts, from its stored summary (over every
 # equity point). Sim and live overview drawdowns come from ``DEPLOYMENT_HISTORY`` via
-# ``with_deployment_returns``.
+# ``with_deployment_returns`` and ``run_drawdowns``.
 RECENT_DRAWDOWNS = """
     WITH recent_runs AS (
       SELECT run_id, mode
@@ -811,18 +916,21 @@ LATEST_EQUITY = """
     LIMIT 1
 """
 
-OPEN_POSITIONS = """
+_OPEN_POSITIONS = """
     SELECT *
     FROM (
       SELECT DISTINCT ON (symbol)
         symbol, side, remaining_quantity, entry_price, entry_at, price, fill_quantity,
         notional, initial_margin, leverage
       FROM position_events
-      WHERE run_id = %s AND account_id = %s
+      WHERE run_id = %s AND account_id = %s{before}
       ORDER BY symbol, ts DESC, length(event_id) DESC, event_id DESC
     ) latest
     WHERE remaining_quantity > 0
 """
+OPEN_POSITIONS = _OPEN_POSITIONS.format(before="")
+# The same up to a time, ``recorded_before`` an equity point.
+OPEN_POSITIONS_BEFORE = _OPEN_POSITIONS.format(before=" AND ts < %s")
 
 _EVENT_FIELDS = """
            ts, symbol, event_type, side, fill_quantity, price, notional, cash_flow,
@@ -891,7 +999,7 @@ TRADE_FINANCING = f"""
 # run_bars keeps every version of a bar it received; a run used the last one.
 # Bars a backtest stored have no observed_at and fall back to available_at. The
 # calendar and session mode say when the symbol's next bar is due.
-LATEST_MARKS = """
+_LATEST_MARKS = """
     WITH RECURSIVE run_symbols AS (
       SELECT (SELECT MIN(symbol) FROM run_bars WHERE run_id = r.run_id) AS symbol, r.run_id
       FROM (SELECT %s::text AS run_id) r
@@ -906,13 +1014,15 @@ LATEST_MARKS = """
     JOIN LATERAL (
       SELECT ts, close, calendar_id, session_mode
       FROM run_bars
-      WHERE run_id = s.run_id AND symbol = s.symbol
+      WHERE run_id = s.run_id AND symbol = s.symbol{before}
       ORDER BY ts DESC, observed_at DESC NULLS LAST, available_at DESC
       LIMIT 1
     ) b ON true
     WHERE s.symbol IS NOT NULL
     ORDER BY s.symbol
 """
+LATEST_MARKS = _LATEST_MARKS.format(before="")
+LATEST_MARKS_BEFORE = _LATEST_MARKS.format(before=" AND ts < %s")
 
 RUN_BARS = """
     SELECT DISTINCT ON (ts) ts, open, high, low, close
@@ -1350,11 +1460,6 @@ def trade_list(events: pd.DataFrame, financing: pd.DataFrame) -> pd.DataFrame:
         financing = financing[financing["ts"] > events["ts"].min()]
     trades = closed_trades(events, financing)
     return trades.assign(cumulative_pnl=trades["net_pnl"].astype(float).cumsum())
-
-
-def trade_returns(events: pd.DataFrame, financing: pd.DataFrame) -> pd.Series:
-    """Net return per closed trade; see ``trade_list``."""
-    return trade_list(events, financing)["net_return"].astype(float)
 
 
 def run_status(
@@ -1905,6 +2010,14 @@ def mode_counts(runs: pd.DataFrame) -> dict[str, int]:
     return {mode: int(counts[mode]) for mode in known}
 
 
+def newest_runs(runs: pd.DataFrame, mode: str) -> pd.DataFrame:
+    """The newest run of ``mode`` of each strategy in ``runs`` (newest first), latest start first."""
+    chosen = runs[runs["mode"] == mode].drop_duplicates("strategy_name")
+    return chosen.assign(_started=started(chosen)).sort_values(
+        "_started", ascending=False, na_position="last", kind="stable"
+    )
+
+
 def strategy_cards(
     runs: pd.DataFrame, overview: pd.DataFrame, marks: pd.DataFrame, now: datetime, mode: str
 ) -> pd.DataFrame:
@@ -1917,8 +2030,8 @@ def strategy_cards(
     and ``RECENT_MARKS`` over at least those newest runs, such as their ``_LATEST``
     forms, which read nothing else. The card's state is the run's ``run_health``. The
     figures are the run's most recently updated account's, ``account_id``, and ``return``
-    is its latest equity over its first equity point, which ``with_deployment_returns``
-    replaces for a sim or live card; ``accounts`` counts the accounts, as balances in
+    is its latest equity over its first equity point; ``with_deployment_returns`` replaces it
+    for a sim or live card and adds the equity that card shows. ``accounts`` counts the accounts, as balances in
     different accounts are never added up.
     """
     columns = [
@@ -1935,10 +2048,10 @@ def strategy_cards(
         "runs",
     ]
     of_mode = runs[runs["mode"] == mode]
-    chosen = of_mode.drop_duplicates("strategy_name")
+    chosen = newest_runs(runs, mode)
     if chosen.empty:
         return pd.DataFrame(columns=columns)
-    cards = chosen.set_index("run_id")[["strategy_name", "mode", "started_at", "run_at"]]
+    cards = chosen.set_index("run_id")[["strategy_name", "mode"]]
     states = with_health(overview, marks, now)
     by_run = states.groupby("run_id", sort=False)
     per_run = pd.DataFrame(
@@ -1956,9 +2069,7 @@ def strategy_cards(
     out["return"] = out["equity"] / out["first_equity"].where(out["first_equity"] > 0) - 1.0
     out["accounts"] = out["accounts"].fillna(0).astype(int)
     out["runs"] = out["strategy_name"].map(of_mode.groupby("strategy_name").size()).astype(int)
-    out["_started"] = started(out)
-    out = out.sort_values("_started", ascending=False, na_position="last", kind="stable")
-    return out[columns].reset_index(drop=True)
+    return out[columns]
 
 
 def settings_groups(row: pd.Series) -> list[tuple[str, list[tuple[str, str]]]]:
