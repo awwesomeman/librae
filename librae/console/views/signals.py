@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import functools
 import math
 import time
@@ -37,10 +38,13 @@ _PAGE_KEY = "librae_signal_page"
 # it then looks for it.
 PATIENCE = 0.3
 _LOOKS_EVERY = 0.5
-# How old, in seconds, what a live run's page holds can be when a part of it draws again. Less
-# than the time between two refreshes, so that each one reads anew.
+# How old, in seconds, what a live run's page holds can get before it is read again although no
+# bar or signal came: a stored bar can be corrected. Less than the time between two refreshes, so
+# that each one reads anew.
 _STALE_SECONDS = common.HISTORY_REFRESH_SECONDS / 2
-_SIGNALS, _AVERAGES = "Signals", "Averages"
+# How many answers of before a live run went on are kept to show until they are measured again.
+_MOST_EARLIER = 4
+_SIGNALS, _EFFECTIVENESS = "Signals", "Effectiveness"
 # The rows of a page of the list of signals, and its height, for eight of them and the header.
 LIST_ROWS = 5_000
 _LIST_HEIGHT = 9 * 35 + 2
@@ -104,16 +108,21 @@ class _Held:
     """What a reader's page has read and worked out of the run it shows.
 
     Kept with the reader's session, so that drawing again for a drag or a click asks the
-    database for nothing it has given before. A live run's is let go when the page refreshes, but
-    not while a measurement is under way, and its age counts from when the last one ended: one that
-    takes longer than the page keeps what it reads would otherwise start over at every click.
+    database for nothing it has given before. A live run's is let go once the run has recorded
+    more, but not while a measurement is under way: one that takes longer than the run takes to
+    go on would otherwise start over at every click. ``earlier`` has the answers of until then.
     """
 
     def __init__(self, run_id: str, mode: str) -> None:
         self.run_id = run_id
         self.mode = mode
-        self._found: dict[object, object] = {}
-        self._since = time.monotonic()
+        # An earlier hold and what was measured in it, by the reading it answers.
+        self.earlier: dict[_Reading, tuple[_Held, list[Future]]] = {}
+        self._start({})
+
+    def _start(self, found: dict[object, object]) -> None:
+        self._found = found
+        self._since = self._looked = time.monotonic()
 
     def get[T](self, key: object, work: Callable[[], T]) -> T:
         found = self._found
@@ -130,38 +139,53 @@ class _Held:
 
     def later(self, key: object, work: Callable[[], object]) -> Future:
         """What ``work`` gives, measured on another thread and held as it is."""
+        return self.get(key, lambda: db.later(work))
 
-        def begin() -> Future:
-            measured = db.later(work)
-            measured.add_done_callback(lambda _: self._touch())
-            return measured
-
-        return self.get(key, begin)
-
-    def _touch(self) -> None:
-        self._since = time.monotonic()
+    def answers(self) -> dict[_Reading, list[Future]]:
+        """What is measured, or being measured, to tell what price did after the signals."""
+        return self.get("answers", dict)
 
     def _measurements(self) -> list[Future]:
         # A copy, as a measurement under way adds what it finds from its own thread.
         return [each for each in list(self._found.values()) if isinstance(each, Future)]
 
     def renew(self, after: float) -> None:
-        """Let everything go once it is this many seconds old, unless it can never change."""
-        if self.mode == "backtest" or not all(each.done() for each in self._measurements()):
+        """Look whether the run has gone on, if that was last done this many seconds ago or more.
+
+        Everything is let go if it has, or once it is ``_STALE_SECONDS`` old.
+        """
+        now = time.monotonic()
+        if self.mode == "backtest" or now - self._looked < after:
             return
-        if time.monotonic() - self._since >= after:
-            self.drop()
+        if not all(each.done() for each in self._measurements()):
+            return
+        recorded = self._read_recorded()
+        self._looked = now
+        if now - self._since < _STALE_SECONDS and recorded.equals(self.recorded()):
+            return
+        before = copy.copy(self)
+        for reading, measured in self.answers().items():
+            if all(each.exception() is None for each in measured):
+                self.earlier.pop(reading, None)  # so that the newest come last
+                self.earlier[reading] = (before, measured)
+        for reading in list(self.earlier)[:-_MOST_EARLIER]:
+            del self.earlier[reading]
+        # Rows cached from before would otherwise pass for those of the run as it is now.
+        db.forget_queries()
+        self._start({"recorded": recorded})
 
     def drop(self) -> None:
         for each in self._measurements():
             each.cancel()  # one that waits its turn measures what nobody looks at any more
-        self._found = {}
-        self._touch()
+        self.earlier.clear()
+        self._start({})
 
     def recorded(self) -> pd.DataFrame:
         """The signals the run recorded, and what the page needs to know of each symbol."""
-        params = queries.signal_symbols_params(self.run_id)
-        return self.get("recorded", lambda: self.read(queries.SIGNAL_SYMBOLS, params))
+        return self.get("recorded", self._read_recorded)
+
+    def _read_recorded(self) -> pd.DataFrame:
+        return self.read(queries.SIGNAL_SYMBOLS, queries.signal_symbols_params(self.run_id))
 
 
 def _held(run_id: str, mode: str) -> _Held:
@@ -358,10 +382,10 @@ def _results(reading: _Reading) -> None:
         last = _fired(reading)[-1]
         db.read_ahead(lambda: _newest(reading), lambda: _opening(reading, last))
         _newest(reading)
-    common.keep_valid(common.SIGNAL_SECTION_KEY, [_SIGNALS, _AVERAGES])
+    common.keep_valid(common.SIGNAL_SECTION_KEY, [_SIGNALS, _EFFECTIVENESS])
     section = st.radio(
         "Signal Sections",
-        [_SIGNALS, _AVERAGES],
+        [_SIGNALS, _EFFECTIVENESS],
         key=common.SIGNAL_SECTION_KEY,
         horizontal=True,
         label_visibility="collapsed",
@@ -547,6 +571,7 @@ def _pick_signal(key: str, times: pd.DatetimeIndex, at: int, opens_on: str) -> N
 
 
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
+@common.says_when_unread("The signals")
 def _one(reading: _Reading) -> None:
     """Price with the signals on it, and what became of each."""
     reading.held.renew(_STALE_SECONDS)
@@ -789,20 +814,41 @@ def _closure(closed: pd.Timestamp, opened: pd.Timestamp) -> str:
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
 @common.says_when_unread("The averages after a signal")
 def _all(reading: _Reading) -> None:
-    """Every signal on average, against the average bar."""
-    held, every_signal = reading.held, (0, len(_fired(reading)))
+    """Every signal on average, against the average bar.
+
+    Where the run has gone on, the page shows what it last said of the same reading until the new
+    signals and bars are measured. Its counts and dates come from the same hold as its figures.
+    """
+    held = reading.held
     held.renew(_STALE_SECONDS)
+    every_signal = (0, len(_fired(reading)))
     pending = [_later(reading, _listed, *every_signal), _later(reading, _average_bar)]
+    held.answers()[reading] = pending
     if not _done(*pending):
-        st.html(f'<p class="signal-note">Measuring {every_signal[1]:,} signals…</p>')
+        if reading in held.earlier:
+            before, measured = held.earlier[reading]
+            _answer(replace(reading, held=before), *(each.result() for each in measured))
+        else:
+            st.html(f'<p class="signal-note">Measuring {every_signal[1]:,} signals…</p>')
         _look_again(pending)
         return
     try:
-        windows, (average, until, usual) = (each.result() for each in pending)
+        measured = [each.result() for each in pending]
     except Exception:
         _let_go(reading, _listed, *every_signal)  # the next refresh tries again
         _let_go(reading, _average_bar)
         raise
+    held.earlier.pop(reading, None)
+    _answer(reading, *measured)
+
+
+def _answer(
+    reading: _Reading,
+    windows: queries.Windows,
+    usual_bar: tuple[pd.DataFrame, pd.DataFrame, np.ndarray],
+) -> None:
+    """What price did after the signals of ``windows`` and after the average bar."""
+    average, until, usual = usual_bar
     summary = queries.signal_summary(windows, sells=bool(reading.choice.sells))
     chosen = summary.iloc[-1]
     few = chosen["apart"] < queries.FEW_SIGNALS

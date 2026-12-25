@@ -79,6 +79,14 @@ def query(sql: str, params: tuple[Any, ...] = ()) -> pd.DataFrame:
                     conn.close()
 
 
+_cached = query
+
+
+def forget_queries() -> None:
+    """Have ``query`` read every row anew."""
+    _cached.clear()
+
+
 @st.cache_resource(show_spinner=False)
 def _workers() -> ThreadPoolExecutor:
     return ThreadPoolExecutor(2, thread_name_prefix="console-worker")
@@ -128,6 +136,6 @@ def backtest_query(sql: str, params: tuple[Any, ...] = ()) -> pd.DataFrame:
 
 
 def clear_query_cache() -> None:
-    query.clear()
+    forget_queries()
     settled_query.clear()
     backtest_query.clear()

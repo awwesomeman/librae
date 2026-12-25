@@ -205,7 +205,7 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 /* The Signal page. A note after a control, and the page's sections. */
 .st-key-librae_signal_controls { gap: var(--space-3) var(--space-6); }
 .st-key-librae_signal_controls .field-note { display: inline-flex; align-items: center; min-height: var(--control-height); }
-/* The rows above the price chart, above a list of several pages and above the averages. */
+/* The rows above the price chart, above a list of several pages and in Effectiveness. */
 :is(.st-key-librae_signal_pick, .st-key-librae_signal_pages, .st-key-librae_signal_all_head) { gap: var(--space-2) var(--space-3); }
 .st-key-librae_signal_pages > *:first-child { margin-right: auto; }
 :is(.st-key-librae_signal_pick, .st-key-librae_signal_all_head) button { min-height: var(--control-height); padding: 0 var(--control-pad); }

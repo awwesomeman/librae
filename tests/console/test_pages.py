@@ -6,6 +6,7 @@ import base64
 import importlib
 import json
 import re
+from collections.abc import Callable
 from datetime import date
 from html import unescape
 from pathlib import Path
@@ -574,8 +575,8 @@ def _signal_page(monkeypatch, run_id: str, section: str = "Signals", **changes) 
     return app
 
 
-def _averages_page(monkeypatch, run_id: str, **changes) -> AppTest:
-    return _signal_page(monkeypatch, run_id, "Averages", **changes)
+def _effectiveness_page(monkeypatch, run_id: str, **changes) -> AppTest:
+    return _signal_page(monkeypatch, run_id, "Effectiveness", **changes)
 
 
 def _signal_chart(app: AppTest) -> dict:
@@ -594,7 +595,7 @@ def _sampled(monkeypatch, bars: pd.DataFrame, **signals) -> None:
 
 @pytest.mark.parametrize("run_id", ["run-signal-direction", "run-signal-volatility"])
 def test_the_signal_page_prints_the_figures_the_queries_work_out(run_id, monkeypatch) -> None:
-    app = _averages_page(monkeypatch, run_id)
+    app = _effectiveness_page(monkeypatch, run_id)
     bars, signals = sample(run_id)
     none = pd.DatetimeIndex([], tz="UTC")
     summary, average = (
@@ -624,7 +625,7 @@ def test_the_signal_page_prints_the_figures_the_queries_work_out(run_id, monkeyp
 def test_a_run_too_long_to_hold_reads_the_same(run_id, monkeypatch) -> None:
     # So many times that every bar is drawn.
     monkeypatch.setattr(queries, "EXCURSION_TIMES", 200_000)
-    sections = (_signal_page, _averages_page)
+    sections = (_signal_page, _effectiveness_page)
     (chart, held), (long_chart, long) = [
         [
             page(monkeypatch, run_id, RUN_BARS=None if most == 200 else lambda rows: rows)
@@ -657,7 +658,7 @@ def test_a_run_too_long_to_hold_reads_the_same(run_id, monkeypatch) -> None:
 def test_a_long_runs_averages_say_what_they_are_taken_over(monkeypatch) -> None:
     monkeypatch.setattr(queries, "MOST_BARS", 1_000)
     monkeypatch.setattr(queries, "AVERAGE_BARS", 1_000)
-    app = _averages_page(monkeypatch, "run-signal-volatility")
+    app = _effectiveness_page(monkeypatch, "run-signal-volatility")
     text = unescape(_page_text(app))
     assert "• Worked out from one in every 7 bars" in text
     assert "• Worked out from a random sample of its bars" in text
@@ -680,7 +681,7 @@ def test_buys_and_sells_of_a_long_run_share_one_pass_over_its_bars(monkeypatch) 
     passes, drawn = [], []
     for most in (queries.MOST_BARS, 1_000):
         monkeypatch.setattr(queries, "MOST_BARS", most)
-        app = _averages_page(
+        app = _effectiveness_page(
             monkeypatch,
             "run-signal-direction",
             SIGNAL_SYMBOLS=lambda rows: rows.assign(positive=100, negative=100),
@@ -703,17 +704,17 @@ def test_an_average_over_some_bars_widens_the_interval_by_its_own_error(monkeypa
 
     monkeypatch.setattr(queries, "MOST_BARS", 1_000)
     monkeypatch.setattr(queries, "AVERAGE_BARS", 1_000)
-    app = _averages_page(monkeypatch, "run-signal-direction")
+    app = _effectiveness_page(monkeypatch, "run-signal-direction")
     assert ", higher than after the average bar<" in _page_text(app)
     db.backtest_query.clear()
-    app = _averages_page(monkeypatch, "run-signal-direction", AVERAGE_BAR=far_off)
+    app = _effectiveness_page(monkeypatch, "run-signal-direction", AVERAGE_BAR=far_off)
     assert "vs average bar, no clear difference<" in _page_text(app)
     difference, error = (float(n) for n in re.findall(r"[\d.]+", _figure_rows(app)[0][-1][3]))
     assert error > difference
 
 
 def test_the_signal_page_reads_the_interval_and_keeps_its_order(monkeypatch) -> None:
-    app = _averages_page(monkeypatch, "run-signal-direction")
+    app = _effectiveness_page(monkeypatch, "run-signal-direction")
     text = unescape(_page_text(app))
     parts = [
         "strategy-title",
@@ -738,7 +739,7 @@ def test_the_signal_page_reads_the_interval_and_keeps_its_order(monkeypatch) -> 
     # The page is not about the account, on its cards either.
     assert "Total Return" not in text and "Equity" not in text
 
-    app = _averages_page(monkeypatch, "run-signal-volatility")
+    app = _effectiveness_page(monkeypatch, "run-signal-volatility")
     text = unescape(_page_text(app))
     # Larger moves both ways leave the ratio of the two where it was.
     *_, edge, usual = _figure_rows(app)[1][-1]
@@ -755,7 +756,7 @@ def test_a_rise_smaller_than_the_average_bars_is_not_called_a_fall(monkeypatch) 
     rising = np.exp(np.cumsum(0.002 - 0.001 * held))
     bars = bars.assign(**{name: bars[name] * rising for name in ("open", "high", "low", "close")})
     _sampled(monkeypatch, bars, **signals)
-    app = _averages_page(monkeypatch, "run-signal-random")
+    app = _effectiveness_page(monkeypatch, "run-signal-random")
     (*_, (_, after, _, difference)), _ = _figure_rows(app)
     assert after.startswith("+") and difference.startswith("−")
     text = _page_text(app)
@@ -764,7 +765,7 @@ def test_a_rise_smaller_than_the_average_bars_is_not_called_a_fall(monkeypatch) 
 
 def test_only_the_chosen_length_decides_the_answer(monkeypatch) -> None:
     """At 12 bars the drift stands out of the noise; from close to 200 bars it no longer does."""
-    app = _averages_page(monkeypatch, "run-signal-direction")
+    app = _effectiveness_page(monkeypatch, "run-signal-direction")
     app.number_input(key="librae_signal_after_run-signal-direction_BTCUSDT").set_value(200).run()
     assert not app.exception
     direction, _ = _figure_rows(app)
@@ -779,7 +780,7 @@ def test_the_signals_are_measured_as_far_as_the_run_holds(monkeypatch) -> None:
     def held(rows: pd.DataFrame) -> pd.DataFrame:
         return rows.assign(median_held=40.0)
 
-    app = _averages_page(monkeypatch, "run-signal-direction", SIGNAL_SYMBOLS=held)
+    app = _effectiveness_page(monkeypatch, "run-signal-direction", SIGNAL_SYMBOLS=held)
     ahead = app.number_input(key="librae_signal_after_run-signal-direction_BTCUSDT")
     assert ahead.value == 40
     assert [row[0] for row in _figure_rows(app)[0]] == ["1 bar", "10 bars", "20 bars", "40 bars"]
@@ -794,7 +795,7 @@ def test_the_signals_are_measured_as_far_as_the_run_holds(monkeypatch) -> None:
 
 
 def _over_time(monkeypatch, run_id: str, horizon: int) -> AppTest:
-    app = _averages_page(monkeypatch, run_id)
+    app = _effectiveness_page(monkeypatch, run_id)
     app.number_input(key=f"librae_signal_after_{run_id}_BTCUSDT").set_value(horizon).run()
     app.segmented_control(key="librae_signal_view").set_value("Over time").run()
     assert not app.exception
@@ -914,7 +915,7 @@ def test_a_run_too_short_to_know_its_average_bar_says_so(monkeypatch) -> None:
 def test_a_signal_on_every_bar_has_no_average_bar_to_compare_with(monkeypatch) -> None:
     bars, _ = sample("run-signal-random")
     _sampled(monkeypatch, bars, entry=bars["ts"])
-    app = _averages_page(monkeypatch, "run-signal-random")
+    app = _effectiveness_page(monkeypatch, "run-signal-random")
     assert "librae_signal_view" not in [each.key for each in app.segmented_control]
     assert "Every bar of this run has a signal" in _page_text(app)
     change, excursions = _figure_rows(app)
@@ -928,7 +929,7 @@ def test_a_signal_on_every_bar_has_no_average_bar_to_compare_with(monkeypatch) -
 
 def test_the_distributions_average_is_the_one_the_other_chart_ends_on(monkeypatch) -> None:
     """Of a run held whole the average bar's is too; it is a sample's for a longer one."""
-    app = _averages_page(monkeypatch, "run-signal-direction")
+    app = _effectiveness_page(monkeypatch, "run-signal-direction")
     change, _, spread = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
 
     def named(chart: dict, name: str) -> dict:
@@ -985,27 +986,27 @@ def test_signals_that_cannot_be_told_apart_are_said_to_be_mixed(monkeypatch) -> 
     def both(rows: pd.DataFrame) -> pd.DataFrame:
         return rows.assign(long=True, short=True)
 
-    mixed = _averages_page(monkeypatch, "run-signal-direction", SIGNAL_SYMBOLS=both)
+    mixed = _effectiveness_page(monkeypatch, "run-signal-direction", SIGNAL_SYMBOLS=both)
     assert "Long and short signals are mixed here." in _page_text(mixed)
     # What is favorable to one is adverse to the other, so there is nothing to average.
     assert "so no move is favorable to all of them" in _page_text(mixed)
     assert len(_figure_rows(mixed)) == 1 and len(mixed.get("plotly_chart")) == 2
-    assert "mixed" not in _page_text(_averages_page(monkeypatch, "run-signal-direction"))
+    assert "mixed" not in _page_text(_effectiveness_page(monkeypatch, "run-signal-direction"))
 
 
 def test_a_short_run_reads_as_selling_and_its_prices_are_not_turned_over(monkeypatch) -> None:
     def short(rows: pd.DataFrame) -> pd.DataFrame:
         return rows.assign(short=True)
 
-    sells = _averages_page(monkeypatch, "run-signal-direction", SIGNAL_SYMBOLS=short)
+    sells = _effectiveness_page(monkeypatch, "run-signal-direction", SIGNAL_SYMBOLS=short)
     text = _page_text(sells)
     assert "Entry (sell)" in text and "Entry (buy)" not in text
     assert "For a sell signal, a fall afterwards is what you want." in text
     assert "Above zero: the furthest price fell; below: the furthest it rose." in text
-    known = _averages_page(
+    known = _effectiveness_page(
         monkeypatch, "run-signal-direction", SIGNAL_SYMBOLS=lambda rows: rows.assign(long=True)
     )
-    unknown = _averages_page(monkeypatch, "run-signal-direction")
+    unknown = _effectiveness_page(monkeypatch, "run-signal-direction")
     assert _figure_rows(unknown) == _figure_rows(known)
     note = "This run does not say which way its signals go, so they are read as buys."
     assert note in _page_text(unknown) and note not in _page_text(known) + text
@@ -1020,11 +1021,11 @@ def test_a_short_run_reads_as_selling_and_its_prices_are_not_turned_over(monkeyp
 
 
 def test_a_run_with_two_signals_lets_you_choose_and_one_with_one_names_it(monkeypatch) -> None:
-    one = _averages_page(monkeypatch, "run-signal-direction")
+    one = _effectiveness_page(monkeypatch, "run-signal-direction")
     assert not [w for w in one.segmented_control if w.label == "Signal"]
     assert '<span class="field-value">Entry</span>' in _page_text(one)
 
-    two = _averages_page(monkeypatch, "run-signal-both")
+    two = _effectiveness_page(monkeypatch, "run-signal-both")
     (choice,) = [w for w in two.segmented_control if w.label == "Signal"]
     assert choice.options == ["Entry", "Exit"]
     entry = _figure_rows(two)
@@ -1322,7 +1323,7 @@ def test_more_signals_than_bars_averaged_still_leaves_bars_to_compare_with(monke
     _sampled(monkeypatch, bars, entry=bars["ts"].iloc[100:7900:4])
     monkeypatch.setattr(queries, "MOST_BARS", 1_000)
     monkeypatch.setattr(queries, "AVERAGE_BARS", 1_000)
-    text = _page_text(_averages_page(monkeypatch, "run-signal-random"))
+    text = _page_text(_effectiveness_page(monkeypatch, "run-signal-random"))
     assert "one in every 7 bars" in text and "no other bar to compare" not in text
 
 
@@ -1367,7 +1368,7 @@ def test_a_long_runs_newest_signals_are_drawn_before_all_are_measured(monkeypatc
     assert slow() == [("BARS_AROUND", False)]
     # The averages are measured once they are asked for.
     reads.clear()
-    app.radio(key="librae_signal_section").set_value("Averages").run()
+    app.radio(key="librae_signal_section").set_value("Effectiveness").run()
     assert sorted(slow()) == [("AVERAGE_BAR", False), ("SIGNAL_WINDOWS", True)]
     app.segmented_control(key="librae_signal_view").set_value("Over time").run()
     assert not app.exception and len(slow()) == 2
@@ -1417,7 +1418,7 @@ def test_the_page_can_be_used_while_its_signals_are_measured(monkeypatch) -> Non
     app.run()
     assert _listed(app)["change"].notna().all() and _shown(app) == chosen and len(begun) == 1
 
-    app.radio(key="librae_signal_section").set_value("Averages").run()
+    app.radio(key="librae_signal_section").set_value("Effectiveness").run()
     assert "Measuring 200 signals…" in _page_text(app) and not app.get("plotly_chart")
     _measure(begun)
     app.run()
@@ -1430,23 +1431,134 @@ def test_a_live_runs_measurement_is_not_begun_again_however_long_it_takes(
     monkeypatch, clock
 ) -> None:
     begun = _measured_by_hand(monkeypatch)
-    app = _averages_page(monkeypatch, "run-signal-direction", SIGNAL_RUNS=_a_sim)
+    app = _effectiveness_page(monkeypatch, "run-signal-direction", SIGNAL_RUNS=_a_sim)
     assert len(begun) == 2
     # Slower than the page otherwise keeps what it has read, with the reader going about it.
     section = app.radio(key="librae_signal_section")
-    for name in ("Signals", "Averages"):
+    for name in ("Signals", "Effectiveness"):
         clock.now += 2 * db.CACHE_SECONDS
         section.set_value(name).run()
         assert not app.exception and len(begun) == 2
     assert "Measuring" in _page_text(app)
     _measure(begun)
-    clock.now += db.CACHE_SECONDS / 2  # it is seen a moment after it ends
     app.run()
     assert "Measuring" not in _page_text(app) and app.get("plotly_chart") and len(begun) == 2
-    # From then on it grows old as anything else read of a run that goes on.
+
+
+def _goes_on(monkeypatch, run_id: str, most: int) -> Callable[[int], None]:
+    """Cut every signal run off this many bars before the end of ``run_id``'s. What it gives sets
+    how many are missing from then on."""
+    bars, signals = sample(run_id)
+
+    def until(missing: int) -> None:
+        stored = bars.head(len(bars) - missing).reset_index(drop=True)
+        known = {name: ts[ts <= stored["ts"].iloc[-1]] for name, ts in signals.items()}
+        _sampled(monkeypatch, stored, **known)
+
+    until(most)
+    return until
+
+
+def _told(app: AppTest) -> tuple[list[str], list]:
+    """What the page says of its signals, without the header's times, and its figures."""
+    notes = [e.proto.body for e in app.get("html") if 'class="signal-note"' in e.proto.body]
+    return notes, _figure_rows(app)
+
+
+def test_a_live_run_that_has_not_gone_on_is_not_measured_again(monkeypatch, clock) -> None:
+    begun = _measured_by_hand(monkeypatch)
+    app = _effectiveness_page(monkeypatch, "run-signal-direction", SIGNAL_RUNS=_a_sim)
+    _measure(begun)
+    app.run()
+    before = _told(app)
+    section = app.radio(key="librae_signal_section")
+    for name in ("Signals", "Effectiveness"):
+        clock.now += 2 * db.CACHE_SECONDS
+        section.set_value(name).run()
+        assert not app.exception and len(begun) == 2
+    assert _told(app) == before and before[1]
+
+
+def test_a_live_run_that_goes_on_shows_its_last_answer_until_the_next(monkeypatch, clock) -> None:
+    from tests.console.sample_data import query
+
+    until = _goes_on(monkeypatch, "run-signal-direction", 300)
+    begun = _measured_by_hand(monkeypatch)
+    app = _effectiveness_page(monkeypatch, "run-signal-direction", SIGNAL_RUNS=_a_sim)
+
+    # Rows stay cached a while, and those of before must not pass for the new ones.
+    cached: dict = {}
+
+    def read(sql, params=()):
+        asked = (sql, repr(params))
+        if sql == queries.SIGNAL_SYMBOLS or asked not in cached:
+            rows = with_signal_runs(query)(sql, params)
+            cached[asked] = _a_sim(rows) if sql == queries.SIGNAL_RUNS else rows
+        return cached[asked]
+
+    monkeypatch.setattr(db, "query", read)
+    monkeypatch.setattr(db, "forget_queries", cached.clear)
+    _measure(begun)
+    until(150)
+    clock.now += 2 * db.CACHE_SECONDS
+    app.run()
+    _measure(begun)
+    app.run()
+    before = _told(app)
+    assert "200 signals" not in before[0][0] and before[1] and len(begun) == 4
+    until(0)
+    # The list has the new signals at once.
+    clock.now += 2 * db.CACHE_SECONDS
+    app.radio(key="librae_signal_section").set_value("Signals").run()
+    assert len(_listed(app)) == 200
+    app.radio(key="librae_signal_section").set_value("Effectiveness").run()
+    assert not app.exception and len(begun) == 6
+    assert _told(app) == before
+    _measure(begun)
+    app.run()
+    after = _told(app)
+    assert "200 signals" in after[0][0] and len(begun) == 6
+    assert after[1] and after[1] != before[1]
+
+
+def test_an_answer_to_another_question_is_not_shown_meanwhile(monkeypatch, clock) -> None:
+    until = _goes_on(monkeypatch, "run-signal-both", 300)
+    begun = _measured_by_hand(monkeypatch)
+    app = _effectiveness_page(monkeypatch, "run-signal-both", SIGNAL_RUNS=_a_sim)
+    _measure(begun)
+    app.run()
+    first = _told(app)
+    side = app.segmented_control(key="librae_signal_choice_run-signal-both_BTCUSDT")
+    buys, sells = side.options[:2]
+    until(0)
+    clock.now += 2 * db.CACHE_SECONDS
+    side.set_value(sells).run()
+    assert "Measuring" in _told(app)[0][0] and not app.get("plotly_chart")
+    side.set_value(buys).run()
+    assert _told(app) == first and app.get("plotly_chart")
+    app.number_input(key="librae_signal_after_run-signal-both_BTCUSDT").set_value(10).run()
+    assert "Measuring" in _told(app)[0][0] and not app.get("plotly_chart")
+
+
+def test_a_live_run_is_measured_again_in_time_as_a_bar_can_be_corrected(monkeypatch, clock) -> None:
+    from librae.console.views import signals
+
+    begun = _measured_by_hand(monkeypatch)
+    app = _effectiveness_page(monkeypatch, "run-signal-direction", SIGNAL_RUNS=_a_sim)
+    _measure(begun)
+    app.run()
+    before = _told(app)
+    bars, fired = sample("run-signal-direction")
+    _sampled(monkeypatch, bars.assign(close=bars["close"].mean()), **fired)
+    clock.now += signals._STALE_SECONDS - 1
+    app.run()
+    assert _told(app) == before and len(begun) == 2
     clock.now += db.CACHE_SECONDS
     app.run()
-    assert "Measuring" in _page_text(app) and len(begun) == 4
+    assert _told(app) == before and len(begun) == 4
+    _measure(begun)
+    app.run()
+    assert not app.exception and _told(app) != before and len(begun) == 4
 
 
 def test_the_newest_measured_signal_is_found_behind_many_that_are_not(monkeypatch) -> None:
@@ -1478,7 +1590,7 @@ def test_many_bars_after_a_signal_are_drawn_in_coarser_candles(monkeypatch) -> N
 
 @pytest.mark.parametrize("mode", ["backtest", "sim"])
 def test_too_few_signals_get_no_answer_interval_or_chart(mode, monkeypatch) -> None:
-    app = _averages_page(
+    app = _effectiveness_page(
         monkeypatch, "run-signal-rare", SIGNAL_RUNS=lambda rows: rows.assign(mode=mode)
     )
     text = unescape(_page_text(app))
@@ -1492,7 +1604,7 @@ def test_too_few_signals_get_no_answer_interval_or_chart(mode, monkeypatch) -> N
     assert all(row[1] != "–" and row[2] != "–" for row in (*change, *excursions))
     assert all(row[3] == "–" for row in change)
     assert "±" not in " ".join(cell for row in excursions for cell in row)
-    assert "Too few" not in _page_text(_averages_page(monkeypatch, "run-signal-random"))
+    assert "Too few" not in _page_text(_effectiveness_page(monkeypatch, "run-signal-random"))
 
 
 @pytest.mark.parametrize(
@@ -1505,7 +1617,7 @@ def test_too_few_signals_get_no_answer_interval_or_chart(mode, monkeypatch) -> N
 def test_enough_signals_can_still_be_too_few_to_judge(fired, why, monkeypatch) -> None:
     bars, _ = sample("run-signal-random")
     _sampled(monkeypatch, bars, entry=bars["ts"].iloc[fired])
-    text = _page_text(_averages_page(monkeypatch, "run-signal-random"))
+    text = _page_text(_effectiveness_page(monkeypatch, "run-signal-random"))
     assert f"{why}, at least 30 needed." in text
 
 
@@ -1514,7 +1626,7 @@ def test_a_sims_warmup_is_not_what_its_signals_are_compared_with(monkeypatch) ->
     bars, _ = sample("run-signal-random")
     decided = bars["ts"].iloc[-1000:]
     _sampled(monkeypatch, bars, entry=decided)
-    app = _averages_page(
+    app = _effectiveness_page(
         monkeypatch,
         "run-signal-random",
         SIGNAL_SYMBOLS=lambda rows: rows.assign(since=decided.iloc[0]),
@@ -1548,7 +1660,7 @@ def test_every_signal_left_out_is_counted_under_one_reason(most, monkeypatch) ->
     fired = pd.concat([ts.iloc[:7_900:20], ts.iloc[100:300:20] + minutes, ts.iloc[-7:]])
     _sampled(monkeypatch, bars, entry=fired.sort_values())
     monkeypatch.setattr(queries, "MOST_BARS", most)
-    app = _averages_page(monkeypatch, "run-signal-random", SIGNAL_SYMBOLS=futures)
+    app = _effectiveness_page(monkeypatch, "run-signal-random", SIGNAL_SYMBOLS=futures)
     measured, total, missing, reasons = _left_out(app)
     assert total == len(fired) and total - measured == missing == sum(reasons)
     crossing, ended, unlisted = reasons
@@ -1569,7 +1681,7 @@ def test_signals_left_out_for_a_contract_change_are_not_said_to_lack_bars(monkey
     def futures(rows: pd.DataFrame) -> pd.DataFrame:
         return rows.assign(calendar_id="XTAIFEX", session_mode="extended")
 
-    text = _page_text(_averages_page(monkeypatch, "run-signal-random", SIGNAL_SYMBOLS=futures))
+    text = _page_text(_effectiveness_page(monkeypatch, "run-signal-random", SIGNAL_SYMBOLS=futures))
     assert "0 of 144 signals can be measured over 24 bars, at least 30 needed." in text
     assert "144: a futures contract change falls within the 24 bars after" in text
 
@@ -1647,19 +1759,19 @@ def test_the_section_and_the_chosen_signal_stay_through_each_other(monkeypatch) 
     app = _signal_page(monkeypatch, "run-signal-direction")
     app.button(key="librae_signal_previous").click().run()
     before = _shown(app)
-    app.radio(key="librae_signal_section").set_value("Averages").run()
+    app.radio(key="librae_signal_section").set_value("Effectiveness").run()
     assert not app.exception and not app.dataframe and len(_figure_rows(app)) == 2
     app.radio(key="librae_signal_section").set_value("Signals").run()
     assert _shown(app) == before and not app.get("plotly_chart")
     # Another strategy keeps the section and starts on its own newest signal.
-    app.radio(key="librae_signal_section").set_value("Averages").run()
+    app.radio(key="librae_signal_section").set_value("Effectiveness").run()
     (card,) = [
         b
         for b in app.button
         if (b.key or "").startswith("librae_cardpick") and b.label == "Random Signal"
     ]
     card.click().run()
-    assert app.radio(key="librae_signal_section").value == "Averages"
+    assert app.radio(key="librae_signal_section").value == "Effectiveness"
     app.radio(key="librae_signal_section").set_value("Signals").run()
     assert "signal 200 of 200" in _shown(app)[1]
 
@@ -1706,7 +1818,7 @@ def test_a_run_with_hardly_any_bars_still_draws(bars_stored, monkeypatch) -> Non
     bars, _ = sample("run-signal-random")
     bars = bars.head(bars_stored)
     _sampled(monkeypatch, bars, entry=bars["ts"].iloc[[0, -1]])
-    app = _averages_page(monkeypatch, "run-signal-random")
+    app = _effectiveness_page(monkeypatch, "run-signal-random")
     assert "2 signals, at least 30 needed." in _page_text(app)
     assert len(_figure_rows(app)) == 2
     assert len(_listed(_signal_page(monkeypatch, "run-signal-random"))) == 2
@@ -1791,7 +1903,7 @@ def test_a_timed_out_read_names_what_is_missing_and_leaves_the_rest_of_the_page(
         "common.sidebar()\nsignal.render()",
     )
     if timed_out == "AVERAGE_BAR":
-        app.session_state["librae_signal_section"] = "Averages"
+        app.session_state["librae_signal_section"] = "Effectiveness"
     app.run()
 
     assert not app.exception

@@ -505,7 +505,8 @@ says nothing about whether they work.
   changed. In a sim or live run it shows the price so far. A page holds `signals.LIST_ROWS`.
   A long run's list starts with what became of the newest, and the rest follows.
 
-**Averages** measures every signal of the chosen kind once it is opened, and says how many of
+**Effectiveness** is for whether the signals work: what price did after them, against all bars.
+It measures every signal of the chosen kind once it is opened, and says how many of
 them it could and over which dates; why the others are left out is on hover, with a count for each
 reason. The page itself says little: how each figure is worked out is on hover too.
 
@@ -589,15 +590,21 @@ What each of them can be off by for being a sample is added to the intervals of 
 signal**. For the average change that counts where many signals are followed for a few bars, and hardly over many bars.
 
 The newest signals are measured first, so a long run's chart is drawn before the rest of the
-list or the averages. Those are measured on a thread of their own: Streamlit draws one part of
+list or Effectiveness. Those are measured on a thread of their own: Streamlit draws one part of
 a page at a time for a reader, so measured by the page itself they would keep a drag waiting.
 The more signals and the more bars after each, the longer they take; at the statement timeout
 the page says that they are missing.
 
 The page keeps what it has read of the run shown with the reader's session, so a drag or a
-click on what is loaded asks the database for nothing. A sim or live run's is read again when
-the page refreshes, except while a measurement is under way, which then goes on. Reads that do not need one another's answer go out together
-(`db.at_once`), as every one that waits its turn adds a round trip to the database.
+click on what is loaded asks the database for nothing. A sim or live run's is read again once
+the run has recorded a bar, a signal or a trade, which the page tells from
+`queries.SIGNAL_SYMBOLS`, or after `signals._STALE_SECONDS`, as a stored bar can be corrected.
+A measurement under way goes on first. Meanwhile Effectiveness shows its last answer for the
+same signals and number of bars, counts and dates included, and says that it is measuring only
+where it has none.
+
+Reads that do not need one another's answer go out together (`db.at_once`), as every one that
+waits its turn adds a round trip to the database.
 
 Do not collect a run's bars into an array in the database: the planner can copy it for
 every signal, and a long run then exhausts the server's memory.
