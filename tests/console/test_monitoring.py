@@ -39,13 +39,13 @@ def test_account_snapshot_distinguishes_flat_from_incomplete(case, monkeypatch) 
         assert line.text == "No position was open at the end" and not line.clear and not tiles
         return
     assert "Latest close vs. average entry price" in _tips(app)["Unrealized P&L (USD)"]
-    assert tiles["Open Positions"] == "2"
+    assert tiles["Open positions"] == "2"
     if case == "missing_mark":
         assert tiles["Unrealized P&L (USD)"] == "–"
-        assert tiles["Initial Margin"] == "16.6%"
-        assert _note(app, "Initial Margin") == "18,800 USD"
+        assert tiles["Initial margin"] == "16.6%"
+        assert _note(app, "Initial margin") == "18,800 USD"
     else:
-        assert tiles["Initial Margin"] == "–"
+        assert tiles["Initial margin"] == "–"
         assert tiles["Unrealized P&L (USD)"] == "-1,868"
 
 
@@ -95,20 +95,20 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
     stats = queries.trade_stats(trades) | queries.excursion_stats(trades)
     assert stats["excursion_trades"] == 2 and stats["avg_mae"] > 0
     assert _results(app) == {
-        "Total Return": "+5.00%",
+        "Total return": "+5.00%",
         "Net P&L (USD)": "+5,000",
-        "Max Drawdown": "-3.00%",
+        "Max drawdown": "-3.00%",
         # Daily ratios of 0.33 and 1.24, times √365 for a market open every day.
         "Sharpe (ann.)": "6.30",
         "Sortino (ann.)": "23.63",
         "Trades": "2",
-        "Win Rate": "50.0%",
-        "Profit Factor": "2.00",
+        "Win rate": "50.0%",
+        "Profit factor": "2.00",
         "Trade Sharpe": f"{stats['trade_sharpe']:.2f}",
         "Avg MAE": f"{stats['avg_mae']:.2%}",
         "Worst MAE": f"{stats['worst_mae']:.2%}",
         "Avg MFE": f"{stats['avg_mfe']:.2%}",
-        "Edge Ratio": f"{stats['edge_ratio']:.2f}",
+        "Edge ratio": f"{stats['edge_ratio']:.2f}",
     }
     # The fresh run starts over at its own capital, which is not the deployment's equity.
     assert not app.metric
@@ -174,8 +174,8 @@ def test_cards_and_the_overview_show_the_deployment_total_return(mode, monkeypat
     app.run()
     assert not app.exception
     results = _results(app)
-    tile = results["Total Return"]
-    drawdown = results["Max Drawdown"]
+    tile = results["Total return"]
+    drawdown = results["Max drawdown"]
     # The newest run is fresh; its own return would read +0.00%.
     assert tile == "+5.00%" and _card_figure(app, name, "card-return up") == tile
     # So would its own equity: the card and the page show the capital plus the net P&L.
@@ -219,8 +219,8 @@ def test_a_fall_between_daily_closes_counts_in_every_sim_drawdown(monkeypatch) -
     monkeypatch.setattr(db, "query", read)
     app = _strategy_app().run()
     assert not app.exception
-    assert _results(app)["Max Drawdown"] == "-20.00%"
-    assert "Over every equity point of the deployment" in _tips(app)["Max Drawdown"]
+    assert _results(app)["Max drawdown"] == "-20.00%"
+    assert "Over every equity point of the deployment" in _tips(app)["Max drawdown"]
     whole, alone = (_directory(_overview_app(*view)).set_index("run_id") for view in ((), ("All",)))
     assert whole.loc["run-trend", "max_drawdown_pct"] == pytest.approx(-20.0)
     # The newest run, which is fresh, has no part in it.
@@ -245,7 +245,7 @@ def test_an_earlier_capital_is_its_own_deployment_chosen_from_the_run_list(monke
     app.selectbox(key=common.RUN_KEY).set_value("run-trend-2").run()
     assert not app.exception
     rows = _results(app)
-    assert rows["Total Return"] == "+10.00%" and rows["Net P&L (USD)"] == "+100,000"
+    assert rows["Total return"] == "+10.00%" and rows["Net P&L (USD)"] == "+100,000"
     assert rows["Trades"] == "1"
     html = "".join(item.proto.body for item in app.get("html"))
     assert "1 run since " in html and "1,000,000 → 1,100,000 USD" in html
@@ -284,7 +284,7 @@ def test_the_run_list_says_why_a_deployment_can_count_fewer_runs(monkeypatch) ->
     app = _strategy_app().run()
     html = "".join(item.proto.body for item in app.get("html"))
     note = html[html.index('<span class="field-note">') :]
-    assert ">2 runs</button>" in note
+    assert ">2 to choose from</button>" in note
     assert "runs before a change in starting capital, or without equity" in note
     # A backtest is not chained to others.
     app.session_state[common.MODE_KEY] = "backtest"
@@ -313,7 +313,7 @@ def test_a_run_outside_the_deployment_history_shows_no_deployment_figures(monkey
     assert 'class="card-return none">\u2014<' in card and "runs</span>" not in card
     hover = next(b for b in app.button if b.label == "Momentum Trend").help
     assert 'class="card-equity none">\u2014<' in card
-    assert f"Total Return and Equity: blank, as {queries.NOT_IN_HISTORY}" in hover
+    assert f"Total return and Equity: blank, as {queries.NOT_IN_HISTORY}" in hover
     html = "".join(e.proto.body for e in app.get("html"))
     assert _finding(app, "Deployment").text == "No figures for this run"
     assert any(queries.NOT_IN_HISTORY in i.value for i in app.info)
@@ -350,7 +350,7 @@ def test_deployment_trade_figures_are_left_out_rather_than_cut(monkeypatch) -> N
 
     app, rows = _sim_results(monkeypatch, read)
     html = "".join(item.proto.body for item in app.get("html"))
-    assert rows["Trades"] == rows["Win Rate"] == rows["Profit Factor"] == "–"
+    assert rows["Trades"] == rows["Win rate"] == rows["Profit factor"] == "–"
     assert rows["Net P&L (USD)"] == "+5,000" and "100,000 → 105,000 USD" in html
     assert not any(line.text.startswith("Net P&L:") for line in _findings(app))
     assert any("P&L parts are not shown" in caption.value for caption in app.caption)
@@ -431,29 +431,29 @@ def test_backtest_results_cover_the_whole_run_whatever_resolution_the_chart_draw
     daily = query(queries.EQUITY_BUCKETS, whole)
     # Drawdown is the stored summary's, over every equity point; the ratios use daily returns.
     stored = query(queries.PERFORMANCE, ("run-trend-backtest", "USD-main"))
-    assert rows["Max Drawdown"] == f"{stored['max_drawdown'].iloc[0]:.2%}"
+    assert rows["Max drawdown"] == f"{stored['max_drawdown'].iloc[0]:.2%}"
     risk = queries.annualized(queries.period_risk(daily), queries.return_period(["H1"], ["24/7"]))
     assert rows["Sharpe (ann.)"] == f"{risk['sharpe']:.2f}"
     assert rows["Sortino (ann.)"] == f"{risk['sortino']:.2f}"
     assert _tips(app)["Sharpe (ann.)"].endswith(f"Days used: {len(daily) - 1}")
     assert _note(app, "Sharpe (ann.)") is None
     assert list(rows) == [
-        "Total Return",
+        "Total return",
         "Net P&L (USD)",
-        "Max Drawdown",
+        "Max drawdown",
         "Sharpe (ann.)",
         "Sortino (ann.)",
         "Trades",
-        "Win Rate",
-        "Profit Factor",
+        "Win rate",
+        "Profit factor",
         "Trade Sharpe",
-        "Open Positions",
+        "Open positions",
         "Unrealized P&L (USD)",
-        "Initial Margin",
+        "Initial margin",
         "Avg MAE",
         "Worst MAE",
         "Avg MFE",
-        "Edge Ratio",
+        "Edge ratio",
     ]
     # Trade Sharpe needs each trade: every event of the run, never the newest rows.
     events = query(queries.TRADE_EVENTS, (["run-trend-backtest"], "USD-main", 0))
@@ -463,7 +463,7 @@ def test_backtest_results_cover_the_whole_run_whatever_resolution_the_chart_draw
     assert f"√N = {stats['trade_t']:.2f}, N = {stats['trades']}: mean " in tip
     first = common.first_equity("run-trend-backtest", "USD-main")
     latest = daily["equity"].iloc[-1]
-    assert rows["Total Return"] == f"{latest / first - 1:+.2%}"
+    assert rows["Total return"] == f"{latest / first - 1:+.2%}"
     assert rows["Net P&L (USD)"] == f"{latest - first:+,.0f}"
     # Another resolution redraws the chart and leaves every figure as it was.
     control = next(c for c in app.segmented_control if c.key.startswith("librae_equity_bars_"))
@@ -471,8 +471,8 @@ def test_backtest_results_cover_the_whole_run_whatever_resolution_the_chart_draw
         control.set_value(resolution).run()
         assert not app.exception and _results(app) == rows
     assert rows["Trades"] == str(stats["trades"])
-    assert rows["Win Rate"] == f"{stats['win_rate']:.1%}"
-    assert rows["Profit Factor"] == f"{stats['profit_factor']:.2f}"
+    assert rows["Win rate"] == f"{stats['win_rate']:.1%}"
+    assert rows["Profit factor"] == f"{stats['profit_factor']:.2f}"
     app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
     assert calls[-1][:2] == ("run-trend-backtest", "USD-secondary")
 
@@ -491,7 +491,7 @@ def _points(values: list | dict) -> int:
 def test_trade_returns_cover_the_deployments_closed_trades_not_its_newest_runs(
     monkeypatch,
 ) -> None:
-    """The same trades as Trades, Win Rate and MAE / MFE, drawn with the deployment's results."""
+    """The same trades as Trades, Win rate and MAE / MFE, drawn with the deployment's results."""
     reads = []
 
     def read(sql, params=()):
@@ -516,7 +516,7 @@ def test_trade_returns_cover_the_deployments_closed_trades_not_its_newest_runs(
     # The newest run has closed none of them.
     assert _points(bars["x"]) == sum(_points(trace["x"]) for trace in scatter) == 2
     headings = [line.title for line in _findings(app)]
-    order = ["Deployment", "Deployment P&L", "Trade Returns", "Exposure"]
+    order = ["Deployment", "Deployment P&L", "Trade returns", "Exposure"]
     assert [heading for heading in headings if heading in order] == order
     assert "Current run" not in headings
     # One bounded read of the deployment's fills serves them all.
@@ -538,18 +538,18 @@ def test_no_closed_trades_hides_trade_tiles_returns_and_excursions(mode, monkeyp
     app.session_state[common.MODE_KEY] = mode
     app.run()
     assert not app.exception
-    held = ["Open Positions", "Unrealized P&L (USD)", "Initial Margin"]
+    held = ["Open positions", "Unrealized P&L (USD)", "Initial margin"]
     assert list(_results(app)) == [
-        "Total Return",
+        "Total return",
         "Net P&L (USD)",
-        "Max Drawdown",
+        "Max drawdown",
         "Sharpe (ann.)",
         "Sortino (ann.)",
         *(held if mode == "backtest" else []),
     ]
     assert [line.text for line in _findings(app)].count("No closed trades") == 1
     html = "".join(item.proto.body for item in app.get("html"))
-    assert ">Trade Returns<" not in html and ">MAE / MFE<" not in html
+    assert ">Trade returns<" not in html and ">MAE / MFE<" not in html
     assert ">Exposure<" in html
     assert not app.get("plotly_chart")
     if mode != "backtest":
@@ -570,7 +570,7 @@ def test_no_closed_trades_hides_trade_tiles_returns_and_excursions(mode, monkeyp
 def test_a_few_trade_returns_draw_narrow_bars_measured_from_zero(returns, axis) -> None:
     from librae.console import charts
 
-    figure = charts.histogram(pd.Series(returns), "Return")
+    figure = charts.histogram(pd.Series(returns), "Return", "Trades")
     bins, (low, high) = figure.data[0].xbins, figure.layout.xaxis.range
     assert low < axis[0] and axis[1] < high
     assert 0 < bins.size <= max(axis[1] - axis[0], 0.04) / 40 * 1.001
@@ -578,6 +578,16 @@ def test_a_few_trade_returns_draw_narrow_bars_measured_from_zero(returns, axis) 
     assert bins.start <= min(returns) and max(returns) < bins.end
     # Trades are whole numbers.
     assert figure.layout.yaxis.dtick == (1 if len(returns) < 5 else None)
+    assert figure.layout.yaxis.title.text == "Trades"
+
+
+@pytest.mark.parametrize(
+    ("returns", "tick"), [([n / 60 for n in range(60)], 1), ([0.01] * 9 + [0.5], None)]
+)
+def test_low_bars_of_trade_returns_are_counted_in_whole_trades(returns, tick) -> None:
+    from librae.console import charts
+
+    assert charts.histogram(pd.Series(returns), "Return", "Trades").layout.yaxis.dtick == tick
 
 
 def test_a_run_that_earned_nothing_shows_neither_gain_nor_loss(monkeypatch) -> None:
@@ -590,7 +600,7 @@ def test_a_run_that_earned_nothing_shows_neither_gain_nor_loss(monkeypatch) -> N
     app = _strategy_app()
     app.session_state[common.MODE_KEY] = "backtest"
     rows = _results(app.run())
-    assert rows["Total Return"] == "0.00%" and rows["Net P&L (USD)"] == "0"
+    assert rows["Total return"] == "0.00%" and rows["Net P&L (USD)"] == "0"
     html = "".join(e.proto.body for e in app.get("html"))
     assert 'class="kpi up"' not in html and 'class="kpi down"' not in html
     assert '<span class="card-return">0.00%</span>' in html
@@ -599,7 +609,7 @@ def test_a_run_that_earned_nothing_shows_neither_gain_nor_loss(monkeypatch) -> N
 def test_enough_trade_returns_keep_plotlys_own_bars() -> None:
     from librae.console import charts
 
-    figure = charts.histogram(pd.Series([-0.02, -0.01, 0.0, 0.01, 0.03]), "Return")
+    figure = charts.histogram(pd.Series([-0.02, -0.01, 0.0, 0.01, 0.03]), "Return", "Trades")
     assert figure.data[0].nbinsx == 40 and figure.data[0].xbins.size is None
     assert figure.layout.xaxis.range is None
 
@@ -624,7 +634,7 @@ def test_trade_excursions_chart_each_trades_mae_against_its_return_after_the_pag
     # The slow read of every trade's bars comes last, so the rest of the page draws first.
     headings = [e.proto.body for e in app.get("html") if "section-heading" in e.proto.body]
     assert ">MAE / MFE<" in headings[-1] and "Worst and best price move" in headings[-1]
-    assert any(">Trade Returns<" in h for h in headings[:-1])
+    assert any(">Trade returns<" in h for h in headings[:-1])
     figures = [json.loads(c.proto.spec)["data"] for c in app.get("plotly_chart")]
     (scatter,) = [data for data in figures if data[0]["type"] == "scattergl"]
     assert [trace["name"] for trace in scatter] == ["Winners", "Losers"]
@@ -634,8 +644,8 @@ def test_trade_excursions_chart_each_trades_mae_against_its_return_after_the_pag
     assert sum(_points(trace["x"]) for trace in scatter) == len(trades)
     assert "MFE %{customdata[0]:.2%}" in scatter[0]["hovertemplate"]
     rows = _results(app)
-    assert rows["Avg MAE"].endswith("%") and rows["Edge Ratio"] != "–"
-    edge = _tips(app)["Edge Ratio"]
+    assert rows["Avg MAE"].endswith("%") and rows["Edge ratio"] != "–"
+    edge = _tips(app)["Edge ratio"]
     assert "; 21 trades with stored bars" in edge and "Faith's e-ratio uses ATR" in edge
     assert "reliably above zero (t ≥ 2)" in _tips(app)["Trade Sharpe"]
 
@@ -733,7 +743,7 @@ def _specs(app: AppTest) -> list[dict]:
 def _equity_line(app: AppTest) -> SimpleNamespace:
     """The line above the equity chart, which stands below the heading's row of controls."""
     lines = _findings(app)
-    return lines[[line.title for line in lines].index("Account Equity") + 1]
+    return lines[[line.title for line in lines].index("Account equity") + 1]
 
 
 def test_a_long_minute_backtest_is_drawn_whole_and_its_figures_cover_every_bar(
@@ -760,7 +770,7 @@ def test_a_long_minute_backtest_is_drawn_whole_and_its_figures_cover_every_bar(
     assert _equity_line(app).more == ""
     rows = _results(app)
     # Daily returns, not per-minute ones, which read 0.00; the stored drawdown covers every bar.
-    assert rows["Sharpe (ann.)"] not in ("0.00", "–") and rows["Max Drawdown"] == "-22.61%"
+    assert rows["Sharpe (ann.)"] not in ("0.00", "–") and rows["Max drawdown"] == "-22.61%"
     # A TAIFEX run's ratios scale by its exchange's trading days, over years of them.
     tip = _tips(app)["Sharpe (ann.)"]
     assert "Times √252: exchange trading days" in tip and "small sample" not in tip
@@ -800,7 +810,7 @@ def test_a_zoomed_chart_reads_finer_bars_for_its_view_and_the_bars_control_still
     times = [row[0] for row in zoomed["series"][0]["data"]]
     assert zoomed["lazy"]["request"] == view and zoomed["lazy"]["step"] == 300
     assert times[0] <= view["from"] and times[-1] >= view["to"] and len(times) <= queries.MAX_POINTS
-    name = "Account Equity" if section == "Performance" else "Price And Fills"
+    name = "Account equity" if section == "Performance" else "Price and fills"
     assert "a closer view loads finer bars" in _finding(app, name).about
     # Choosing bars opens another chart, on its own default view.
     control = next(c for c in app.segmented_control if "_bars_" in c.key)
@@ -840,7 +850,7 @@ def test_a_strategy_trading_once_a_day_on_minute_bars_charts_hourly_bars(monkeyp
         at = pd.Timestamp(marker["at"], unit="s")
         assert marker["time"] == (at.floor("h") - pd.Timestamp(0)) // pd.Timedelta(seconds=1)
     assert "Bars longer than the run's own are built from them" in (
-        _finding(app, "Price And Fills").about
+        _finding(app, "Price and fills").about
     )
     # The run's own bars stay one click away, in a bounded window.
     control = next(c for c in app.segmented_control if c.key.startswith("librae_positions_bars_"))

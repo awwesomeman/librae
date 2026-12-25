@@ -190,7 +190,7 @@ def test_each_run_lists_its_own_exits_with_all_their_costs_and_financing() -> No
     options, polls = _ALL[_AGAIN]
 
     def lists(sim: _Sim) -> list[pd.DataFrame]:
-        """Closed Trades of each run, what it took over read as ``CARRIED_EVENTS`` does."""
+        """Closed trades of each run, what it took over read as ``CARRIED_EVENTS`` does."""
         found, taken_over = [], None
         for run_id in sim.db.runs:
             own = tuple(

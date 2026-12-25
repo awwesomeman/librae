@@ -23,11 +23,11 @@ def _events(run_id: str, mode: str) -> None:
         )
         return
     ui.section_header(
-        "Event Log", ui.Finding(f"Latest {len(events):,} events", "all accounts of this run")
+        "Event log", ui.Finding(f"Latest {len(events):,} events", "all accounts of this run")
     )
     events = queries.readable_events(events)
     kinds = sorted(events["event_type"].unique())
-    chosen = st.multiselect("Event Types", kinds, default=kinds)
+    chosen = st.multiselect("Event types", kinds, default=kinds)
     shown = events[events["event_type"].isin(chosen)]
     st.dataframe(
         shown,

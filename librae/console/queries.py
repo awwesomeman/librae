@@ -67,7 +67,7 @@ MAX_POINTS = 5_000
 MAX_SOURCE_BARS = 200_000
 # About this many bars between consecutive entries make a trade pattern readable.
 BARS_BETWEEN_TRADES = 12
-# The Price And Fills chart loads bars by time, not by count: the newest
+# The Price and fills chart loads bars by time, not by count: the newest
 # DEFAULT_WINDOW_BARS bar lengths, or a trade with TRADE_PAD_BARS either side.
 DEFAULT_WINDOW_BARS = 1_000
 TRADE_PAD_BARS = 50
@@ -1357,7 +1357,7 @@ POSITION_EVENTS = f"""
     LIMIT %s
 """
 
-# One page of an account's fills in one symbol, newest first, as the Position Events table
+# One page of an account's fills in one symbol, newest first, as the Position events table
 # reads them; POSITION_EVENT_COUNT counts them all. The page offset grows with the page
 # number, so a deep page reads the rows before it on the (run_id, ts) index.
 POSITION_EVENT_PAGE = f"""
@@ -1965,9 +1965,9 @@ _BAR_SESSIONS = {
 }
 # Definitions shown beside run settings whose name alone misleads.
 RUN_INFO_HINTS = {
-    "Bar Sessions": "Trading sessions the price bars include\n"
+    "Bar sessions": "Trading sessions the price bars include\n"
     "\u2022 Which data is used, not when the strategy trades",
-    "Check Interval": "How often the run checks for a new bar\n"
+    "Check interval": "How often the run checks for a new bar\n"
     f"\u2022 Stalled: no report for {HEARTBEAT_STALE_AFTER_POLLS} intervals\n"
     "\u2022 Set by: runtime.poll_seconds (--poll-seconds), else a tenth of the "
     "timeframe, 5 to 300 seconds",
@@ -1997,15 +1997,15 @@ def run_info_rows(row: pd.Series) -> list[tuple[str, str]]:
         ("Symbols", _text(row["symbols"])),
         ("Timeframe", _text(row["timeframe"])),
         ("Decides", _decides(row)),
-        ("Bar Sessions", _BAR_SESSIONS.get(row["session_mode"], _text(row["session_mode"]))),
-        ("Data Source", _text(row["data_source"])),
+        ("Bar sessions", _BAR_SESSIONS.get(row["session_mode"], _text(row["session_mode"]))),
+        ("Data source", _text(row["data_source"])),
     ]
     by_symbol = row["data_source_by_symbol"]
     if isinstance(by_symbol, dict) and by_symbol:
-        rows.append(("Data Source By Symbol", _text([f"{k}: {v}" for k, v in by_symbol.items()])))
+        rows.append(("Data source by symbol", _text([f"{k}: {v}" for k, v in by_symbol.items()])))
     rows += [
-        ("Primary Subscriptions", _text(row["primary_subscriptions"])),
-        ("Check Interval", _interval(row["poll_seconds"])),
+        ("Primary subscriptions", _text(row["primary_subscriptions"])),
+        ("Check interval", _interval(row["poll_seconds"])),
         ("Started", _text(row["started_at"])),
         ("Ended", _text(row["ended_at"])),
         ("Run ID", _text(row["run_id"])),
@@ -3380,8 +3380,8 @@ def settings_groups(row: pd.Series) -> list[tuple[str, list[tuple[str, str]]]]:
     groups = [
         ("Run", run_info_rows(row)),
         ("Params", flatten_settings(row["params"])),
-        ("Execution Policy", flatten_settings(row["execution_policy"])),
-        ("Risk Policy", flatten_settings(row["risk_policy"])),
+        ("Execution policy", flatten_settings(row["execution_policy"])),
+        ("Risk policy", flatten_settings(row["risk_policy"])),
     ]
     return [(title, rows) for title, rows in groups if rows]
 
@@ -3449,7 +3449,7 @@ def version_differences(this: pd.Series, other: pd.Series) -> list[tuple[str, st
     )
 
     def rows(run: pd.Series) -> list[tuple[str, str]]:
-        revision = ("Code Revision", image_label(run["code_revision"]))
+        revision = ("Code revision", image_label(run["code_revision"]))
         return [revision, *flatten_settings(run["version_settings"] if comparable else None)]
 
     return _differences(rows(this), rows(other))
@@ -3472,16 +3472,16 @@ def environment_rows(run: pd.Series, accounts: pd.DataFrame) -> list[tuple[str, 
         ("Mode", _text(run["mode"])),
         ("Start", _text(run["started_at"])),
         ("End", _text(run["ended_at"])),
-        ("Data Source", _text(run["data_source"])),
+        ("Data source", _text(run["data_source"])),
         (
-            "Data Source By Symbol",
+            "Data source by symbol",
             _text([f"{k}: {v}" for k, v in by_symbol.items()])
             if isinstance(by_symbol, dict)
             else EMPTY,
         ),
         ("Broker", _text(run["broker"])),
         ("Account", _text(accounts["account_id"].tolist())),
-        ("Initial Cash", _initial_cash(accounts)),
+        ("Initial cash", _initial_cash(accounts)),
     ]
 
 

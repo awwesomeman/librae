@@ -19,16 +19,15 @@ _SNAPSHOT_COLUMNS = {
             "Value: latest close × quantity × multiplier",
         ),
     ),
-    "remaining_quantity": st.column_config.NumberColumn("Quantity", format="%.4f"),
-    "entry_price": st.column_config.NumberColumn("Entry price", format="%.4f"),
+    "remaining_quantity": st.column_config.NumberColumn("Quantity"),
+    "entry_price": st.column_config.NumberColumn("Entry price"),
     "market_price": st.column_config.NumberColumn(
         "Mark",
-        format="%.4f",
         help=ui.help_tip(
             "Price the position is valued at", "The close of this symbol's latest bar"
         ),
     ),
-    "mtm_pnl": st.column_config.NumberColumn("Unrealized P&L", format="%,.2f"),
+    "mtm_pnl": st.column_config.NumberColumn("Unrealized P&L", format="%+,.2f"),
     "mtm_return": st.column_config.NumberColumn("Unrealized return", format="%+.2f%%"),
     "initial_margin": st.column_config.NumberColumn(
         "Initial margin",
@@ -106,8 +105,8 @@ _EVENT_COLUMNS = {
     "symbol": st.column_config.TextColumn("Symbol"),
     "event_type": st.column_config.TextColumn("Event"),
     "side": st.column_config.TextColumn("Side"),
-    "fill_quantity": st.column_config.NumberColumn("Quantity", format="%.4f"),
-    "price": st.column_config.NumberColumn("Price", format="%.4f"),
+    "fill_quantity": st.column_config.NumberColumn("Quantity"),
+    "price": st.column_config.NumberColumn("Price"),
     "realized_pnl": st.column_config.NumberColumn("P&L", format="%+,.2f"),
     "net_return": st.column_config.NumberColumn(
         "Return",
@@ -119,11 +118,11 @@ _EVENT_COLUMNS = {
         ),
     ),
     "reason": st.column_config.TextColumn("Reason"),
-    "remaining_quantity": st.column_config.NumberColumn("Position after", format="%.4f"),
-    "entry_price": st.column_config.NumberColumn("Avg entry", format="%.4f"),
+    "remaining_quantity": st.column_config.NumberColumn("Position after"),
+    "entry_price": st.column_config.NumberColumn("Avg entry"),
     "cash_flow": st.column_config.NumberColumn(
         "Cash flow",
-        format="%,.2f",
+        format="%+,.2f",
         help=ui.help_tip(
             "Cash paid (−) or received (+) for this fill",
             "Spot: trade value paid or received, minus costs",
@@ -158,6 +157,26 @@ def _without_empty(table: pd.DataFrame, columns: tuple[str, ...]) -> pd.DataFram
     return table.drop(columns=[name for name in columns if table[name].isna().all()])
 
 
+_PRICES = ("price", "entry_price", "market_price")
+_QUANTITIES = ("fill_quantity", "remaining_quantity")
+
+
+def _with_decimals(columns: dict[str, dict], table: pd.DataFrame) -> dict[str, dict]:
+    """``columns`` with the prices and the quantities of ``table`` in the decimals they need."""
+    formats = {}
+    for names, form in ((_PRICES, ui.price_format), (_QUANTITIES, _quantity_format)):
+        found = [name for name in names if name in table]
+        formats |= dict.fromkeys(found, form(*(table[name] for name in found)))
+    return columns | {
+        name: columns[name] | {"type_config": columns[name]["type_config"] | {"format": form}}
+        for name, form in formats.items()
+    }
+
+
+def _quantity_format(*columns: pd.Series) -> str:
+    return ui.number_format(8, *columns)
+
+
 def _in_percent(table: pd.DataFrame, *columns: str) -> pd.DataFrame:
     """The table with fractions in percent points, which a two-decimal format needs.
 
@@ -167,17 +186,18 @@ def _in_percent(table: pd.DataFrame, *columns: str) -> pd.DataFrame:
 
 
 def _events_table(events: pd.DataFrame) -> pd.DataFrame:
-    """Fills newest first, as the Position Events table shows them.
+    """Fills newest first, as the Position events table shows them.
 
-    Holding time is blank on fills that open
+    Holding time and P&L are blank on fills that open
     or add, and a group column nothing fills is left out.
     """
     table = events.assign(cost=events["commission"] + events["slippage"] + events["tax"])
     table = table.sort_values("ts", ascending=False)[list(_EVENT_COLUMNS)]
     # In percent points as the engine writes it, and a number even where no fill has one.
     table["net_return"] = table["net_return"].astype(float)
-    held = pd.to_numeric(table["periods_held"], errors="coerce")
-    table["periods_held"] = held.where(table["event_type"].isin(_EXIT_EVENTS))
+    for name in ("periods_held", "realized_pnl"):
+        value = pd.to_numeric(table[name], errors="coerce")
+        table[name] = value.where(table["event_type"].isin(_EXIT_EVENTS))
     return _without_empty(table, ("group_id",))
 
 
@@ -226,14 +246,19 @@ def _open_positions(run: pd.Series, account_id: str) -> None:
         float(latest["equity"].iloc[0]) if not latest.empty else None,
     )
     ui.section_header(
-        "Open Positions",
+        "Open positions",
         ui.Finding("No open position", clear=False)
         if snapshot.empty
         else ui.Finding("Marked to the latest stored bar"),
     )
     if not snapshot.empty:
         shown = _in_percent(_without_empty(snapshot, _MARGIN_COLUMNS), "weight", "mtm_return")
-        st.dataframe(shown, column_config=_SNAPSHOT_COLUMNS, hide_index=True, placeholder="")
+        st.dataframe(
+            shown,
+            column_config=_with_decimals(_SNAPSHOT_COLUMNS, shown),
+            hide_index=True,
+            placeholder="",
+        )
         if snapshot["market_price"].isna().any():
             st.caption(
                 f"A position without a mark has no stored bar. {common.missing_bars(run['mode'])}"
@@ -296,11 +321,11 @@ def _fills(selected: common.Selection) -> None:
     fill_symbols = events["symbol"].dropna().unique().tolist() if not events.empty else []
     symbols = sorted({*bar_symbols, *fill_symbols})
     symbol = symbols[0] if symbols else None
-    # The symbol scopes this heading and the two tables below it, not Open Positions above.
+    # The symbol scopes this heading and the two tables below it, not Open positions above.
     with st.container(
         horizontal=True, vertical_alignment="center", gap="medium", key="librae_fills_head"
     ):
-        ui.section_header("Price And Fills", inline=True, explanation=_PRICE_AND_FILLS)
+        ui.section_header("Price and fills", inline=True, explanation=_PRICE_AND_FILLS)
         if len(symbols) > 1:
             ui.control_label("Symbol")
             symbol = st.selectbox(
@@ -412,12 +437,12 @@ def _fills(selected: common.Selection) -> None:
 
     if refused is not None or table.empty:
         none = "" if refused is not None else ui.Finding("No closed trades", clear=False)
-        ui.section_header("Closed Trades", none)
+        ui.section_header("Closed trades", none)
         if refused is not None:
             st.error(queries.trades_refused(refused))
     else:
         ui.section_header(
-            "Closed Trades",
+            "Closed trades",
             ui.Finding(symbol or "", "newest first · select a row to chart that trade"),
         )
         st.dataframe(
@@ -435,9 +460,9 @@ def _fills(selected: common.Selection) -> None:
     if symbol is not None:
         total = int(db.query(queries.POSITION_EVENT_COUNT, params)["events"].iloc[0])
     if not total:
-        ui.section_header("Position Events", ui.Finding("No fills", clear=False))
+        ui.section_header("Position events", ui.Finding("No fills", clear=False))
         return
-    ui.section_header("Position Events", ui.Finding(symbol, "newest first"))
+    ui.section_header("Position events", ui.Finding(symbol, "newest first"))
     _event_page(params, total)
 
 
@@ -476,5 +501,10 @@ def _event_page(params: tuple[str, str, str], total: int) -> None:
         )
         first = (page - 1) * size
         ui.control_note(f"{first + 1:,}–{min(first + size, total):,} of {total:,}")
-    rows = db.query(queries.POSITION_EVENT_PAGE, (*params, size, first))
-    st.dataframe(_events_table(rows), column_config=_EVENT_COLUMNS, hide_index=True, placeholder="")
+    table = _events_table(db.query(queries.POSITION_EVENT_PAGE, (*params, size, first)))
+    st.dataframe(
+        table,
+        column_config=_with_decimals(_EVENT_COLUMNS, table),
+        hide_index=True,
+        placeholder="",
+    )

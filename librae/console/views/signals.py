@@ -366,34 +366,41 @@ def _controls(run: pd.Series, held: _Held) -> _Reading | None:
     if pd.isna(facts["first_bar"]):
         return None
     default = queries.bars_after(facts["median_held"])
-    horizon = int(
-        st.number_input(
-            "Bars after signal",
-            min_value=1,
-            value=default,
-            step=max(1, default // 4),
-            help=ui.help_tip(
-                "How many bars after a signal price is followed for",
-                "From the open of the next bar, the earliest price a trade could get, to the "
-                "close of the last of them; 1 is that next bar alone",
-                "Applies to everything on this page",
-            ),
-            key=f"librae_signal_after_{run_id}_{symbol}",
-            width=140,
-        )
-    )
-    duration = queries.horizon_time(horizon, run["timeframe"], facts["calendar_id"])
-    ui.control_note(
-        f"= {duration}",
-        ui.tip(
-            f"Opens on {_count(default)}: "
-            + (
-                "this run has closed no trades"
-                if pd.isna(facts["median_held"])
-                else "how long this run typically holds a trade"
+    with st.container(
+        horizontal=True,
+        vertical_alignment="bottom",
+        gap="small",
+        width="content",
+        key="librae_signal_after",
+    ):
+        horizon = int(
+            st.number_input(
+                "Bars after signal",
+                min_value=1,
+                value=default,
+                step=max(1, default // 4),
+                help=ui.help_tip(
+                    "How many bars after a signal price is followed for",
+                    "From the open of the next bar, the earliest price a trade could get, to the "
+                    "close of the last of them; 1 is that next bar alone",
+                    "Applies to everything on this page",
+                ),
+                key=f"librae_signal_after_{run_id}_{symbol}",
+                width=140,
             )
-        ),
-    )
+        )
+        duration = queries.horizon_time(horizon, run["timeframe"], facts["calendar_id"])
+        ui.control_note(
+            f"= {duration}",
+            ui.tip(
+                f"Opens on {_count(default)}: "
+                + (
+                    "this run has closed no trades"
+                    if pd.isna(facts["median_held"])
+                    else "how long this run typically holds a trade"
+                )
+            ),
+        )
     return _Reading(
         held=held,
         run_id=run_id,
@@ -423,7 +430,7 @@ def _results(reading: _Reading) -> None:
         _newest(reading)
     common.keep_valid(common.SIGNAL_SECTION_KEY, [_SIGNALS, _EFFECTIVENESS])
     section = st.radio(
-        "Signal Sections",
+        "Signal sections",
         [_SIGNALS, _EFFECTIVENESS],
         key=common.SIGNAL_SECTION_KEY,
         horizontal=True,
@@ -576,15 +583,6 @@ def _stamp(ts: pd.Timestamp) -> str:
     return f"{tz.local(ts):%Y-%m-%d %H:%M}"
 
 
-def _price_decimals(prices: pd.Series) -> int:
-    """The fewest decimals that show every price of a table as the price chart does."""
-    known = prices.dropna().astype(float)
-    smallest = known.abs().min() if len(known) else 0
-    most = 2 if smallest >= 10 else 4 if smallest >= 0.1 else 8
-    exact = known.round(most)
-    return next((n for n in range(most) if (known.round(n) == exact).all()), most)
-
-
 def _count(bars: int) -> str:
     return "1 bar" if bars == 1 else f"{bars:,} bars"
 
@@ -612,8 +610,11 @@ def _choose_date(key: str, times: pd.DatetimeIndex) -> None:
     _choose_signal(key, times[int(times.searchsorted(midnight))])
 
 
-def _pick_signal(key: str, times: pd.DatetimeIndex, at: int, opens_on: str) -> None:
-    """Which signal is shown, and the ways to another: the ones beside it, or a date's."""
+def _pick_signal(key: str, times: pd.DatetimeIndex, at: int, first: int, opens_on: str) -> None:
+    """Which signal is shown, and the ways to another: the ones beside it, or a date's.
+
+    The page opens on the one at ``first``, which ``opens_on`` describes; a newer one can exist.
+    """
 
     def beside(label: str, place: int, icon: str, side: Literal["left", "right"]) -> None:
         exists = 0 <= place < len(times)
@@ -637,12 +638,12 @@ def _pick_signal(key: str, times: pd.DatetimeIndex, at: int, opens_on: str) -> N
                 f"The chart opens on {opens_on}",
             ),
         )
-        first, shown, last = (tz.local(times[place]).date() for place in (0, at, -1))
+        oldest, shown, newest = (tz.local(times[place]).date() for place in (0, at, -1))
         st.session_state[_DATE_KEY] = shown
         st.date_input(
             "Date",
-            min_value=first,
-            max_value=last,
+            min_value=oldest,
+            max_value=newest,
             format="YYYY-MM-DD",
             key=_DATE_KEY,
             on_change=_choose_date,
@@ -650,7 +651,8 @@ def _pick_signal(key: str, times: pd.DatetimeIndex, at: int, opens_on: str) -> N
             label_visibility="collapsed",
             width=150,
         )
-        ui.control_note(f"{tz.local(times[at]):%H:%M}, signal {at + 1:,} of {len(times):,}")
+        why = f", {opens_on}" if at == first < len(times) - 1 else ""
+        ui.control_note(f"{tz.local(times[at]):%H:%M}, signal {at + 1:,} of {len(times):,}{why}")
         beside("Next", at + 1, "chevron_right", "right")
 
 
@@ -671,10 +673,8 @@ def _price(reading: _Reading) -> pd.Timestamp:
     if key != reading.key:
         st.session_state.pop(_CHOSEN_KEY, None)
         ts = around if opened == chart else None
-    if ts is not None:
-        at = max(0, int(times.searchsorted(ts, side="right")) - 1)
-    else:
-        at = len(times) - (len(newest.rows) - int(measured[-1]) if len(measured) else 1)
+    first = len(times) - (len(newest.rows) - int(measured[-1]) if len(measured) else 1)
+    at = first if ts is None else max(0, int(times.searchsorted(ts, side="right")) - 1)
     signal = times[at]
     if opened != chart:
         around = signal
@@ -682,7 +682,7 @@ def _price(reading: _Reading) -> pd.Timestamp:
     opens_on = (
         f"the latest with {_count(reading.horizon)} after it" if len(measured) else "the latest"
     )
-    _pick_signal(reading.key, times, at, opens_on)
+    _pick_signal(reading.key, times, at, first, opens_on)
     candles, resolution, view = _candles(reading, around, request)
     # One element from here to the chart, so that it stays put while another is read.
     _price_head(reading, signal, resolution)
@@ -1691,8 +1691,7 @@ def _list_rows(
 
 
 def _list_columns(reading: _Reading, windows: queries.Windows) -> dict[str, object]:
-    prices = pd.concat([windows.rows["start_price"], windows.rows["end_price"]])
-    price = f"%,.{_price_decimals(prices)}f"
+    price = ui.price_format(windows.rows["start_price"], windows.rows["end_price"])
     column = st.column_config
     return {
         "number": column.NumberColumn("No.", width=70, format="%,d", help="1 is the oldest signal"),

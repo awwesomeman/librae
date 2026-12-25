@@ -119,12 +119,12 @@ _EXPOSURE_NOTE = ui.tip(
 )
 _PNL_NOTE = ui.tip(
     "Net P&L so far at each day's last point (UTC), unrealized included",
-    "Dark line: the settings changed. Faint line: a new version. Hover over one for details",
-    "Max Drawdown is over every equity point, so this chart can miss it",
+    "Vertical lines: where a run’s settings or version changed. Hover over one for details",
+    "Max drawdown is over every equity point, so this chart can miss it",
 )
 _EQUITY_NOTE = ui.tip(
     "Last equity of each bar drawn (UTC), and its fall from the high so far",
-    "Max Drawdown is over every equity point, so this chart can miss it",
+    "Max drawdown is over every equity point, so this chart can miss it",
     "Drag to pan, scroll to zoom: a closer view loads finer bars",
 )
 
@@ -376,7 +376,7 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
 
     account_row = [
         (
-            "Total Return",
+            "Total return",
             *signed(kpi["total_return"], ".2%"),
             _DEPLOYMENT_RETURN if deployment else _TOTAL_RETURN,
         ),
@@ -386,7 +386,7 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
             _DEPLOYMENT_PNL if deployment else _NET_PNL,
         ),
         (
-            "Max Drawdown",
+            "Max drawdown",
             _fmt(kpi["max_drawdown"], ".2%"),
             "",
             _DEPLOYMENT_DRAWDOWN if deployment else _MAX_DRAWDOWN,
@@ -414,9 +414,9 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
             trade_tip(_TRADES),
             f"excludes {left_open:,} left open" if left_open else "",
         ),
-        ("Win Rate", _fmt(kpi.get("win_rate"), ".1%"), "", trade_tip(_WIN_RATE)),
+        ("Win rate", _fmt(kpi.get("win_rate"), ".1%"), "", trade_tip(_WIN_RATE)),
         (
-            "Profit Factor",
+            "Profit factor",
             _fmt(kpi.get("profit_factor"), ".2f"),
             "",
             trade_tip(_PROFIT_FACTOR),
@@ -469,7 +469,7 @@ def _account_now(run_id: str, account_id: str, currency: str | None) -> None:
         [
             [
                 (
-                    "Open Positions",
+                    "Open positions",
                     f"{len(positions):,}",
                     "",
                     ui.tip("Symbols whose latest fill leaves a positive quantity in this run"),
@@ -486,7 +486,7 @@ def _account_now(run_id: str, account_id: str, currency: str | None) -> None:
                     f"{_fmt(unrealized / denominator, '.1%')} of equity",
                 ),
                 (
-                    "Initial Margin",
+                    "Initial margin",
                     _fmt(margin / denominator, ".1%"),
                     "",
                     ui.tip(
@@ -694,7 +694,7 @@ def _history(selected: common.Selection) -> None:
     if right is not None:
         with right:
             if refused is not None:
-                ui.section_header("Trade Returns", explanation=_TRADE_RETURNS)
+                ui.section_header("Trade returns", explanation=_TRADE_RETURNS)
                 st.error(queries.trades_refused(refused))
             else:
                 _trade_returns(trades, why, f"trade_returns_{run_id}_{account_id}")
@@ -812,7 +812,7 @@ def _trade_excursions(selected: common.Selection) -> None:
                     ui.tip("Average best move for a trade while held", _MAE, measured),
                 ),
                 (
-                    "Edge Ratio",
+                    "Edge ratio",
                     _fmt(kpi["edge_ratio"], ".2f"),
                     "",
                     ui.tip(
@@ -836,7 +836,7 @@ def _equity_chart(
     auto: str,
     unit: str,
 ) -> str:
-    """Account Equity with its Bars control, reading the span in view as the reader zooms.
+    """Account equity with its Bars control, reading the span in view as the reader zooms.
 
     Returns the resolution the Bars control sets for the charts below, which do not zoom.
     """
@@ -845,7 +845,7 @@ def _equity_chart(
     with st.container(
         horizontal=True, vertical_alignment="center", gap="medium", key="librae_equity_head"
     ):
-        ui.section_header("Account Equity", inline=True, explanation=_EQUITY_NOTE)
+        ui.section_header("Account equity", inline=True, explanation=_EQUITY_NOTE)
         resolution = common.resolution_control(
             bars_key, queries.resolution_options(timeframe), auto
         )
@@ -901,7 +901,7 @@ def _trade_returns(trades: pd.DataFrame | None, why: str, key: str) -> None:
     returns = pd.Series(dtype=float) if trades is None else trades["net_return"].astype(float)
     returns = returns.dropna()
     ui.section_header(
-        "Trade Returns",
+        "Trade returns",
         _typical_return(returns) if len(returns) else "",
         explanation=_TRADE_RETURNS,
     )
@@ -912,5 +912,7 @@ def _trade_returns(trades: pd.DataFrame | None, why: str, key: str) -> None:
         st.info("No closed trades with a net return.")
         return
     st.plotly_chart(
-        charts.histogram(returns, "Net return on entry notional, per trade"), key=key, theme=None
+        charts.histogram(returns, "Net return on entry notional, per trade", "Trades"),
+        key=key,
+        theme=None,
     )

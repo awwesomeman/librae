@@ -23,7 +23,7 @@ from tests.console.signal_samples import RUNS, sample, with_signal_runs
 
 APP = Path(__file__).resolve().parents[2] / "librae" / "console" / "app.py"
 PAGES = ("runs", "strategy", "signal")
-SECTIONS = ("Performance", "Positions", "Runtime Events")
+SECTIONS = ("Performance", "Positions", "Runtime events")
 
 
 def _marks() -> pd.DataFrame:
@@ -354,19 +354,19 @@ def test_settings_are_the_last_section_and_grouped(monkeypatch) -> None:
     app.radio(key=common.SECTION_KEY).set_value("Settings").run()
     assert not app.exception
     groups = _settings(app)
-    assert list(groups) == ["Run", "Params", "Execution Policy", "Risk Policy"]
+    assert list(groups) == ["Run", "Params", "Execution policy", "Risk policy"]
     assert groups["Run"]["Mode"] == "sim"
     assert groups["Run"]["Symbols"] == "BTCUSDT, ETHUSDT"
     assert groups["Run"]["Ended"] == "\u2014"
     assert groups["Params"]["bands.upper"] == "2"
-    assert groups["Risk Policy"]["max_position_weight"] == "0.5"
+    assert groups["Risk policy"]["max_position_weight"] == "0.5"
 
     app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY).set_value("backtest").run()
     app.radio(key=common.SECTION_KEY).set_value("Settings").run()
     assert not app.exception
     groups = _settings(app)
     assert list(groups) == ["Run", "Params"]
-    assert groups["Run"]["Check Interval"] == "\u2014"
+    assert groups["Run"]["Check interval"] == "\u2014"
 
 
 def test_a_long_settings_group_shows_its_head_and_folds_the_rest(monkeypatch) -> None:
@@ -484,7 +484,7 @@ def test_switching_sections_preserves_run_and_account_scope(monkeypatch) -> None
     app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY).set_value("backtest").run()
     app.segmented_control(key=common.ACCOUNT_KEY).set_value("USD-secondary").run()
     calls.clear()
-    app.radio(key=common.SECTION_KEY).set_value("Runtime Events").run()
+    app.radio(key=common.SECTION_KEY).set_value("Runtime events").run()
     assert not app.exception
     # The account is chosen once, in the header, whichever section shows.
     assert app.segmented_control(key=common.ACCOUNT_KEY).value == "USD-secondary"
@@ -612,7 +612,7 @@ def _signal_page(monkeypatch, run_id: str, section: str = "Signals", **changes) 
         "import streamlit as st\n"
         "from librae.console import common\n"
         "from librae.console.views import signal\n"
-        # Once, as View Signals does: a card opened later stays open.
+        # Once, as View signals does: a card opened later stays open.
         "if not st.session_state.get('asked'):\n"
         f"    common.request_signal('{run_id}')\n"
         "st.session_state['asked'] = True\n"
@@ -799,7 +799,7 @@ def test_the_signal_page_says_what_it_finds_and_how_to_read_it_in_order(monkeypa
     assert "?" not in text and "±" not in text
     assert len(app.get("plotly_chart")) == 3 and "left out" not in text
     # The page is not about the account, on its cards either.
-    assert "Total Return" not in text and "Equity" not in text
+    assert "Total return" not in text and "Equity" not in text
 
     app = _effectiveness_page(monkeypatch, "run-signal-volatility")
     text = unescape(_page_text(app))
@@ -1221,7 +1221,7 @@ def _favorable(app: AppTest) -> list[str | None]:
 
 
 def _toggle(app: AppTest, table: int, opened: bool, monkeypatch) -> None:
-    """Open or close one of the tables, which ``AppTest`` has no way to."""
+    """Open or close one of the folded parts, which ``AppTest`` has no way to."""
     from streamlit.proto.WidgetStates_pb2 import WidgetState
     from streamlit.testing.v1.element_tree import ElementTree
 
@@ -1297,8 +1297,10 @@ def test_each_symbol_of_a_run_is_measured_on_its_own_bars(monkeypatch) -> None:
 
 def test_the_price_chart_opens_on_the_latest_signal_it_can_measure(monkeypatch) -> None:
     app = _signal_page(monkeypatch, "run-signals")
-    # The last eight signals of this run have fewer than 24 bars after them.
-    assert ", signal 69 of 77" in _page_text(app)
+    # The last eight signals of this run have fewer than 24 bars after them, and the page says
+    # why it does not open on the newest.
+    why = ", the latest with 24 bars after it"
+    assert f", signal 69 of 77{why}<" in _page_text(app)
     chart = _signal_chart(app)
     assert chart["window"]["label"] == "24 bars after the signal"
     hour = 3600
@@ -1311,10 +1313,10 @@ def test_the_price_chart_opens_on_the_latest_signal_it_can_measure(monkeypatch) 
     assert chart["series"][0]["data"][0][0] < first < _named(chart)["time"] < last
 
     app.button(key="librae_signal_previous").click().run()
-    assert ", signal 68 of 77" in _page_text(app)
+    assert ", signal 68 of 77<" in _page_text(app)
     for _ in range(9):
         app.button(key="librae_signal_next").click().run()
-    assert ", signal 77 of 77" in _page_text(app)
+    assert ", signal 77 of 77<" in _page_text(app)
     assert app.button(key="librae_signal_next").disabled
     assert re.fullmatch(r"\d of 24 bars after the signal", _signal_chart(app)["window"]["label"])
 
@@ -2543,7 +2545,7 @@ def test_overview_distinguishes_missing_historical_and_delayed_equity(monkeypatc
     table = _directory(app).set_index("run_id")
     expected = {
         "run-trend": "Current",
-        "run-signals": "No Data",
+        "run-signals": "No data",
         "run-carry": "Current",
         "run-breakout": "Delayed",
         CLOSED_RUN: "Current",
@@ -2564,7 +2566,7 @@ def test_overview_distinguishes_missing_historical_and_delayed_equity(monkeypatc
     # A run waiting for its market is still running; the stalled and bankrupt need attention,
     # and a run that was stopped needs neither.
     values = {m.label: m.value for m in app.metric}
-    assert values["Running"] == "5" and values["Needs Attention"] == "3"
+    assert values["Running"] == "5" and values["Needs attention"] == "3"
 
 
 def test_run_request_replaces_an_unrelated_strategy_mode_and_account(monkeypatch) -> None:
@@ -2619,7 +2621,7 @@ def test_run_options_list_one_mode_newest_first_and_each_mode_has_its_default(mo
     )
     assert len(app.selectbox(key=common.RUN_KEY).options) == 3
     # Several runs are a labelled control and say how many there are.
-    assert ">3 runs</button>" in "".join(e.proto.body for e in app.get("html"))
+    assert ">3 to choose from</button>" in "".join(e.proto.body for e in app.get("html"))
     head = app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY)
     assert head.options == ["Live", "Sim", "Backtest"]
     head.set_value("live").run()
@@ -2628,7 +2630,7 @@ def test_run_options_list_one_mode_newest_first_and_each_mode_has_its_default(mo
     assert not [w for w in app.selectbox if w.key == common.RUN_KEY]
     bodies = "".join(e.proto.body for e in app.get("html"))
     assert '<span class="field-label">Run</span><span class="field-value">started 20' in bodies
-    assert "1 runs" not in bodies and "3 runs" not in bodies
+    assert "to choose from" not in bodies
 
 
 def test_identical_run_labels_still_expose_distinct_ids(monkeypatch) -> None:
@@ -2705,7 +2707,7 @@ def test_title_line_carries_the_tag_and_one_status_chip_and_the_freshness_line_t
     meta = _html(app, 'class="strategy-head-meta"')
     assert "Reported within the last 90 s" in meta and "Checked: " in meta
     assert "Updated " in meta and "Latest bar " in meta and "Signals checked on the " in meta
-    assert "Resulting orders: see Positions and Runtime Events" in meta
+    assert "Resulting orders: see Positions and Runtime events" in meta
     assert meta.count("detail-hint help-label") == 3 and "help-plain" not in meta
     assert not app.metric
 
@@ -3026,7 +3028,7 @@ def test_a_card_with_no_equity_or_a_long_name_keeps_its_rows() -> None:
     short["strategy_name"] = "Short Name"
     assert ui.card_help(short) is None
     assert 'class="card-return none">\u2014<' in html and 'class="card-equity none">\u2014<' in html
-    assert ">Total Return<" in html and ">Equity<" in html and "No equity yet" not in html
+    assert ">Total return<" in html and ">Equity<" in html and "No equity yet" not in html
     assert html.count("card-foot") == 1 and "Backtest" in html
 
 
@@ -3137,7 +3139,7 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     )
     # Two labelled rows, only the return coloured; the footer holds the state tag.
     figures = halted.split('<div class="card-figures">')[1].split('<div class="card-foot">')[0]
-    assert figures.index("Total Return") < figures.index('class="card-return up">+')
+    assert figures.index("Total return") < figures.index('class="card-return up">+')
     assert figures.index("Equity") < figures.index("105,400 USD")
     assert figures.count('class="card-row"') == 2
     top = halted.split('<div class="card-figures">')[0]
@@ -3170,7 +3172,7 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
     # A polling card's hover says what its return covers.
     trend = next(b for b in app.button if b.label == "Momentum Trend").help.split("  \n")
     assert trend[0] == "Momentum Trend" and trend[1].endswith("over 2 runs")
-    assert trend[1].startswith("\u2022 Total Return: since the deployment started ")
+    assert trend[1].startswith("\u2022 Total return: since the deployment started ")
     assert trend[2:] == [
         "\u2022 Equity: starting capital + net P&L over the same runs, unrealized included",
     ]
@@ -3202,7 +3204,7 @@ def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch)
     app.run()
     assert not app.exception
     bodies = [e.proto.body for e in app.get("html")]
-    others = ("Avg MAE", "Open Positions")
+    others = ("Avg MAE", "Open positions")
     strips = [b for b in bodies if 'class="kpis"' in b and not any(tile in b for tile in others)]
     assert not any("results-grid" in b for b in bodies)
     assert app.radio(key=common.SECTION_KEY).value == "Performance"
@@ -3215,14 +3217,14 @@ def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch)
         if (kpi.get("class") or "").split()[:1] == ["kpi"]
     ]
     assert labels == [
-        "Total Return",
+        "Total return",
         "Net P&L (USD)",
-        "Max Drawdown",
+        "Max drawdown",
         "Sharpe (ann.)",
         "Sortino (ann.)",
         "Trades",
-        "Win Rate",
-        "Profit Factor",
+        "Win rate",
+        "Profit factor",
         "Trade Sharpe",
     ]
     # The account's five figures and the closed trades' four each fill a row of their own.
@@ -3235,7 +3237,7 @@ def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch)
     tips = [tip for tree in trees for tip in tree.findall(".//span[@role='tooltip']")]
     assert len(tips) == len(labels) and all(tip.text for tip in tips)
     # What a backtest still held at its end is a row of its own; its equity is above the tiles.
-    held = [b for b in bodies if 'class="kpis"' in b and "Open Positions" in b]
+    held = [b for b in bodies if 'class="kpis"' in b and "Open positions" in b]
     assert len(held) == (1 if mode == "backtest" else 0) and not app.metric
     if mode != "backtest":
         assert not any(">Current run<" in b for b in bodies)
@@ -3413,6 +3415,31 @@ def test_amounts_in_the_positions_tables_separate_thousands(monkeypatch) -> None
             assert ",.2f" in _labels(table)[column]["type_config"]["format"], column
 
 
+def test_prices_and_quantities_have_the_decimals_they_need(monkeypatch) -> None:
+    held, _, events = _positions_page(monkeypatch).dataframe
+    (price, quantity) = ("market_price", "remaining_quantity"), ("price", "fill_quantity")
+    for table, columns in ((held, price), (events, quantity)):
+        for column in columns:
+            form = _labels(table)[column]["type_config"]["format"]
+            assert re.fullmatch(r"%,\.\df", form), column
+
+    def whole(sql, frame):
+        if sql == queries.OPEN_POSITIONS:
+            return frame.assign(remaining_quantity=[1.0, 0.0125], entry_price=[21_345.0, 100.0])
+        return frame.assign(close=21_350.0) if sql == queries.LATEST_MARKS else frame
+
+    table = _positions_page(monkeypatch, whole).dataframe[0]
+    labels = _labels(table)
+    assert labels["remaining_quantity"]["type_config"]["format"] == "%,.4f"
+    assert labels["entry_price"]["type_config"]["format"] == "%,.0f"
+    # What an amount gained or cost has a sign; a fill that only opens has gained nothing yet.
+    assert labels["mtm_pnl"]["type_config"]["format"] == "%+,.2f"
+    assert _labels(events)["cash_flow"]["type_config"]["format"] == "%+,.2f"
+    opens = events.value["event_type"] == "open"
+    assert events.value.loc[opens, "realized_pnl"].isna().all()
+    assert events.value.loc[~opens, "realized_pnl"].notna().all()
+
+
 def test_returns_in_the_positions_tables_have_two_decimals(monkeypatch) -> None:
     held, trades, events = _positions_page(monkeypatch).dataframe
     for table, column in ((held, "mtm_return"), (trades, "net_return"), (events, "net_return")):
@@ -3498,7 +3525,7 @@ def test_position_events_page_through_every_fill_newest_first(monkeypatch) -> No
     assert len(fills) > queries.HISTORY_ROWS / 10
     notes = " ".join(e.proto.body for e in app.get("html") if "field-note" in e.proto.body)
     assert f"1–100 of {len(fills):,}<" in notes
-    assert _finding(app, "Position Events").more == "newest first"
+    assert _finding(app, "Position events").more == "newest first"
     table = app.dataframe[-1].value
     assert list(table["ts"]) == list(fills["ts"].iloc[:100])
     pages = [(sql, p) for sql, p in reads if sql == queries.POSITION_EVENT_PAGE]
@@ -3597,7 +3624,7 @@ def test_the_run_directory_puts_status_before_the_results(monkeypatch) -> None:
         "Mode",
         "Status",
         "Return",
-        "Max Drawdown",
+        "Max drawdown",
         "Since",
         "Equity",
         "Positions",
@@ -3606,7 +3633,7 @@ def test_the_run_directory_puts_status_before_the_results(monkeypatch) -> None:
         "Version",
     ]
     rows = table.set_index("run_id")
-    # Return and Max Drawdown read as on the Strategy page: a backtest's from its curve and
+    # Return and Max drawdown read as on the Strategy page: a backtest's from its curve and
     # stored summary, a sim run's over its deployment, where run-trend-2 made 2,600 and
     # run-trend 13,200 on 100,000.
     overview = query(queries.ACCOUNT_OVERVIEW).set_index("run_id")
@@ -3666,27 +3693,52 @@ def test_each_directory_view_keeps_a_rows_results_to_one_scope(monkeypatch) -> N
     assert helps[1]["since"]["help"].startswith("When this run started")
     # One run's Equity can differ between the views, so their columns are not named alike.
     named = [[shown[name]["label"] for name in (*names, "since")] for shown in helps]
-    assert named[0] == ["Return", "Max Drawdown", "Equity", "Since"]
-    assert named[1] == ["Run Return", "Run Drawdown", "Run Equity", "Run Start"]
+    assert named[0] == ["Return", "Max drawdown", "Equity", "Since"]
+    assert named[1] == ["Run return", "Run drawdown", "Run equity", "Run start"]
 
 
 def test_runtime_events_list_the_event_types_the_engine_writes(monkeypatch) -> None:
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
-    app = _strategy_app("Runtime Events").run()
+    app = _strategy_app("Runtime events").run()
     assert not app.exception
     help_ = _labels(app.dataframe[0])["event_type"]["help"]
     for kind in ("state_recovered", "decision_skipped", "halted", "halt_reset", "group_failed"):
         assert kind in help_
 
 
-def _tables(monkeypatch) -> list:
-    """Every table of the Overview page and of the Strategy page's Positions and Runtime Events."""
+def test_titles_tiles_and_columns_are_named_in_sentence_case(monkeypatch) -> None:
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
-    apps = [_overview_app(), _strategy_app("Runtime Events").run()]
+    apps = [_overview_app(), _overview_app("All"), _positions_page(monkeypatch)]
+    apps += [_strategy_app(name).run() for name in ("Performance", "Runtime events", "Settings")]
+    apps += [
+        _signal_page(monkeypatch, "run-signal-direction", name)
+        for name in ("Signals", "Effectiveness")
+    ]
+    names = set()
+    for app in apps:
+        assert not app.exception
+        names |= {line.title for line in _findings(app) if line.title}
+        names |= {tile.label for tile in app.metric}
+        names |= {each.get("label", "") for t in app.dataframe for each in _labels(t).values()}
+        html = " ".join(e.proto.body for e in app.get("html"))
+        names |= set(re.findall(r'<span class="detail-hint help-icon"><span>([^<]+)<', html))
+        names |= set(re.findall(r'<span class="kv-key">(?:<[^>]+>)*([^<]+)<', html))
+    assert {"Run directory", "Max drawdown", "Entry price", "Needs attention"} <= names
+    assert [
+        name for name in names if re.search(r" [A-Z][a-z]", name.replace("Trade Sharpe", ""))
+    ] == []
+
+
+def _tables(monkeypatch) -> list:
+    """Every table of the Overview page and of the Strategy page's Positions and Runtime events."""
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    apps = [_overview_app(), _strategy_app("Runtime events").run()]
     assert not any(app.exception for app in apps)
     return [t for app in (*apps, _positions_page(monkeypatch)) for t in app.dataframe]
 
@@ -3992,7 +4044,7 @@ def test_bar_sessions_name_the_data_not_the_trading_hours(monkeypatch) -> None:
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app().run()
     app.radio(key=common.SECTION_KEY).set_value("Settings").run()
-    assert _settings(app)["Run"]["Bar Sessions"] == "All sessions"
+    assert _settings(app)["Run"]["Bar sessions"] == "All sessions"
     settings = _html(app, 'class="settings"')
     assert "when the strategy trades" in settings
 
@@ -4213,7 +4265,7 @@ def test_margin_calls_are_listed_as_sentences(monkeypatch) -> None:
     from tests.console.sample_data import query
 
     monkeypatch.setattr(db, "query", query)
-    app = _strategy_app("Runtime Events").run()
+    app = _strategy_app("Runtime events").run()
     assert not app.exception
     table = app.dataframe[0].value
     calls = table[table["event_type"] == "margin_call"]
@@ -4451,7 +4503,7 @@ def test_a_run_without_runtime_events_says_what_that_means_for_its_mode(monkeypa
         return frame.iloc[:0] if sql == queries.RUNTIME_EVENTS else frame
 
     monkeypatch.setattr(db, "query", without_events)
-    app = _strategy_app("Runtime Events").run()
+    app = _strategy_app("Runtime events").run()
     assert "the run has not restarted" in " ".join(i.value for i in app.info)
     app.session_state[common.MODE_KEY] = "backtest"
     told = " ".join(i.value for i in app.run().info)
@@ -4510,26 +4562,31 @@ def test_settings_compare_with_the_same_versions_backtest_and_show_only_differen
 
     from tests.console.sample_data import query
 
-    monkeypatch.setattr(db, "query", query)
+    asked = []
+    monkeypatch.setattr(db, "query", lambda sql, params=(): asked.append(sql) or query(sql, params))
     app = _strategy_app("Settings").run()
     assert not app.exception
+    # The other run is read only once the reader opens the comparison.
+    assert not app.dataframe and queries.RUN_VERSION not in asked
+    _toggle(app, 0, True, monkeypatch)
+    assert not app.exception and queries.RUN_VERSION in asked
     # The sim of the version compares with that version's backtest by default.
     assert app.selectbox(key="librae_compare_run-trend").value == "run-trend-backtest"
     assert "Same version" in " ".join(c.value for c in app.caption)
     tables = [d.value for d in app.dataframe]
     environment = tables[-1].set_index("Setting")
-    assert list(environment.index) == ["Mode", "Start", "End", "Initial Cash"]
-    assert environment.loc["Mode", "This Run"] == "sim"
-    assert environment.loc["Mode", "Compared Run"] == "backtest"
-    assert "1,000,000.00" in environment.loc["Initial Cash", "Compared Run"]
+    assert list(environment.index) == ["Mode", "Start", "End", "Initial cash"]
+    assert environment.loc["Mode", "This run"] == "sim"
+    assert environment.loc["Mode", "Compared run"] == "backtest"
+    assert "1,000,000.00" in environment.loc["Initial cash", "Compared run"]
 
     # Another run of the strategy, whose image and lookback differ.
     app.selectbox(key="librae_compare_run-trend").set_value("run-trend-2").run()
     assert not app.exception
     version = app.dataframe[1].value.set_index("Setting")
-    assert list(version.index) == ["Code Revision", "params.lookback"]
-    assert version.loc["params.lookback", "This Run"] == "20"
-    assert version.loc["params.lookback", "Compared Run"] == "30"
+    assert list(version.index) == ["Code revision", "params.lookback"]
+    assert version.loc["params.lookback", "This run"] == "20"
+    assert version.loc["params.lookback", "Compared run"] == "30"
     assert common.SECTION_KEY in app.session_state
 
 
@@ -4538,10 +4595,11 @@ def test_the_comparison_puts_both_runs_own_results_side_by_side(monkeypatch) -> 
 
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app("Settings").run()
+    _toggle(app, 0, True, monkeypatch)
     assert not app.exception
     results = app.dataframe[0].value.set_index("Result")
-    assert list(results.columns) == ["This Run", "Compared Run"]
-    assert list(results.index) == ["Total Return", "Max Drawdown", "Sharpe (ann.)", "Trades"]
+    assert list(results.columns) == ["This run", "Compared run"]
+    assert list(results.index) == ["Total return", "Max drawdown", "Sharpe (ann.)", "Trades"]
     # The sim as All on Overview has it, and the backtest as its own Performance does.
     own = _directory(_overview_app("All")).set_index("run_id")
     stored = {
@@ -4552,16 +4610,16 @@ def test_the_comparison_puts_both_runs_own_results_side_by_side(monkeypatch) -> 
         "run-trend": own.loc["run-trend", "max_drawdown_pct"] / 100,
         "run-trend-backtest": stored["run-trend-backtest"]["max_drawdown"],
     }
-    for column, run_id in (("This Run", "run-trend"), ("Compared Run", "run-trend-backtest")):
-        assert results.loc["Total Return", column] == f"{own.loc[run_id, 'return_pct']:+.2f}%"
-        assert results.loc["Max Drawdown", column] == f"{drawdowns[run_id]:.2%}"
+    for column, run_id in (("This run", "run-trend"), ("Compared run", "run-trend-backtest")):
+        assert results.loc["Total return", column] == f"{own.loc[run_id, 'return_pct']:+.2f}%"
+        assert results.loc["Max drawdown", column] == f"{drawdowns[run_id]:.2%}"
         assert results.loc["Sharpe (ann.)", column].endswith("needs 60")
         assert results.loc["Trades", column] == str(stored[run_id]["trades"])
     # Another choice changes only the other column.
     app.selectbox(key="librae_compare_run-trend").set_value("run-trend-2").run()
     other = app.dataframe[0].value.set_index("Result")
-    assert other["This Run"].tolist() == results["This Run"].tolist()
-    assert other["Compared Run"].tolist() != results["Compared Run"].tolist()
+    assert other["This run"].tolist() == results["This run"].tolist()
+    assert other["Compared run"].tolist() != results["Compared run"].tolist()
 
 
 def test_a_strategy_with_one_run_has_nothing_to_compare_in_settings(monkeypatch) -> None:
@@ -4788,18 +4846,18 @@ def test_each_help_tier_has_one_class_and_one_marker() -> None:
     ]
     assert all("help-plain" in chip and "hint-icon" not in chip for chip in chips)
     assert all("help-label" not in chip and "help-icon" not in chip for chip in chips)
-    tile = ui.label_hint("Total Return", ui.tip("Return since the run started"))
+    tile = ui.label_hint("Total return", ui.tip("Return since the run started"))
     assert 'class="detail-hint help-icon"' in tile
-    assert '<span>Total Return</span><button type="button" class="hint-icon"' in tile
-    assert 'aria-label="Help for Total Return. Return since the run started"' in tile
+    assert '<span>Total return</span><button type="button" class="hint-icon"' in tile
+    assert 'aria-label="Help for Total return. Return since the run started"' in tile
     assert ">ⓘ</button>" in tile
     label = ui.hint("Updated 1 min ago", ui.tip("Last report"))
     assert 'class="detail-hint help-label"' in label and "hint-icon" not in label
     assert ".detail-hint.help-label > button { text-decoration: underline dotted" in css
-    # Streamlit's own help= on a metric is restyled; widget labels keep the native marker.
+    # Streamlit's own help= on a metric or a control's label is restyled as a tile's.
     assert (
-        '[data-testid="stMetricLabel"] [data-testid="stTooltipHoverTarget"]::after { content: "ⓘ"'
-        in css
+        ':is([data-testid="stMetricLabel"], [data-testid="stWidgetLabel"]) '
+        '[data-testid="stTooltipHoverTarget"]::after { content: "ⓘ"' in css
     )
     assert 'stWidgetLabel"]:has' not in css
 
@@ -4822,7 +4880,7 @@ def test_the_run_directory_shows_each_strategys_newest_run_per_mode_by_default(
     assert "run-trend-2" not in shown["run_id"].tolist()  # an older sim run of Momentum Trend
     assert app.metric[0].value == str(len(newest))
     assert "newest run of each strategy and mode" in app.metric[0].help
-    line = _finding(app, "Run Directory")
+    line = _finding(app, "Run directory")
     assert line.text == "Newest run of each strategy and mode"
     assert line.more == "sim and live results cover the whole deployment"
 
@@ -4830,9 +4888,9 @@ def test_the_run_directory_shows_each_strategys_newest_run_per_mode_by_default(
     assert every.metric[0].value == str(len(runs))
     assert f"latest {queries.RECENT_RUNS} runs recorded" in every.metric[2].help
     # Only a directory that is cut at the limit says so.
-    assert _finding(every, "Run Directory").text == "Every run"
+    assert _finding(every, "Run directory").text == "Every run"
     monkeypatch.setattr(queries, "RECENT_RUNS", len(runs))
-    assert _finding(_overview_app("All"), "Run Directory").text == f"Latest {len(runs)} runs"
+    assert _finding(_overview_app("All"), "Run directory").text == f"Latest {len(runs)} runs"
 
 
 def test_the_overview_dates_its_newest_equity_point(monkeypatch) -> None:

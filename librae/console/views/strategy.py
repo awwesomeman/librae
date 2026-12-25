@@ -30,10 +30,9 @@ def _compared_label(run: pd.Series) -> str:
 
 
 def _comparison(run: pd.Series, account_id: str | None) -> None:
-    """This run's results and settings beside those of another run of its strategy, by default
-    the one that ran the same version as a backtest, else the strategy's latest run."""
+    """A folded comparison with another run of the strategy, read once the reader opens it."""
     ui.section_header(
-        "Compare With Another Run",
+        "Compare with another run",
         explanation=ui.tip(
             "Each run's own results, then the settings that differ",
             "Same version: same code and settings",
@@ -44,13 +43,26 @@ def _comparison(run: pd.Series, account_id: str | None) -> None:
     if others.empty:
         st.info("This strategy has no other run to compare with.")
         return
+    compared = st.expander(
+        "Results and settings", key="librae_compare_open", type="compact", on_change="rerun"
+    )
+    if compared.open:
+        with compared:
+            _compared(run, account_id, others, runs)
+
+
+def _compared(
+    run: pd.Series, account_id: str | None, others: pd.DataFrame, runs: pd.DataFrame
+) -> None:
+    """This run's results and settings beside those of another run of its strategy, by default
+    the one that ran the same version as a backtest, else the strategy's latest run."""
     key = f"librae_compare_{run['run_id']}"
     if st.session_state.get(key) not in others.index:
         st.session_state[key] = queries.default_comparison(
             run["run_id"], run["strategy_version"], runs
         )
     other_id = st.selectbox(
-        "Compare With",
+        "Compare with",
         others.index.tolist(),
         key=key,
         format_func=lambda run_id: _compared_label(others.loc[run_id]),
@@ -89,7 +101,7 @@ def _comparison(run: pd.Series, account_id: str | None) -> None:
 _OWN_RESULTS = ui.tip(
     "Each run's own results, from its first equity point to its latest",
     "Sim and live: the run alone, as All on Overview, not its whole deployment",
-    "Return and Max Drawdown: over every equity point, unrealized P&L included",
+    "Return and Max drawdown: over every equity point, unrealized P&L included",
     "The runs can cover different periods: see Start and End below",
 )
 
@@ -116,8 +128,8 @@ def _own_results(run_id: str, mode: str, account_id: str | None) -> dict[str, st
         return queries.EMPTY if value is None or pd.isna(value) else format(value, spec)
 
     return {
-        "Total Return": text(result.get("total_return"), "+.2%"),
-        "Max Drawdown": text(result.get("max_drawdown"), ".2%"),
+        "Total return": text(result.get("total_return"), "+.2%"),
+        "Max drawdown": text(result.get("max_drawdown"), ".2%"),
         "Sharpe (ann.)": too_few or text(result.get("sharpe"), ".2f"),
         "Trades": text(trades, ",.0f"),
     }
@@ -138,10 +150,10 @@ def _differences(title: str, rows: list[tuple[str, str, str]], other_id: str) ->
 
 def _table(kind: str, rows: list[tuple[str, str, str]], other_id: str) -> None:
     st.dataframe(
-        pd.DataFrame(rows, columns=[kind, "This Run", "Compared Run"]),
+        pd.DataFrame(rows, columns=[kind, "This run", "Compared run"]),
         hide_index=True,
         column_config={
-            "Compared Run": st.column_config.TextColumn("Compared Run", help=f"Run ID: {other_id}")
+            "Compared run": st.column_config.TextColumn("Compared run", help=f"Run ID: {other_id}")
         },
     )
 
@@ -149,7 +161,7 @@ def _table(kind: str, rows: list[tuple[str, str, str]], other_id: str) -> None:
 _SECTIONS = {
     "Performance": performance.render,
     "Positions": positions.render,
-    "Runtime Events": events.render,
+    "Runtime events": events.render,
     "Settings": _settings,
 }
 
@@ -179,7 +191,7 @@ def render() -> None:
         common.data_gaps_line(run["run_id"])
         if run["run_id"] in signal_runs["run_id"].values:
             st.button(
-                "View Signals",
+                "View signals",
                 type="tertiary",
                 icon=":material/arrow_outward:",
                 on_click=common.request_signal,
@@ -194,7 +206,7 @@ def render() -> None:
             ui.strategy_description(description)
         common.keep_valid(common.SECTION_KEY, list(_SECTIONS))
         section = st.radio(
-            "Strategy Sections",
+            "Strategy sections",
             list(_SECTIONS),
             key=common.SECTION_KEY,
             horizontal=True,

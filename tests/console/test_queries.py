@@ -1717,11 +1717,11 @@ def test_run_info_rows_show_a_live_run_and_dash_what_is_missing() -> None:
         "Symbols": "AAA, BBB",
         "Timeframe": "H1",
         "Decides": "every bar",
-        "Bar Sessions": "Regular hours only",
-        "Data Source": queries.EMPTY,
-        "Data Source By Symbol": "BBB: other",
-        "Primary Subscriptions": queries.EMPTY,
-        "Check Interval": "every 30s",
+        "Bar sessions": "Regular hours only",
+        "Data source": queries.EMPTY,
+        "Data source by symbol": "BBB: other",
+        "Primary subscriptions": queries.EMPTY,
+        "Check interval": "every 30s",
         "Started": "2026-03-01 12:00:00 UTC",
         "Ended": queries.EMPTY,
         "Run ID": "r1",
@@ -1731,8 +1731,8 @@ def test_run_info_rows_show_a_live_run_and_dash_what_is_missing() -> None:
     backtest["poll_seconds"] = None
     backtest["ended_at"] = NOW
     rows = dict(queries.run_info_rows(backtest))
-    assert "Data Source By Symbol" not in rows
-    assert rows["Check Interval"] == queries.EMPTY
+    assert "Data source by symbol" not in rows
+    assert rows["Check interval"] == queries.EMPTY
     assert rows["Ended"] == "2026-03-01 12:00:00 UTC"
 
 
@@ -1783,7 +1783,7 @@ def test_run_info_rows_keep_the_values_of_subscription_objects() -> None:
         }
     )
 
-    assert dict(queries.run_info_rows(row))["Primary Subscriptions"] == (
+    assert dict(queries.run_info_rows(row))["Primary subscriptions"] == (
         "symbol=AAA timeframe=H1, symbol=BBB"
     )
 
@@ -2273,7 +2273,7 @@ def test_version_differences_list_only_what_differs_with_the_code_revision_first
 
     assert queries.version_differences(this, same) == []
     assert queries.version_differences(this, other) == [
-        ("Code Revision", "sha256:aaaa", "sha256:bbbb"),
+        ("Code revision", "sha256:aaaa", "sha256:bbbb"),
         ("params.lookback", "20", "30"),
         ("params.stop", queries.EMPTY, "1"),
     ]
@@ -2283,7 +2283,7 @@ def test_differing_code_revisions_are_shortened_to_be_read_side_by_side() -> Non
     this, other = (_version_run("sha256:" + digit * 64, {}) for digit in "ab")
 
     assert queries.version_differences(this, other) == [
-        ("Code Revision", "sha256:" + "a" * 12, "sha256:" + "b" * 12)
+        ("Code revision", "sha256:" + "a" * 12, "sha256:" + "b" * 12)
     ]
 
 
@@ -2292,7 +2292,7 @@ def test_a_run_without_version_settings_is_compared_by_its_code_revision_only() 
     new = _version_run("sha256:aaaa", {"params": {"lookback": 20}})
 
     assert queries.version_differences(old, new) == [
-        ("Code Revision", queries.EMPTY, "sha256:aaaa")
+        ("Code revision", queries.EMPTY, "sha256:aaaa")
     ]
     assert queries.version_differences(old, old) == []
 
@@ -2324,15 +2324,15 @@ def test_environment_differences_cover_mode_window_source_broker_and_cash() -> N
         "Mode",
         "Start",
         "End",
-        "Data Source",
-        "Data Source By Symbol",
+        "Data source",
+        "Data source by symbol",
         "Broker",
-        "Initial Cash",
+        "Initial cash",
     ]
     assert shown["Mode"] == ("sim", "backtest")
-    assert shown["Initial Cash"] == ("USD-main: 100,000.00 USD", "USD-main: 1,000,000.00 USD")
+    assert shown["Initial cash"] == ("USD-main: 100,000.00 USD", "USD-main: 1,000,000.00 USD")
     assert shown["Broker"] == ("paper-broker", queries.EMPTY)
-    assert shown["Data Source By Symbol"] == (queries.EMPTY, "ETHUSDT: other")
+    assert shown["Data source by symbol"] == (queries.EMPTY, "ETHUSDT: other")
 
 
 def test_identical_environments_have_no_differences() -> None:
@@ -2343,7 +2343,7 @@ def test_identical_environments_have_no_differences() -> None:
     # The account list is part of the environment.
     assert [row[0] for row in queries.environment_differences(run, cash, run, cash.head(1))] == [
         "Account",
-        "Initial Cash",
+        "Initial cash",
     ]
 
 

@@ -348,8 +348,17 @@ def deployment_pnl(
             else f"Through {tz.label(run.last_ts)}"
         )
         result = f"{run.total_return:+.2%}" if pd.notna(run.total_return) else queries.EMPTY
-        old_config = queries.version_code(previous.config_hash) or queries.EMPTY
-        new_config = queries.version_code(run.config_hash) or queries.EMPTY
+        # Each as the page names it, so that two that read alike are not listed as a change.
+        named = {
+            "Config": lambda each: queries.version_code(each.config_hash) or queries.EMPTY,
+            "Image": lambda each: queries.image_label(each.code_revision),
+            "Version": lambda each: queries.version_label(each.strategy_version),
+        }
+        changed = [
+            f"{what} {name(previous)} → {name(run)}"
+            for what, name in named.items()
+            if name(previous) != name(run)
+        ]
         boundaries.append(
             {
                 "time": int(run.time),
@@ -357,11 +366,7 @@ def deployment_pnl(
                 "color": "#33454f" if settings else "#8a9aa4",
                 "width": 2 if settings else 1,
                 "lines": [
-                    f"Config {old_config} → {new_config}",
-                    f"Image {queries.image_label(previous.code_revision)} → "
-                    f"{queries.image_label(run.code_revision)}",
-                    f"Version {queries.version_label(previous.strategy_version)} → "
-                    f"{queries.version_label(run.strategy_version)}",
+                    *changed,
                     f"Start {tz.label(run.started_at)}",
                     end,
                     f"Return {result}",
@@ -1068,8 +1073,8 @@ def _plain(fig: go.Figure, *, height: int) -> None:
 _FEW_VALUES = 5
 
 
-def histogram(values: pd.Series, label: str) -> go.Figure:
-    """How often each range of ``values`` occurs.
+def histogram(values: pd.Series, label: str, counted: str) -> go.Figure:
+    """How often each range of ``values`` occurs, in whole numbers of what is ``counted``.
 
     A few values get narrow bars on an axis that runs from zero, so a bar's place says how
     far from zero its value is.
@@ -1083,7 +1088,9 @@ def histogram(values: pd.Series, label: str) -> go.Figure:
         first = np.floor(low / width) * width
         fig.update_traces(xbins={"start": first, "end": high + width, "size": width})
         fig.update_xaxes(range=[low - 2 * width, high + 2 * width])
-    if len(values) < _FEW_VALUES:
+    # Plotly draws no more bars than these, so its highest is about this one's or above.
+    if len(values) and np.histogram(values, bins=40)[0].max() <= _FEW_VALUES:
         fig.update_yaxes(dtick=1)
     fig.update_xaxes(title_text=label, tickformat="~%")
+    fig.update_yaxes(title_text=counted)
     return fig

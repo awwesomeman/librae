@@ -232,10 +232,11 @@ class Header:
 
 # A sim or live strategy's cards and Deployment group count its deployment's runs instead.
 _RUN_COUNT = ui.tip(
-    "Every run of this strategy in this mode that you can choose",
+    "The recent runs of this strategy in this mode",
     "Its deployment can count fewer: only the runs its results chain together",
     "Not chained: runs before a change in starting capital, or without equity",
 )
+_SIGNAL_RUN_COUNT = ui.tip("The recent runs of this strategy in this mode that have signals")
 
 
 def _read_signal_page(run_id: str | None) -> None:
@@ -392,8 +393,12 @@ def run_selectors(*, signal: bool = False) -> Header | None:
                         width=340,
                     )
                     ui.control_note(
-                        f"{len(run_ids)} runs",
-                        _RUN_COUNT if mode in ("sim", "live") and not signal else None,
+                        f"{len(run_ids)} to choose from",
+                        _SIGNAL_RUN_COUNT
+                        if signal
+                        else _RUN_COUNT
+                        if mode in ("sim", "live")
+                        else None,
                     )
     return Header(panel, title, controls, facts)
 
@@ -753,7 +758,7 @@ def freshness_line(run_id: str, mode: str) -> None:
         check_tip = ui.tip(
             "Latest bar the strategy evaluated",
             f"Bar start: {tz.label(decision)}",
-            "Resulting orders: see Positions and Runtime Events",
+            "Resulting orders: see Positions and Runtime events",
         )
     elif db.query(queries.RUN_ACCOUNTS, (run_id,)).empty:
         last_check = "No signal check yet"
@@ -884,22 +889,24 @@ AUTO = "Auto"
 
 def resolution_control(key: str, options: list[str], auto: str) -> str:
     """A chart's resolution: Auto, which is ``auto``, or one of ``options`` the reader picks."""
-    ui.control_label(
-        "Bars",
-        ui.tip(
-            "Resolution the chart draws; the run's own bars are the finest",
-            f"{AUTO}: {auto}, chosen for what the chart shows",
-            "Each bar spans a UTC-aligned bucket",
-        ),
-    )
     st.session_state.setdefault(key, AUTO)
-    chosen = st.segmented_control(
-        "Bars",
-        [AUTO, *options],
-        key=key,
-        required=True,
-        label_visibility="collapsed",
-    )
+    # One item of the caller's row, so that the label wraps with its buttons.
+    with st.container(horizontal=True, vertical_alignment="center", gap="medium", width="content"):
+        ui.control_label(
+            "Bars",
+            ui.tip(
+                "Resolution the chart draws; the run's own bars are the finest",
+                f"{AUTO}: {auto}, chosen for what the chart shows",
+                "Each bar spans a UTC-aligned bucket",
+            ),
+        )
+        chosen = st.segmented_control(
+            "Bars",
+            [AUTO, *options],
+            key=key,
+            required=True,
+            label_visibility="collapsed",
+        )
     return auto if chosen in (None, AUTO) else chosen
 
 

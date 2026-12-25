@@ -308,9 +308,9 @@ def test_deployment_shows_equity_parts_and_margin_caption_with_one_history_read(
     assert "1,000 → 1,294 USD" in html
     assert tiles["Net P&L (USD)"] == "+294"
     assert set(tiles) == {
-        "Total Return",
+        "Total return",
         "Net P&L (USD)",
-        "Max Drawdown",
+        "Max drawdown",
         "Sharpe (ann.)",
         "Sortino (ann.)",
     }
@@ -320,7 +320,7 @@ def test_deployment_shows_equity_parts_and_margin_caption_with_one_history_read(
     assert "Open:" in parts.tip
     assert "Left open at redeploys:" in parts.tip
     assert [line.text for line in _findings(app)].count("No closed trades") == 1
-    assert ">Trade Returns<" not in html
+    assert ">Trade returns<" not in html
     assert not app.metric and ">Current run<" not in html
     # The P&L's chart, and the exposure's where any was recorded.
     assert len(app.get("component_instance")) == (2 if with_exposure else 1)

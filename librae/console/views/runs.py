@@ -35,14 +35,14 @@ _COLUMNS = {
         "Return",
         format="%+.2f%%",
         help=ui.help_tip(
-            "Return, as Total Return on the Strategy page",
+            "Return, as Total return on the Strategy page",
             f"Sim and live: {_DEPLOYMENT}",
             f"Sim and live blank: {_NO_DEPLOYMENT}",
             "Backtest: latest equity ÷ initial cash − 1",
         ),
     ),
     "max_drawdown_pct": st.column_config.NumberColumn(
-        "Max Drawdown",
+        "Max drawdown",
         format="%.2f%%",
         help=ui.help_tip(
             "Largest fall from a previous high, as on the Strategy page",
@@ -57,7 +57,7 @@ _COLUMNS = {
         format=tz.DATE_FORMAT,
         timezone=tz.NAME,
         help=ui.help_tip(
-            "Start of what Return, Max Drawdown and Equity cover",
+            "Start of what Return, Max drawdown and Equity cover",
             "Sim and live: when the deployment's first run started",
             f"Sim and live blank: {_NO_DEPLOYMENT}",
             "Backtest: the first bar of its data",
@@ -85,7 +85,7 @@ _COLUMNS = {
             "Whether the latest price bar arrived on time",
             "Current: on time, or the market is closed",
             "Delayed: next bar overdue while the market is open",
-            "Historical: backtest or stopped run; No Data: no equity yet",
+            "Historical: backtest or stopped run; No data: no equity yet",
         ),
     ),
     "last_heartbeat_at": st.column_config.DatetimeColumn(
@@ -113,7 +113,7 @@ _COLUMNS = {
 # same run can show others in the Latest view.
 _RUN_COLUMNS = _COLUMNS | {
     "return_pct": st.column_config.NumberColumn(
-        "Run Return",
+        "Run return",
         format="%+.2f%%",
         help=ui.help_tip(
             "This run's own return",
@@ -122,7 +122,7 @@ _RUN_COLUMNS = _COLUMNS | {
         ),
     ),
     "max_drawdown_pct": st.column_config.NumberColumn(
-        "Run Drawdown",
+        "Run drawdown",
         format="%.2f%%",
         help=ui.help_tip(
             "This run's own largest fall from a previous high",
@@ -132,14 +132,14 @@ _RUN_COLUMNS = _COLUMNS | {
         ),
     ),
     "since": st.column_config.DatetimeColumn(
-        "Run Start",
+        "Run start",
         width=tz.DATE_WIDTH,
         format=tz.DATE_FORMAT,
         timezone=tz.NAME,
         help=ui.help_tip("When this run started", "Backtest: the first bar of its data"),
     ),
     "equity_text": st.column_config.TextColumn(
-        "Run Equity",
+        "Run equity",
         alignment="right",
         help=ui.help_tip(
             "This run's own latest equity, in the account's currency",
@@ -202,7 +202,7 @@ def _overview() -> None:
     )
     attention = table["status"].isin(["stalled", "halted", "bankrupt"]) | table["behind"]
     cols[2].metric(
-        "Needs Attention",
+        "Needs attention",
         table.loc[attention, "run_id"].nunique(),
         help=ui.help_tip(
             "Runs to check now",
@@ -230,7 +230,7 @@ def _overview() -> None:
             f"Latest {queries.RECENT_RUNS} runs" if full else "Every run",
             "results are each run's own",
         )
-    ui.section_header("Run Directory", shown)
+    ui.section_header("Run directory", shown)
     with st.container(horizontal=True, vertical_alignment="center", gap="small", width="content"):
         ui.control_label(
             "Show",
@@ -297,7 +297,7 @@ def directory_rows(
 ) -> pd.DataFrame:
     """The run directory's cells, from ``with_health`` rows in directory order.
 
-    Return, Max Drawdown, Equity and Since of a row share one scope. In sim and live that is
+    Return, Max drawdown, Equity and Since of a row share one scope. In sim and live that is
     the deployment holding the run (``by_deployment``), as on the Strategy page, or the run
     alone; ``histories`` is ``common.deployment_histories``. A backtest is one run either way.
     ``drawdowns`` holds each row's in the same scope: ``RECENT_DRAWDOWNS`` for the backtests and
@@ -348,7 +348,7 @@ def clicked_run(row: int | None, shown: list[str]) -> str | None:
 def freshness_label(row: pd.Series) -> str:
     """Describe a run's data freshness without treating missing data as current."""
     if pd.isna(row["last_equity_at"]):
-        return "No Data"
+        return "No data"
     if row["mode"] == "backtest" or queries.is_stopped(
         row.get("stopped_at"), row["last_heartbeat_at"]
     ):

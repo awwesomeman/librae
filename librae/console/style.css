@@ -91,7 +91,7 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .list-heading { display: flex; align-items: baseline; gap: var(--space-2); }
 .list-heading h2 { margin: 0; padding: 0; color: var(--text-primary); }
 .list-heading span, .field-note { color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); white-space: nowrap; }
-.st-key-librae_strategy_cards { flex-wrap: nowrap; align-items: stretch !important; overflow-x: auto; padding: 3px 3px 6px; scroll-snap-type: x proximity; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+.st-key-librae_strategy_cards { flex-wrap: nowrap; align-items: stretch !important; overflow-x: auto; padding: 3px 3px 6px; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
 /* Edge fades say the row scrolls on, where the browser can tie them to the scroll position:
    each fade is a mask layer one fade wider than the row, slid into view as the row scrolls. */
 @keyframes librae-card-fade { from { mask-position: -56px 0, -56px 0; } to { mask-position: 0 0, 0 0; } }
@@ -100,7 +100,7 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 }
 
 /* A card is as tall as the tallest in its row: its box stretches, and the card fills the box. */
-[class*="st-key-librae_cardbox_"] { position: relative; flex: 0 0 auto; display: flex; align-self: stretch; height: 100% !important; width: 280px; gap: 0; scroll-snap-align: start; }
+[class*="st-key-librae_cardbox_"] { position: relative; flex: 0 0 auto; display: flex; align-self: stretch; height: 100% !important; width: 280px; gap: 0; }
 [class*="st-key-librae_cardbox_"] > [data-testid="stElementContainer"]:first-child, [class*="st-key-librae_cardbox_"] [data-testid="stHtml"], [class*="st-key-librae_cardbox_"] [data-testid="stHtml"] > div { flex: 1 1 auto; width: 100%; height: 100%; }
 [class*="st-key-librae_cardpick_"] { position: absolute; inset: 0; z-index: 2; margin: 0; }
 [class*="st-key-librae_cardpick_"], [class*="st-key-librae_cardpick_"] [data-testid="stButton"], [class*="st-key-librae_cardpick_"] [data-testid="stButton"] > div, [class*="st-key-librae_cardpick_"] [data-testid="stTooltipIcon"], [class*="st-key-librae_cardpick_"] [data-testid="stTooltipHoverTarget"] { width: 100% !important; height: 100%; }
@@ -212,6 +212,12 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 /* The Signal page. A note after a control, and the page's sections. */
 .st-key-librae_signal_controls { gap: var(--space-3) var(--space-6); }
 .st-key-librae_signal_controls .field-note { display: inline-flex; align-items: center; min-height: var(--control-height); }
+/* The time that a number of bars takes stays beside it. */
+.st-key-librae_signal_after { flex-wrap: nowrap; }
+/* The labels stand at one height above controls of one height, be they fields, buttons or inputs. */
+.st-key-librae_signal_controls [data-testid="stWidgetLabel"] { min-height: 0; margin-bottom: var(--space-1); }
+.st-key-librae_signal_controls .field-label .detail-hint > button { padding-block: 0; }
+.st-key-librae_signal_controls :is([data-testid="stNumberInputContainer"], [data-testid="stButtonGroup"] [role="radiogroup"] button, [data-baseweb="select"] > div) { box-sizing: border-box; height: var(--control-height); min-height: var(--control-height); }
 /* The rows above the price chart, above a list of several pages and in Effectiveness. */
 :is(.st-key-librae_signal_pick, .st-key-librae_signal_pages, .st-key-librae_signal_all_head) { gap: var(--space-2) var(--space-3); }
 .st-key-librae_signal_pages > *:first-child { margin-right: auto; }
@@ -252,9 +258,10 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 [data-testid="stMetricDelta"], [data-testid="stMetricDelta"] div { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); background: transparent; padding-left: 0; }
 [data-testid="stMetric"] > div { display: grid; grid-template-columns: auto 1fr; align-items: baseline; gap: var(--space-1) var(--space-2); }
 [data-testid="stMetricLabel"] { grid-column: 1 / -1; }
-/* Streamlit's own help= follows the same tiers. A metric (tier 1) swaps its "?" for the ⓘ of a KPI tile; table headers and widget labels keep the native marker. */
-[data-testid="stMetricLabel"] [data-testid="stTooltipHoverTarget"] svg { display: none; }
-[data-testid="stMetricLabel"] [data-testid="stTooltipHoverTarget"]::after { content: "ⓘ"; color: var(--help-icon); font-size: var(--fs-section); line-height: 1; cursor: help; }
+/* Streamlit's own help= follows the same tiers. A metric (tier 1) and a control's own label swap its "?" for the ⓘ of a KPI tile; table headers, which are drawn on a canvas, keep the native marker. */
+[data-testid="stWidgetLabel"] > div:has([data-testid="stTooltipHoverTarget"]) { flex: none; margin-left: 0.375rem; }
+:is([data-testid="stMetricLabel"], [data-testid="stWidgetLabel"]) [data-testid="stTooltipHoverTarget"] svg { display: none; }
+:is([data-testid="stMetricLabel"], [data-testid="stWidgetLabel"]) [data-testid="stTooltipHoverTarget"]::after { content: "ⓘ"; color: var(--help-icon); font-size: var(--fs-section); line-height: 1; cursor: help; }
 [data-testid="stMetricDelta"] { padding: 0; }
 .st-key-librae_strategy_head { min-width: 0; gap: 0; }
 .strategy-head-main { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; min-width: 0; }
@@ -291,6 +298,12 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .state-note { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 [data-testid="stPlotlyChart"] { padding: 0; border: 0; border-radius: var(--radius-card); background: var(--surface-card); }
 [data-testid="stDataFrame"] { border-radius: var(--radius-card); overflow: hidden; }
+/* As the row of cards: a table wider than its place fades at its right edge until it is scrolled there. */
+@keyframes librae-table-fade { from { mask-position: -56px 0; } to { mask-position: 0 0; } }
+@supports (timeline-scope: none) {
+  [data-testid="stDataFrame"] { timeline-scope: --librae-table; mask-image: linear-gradient(to left, transparent, #000 56px); mask-size: calc(100% + 56px) 100%; mask-repeat: no-repeat; mask-position: 0 0; animation: librae-table-fade linear both; animation-timeline: --librae-table; }
+  [data-testid="stDataFrame"] .dvn-scroller { scroll-timeline: --librae-table inline; }
+}
 [data-testid="stAlert"] { border-radius: var(--radius-card); }
 /* An empty state is plain grey: colour is kept for a run's state and a result's sign. */
 [data-testid="stAlertContainer"]:has([data-testid="stAlertContentInfo"]) { border: 1px solid var(--border); background: var(--fill) !important; color: var(--text-primary); }

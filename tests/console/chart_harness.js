@@ -3,12 +3,14 @@
 //   node chart_harness.js chart.js < steps.json
 //
 // Each step is [name, value]: "render" a spec, "view" a logical range as the reader's own pan or
-// zoom does, "press" and "release" the pointer, "click" on the object with an id. Prints the component values sent and, after each
-// step, the logical range in view.
+// zoom does, "press" and "release" the pointer, "click" on the object with an id, "button" on
+// the chart's own of that id. Prints the component values sent, the logical range in view after
+// each step, the options the chart was made with, and the legend and the readout at the end.
 const fs = require("fs");
 const vm = require("vm");
 
 let range = null;
+let made = null;
 let ranged = () => {};
 let clicked = () => {};
 const listeners = {};
@@ -51,7 +53,7 @@ const element = (id) => ({
 });
 const elements = {};
 const window = {
-  LightweightCharts: { createChart: () => chart, createSeriesMarkers: () => quiet, CrosshairMode: {}, LineStyle: {} },
+  LightweightCharts: { createChart: (_, options) => { made = options; return chart; }, createSeriesMarkers: () => quiet, CrosshairMode: {}, LineStyle: {} },
   addEventListener: (kind, call) => { listeners[kind] = call; },
   parent: {
     postMessage: ({ type, value }) => {
@@ -63,7 +65,7 @@ vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), {
   window,
   document: {
     getElementById: (id) => (elements[id] ??= element(id)),
-    createElement: () => ({}),
+    createElement: () => ({ set textContent(text) { this.innerHTML = text; } }),
   },
   ResizeObserver: class { observe() {} },
   requestAnimationFrame: (call) => call(),
@@ -80,10 +82,13 @@ for (const [name, value] of JSON.parse(fs.readFileSync(0, "utf8"))) {
     listeners["plot:pointerdown"]();
   } else if (name === "release") {
     listeners.pointerup();
+  } else if (name === "button") {
+    listeners[`${value}:click`]();
   } else {
     clicked({ hoveredObjectId: value ?? undefined });
   }
   waiting.splice(0).forEach((call) => call());
   ranges.push([range.from, range.to]);
 }
-console.log(JSON.stringify({ sent, ranges }));
+const [legend, readout] = [elements.legend.innerHTML, elements.readout.innerHTML];
+console.log(JSON.stringify({ sent, ranges, options: made, legend, readout }));
