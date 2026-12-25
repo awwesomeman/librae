@@ -1,13 +1,15 @@
 """Hold what a backtest stores of its signals to what the Signal page works out of its bars.
 
 ``check(cursor)`` saves runs on the database of ``TIMESCALE_DSN`` and deletes them again;
-``tests.console.signal_sql_check`` runs it. ``agrees_with_the_page`` needs no database.
+``tests.console.signal_sql_check`` runs it. The page needs streamlit, which the trading image
+lacks: there only the storing is checked, and ``test_stored_effects`` holds the figures to the page's.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import timedelta
+from importlib.util import find_spec
 from unittest.mock import patch
 
 import numpy as np
@@ -20,10 +22,8 @@ from librae.backtest.schema import (
     RunMetadata,
     StrategyMetrics,
 )
-from librae.console import queries
 from librae.core.market_data import MarketDataSubscription
 from librae.core.signal_effect import SignalEffect, differences_between
-from librae.core.utils import interval_to_timedelta
 from librae.db import timescale_writer
 from librae.db.signal_effects import load_signal_effect
 
@@ -109,114 +109,38 @@ def a_run(
     )
 
 
-def windows(
-    bars: pd.DataFrame,
-    at: pd.DatetimeIndex,
-    changes: pd.DatetimeIndex,
-    horizon: int,
-    timeframe: str,
-) -> queries.Windows:
-    """What the page has of the windows after the bars that start ``at`` these times: from the next
-    bar's open to the open so many bars on, with that open among the prices within."""
-    ts, count = pd.DatetimeIndex(bars["ts"]), len(bars)
-    # Each has one more, for where the run ends: a time and a contract, but no price.
-    price, high, low = (np.r_[bars[name], np.nan] for name in ("open", "high", "low"))
-    ts = ts.append(ts[-1:] + interval_to_timedelta(timeframe))
-    contract = pd.DatetimeIndex(changes).searchsorted(ts, side="right")
-    steps, start = queries.signal_steps(horizon), ts.get_indexer(at) + 1
-    found = {name: np.full((len(at), len(steps)), np.nan) for name in ("changes", "highs", "lows")}
-    ends = np.full((len(at), len(steps)), np.datetime64("NaT"), "datetime64[us]")
-    for n, step in enumerate(steps):
-        end = np.minimum(start + step, count)
-        out = np.where(contract[start] == contract[end], price[end], np.nan)
-        highest = pd.Series(high).rolling(step).max().to_numpy()[end - 1]
-        lowest = pd.Series(low).rolling(step).min().to_numpy()[end - 1]
-        found["changes"][:, n] = out / price[start] - 1
-        found["highs"][:, n] = np.maximum(highest, out) / price[start] - 1
-        found["lows"][:, n] = np.minimum(lowest, out) / price[start] - 1
-        ends[:, n] = ts.tz_localize(None)[end]
-    crosses = contract[start] != contract[np.minimum(start + horizon, count)]
-    rows = {"ts": at, "starts": ts[start].tz_localize(None), "start_price": price[start]}
-    return queries.Windows(steps, pd.DataFrame({**rows, "crosses": crosses}), **found, ends=ends)
+def worked_out_on_opening(
+    read: Callable[[str, tuple], pd.DataFrame], run: RunMetadata, kind: str, side: int
+) -> SignalEffect:
+    """What the page works out of a backtest's bars where nothing was stored with it."""
+    from librae.console import db
+    from librae.console.views import signals as page
+
+    with (
+        patch.object(db, "query", read),
+        patch.object(db, "backtest_query", read),
+        patch.object(page, "load_signal_effect", return_value=None),
+    ):
+        held = page._Held(run.run_id, "backtest")
+        recorded = held.recorded()
+        facts = recorded.iloc[0]
+        found = page.choices(recorded, long=bool(facts["long"]), short=bool(facts["short"]))
+        (choice,) = [each for each in found if (each.signal_type, each.side) == (kind, side)]
+        reading = page._Reading(held, run.run_id, held.mode, run.timeframe, SYMBOL, choice, 1)
+        return page._effect(reading)
 
 
-def average_until(every: queries.Windows, fired: pd.DatetimeIndex) -> pd.DataFrame:
-    """The average change of the windows that ended by the open of each signal's own bar."""
-    ts, change = pd.DatetimeIndex(every.rows["ts"]), pd.Series(every.changes[:, -1])
-    ended = ts.get_indexer(fired) - every.steps[-1] - 1
-    known = change.expanding().agg(["mean", "count"]).reindex(ended)
-    return pd.DataFrame(
-        {"average": known["mean"].to_numpy(), "count": known["count"].fillna(0).to_numpy()}, fired
-    )
-
-
-def agrees_with_the_page(
-    effect: SignalEffect,
-    bars: pd.DataFrame,
-    fired: pd.DatetimeIndex,
-    changes: pd.DatetimeIndex,
-    timeframe: str,
-    *,
-    since: pd.Timestamp,
-    sells: bool,
-    zone: str = "Asia/Taipei",
-) -> None:
-    """Fail unless each figure of ``effect`` is the one the page's functions have of ``windows``.
-
-    It differs by design in the intervals, Newey-West's in place of the page's.
-    """
-    held = bars.rename_axis("ts").reset_index()
-    decided = pd.DatetimeIndex(held["ts"][held["ts"] >= since])
-    same = {"check_dtype": False, "check_names": False, "check_index_type": False}
-    figures = ["count", "change", "rises", "mfe", "mae", "edge"]
-    assert effect.at
-    for later, found in effect.at.items():
-        ours = windows(held, fired, changes, later, timeframe)
-        every = windows(held, decided, changes, later, timeframe)
-        summary = queries.signal_summary(ours, sells=sells)
-        # The page's table lists some lengths, and its charts draw others on the way.
-        assert set(queries.signal_lengths(later)) <= set(effect.by_bars.index)
-        steps = summary.index.intersection(effect.by_bars.index)
-        stored = effect.by_bars.loc[steps]
-        pd.testing.assert_frame_equal(stored[figures], summary.loc[steps, figures], **same)
-        usual = queries.signal_summary(every, sells=sells, whole=True)
-        renamed = stored[[f"all_{name}" for name in figures]].set_axis(figures, axis=1)
-        pd.testing.assert_frame_equal(renamed, usual.loc[steps, figures], **same)
-
-        assert {"crosses": found.crosses, "ended": found.ended, "unlisted": 0} == queries.left_out(
-            ours, len(fired)
-        )
-        times = ours.rows.loc[ours.measured, "ts"]
-        assert (found.first, found.last) == (times.iloc[0], times.iloc[-1])
-        signals = ours.changes[ours.measured, -1]
-        everywhere = every.changes[every.measured, -1]
-        assert np.isclose(found.median, np.median(signals), atol=1e-12)
-        assert np.isclose(found.all_median, np.median(everywhere), atol=1e-12)
-        middle = np.subtract(*np.quantile(signals, [0.55, 0.45]))
-        assert np.isclose(found.middle, middle, atol=1e-12)
-        pd.testing.assert_frame_equal(
-            found.shares, queries.distribution(signals, everywhere), **same
-        )
-
-        until = average_until(every, fired)
-        enough = queries.enough_before(until, later)
-        assert found.early == (ours.measured & ~enough).sum()
-        line = queries.over_time(ours, until, enough)
-        total = found.over_time["total"].cumsum()
-        quarters = pd.DatetimeIndex(line["ts"]).floor("15min")
-        by_quarter = line["total"].groupby(quarters).last()
-        pd.testing.assert_series_equal(total, by_quarter, **same)
-        periods = queries.calendar_periods(
-            decided[0], decided[-1], zone, lambda each: np.ones(len(each.labels)), 1
-        )
-        rows = queries.period_differences(ours, until, enough, periods)
-        for part, edges in (
-            (rows.iloc[:-1], periods.edges),
-            (rows.iloc[-1:], periods.edges[[0, -1]]),
-        ):
-            stored = differences_between(found.over_time, edges, later).set_index(part.index)
-            columns = ["count", "separate", "difference"]
-            pd.testing.assert_frame_equal(stored[columns], part[columns], **same)
+def assert_same_effect(found: SignalEffect, expected: SignalEffect) -> None:
+    same = {"check_dtype": False, "check_index_type": False, "check_freq": False}
+    pd.testing.assert_frame_equal(found.by_bars, expected.by_bars, **same)
+    assert list(found.at) == list(expected.at)
+    for one, other in zip(found.at.values(), expected.at.values(), strict=True):
+        for name in ("shares", "over_time"):
+            pd.testing.assert_frame_equal(getattr(one, name), getattr(other, name), **same)
+        for name in ("first", "last", "crosses", "ended", "early"):
+            assert getattr(one, name) == getattr(other, name), name
+        for name in ("median", "all_median", "middle"):
+            np.testing.assert_allclose(getattr(one, name), getattr(other, name), err_msg=name)
 
 
 def check(cursor: object) -> None:
@@ -229,11 +153,18 @@ def check(cursor: object) -> None:
             found.append(cursor.fetchone()[0])
         return tuple(found)
 
+    def read(sql: str, params: tuple) -> pd.DataFrame:
+        cursor.execute(sql, params)
+        found = pd.DataFrame(cursor.fetchall(), columns=[each.name for each in cursor.description])
+        cursor.connection.rollback()
+        return found
+
     def delete(run_id: str) -> None:
         cursor.execute("DELETE FROM backtest_runs WHERE run_id = %s", (run_id,))
         assert rows(run_id) == (0, 0)
         cursor.connection.commit()
 
+    page_too = find_spec("streamlit") is not None
     hours = pd.date_range("2026-01-05", periods=3_000, freq="h", tz="UTC")
     minutes = pd.date_range("2026-11-27 23:00", periods=9_000, freq="min", tz="UTC")
     try:
@@ -254,24 +185,18 @@ def check(cursor: object) -> None:
             }
             counts = timescale_writer.save_backtest_output(run, **saved)
             assert rows(RUNS[0])[0] == counts["signal_effects"] > 0
-            for kind, side, among, sells in (
-                ("entry", 1, signals > 0, False),
-                ("entry", -1, signals < 0, True),
-                ("exit", 0, np.arange(len(signals)) % 5 == 0, True),
-            ):
+            for kind, side in (("entry", 1), ("entry", -1), ("exit", 0)):
                 effect = load_signal_effect(RUNS[0], SYMBOL, kind, side)
-                agrees_with_the_page(
-                    effect,
-                    bars,
-                    signals.index[among],
-                    pd.DatetimeIndex([], tz="UTC"),
-                    timeframe,
-                    since=pd.Timestamp(run.run_metadata.started_at),
-                    sells=sells,
-                )
+                assert effect.by_bars["count"].iloc[0] > 100
+                if page_too:
+                    opened = worked_out_on_opening(read, run.run_metadata, kind, side)
+                    assert_same_effect(effect, opened)
             # The signals are told apart by sign, so there is nothing for both together.
             assert load_signal_effect(RUNS[0], SYMBOL, "entry", 0) is None
-            print(f"{timeframe}: the stored figures of {len(signals):,} signals are the page's")
+            held_to = (
+                "are the page's" if page_too else "are read back (no streamlit for the page's)"
+            )
+            print(f"{timeframe}: the stored figures of {len(signals):,} signals {held_to}")
 
         # Saved again they are those of the run as it is now, and with nothing to measure none.
         before = load_signal_effect(RUNS[0], SYMBOL, "entry", 1).by_bars

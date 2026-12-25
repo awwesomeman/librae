@@ -13,18 +13,18 @@ import psycopg2.extras
 import pytest
 from librae.backtest.engine import Backtest
 from librae.console import queries
-from librae.console.views import signals as page
-from librae.core import signal_effect
 from librae.core.cost_model import CostModel
 from librae.db import signal_effects, timescale_writer
 from librae.db.signal_effects import load_signal_effect, write_signal_effects
 
+from tests.console import signal_reference
 from tests.console.stored_effects_check import (
     RUNS,
     SYMBOL,
     a_run,
-    agrees_with_the_page,
+    assert_same_effect,
     some_bars,
+    worked_out_on_opening,
 )
 from tests.engine.test_backtest_warmup import _24_7_and_xnys, _calendars_config, _FlipEach
 
@@ -62,27 +62,28 @@ def some_signals(bars: pd.DataFrame, rng: np.random.Generator, first: int = 0) -
     ids=["after a warm-up", "a rolled series", "a venue alias"],
 )
 def test_every_figure_is_the_one_the_page_works_out(ts, how) -> None:
+    """A run with stored figures and one without are measured alike: over the same lengths, from
+    the same bar on, and without the same windows."""
     rng = np.random.default_rng(1)
     bars = some_bars(ts, rng)
     run, signals = a_run(bars, **how), some_signals(bars, rng, how.get("decided_at", 0))
     found = measured(run, bars, signals)
+    recorded = pd.DataFrame({"ts": signals.index, "signal_value": signals.to_numpy()})
+    rows = bars.rename_axis("ts").reset_index()
+
+    def read(sql: str, params: tuple) -> pd.DataFrame:
+        if sql != queries.SIGNAL_SYMBOLS:
+            return signal_reference.answers(sql, params, rows, recorded)
+        facts = signal_reference.symbol_facts(rows, pd.Timestamp(run.run_metadata.started_at))
+        facts |= {"calendar_id": how.get("calendar_id"), "rolled": "contract" in how, "long": True}
+        facts["median_held"] = np.median(how.get("held", (10, 12, 40)))
+        signs = {"positive": (signals > 0).sum(), "negative": (signals < 0).sum()}
+        return pd.DataFrame([{"signal_type": "entry", "symbol": SYMBOL, **signs, **facts}])
 
     assert set(found) == {(SYMBOL, "entry", 1), (SYMBOL, "entry", -1)}
-    calendar, rolled = how.get("calendar_id"), "contract" in how
-    changes = queries.contract_changes(pd.Series(ts[[0, -1]]), calendar, rolled=rolled)
-    assert len(changes) == (2 if calendar else 0)
-    for (_, _, side), effect in found.items():
-        assert changes.empty or effect.at[max(effect.at)].crosses
-        agrees_with_the_page(
-            effect,
-            bars,
-            signals.index[signals == side],
-            changes,
-            how.get("timeframe", "H1"),
-            since=pd.Timestamp(run.run_metadata.started_at),
-            sells=side < 0,
-            zone="Asia/Kolkata",  # not whole hours from UTC
-        )
+    for (_, kind, side), effect in found.items():
+        assert_same_effect(effect, worked_out_on_opening(read, run.run_metadata, kind, side))
+        assert bool(effect.at[max(effect.at)].crosses) == ("calendar_id" in how)
 
 
 def test_each_symbol_is_measured_from_the_first_bar_the_engine_decided_on() -> None:
@@ -123,18 +124,6 @@ def test_bars_and_signals_may_mix_zones_as_the_stored_ones_may() -> None:
         pd.testing.assert_frame_equal(found[which].by_bars, effect.by_bars)
 
 
-@pytest.mark.parametrize("traded", [(True, True), (True, False), (False, True), (False, False)])
-@pytest.mark.parametrize("signs", [(3, 2), (3, 0), (0, 2)])
-@pytest.mark.parametrize("kind", ["entry", "exit"])
-def test_the_signals_are_told_apart_as_the_page_tells_them(kind, signs, traded) -> None:
-    long, short = traded
-    row = {"signal_type": kind, "positive": signs[0], "negative": signs[1]}
-    choices = page.choices(pd.DataFrame([row]), long=long, short=short)
-    sides = signal_effect.signal_sides(kind, *signs, long=long, short=short)
-    assert sides == [(each.side, each.sells) for each in choices]
-    assert signal_effect.WINDOWS_BEFORE == queries.FEW_SIGNALS
-
-
 @pytest.fixture
 def database(monkeypatch):
     """The two tables as rows by column, as the writer's statements fill and its reader's read."""
@@ -173,33 +162,7 @@ def test_what_is_stored_is_read_back_as_it_was(database) -> None:
         effects = measured(a_run(bars), bars, signals)
         write_signal_effects(MagicMock(), RUNS[0], effects)
         for which, effect in effects.items():
-            found = load_signal_effect(RUNS[0], *which, database)
-            pd.testing.assert_frame_equal(
-                found.by_bars, effect.by_bars, check_index_type=False, check_dtype=False
-            )
-            assert list(found.at) == list(effect.at)
-            for one, other in zip(found.at.values(), effect.at.values(), strict=True):
-                for name in ("shares", "over_time"):
-                    pd.testing.assert_frame_equal(
-                        getattr(one, name),
-                        getattr(other, name),
-                        check_dtype=False,
-                        check_index_type=False,
-                        check_freq=False,
-                    )
-                names = [
-                    "first",
-                    "last",
-                    "crosses",
-                    "ended",
-                    "early",
-                    "median",
-                    "all_median",
-                    "middle",
-                ]
-                ours, theirs = ([getattr(each, name) for name in names] for each in (one, other))
-                assert ours[:5] == theirs[:5]
-                np.testing.assert_array_equal(ours[5:], theirs[5:])
+            assert_same_effect(load_signal_effect(RUNS[0], *which, database), effect)
 
 
 def test_a_run_without_stored_figures_says_so_and_does_not_read_as_zero(database) -> None:

@@ -130,21 +130,29 @@ def signal_lengths(horizon: int) -> list[int]:
     return sorted({1, *(max(1, round(horizon * part / 4)) for part in (1, 2, 4))})
 
 
+def length_step(median_held: float | None) -> int:
+    """How far apart the numbers of bars later with an ``EffectAt`` are, up and down from
+    ``bars_after``: an eighth of the largest, which is a quarter of ``bars_after`` where that is not
+    small."""
+    return _longest(median_held) // 8
+
+
+def _longest(median_held: float | None) -> int:
+    return max(_TIMES_HELD * bars_after(median_held), DEFAULT_BARS_AFTER)
+
+
 def lengths_after(median_held: float | None, bars: int) -> tuple[list[int], list[int]]:
     """The numbers of bars later to measure a run of so many ``bars`` at, and those of them to
     have an ``EffectAt`` for.
 
     The largest is ``_TIMES_HELD`` times ``bars_after``, and ``DEFAULT_BARS_AFTER`` at least. The
-    latter are ``bars_after`` and every eighth of the largest more or less, which is a quarter of
-    ``bars_after`` where that is not small, and one bar. The former are every number up to the
-    largest of those, or where they are more than ``_MOST_LENGTHS`` so many evenly spaced ones, and
-    the ``signal_lengths`` of each of the latter. None is so large that the run has no window for
-    it.
+    latter are ``bars_after``, every ``length_step`` more or less, and one bar. The former are
+    every number up to the largest of those, or where they are more than ``_MOST_LENGTHS`` so many
+    evenly spaced ones, and the ``signal_lengths`` of each of the latter. None is so large that the
+    run has no window for it.
     """
-    usual = bars_after(median_held)
-    longest = max(_TIMES_HELD * usual, DEFAULT_BARS_AFTER)
-    step = longest // 8
-    detailed = sorted({1, *range(usual % step or step, longest + 1, step)})
+    usual, step = bars_after(median_held), length_step(median_held)
+    detailed = sorted({1, *range(usual % step or step, _longest(median_held) + 1, step)})
     detailed = [each for each in detailed if each < bars - 1] or [1]
     if detailed[-1] <= _MOST_LENGTHS:
         return list(range(1, detailed[-1] + 1)), detailed

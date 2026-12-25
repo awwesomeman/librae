@@ -169,10 +169,8 @@ market orders after the closes before them fill, so it holds the gap after the l
 
 - **When.** The backtest savers measure a run saved with its bars once its own rows are
   committed. A failure is logged and leaves the run whole without these rows. A sim or live
-  run goes on, so nothing is stored for it. Those, and any run small enough for the console to
-  hold its bars (`queries.MOST_BARS`), can be measured on opening by the same
-  `measure_run_signals()`, which takes a second, or a few where trades are held for hundreds of
-  bars.
+  run goes on, so nothing is stored for it. The console measures those on opening with the same
+  `measure_run_signals()`, up to `queries.MOST_MEASURED` bars, in a second or a few.
 - **What for.** Each symbol, signal type and, where they can be told apart, side
   (`signal_sides()`), at the numbers of bars later that `lengths_after()` gives: up to twice the
   run's median holding time, 24 at least, and 48 for a run that closed no trade, twice the page's

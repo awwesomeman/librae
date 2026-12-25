@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from librae.console import charts, queries
+from librae.core.signal_effect import distribution
 
 NOW = pd.Timestamp("2026-03-01 12:00", tz="UTC")
 FRONTEND = Path(charts.__file__).with_name("frontend")
@@ -813,7 +814,10 @@ def test_the_bars_after_a_signal_are_marked_evenly_back_from_the_last(last, tick
 
 
 _YEAR = (pd.Timestamp("2024-01-01", tz="UTC"), pd.Timestamp("2025-01-01", tz="UTC"))
-_HOURS = pd.date_range("2024-01-10", periods=5_000, freq="h", tz="UTC")
+_ADDED_UP = pd.DataFrame(
+    {"count": np.arange(1, 5_001), "total": np.arange(5_000.0)},
+    index=pd.date_range("2024-01-10", periods=5_000, freq="h", tz="UTC"),
+)
 _QUARTERS = pd.DataFrame(
     {
         "starts": pd.to_datetime(["2024-01-01", "2024-07-01"], utc=True),
@@ -829,8 +833,7 @@ _QUARTERS = pd.DataFrame(
 
 
 def test_a_line_over_many_signals_keeps_its_ends_and_says_how_many_it_adds_up() -> None:
-    total = pd.Series(np.arange(5_000.0))
-    (line,) = charts.signal_total(_HOURS, total, _YEAR, decimals=2, height=200).data
+    (line,) = charts.signal_total(_ADDED_UP, _YEAR, decimals=2, height=200).data
     assert len(line.y) == 2_000 and (line.y[0], line.y[-1]) == (0, 4_999)
     assert (np.asarray(line.y) + 1 == line.customdata).all()
 
@@ -848,8 +851,7 @@ def test_the_periods_bars_show_their_interval_under_the_same_dates_as_the_line()
     low, high = fig.layout.yaxis.range
     assert low < -0.03 and high > 0.04
     # Wide labels, such as of a large total, do not move one chart's dates from the other's.
-    total = pd.Series(np.arange(5_000.0))
-    above = charts.signal_total(_HOURS, total, _YEAR, decimals=2, height=300)
+    above = charts.signal_total(_ADDED_UP, _YEAR, decimals=2, height=300)
     for axis in ("xaxis", "yaxis"):
         assert fig.layout[axis].automargin is above.layout[axis].automargin is False
     assert fig.layout.xaxis.range == above.layout.xaxis.range
@@ -859,7 +861,7 @@ def test_the_periods_bars_show_their_interval_under_the_same_dates_as_the_line()
 def test_a_distribution_names_its_bars_and_outline_and_marks_what_lies_beyond() -> None:
     draws = np.random.default_rng(1)
     signals, usual = np.r_[draws.normal(0, 0.01, 500), 0.5], draws.normal(0, 0.01, 2_000)
-    shares = queries.distribution(signals, usual)
+    shares = distribution(signals, usual)
     fig = charts.signal_distribution(shares, compared=True)
     bars, outline, hollow = fig.data
     assert list(bars.y) == list(shares["signals"])
@@ -872,7 +874,7 @@ def test_a_distribution_names_its_bars_and_outline_and_marks_what_lies_beyond() 
     assert sum("or higher" in note for note in notes) == 1
     assert not any("or lower" in note for note in notes)
 
-    alone = charts.signal_distribution(queries.distribution(signals, usual[:0]), compared=False)
+    alone = charts.signal_distribution(distribution(signals, usual[:0]), compared=False)
     assert [each.name for each in alone.data] == ["With signal"]
 
 

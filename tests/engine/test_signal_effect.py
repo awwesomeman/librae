@@ -10,6 +10,7 @@ import pytest
 from librae.core import signal_effect
 from librae.core.signal_effect import (
     differences_between,
+    distribution,
     lengths_after,
     measure_run_signals,
     measure_signal_effect,
@@ -289,7 +290,7 @@ def test_the_lengths_of_a_run_go_to_twice_what_it_holds(median_held) -> None:
     step = longest // 8
     assert {1, usual, usual + step} <= set(detailed) <= set(lengths)
     assert longest - step < lengths[-1] <= longest
-    assert set(np.diff(detailed[1:])) == {step}
+    assert set(np.diff(detailed[1:])) == {step} == {signal_effect.length_step(median_held)}
     assert 8 <= len(detailed) <= 11 and len(lengths) <= 530
     if lengths[-1] <= 500:
         assert lengths == list(range(1, lengths[-1] + 1))
@@ -383,3 +384,38 @@ def test_a_signal_without_effect_is_seldom_called_clear(kind) -> None:
     # Of 40 at 5%, more than 7 are as rare as one in a thousand.
     assert (found[["change", "edge"]] <= 7 / 40).all(axis=None)
     assert found[["change", "edge"]].any(axis=None)
+
+
+def test_a_distribution_adds_up_and_gathers_what_lies_far_out() -> None:
+    draws = np.random.default_rng(4)
+    signals = np.r_[draws.normal(0.001, 0.01, 900), 0.8, 0.9, -0.5]
+    usual = draws.normal(0, 0.01, 5_000)
+    shares = distribution(signals, usual)
+    assert shares[["signals", "usual"]].sum().tolist() == pytest.approx([1, 1])
+    # The ranges fit the bulk, so three moves far out share the outermost with the rest.
+    low, high = shares["low"].iloc[0], shares["high"].iloc[-1]
+    assert -0.06 < low < -0.02 and 0.02 < high < 0.06
+    assert shares["beyond"].tolist() == [True, *[False] * (len(shares) - 2), True]
+    inner = shares["low"].iloc[-1]
+    assert shares["signals"].iloc[-1] == pytest.approx((signals > inner).mean())
+    assert shares["signals"].iloc[-1] >= 2 / len(signals)
+    # A price that did not change is in a range of its own kind: neither up nor down.
+    around = shares[(shares["low"] < 0) & (shares["high"] > 0)]
+    assert (around["low"] + around["high"]).tolist() == pytest.approx([0])
+
+
+@pytest.mark.parametrize(
+    ("signals", "usual"),
+    [
+        (np.zeros(40), np.zeros(90)),
+        (np.full(40, 0.013), np.array([])),
+        (np.linspace(0.01, 0.02, 40), np.linspace(-0.02, 0.01, 90)),
+    ],
+)
+def test_a_distribution_without_far_moves_says_none_lie_beyond(signals, usual) -> None:
+    shares = distribution(signals, usual)
+    assert shares["signals"].sum() == pytest.approx(1) and not shares["beyond"].any()
+    if len(usual):
+        assert shares["usual"].sum() == pytest.approx(1)
+    else:
+        assert shares["usual"].isna().all()
