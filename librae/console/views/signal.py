@@ -6,6 +6,7 @@ from librae.console import common, ui
 from librae.console.views import signals
 
 
+@common.says_when_unread("The signal runs")
 def render() -> None:
     ui.page_topline("Signal")
     header = common.run_selectors(signal=True)
@@ -26,8 +27,4 @@ def render() -> None:
         common.freshness_line(run["run_id"], run["mode"])
         common.refresh_button("signal")
     with header.panel:
-        ui.page_description(
-            "Measure the price moves after a signal, independently of account performance "
-            "and trading costs."
-        )
         signals.render(selected)

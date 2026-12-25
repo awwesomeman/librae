@@ -683,7 +683,8 @@ class TestComputeSignalOutcomes:
 
     def test_long_signal_walks_next_bar_fill(self):
         """Signal fires at idx[0]; fill is idx[1] (next bar's open), and the
-        curve walks idx[2..4] — matches the next-observed-bar reference contract."""
+        curve walks idx[2..4] — matches the next-observed-bar reference contract.
+        The best and worst moves run from the open, so idx[1]'s range is in them."""
         ohlcv = _signal_fixture_ohlcv()
         df = compute_signal_outcomes([ohlcv.index[0]], ohlcv, max_periods=3)
 
@@ -701,8 +702,25 @@ class TestComputeSignalOutcomes:
         df = compute_signal_outcomes([ohlcv.index[0]], ohlcv, max_periods=1, direction="short")
 
         assert np.allclose(df["forward_return"], [-5.0])
-        assert np.allclose(df["mfe"], [5.0])
-        assert np.allclose(df["mae"], [10.0])
+        assert np.allclose(df["mfe"], [6.0])
+        assert np.allclose(df["mae"], [12.0])
+
+    @pytest.mark.parametrize("price_col", ["open", "high", "low", "close"])
+    def test_only_an_open_reference_counts_its_own_bars_range(self, price_col):
+        """After a high or a low, only the bar's close is known to follow."""
+        ohlcv = _signal_fixture_ohlcv()
+        outcome = compute_signal_outcomes(
+            [ohlcv.index[0]], ohlcv, max_periods=1, price_col=price_col
+        ).iloc[0]
+
+        reference, forward = ohlcv.iloc[1], ohlcv.iloc[2]
+        price = reference[price_col]
+        held = ohlcv.iloc[1:3] if price_col == "open" else ohlcv.iloc[2:3]
+        assert np.isclose(outcome["forward_return"], (forward["close"] / price - 1) * 100)
+        highest = max(held["high"].max(), reference["close"], price)
+        lowest = min(held["low"].min(), reference["close"], price)
+        assert np.isclose(outcome["mfe"], (highest / price - 1) * 100)
+        assert np.isclose(outcome["mae"], (1 - lowest / price) * 100)
 
     def test_signal_near_end_of_data_yields_fewer_rows_not_nan(self):
         ohlcv = _signal_fixture_ohlcv()

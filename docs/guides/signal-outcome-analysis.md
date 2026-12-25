@@ -33,16 +33,30 @@ pattern.
 
 - Analyze one symbol at a time. Cross-sectional aggregation belongs in the
   research layer, where weighting and sampling assumptions can be explicit.
-- A signal observed on bar T uses the next observed bar's selected price field
-  as its reference. Offset 1 begins on the observed bar after that reference.
+- Three bars matter: the signal's own bar, the *reference bar* right after it,
+  whose selected price field returns start from, and the bar each horizon ends
+  on. Offset N counts from the reference bar and ends at the close N observed
+  bars after it, which is N + 1 bars after the signal's. That close is the same
+  whichever field is selected: from `open` an offset spans the reference bar and
+  N more, from `close` N bars.
+- The console's **Bars after signal** counts the reference bar as the first and ends at an open,
+  as a trade with market orders does: its N goes from the reference bar's open to the open N bars
+  later. Offset N − 1 from `open` holds the same bars and ends at the close just before that open.
 - `direction` is explicit and independent of whether the source event is
   labeled entry or exit.
 - Returns, MFE, and MAE are gross hypothetical percentage outcomes. They do
   not include commissions, slippage, liquidity, position sizing, or other
   execution constraints.
-- MFE and MAE are non-negative excursion magnitudes.
+- MFE and MAE are non-negative excursion magnitudes. From an `open` reference
+  they include the reference bar's own high and low. What follows a `high` or
+  `low` inside its bar is unknown except the close, so from any other field they
+  count the reference bar's close and then the bars after it.
 - Recent signals have shorter forward histories. Compare the valid sample count
   at each horizon instead of assuming a constant denominator.
+- An average return says little on its own, as the market itself drifts, and signals
+  closer together than the horizon share most of their bars. Compare it with the
+  average bar's, and count only signals whose windows share no bar as observations.
+  The console's Signal page does both.
 
 Use these functions to study the signal itself. Use `Backtest` when you need
 portfolio state, fills, costs, risk controls, or performance metrics. The

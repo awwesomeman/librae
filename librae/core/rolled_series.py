@@ -16,7 +16,7 @@ in points.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from datetime import date
+from datetime import date, datetime
 from math import isfinite
 
 import numpy as np
@@ -24,7 +24,13 @@ import pandas as pd
 
 from librae.config.symbols import get_product
 from librae.core.market_data import CONTRACT_COLUMN, PREVIOUS_CONTRACT_OPEN_COLUMN
-from librae.core.trading_calendar import previous_session, session_labels, sessions_in_range
+from librae.core.trading_calendar import (
+    execution_session_label,
+    previous_session,
+    session_bounds,
+    session_labels,
+    sessions_in_range,
+)
 from librae.core.utils import validate_contract_month
 
 _PRICE_COLUMNS = ("open", "high", "low", "close")
@@ -182,6 +188,23 @@ def on_switch_session(starts: pd.DatetimeIndex, product: str) -> np.ndarray:
         for session in set(sessions)
     }
     return np.array([switching[session] for session in sessions], dtype=bool)
+
+
+def contract_end(contract: str, held_from: datetime, held_to: datetime) -> pd.Timestamp | None:
+    """When a rolled series left ``contract``, as events name it, while a position held it.
+
+    That is the start of the first session, from ``held_from`` through ``held_to``, on which the
+    series holds another contract: its bars from there on do not price the position. None if
+    the series held ``contract`` throughout.
+    """
+    spec = get_product(contract[:-6])
+    if spec.calendar_id is None:
+        raise ValueError(f"product {spec.product!r} has no roll schedule")
+    first, last = (execution_session_label(at, spec.calendar_id) for at in (held_from, held_to))
+    for session in sessions_in_range(first, last, spec.calendar_id):
+        if spec.rolled_contract(session) != contract:
+            return session_bounds(session, spec.calendar_id)[0]
+    return None
 
 
 def roll_offset(bars: pd.DataFrame) -> pd.Series:

@@ -8,24 +8,33 @@ from librae.console import common, db, queries, tz, ui
 
 
 def render(selected: common.Selection) -> None:
-    _events(selected.run["run_id"])
+    _events(selected.run["run_id"], selected.run["mode"])
 
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
-def _events(run_id: str) -> None:
+@common.says_when_unread("The runtime events")
+def _events(run_id: str, mode: str) -> None:
     events = db.query(queries.RUNTIME_EVENTS, (run_id, queries.RECENT_EVENTS))
     if events.empty:
-        st.info("No runtime events: the run has not restarted, skipped a decision or halted.")
+        st.info(
+            "Only sim and live runs record runtime events; a backtest stores none."
+            if mode == "backtest"
+            else "No runtime events: the run has not restarted, skipped a decision or halted."
+        )
         return
-    ui.section_header("Event Log", f"Run-wide · Latest {len(events):,} events")
+    ui.section_header(
+        "Event log", ui.Finding(f"Latest {len(events):,} events", "all accounts of this run")
+    )
     events = queries.readable_events(events)
     kinds = sorted(events["event_type"].unique())
-    chosen = st.multiselect("Event Types", kinds, default=kinds)
+    chosen = st.multiselect("Event types", kinds, default=kinds)
     shown = events[events["event_type"].isin(chosen)]
     st.dataframe(
         shown,
         column_config={
-            "ts": st.column_config.DatetimeColumn("Time", format=tz.TABLE_FORMAT, timezone=tz.NAME),
+            "ts": st.column_config.DatetimeColumn(
+                "Time", width=tz.TABLE_WIDTH, format=tz.TABLE_FORMAT, timezone=tz.NAME
+            ),
             "event_type": st.column_config.TextColumn(
                 "Event",
                 help=ui.help_tip(
@@ -41,4 +50,5 @@ def _events(run_id: str) -> None:
         },
         column_order=["ts", "event_type", "symbol", "reason", "detail"],
         hide_index=True,
+        placeholder="",
     )

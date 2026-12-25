@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -46,10 +48,10 @@ def test_deployment_marks_changes_only_and_emphasizes_settings() -> None:
     assert settings["kind"] == "Settings change"
     assert settings["width"] > image["width"] == 1
     assert settings["color"] != image["color"] == "#8a9aa4"
-    assert image["lines"][:2] == [
-        "Config aaaaaaaa → aaaaaaaa",
-        "Image sha256:111111111111 → sha256:222222222222",
-    ]
+    # Only what differs is listed, however the two are shortened.
+    assert image["lines"][0] == "Image sha256:111111111111 → sha256:222222222222"
+    assert image["lines"][1].startswith("Start ")
+    assert settings["lines"][0] == "Version Unversioned → v1"
     assert image["lines"][-2].startswith("End ")
     assert image["lines"][-1] == "Return -2.00%"
     assert settings["lines"][-1] == "Return +5.00%"
@@ -296,6 +298,15 @@ def test_specs_are_strict_json_with_missing_values_left_out() -> None:
     assert spec["series"][0]["percent"]
 
 
+def test_several_lines_leave_the_latest_values_to_the_readout() -> None:
+    frame = pd.DataFrame({"ts": [NOW], "gross": [0.5], "net": [0.5]})
+    several = charts.lines(frame, {"gross": "Gross", "net": "Net"}, percent=True)["series"]
+    assert [series["latest"] for series in several] == [False, False]
+    assert charts.lines(frame, {"net": "Net"})["series"][0]["latest"]
+    script = (FRONTEND / "chart.js").read_text(encoding="utf-8")
+    assert "lastValueVisible: series.latest !== false" in script
+
+
 def test_the_chart_library_ships_pinned_with_its_license_and_no_network_load() -> None:
     page = (FRONTEND / "index.html").read_text(encoding="utf-8")
     scripts = re.findall(r'<script src="([^"]+)"', page)
@@ -331,6 +342,11 @@ def test_chart_times_read_as_wall_clock_in_the_configured_zone(monkeypatch) -> N
     eight_hours = 8 * 3600
     assert spec["series"][0]["data"] == [[int(NOW.timestamp()) + eight_hours, 1.0]]
     assert spec["timezone"] == "Asia/Taipei"
+
+
+def test_a_curve_at_zero_is_labelled_with_two_decimals() -> None:
+    script = (FRONTEND / "chart.js").read_text(encoding="utf-8")
+    assert "if (last >= 10 || last === 0) return 2;" in script
 
 
 def test_a_repeated_clock_hour_is_drawn_once(monkeypatch) -> None:
@@ -527,16 +543,15 @@ def test_a_zoomable_chart_asks_for_its_view_and_keeps_it_on_new_bars(monkeypatch
     from librae.console import tz
 
     script = (FRONTEND / "chart.js").read_text(encoding="utf-8")
-    # The view is sent as the component value, never twice the same, after the reader stops.
-    assert '"streamlit:setComponentValue", { value: { from: span[0], to: span[1] }' in script
+    # The view is never sent twice the same, and only after the reader stops zooming.
     assert (
         "if (key === lastSent) return;" in script
         and "setTimeout(askIfNeeded, ASK_DELAY_MS)" in script
     )
     # It asks past the bars' ends where the series goes on, or below the finer-bars length.
-    assert "view[1] - view[0] < finer" in script and "(start === null || first > start)" in script
+    assert "isCoarse(view)" in script and "start === null || first > start" in script
     # New bars keep the view on the same times, and where it opens is not a rebuild.
-    assert "if (view && handles[0].data.length) showTimes(view);" in script
+    assert "showTimes(view);" in script
     assert "spec.focus_from," not in script.split("const nextLayout")[1].split("]);")[0]
 
     spec = charts.zoomable(
@@ -556,3 +571,337 @@ def test_a_zoomable_chart_asks_for_its_view_and_keeps_it_on_new_bars(monkeypatch
     assert charts.requested_view(None) is None
     assert charts.requested_view({"from": 5, "to": 1}) is None
     assert charts.requested_view({"from": "x"}) is None
+
+
+def _drawn(*steps: tuple[str, object]) -> dict:
+    """What the chart script does for these steps, as ``chart_harness.js`` prints it."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("needs node")
+    done = subprocess.run(
+        [node, str(Path(__file__).with_name("chart_harness.js")), str(FRONTEND / "chart.js")],
+        input=json.dumps(steps),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(done.stdout)
+
+
+def _played(*steps: tuple[str, object]) -> tuple[list[dict], list[list[float]]]:
+    """What the chart script sends for these steps, and the bars in view after each."""
+    done = _drawn(*steps)
+    return done["sent"], done["ranges"]
+
+
+def _hours(first: str, count: int) -> pd.DataFrame:
+    ts = pd.date_range(first, periods=count, freq="h", tz="UTC")
+    return pd.DataFrame({"ts": ts, "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5})
+
+
+BOUNDS = (pd.Timestamp("2026-01-01", tz="UTC"), pd.Timestamp("2026-12-01", tz="UTC"))
+
+
+def test_the_fills_chart_sends_only_the_span_in_view() -> None:
+    no_fills = pd.DataFrame(columns=["ts", "price", "label"])
+    spec = charts.candles_with_markers(_hours("2026-03-02", 100), no_fills)
+    spec = charts.zoomable(spec, "H1", BOUNDS, finer_below=None, request=None)
+
+    start = _second("2026-03-02")
+    for first, asks in ((-10, True), (15, True), (25, False)):
+        # It asks once less than half a view is loaded on a side, before any place is empty.
+        sent, _ = _played(("render", spec), ("view", [first, first + 40]), ("click", None))
+        asked = {"from": start + first * 3600, "to": start + (first + 40) * 3600}
+        assert sent == ([asked] if asks else [])
+
+
+def _signals_spec(bars: pd.DataFrame, request: dict | None = None) -> dict:
+    fired = pd.DatetimeIndex(bars["ts"].iloc[[-30, -20]])
+    spec = charts.price_and_signals(
+        bars, fired, fired[-1], "Entry signal", points="up", window=None, breaks=[]
+    )
+    opens = (bars["ts"].iloc[-40], bars["ts"].iloc[-1])
+    length = pd.Timedelta(days=1000)
+    return charts.zoomable(
+        spec, "H1", BOUNDS, finer_below=None, request=request, opens=opens, longest=length
+    )
+
+
+def test_the_signal_chart_keeps_its_bars_in_view_when_those_before_a_weekend_load() -> None:
+    monday = _hours("2026-03-02", 120)
+    friday = pd.concat([_hours("2026-02-24", 96), monday], ignore_index=True)
+    opened = _signals_spec(monday)
+
+    # It opens on the bars it is told to, asks for nothing until the reader moves it, and then
+    # says how long the bars in view are.
+    sent, ranges = _played(("render", opened), ("render", opened), ("view", [-10, 30]))
+    assert ranges[:2] == [[79.5, 119.5]] * 2
+    start = _second("2026-03-02")
+    request = {"from": start - 10 * 3600, "to": start + 30 * 3600, "length": 40 * 3600}
+    assert sent == [request]
+    assert charts.requested_length(request) == pd.Timedelta(hours=40)
+
+    # The ten empty places take the last ten bars before the weekend; what was in view stays.
+    answer = _signals_spec(friday, request)
+    sent, ranges = _played(("render", opened), ("view", [-10, 30]), ("render", answer))
+    assert ranges[-1] == [86, 126] and sent == [request]
+
+
+def test_the_signal_chart_asks_for_more_before_the_reader_reaches_the_end_of_it() -> None:
+    bars = _hours("2026-03-02", 400)
+    first = _second("2026-03-02")
+
+    def span(at: int) -> dict:
+        return {"from": first + at * 3600, "to": first + (at + 40) * 3600, "length": 40 * 3600}
+
+    opened = _signals_spec(bars)
+    # Two views of bars on either side are enough.
+    assert _played(("render", opened), ("view", [80, 120]))[0] == []
+    # One ask is on its way at a time, however far the drag goes on; the chart looks again at
+    # where the reader is once it is answered.
+    drag = [("view", [at, at + 40]) for at in (70, 60, 50, 20)]
+    sent, _ = _played(("render", opened), *drag)
+    assert sent == [span(70)]
+    sent, _ = _played(("render", opened), *drag, ("render", _signals_spec(bars, span(70))))
+    assert sent == [span(70), span(20)]
+
+
+def test_bars_that_arrive_during_a_drag_are_drawn_once_it_ends() -> None:
+    opened = _signals_spec(_hours("2026-03-02", 100))
+    longer = _signals_spec(_hours("2026-02-20", 340))
+    _, ranges = _played(
+        ("render", opened),
+        ("press", None),
+        ("view", [0, 40]),
+        ("render", longer),
+        ("view", [-5, 35]),
+        ("release", None),
+    )
+    assert ranges[3:] == [[0, 40], [-5, 35], [235, 275]]
+
+
+def test_the_signal_chart_goes_back_to_where_it_opened() -> None:
+    opened = _signals_spec(_hours("2026-03-02", 120))
+    sent, ranges = _played(("render", opened), ("view", [60, 100]), ("button", "latest"))
+    assert ranges[0] == ranges[-1] == [79.5, 119.5] and sent == [sent[0]]
+
+    # Dragged so far that its bars are no longer loaded, it asks for them.
+    earlier = _signals_spec(_hours("2026-02-01", 100))
+    lazy = opened["lazy"] | {"request": None}
+    away = earlier | {"lazy": lazy}
+    first, last = lazy["opens"]
+    sent, _ = _played(("render", opened), ("render", away), ("button", "latest"))
+    assert (sent[-1]["from"], sent[-1]["to"]) == (first, last)
+    answer = opened | {"lazy": lazy | {"request": sent[-1]}}
+    _, ranges = _played(
+        ("render", opened), ("render", away), ("button", "latest"), ("render", answer)
+    )
+    assert ranges[-1] == [80, 119]
+
+
+def test_a_few_candles_are_not_drawn_as_blocks() -> None:
+    no_fills = pd.DataFrame(columns=["ts", "price", "label"])
+    candles = charts.candles_with_markers(_hours("2026-03-02", 5), no_fills)
+    assert _drawn(("render", candles))["options"]["timeScale"]["maxBarSpacing"] == 40
+    # A curve is as wide as its chart, however few its points.
+    curve = charts.lines(pd.DataFrame({"ts": [NOW], "pnl": [1.0]}), {"pnl": "P&L"})
+    assert "maxBarSpacing" not in _drawn(("render", curve))["options"]["timeScale"]
+
+
+@pytest.mark.parametrize(
+    ("values", "latest"),
+    [
+        ([0.0, 12_500.25], "12,500"),
+        ([-4_000.0, 35.5], "36"),
+        ([0.0, 35.5], "35.50"),
+        ([0.0], "0.00"),
+    ],
+)
+def test_a_curve_of_thousands_is_labelled_without_cents(values, latest) -> None:
+    ts = pd.date_range(NOW, periods=len(values), freq="D")
+    curve = charts.lines(pd.DataFrame({"ts": ts, "pnl": values}), {"pnl": "P&L"})
+    assert f"P&L <b>{latest}</b>" in _drawn(("render", curve))["readout"]
+
+
+def test_the_lines_on_the_deployment_chart_are_in_its_legend_once() -> None:
+    times = pd.date_range(NOW, periods=4, freq="D")
+    spec = charts.lines(pd.DataFrame({"ts": times, "pnl": 1.0}), {"pnl": "P&L"})
+    kinds = ("Settings change", "Version update", "Version update")
+    spec["boundaries"] = [
+        {"time": at, "kind": kind, "color": "#33454f", "width": 1, "lines": []}
+        for (at, _), kind in zip(spec["series"][0]["data"], kinds, strict=False)
+    ]
+    legend = _drawn(("render", spec))["legend"]
+    assert legend.count("Settings change") == legend.count("Version update") == 1
+
+
+def test_a_click_on_a_signals_mark_sends_its_time_and_the_span_last_asked_for() -> None:
+    opened = _signals_spec(_hours("2026-03-02", 100))
+    other, chosen = (mark["pick"] for mark in opened["markers"])
+    assert "text" in opened["markers"][1] and "text" not in opened["markers"][0]
+
+    sent, ranges = _played(("render", opened), ("click", None), ("click", str(other)))
+    assert sent == [{"pick": other}] and ranges[0] == ranges[-1]
+    assert charts.requested_view(sent[0]) is None
+    assert charts.picked_signal(sent[0]) == pd.Timestamp(other, unit="s", tz="UTC")
+
+    sent, _ = _played(("render", opened), ("view", [-10, 30]), ("click", str(chosen)))
+    assert sent == [sent[0], sent[0] | {"pick": chosen}] and "pick" not in sent[0]
+
+
+@pytest.mark.parametrize("value", [None, {}, {"pick": "x", "length": "x"}, {"length": -5}])
+def test_a_value_the_signal_chart_did_not_send_is_ignored(value: object) -> None:
+    assert charts.picked_signal(value) is None and charts.requested_length(value) is None
+
+
+def test_a_candle_with_several_signals_gets_one_mark() -> None:
+    bars = queries.candles(_hours("2026-03-02", 100), "H4")
+    fired = pd.date_range("2026-03-03 00:00", periods=3, freq="h", tz="UTC")
+    for points, shape, place in (
+        ("up", "arrowUp", "atPriceBottom"),
+        ("down", "arrowDown", "atPriceTop"),
+        (None, "circle", "atPriceBottom"),
+    ):
+        spec = charts.price_and_signals(
+            bars, fired, fired[1], "Entry signal", points=points, window=None, breaks=[]
+        )
+        (mark,) = spec["markers"]
+        assert (mark["shape"], mark["placement"]) == (shape, place)
+        assert mark["time"] == _second("2026-03-03") and mark["pick"] == fired[1].timestamp()
+
+
+def test_an_average_is_drawn_in_the_form_asked_for_without_the_steps_that_have_none() -> None:
+    ratio = pd.Series([np.nan, 2.0, 1.5], index=[1, 2, 3])
+    error = pd.Series([np.nan, 0.6, 0.4], index=[1, 2, 3])
+    usual = pd.Series([1.0, 1.1], index=[1, 3])
+    times = ["1 h", "2 h", "3 h"]
+    fig = charts.signal_path(ratio, error, usual, form=".2f", times=times)
+    shade, dashed, line = fig.data
+    assert list(line.x) == [2, 3] and list(shade.y) == pytest.approx([2.6, 1.9, 1.1, 1.4])
+    assert dashed.line.dash == "dash" and list(dashed.y) == [1.0, 1.1]
+    said = ["2 bars (2 h)", "<br>95% range: 1.40 to 2.60"]
+    assert list(line.customdata[0]) == said and list(dashed.customdata[1]) == ["3 bars (3 h)", ""]
+    assert "%{y:.2f}" in line.hovertemplate and fig.layout.yaxis.tickformat == ".2~f"
+    # The axis holds the shade and the dashed line, not zero, and every step.
+    low, high = fig.layout.yaxis.range
+    assert 0.5 < low < 1.0 and high > 2.6
+    assert list(fig.layout.xaxis.range) == [1, 3]
+    # It ends in a dot, filled only where the difference there is clear.
+    ends = [
+        charts.signal_path(ratio, error, usual, form=".2f", times=times, clear=clear).data[-1]
+        for clear in (True, False)
+    ]
+    assert [(*end.x, *end.y) for end in ends] == [(3, 1.5)] * 2
+    assert [end.marker.color for end in ends] == [line.line.color, "#ffffff"]
+
+
+@pytest.mark.parametrize(
+    ("last", "ticks"),
+    [
+        (1, [1]),
+        (2, [1, 2]),
+        (7, [1, 3, 5, 7]),
+        (11, [1, 5, 8, 11]),
+        (24, [1, 6, 12, 18, 24]),
+        (840, [1, 210, 420, 630, 840]),
+    ],
+)
+def test_the_bars_after_a_signal_are_marked_evenly_back_from_the_last(last, ticks) -> None:
+    line = pd.Series(1.0, index=range(1, last + 1))
+    fig = charts.signal_path(line, 0 * line, line, form=".2f", times=[""] * last)
+    assert list(fig.layout.xaxis.tickvals) == ticks
+
+
+_YEAR = (pd.Timestamp("2024-01-01", tz="UTC"), pd.Timestamp("2025-01-01", tz="UTC"))
+_HOURS = pd.date_range("2024-01-10", periods=5_000, freq="h", tz="UTC")
+_QUARTERS = pd.DataFrame(
+    {
+        "starts": pd.to_datetime(["2024-01-01", "2024-07-01"], utc=True),
+        "ends": pd.to_datetime(["2024-04-01", "2024-10-01"], utc=True),
+        "difference": [0.01, -0.02],
+        "error": [0.03, 0.01],
+        "count": [40, 50],
+        "clear": [False, True],
+        "likely": ["-2.000% to +4.000%", "-3.000% to -1.000%"],
+    },
+    index=["2024 Q1", "2024 Q3"],
+)
+
+
+def test_a_line_over_many_signals_keeps_its_ends_and_says_how_many_it_adds_up() -> None:
+    total = pd.Series(np.arange(5_000.0))
+    (line,) = charts.signal_total(_HOURS, total, _YEAR, decimals=2, height=200).data
+    assert len(line.y) == 2_000 and (line.y[0], line.y[-1]) == (0, 4_999)
+    assert (np.asarray(line.y) + 1 == line.customdata).all()
+
+
+def test_the_periods_bars_show_their_interval_under_the_same_dates_as_the_line() -> None:
+    fig = charts.signal_periods(_QUARTERS, _YEAR, decimals=3, height=200)
+    (bars,) = fig.data
+    assert list(bars.y) == [0.01, -0.02] and list(bars.error_y.array) == [0.03, 0.01]
+    # What cannot be told from zero is paler than what can, and hovering gives the range.
+    pale, dark = bars.marker.color
+    assert pale.endswith(", 0.25)") and dark.startswith("#")
+    assert [row[1] for row in bars.customdata] == list(_QUARTERS["likely"])
+    assert "±" not in bars.hovertemplate
+    assert pd.DatetimeIndex(bars.x).strftime("%Y-%m").tolist() == ["2024-02", "2024-08"]
+    low, high = fig.layout.yaxis.range
+    assert low < -0.03 and high > 0.04
+    # Wide labels, such as of a large total, do not move one chart's dates from the other's.
+    total = pd.Series(np.arange(5_000.0))
+    above = charts.signal_total(_HOURS, total, _YEAR, decimals=2, height=300)
+    for axis in ("xaxis", "yaxis"):
+        assert fig.layout[axis].automargin is above.layout[axis].automargin is False
+    assert fig.layout.xaxis.range == above.layout.xaxis.range
+    assert fig.layout.margin == above.layout.margin
+
+
+def test_a_distribution_names_its_bars_and_outline_and_marks_what_lies_beyond() -> None:
+    draws = np.random.default_rng(1)
+    signals, usual = np.r_[draws.normal(0, 0.01, 500), 0.5], draws.normal(0, 0.01, 2_000)
+    shares = queries.distribution(signals, usual)
+    fig = charts.signal_distribution(shares, compared=True)
+    bars, outline, hollow = fig.data
+    assert list(bars.y) == list(shares["signals"])
+    # The legend's marks look as the chart does: filled bars and an outline of one colour.
+    named = [each for each in fig.data if each.showlegend is not False]
+    assert [each.name for each in named] == ["With signal", "All bars"]
+    assert hollow.marker.line.color == outline.line.color
+    assert fig.layout.showlegend and fig.layout.yaxis.domain is None
+    notes = [each.text for each in fig.layout.annotations]
+    assert sum("or higher" in note for note in notes) == 1
+    assert not any("or lower" in note for note in notes)
+
+    alone = charts.signal_distribution(queries.distribution(signals, usual[:0]), compared=False)
+    assert [each.name for each in alone.data] == ["With signal"]
+
+
+def test_exposure_lines_that_coincide_are_one_line_that_names_them_all() -> None:
+    def drawn(gross: list[float], net: list[float], largest: list[float]) -> list[str]:
+        ts = pd.date_range("2026-03-01", periods=len(gross), freq="h", tz="UTC")
+        frame = pd.DataFrame(
+            {"ts": ts, "gross_exposure": gross, "net_exposure": net, "concentration": largest}
+        )
+        spec = charts.exposure(frame)
+        return [] if spec is None else [series["name"] for series in spec["series"]]
+
+    assert drawn([0.0, 0.5], [0.0, 0.5], [0.0, 0.5]) == ["Gross = Net = Largest"]
+    assert drawn([0.0, 0.5], [0.0, -0.5], [0.0, 0.5]) == ["Gross = Largest", "Net"]
+    assert drawn([0.6, 0.5], [0.2, 0.1], [0.4, 0.3]) == ["Gross", "Net", "Largest"]
+    # Nothing was held at any of these closes, so there is nothing to draw.
+    assert drawn([0.0, 0.0], [0.0, 0.0], [0.0, 0.0]) == []
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "labels"),
+    [
+        (-0.04, 0.05, ["-4%", "-2.5%", "-1%", "-0.5%"]),
+        (-0.0012, 0.0004, ["-0.1%", "-0.05%"]),
+        (-3.2, 0.4, ["-300%", "-50%"]),
+    ],
+)
+def test_an_axis_writes_negative_numbers_as_the_tables_do(low, high, labels) -> None:
+    names = charts._hyphens(low, high)
+    assert {names[label.replace("-", "\u2212")] for label in labels} == set(labels)
+    assert len(names) < 300
+    assert charts._hyphens(0.0, high) == {}

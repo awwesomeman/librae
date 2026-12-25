@@ -302,9 +302,13 @@ For a contract only costs and realized P&L move cash (`cash_notional` in
 basis to `previous_contract_open`, net of that position's entry costs and its
 own; the open pays its costs and starts at its own fill, marked from then on by
 the new contract's bars. At the roll's instant, equity therefore changes by the
-two legs' costs only. Lifecycle excursions need no rule either: a lifecycle's bars lie
-between its events, all on one contract, and an event bar contributes only its
-fill price (`compute_trade_lifecycle_outcomes`).
+two legs' costs only.
+
+Lifecycle excursions (`compute_trade_lifecycle_outcomes`) count bars only up to the
+first session on which the series holds another contract than the position's, by the
+schedule (`contract_end`). An exit on the switch bar, the roll's own or a strategy's,
+trades the expiring contract at `previous_contract_open`, so nothing of that bar
+prices the position it closes.
 
 After a roll `Context.positions` shows the new position: the open leg's entry
 price, with `entry_at` and `periods_held` restarting at the roll, as a strategy

@@ -13,26 +13,25 @@ _SNAPSHOT_COLUMNS = {
     "side": st.column_config.TextColumn("Side"),
     "weight": st.column_config.NumberColumn(
         "Weight",
-        format="percent",
+        format="%.2f%%",
         help=ui.help_tip(
             "Position value ÷ equity, negative when short",
             "Value: latest close × quantity × multiplier",
         ),
     ),
-    "remaining_quantity": st.column_config.NumberColumn("Quantity", format="%.4f"),
-    "entry_price": st.column_config.NumberColumn("Entry price", format="%.4f"),
+    "remaining_quantity": st.column_config.NumberColumn("Quantity"),
+    "entry_price": st.column_config.NumberColumn("Entry price"),
     "market_price": st.column_config.NumberColumn(
         "Mark",
-        format="%.4f",
         help=ui.help_tip(
             "Price the position is valued at", "The close of this symbol's latest bar"
         ),
     ),
-    "mtm_pnl": st.column_config.NumberColumn("Unrealized P&L", format="%.2f"),
-    "mtm_return": st.column_config.NumberColumn("Unrealized return", format="percent"),
+    "mtm_pnl": st.column_config.NumberColumn("Unrealized P&L", format="%+,.2f"),
+    "mtm_return": st.column_config.NumberColumn("Unrealized return", format="%+.2f%%"),
     "initial_margin": st.column_config.NumberColumn(
         "Initial margin",
-        format="%.2f",
+        format="%,.2f",
         help=ui.help_tip(
             "Initial margin required for the open quantity",
             "Valued at the last fill price and the margin rates then",
@@ -47,7 +46,7 @@ _SNAPSHOT_COLUMNS = {
         ),
     ),
     "entry_at": st.column_config.DatetimeColumn(
-        "Entered", format=tz.TABLE_FORMAT, timezone=tz.NAME
+        "Entered", width=tz.TABLE_WIDTH, format=tz.TABLE_FORMAT, timezone=tz.NAME
     ),
 }
 
@@ -55,13 +54,17 @@ _SNAPSHOT_COLUMNS = {
 _MARGIN_COLUMNS = ("initial_margin", "leverage")
 
 _TRADE_COLUMNS = {
-    "exit_at": st.column_config.DatetimeColumn("Exit", format=tz.TABLE_FORMAT, timezone=tz.NAME),
-    "entry_at": st.column_config.DatetimeColumn("Entry", format=tz.TABLE_FORMAT, timezone=tz.NAME),
+    "exit_at": st.column_config.DatetimeColumn(
+        "Exit", width=tz.TABLE_WIDTH, format=tz.TABLE_FORMAT, timezone=tz.NAME
+    ),
+    "entry_at": st.column_config.DatetimeColumn(
+        "Entry", width=tz.TABLE_WIDTH, format=tz.TABLE_FORMAT, timezone=tz.NAME
+    ),
     "symbol": st.column_config.TextColumn("Symbol"),
     "side": st.column_config.TextColumn("Side"),
     "net_pnl": st.column_config.NumberColumn(
         "Net P&L",
-        format="%+.2f",
+        format="%+,.2f",
         help=ui.help_tip(
             "Profit or loss of the trade after costs",
             "Price P&L − commission, slippage and tax",
@@ -70,7 +73,7 @@ _TRADE_COLUMNS = {
     ),
     "net_return": st.column_config.NumberColumn(
         "Return",
-        format="percent",
+        format="%+.2f%%",
         help=ui.help_tip(
             "Net P&L ÷ entry notional",
             "Entry notional: entry price × quantity × multiplier",
@@ -79,7 +82,7 @@ _TRADE_COLUMNS = {
     ),
     "cumulative_pnl": st.column_config.NumberColumn(
         "Cumulative P&L",
-        format="%+.2f",
+        format="%+,.2f",
         help=ui.help_tip(
             "Running total of net P&L, oldest trade first", "Over the trades in this table"
         ),
@@ -87,7 +90,7 @@ _TRADE_COLUMNS = {
     "periods_held": st.column_config.NumberColumn("Bars held"),
     "costs": st.column_config.NumberColumn(
         "Costs",
-        format="%.2f",
+        format="%,.2f",
         help=ui.help_tip(
             "Commission, slippage and tax", "Entry and exit of this trade", "Financing not included"
         ),
@@ -96,16 +99,18 @@ _TRADE_COLUMNS = {
 
 # The fill, its price and what it realized lead; bookkeeping columns follow.
 _EVENT_COLUMNS = {
-    "ts": st.column_config.DatetimeColumn("Time", format=tz.TABLE_FORMAT, timezone=tz.NAME),
+    "ts": st.column_config.DatetimeColumn(
+        "Time", width=tz.TABLE_WIDTH, format=tz.TABLE_FORMAT, timezone=tz.NAME
+    ),
     "symbol": st.column_config.TextColumn("Symbol"),
     "event_type": st.column_config.TextColumn("Event"),
     "side": st.column_config.TextColumn("Side"),
-    "fill_quantity": st.column_config.NumberColumn("Quantity", format="%.4f"),
-    "price": st.column_config.NumberColumn("Price", format="%.4f"),
-    "realized_pnl": st.column_config.NumberColumn("P&L", format="%+.2f"),
+    "fill_quantity": st.column_config.NumberColumn("Quantity"),
+    "price": st.column_config.NumberColumn("Price"),
+    "realized_pnl": st.column_config.NumberColumn("P&L", format="%+,.2f"),
     "net_return": st.column_config.NumberColumn(
         "Return",
-        format="percent",
+        format="%+.2f%%",
         help=ui.help_tip(
             "This exit's P&L ÷ entry notional of the quantity closed",
             "P&L: after commission, slippage and tax",
@@ -113,18 +118,18 @@ _EVENT_COLUMNS = {
         ),
     ),
     "reason": st.column_config.TextColumn("Reason"),
-    "remaining_quantity": st.column_config.NumberColumn("Position after", format="%.4f"),
-    "entry_price": st.column_config.NumberColumn("Avg entry", format="%.4f"),
+    "remaining_quantity": st.column_config.NumberColumn("Position after"),
+    "entry_price": st.column_config.NumberColumn("Avg entry"),
     "cash_flow": st.column_config.NumberColumn(
         "Cash flow",
-        format="%.2f",
+        format="%+,.2f",
         help=ui.help_tip(
-            "Cash paid (−) or received (+) for this fill",
+            "Cash paid (-) or received (+) for this fill",
             "Spot: trade value paid or received, minus costs",
             "Futures and other contracts: costs, plus price P&L on exit",
         ),
     ),
-    "cost": st.column_config.NumberColumn("Cost", format="%.2f"),
+    "cost": st.column_config.NumberColumn("Cost", format="%,.2f"),
     "group_id": st.column_config.TextColumn(
         "Group",
         help=ui.help_tip(
@@ -152,18 +157,47 @@ def _without_empty(table: pd.DataFrame, columns: tuple[str, ...]) -> pd.DataFram
     return table.drop(columns=[name for name in columns if table[name].isna().all()])
 
 
-def _events_table(events: pd.DataFrame) -> pd.DataFrame:
-    """Fills newest first, as the Position Events table shows them.
+_PRICES = ("price", "entry_price", "market_price")
+_QUANTITIES = ("fill_quantity", "remaining_quantity")
 
-    The engine writes the return column in percent; the table shows it as a
-    fraction, like Closed Trades. Holding time is blank on fills that open
+
+def _with_decimals(columns: dict[str, dict], table: pd.DataFrame) -> dict[str, dict]:
+    """``columns`` with the prices and the quantities of ``table`` in the decimals they need."""
+    formats = {}
+    for names, form in ((_PRICES, ui.price_format), (_QUANTITIES, _quantity_format)):
+        found = [name for name in names if name in table]
+        formats |= dict.fromkeys(found, form(*(table[name] for name in found)))
+    return columns | {
+        name: columns[name] | {"type_config": columns[name]["type_config"] | {"format": form}}
+        for name, form in formats.items()
+    }
+
+
+def _quantity_format(*columns: pd.Series) -> str:
+    return ui.number_format(8, *columns)
+
+
+def _in_percent(table: pd.DataFrame, *columns: str) -> pd.DataFrame:
+    """The table with fractions in percent points, which a two-decimal format needs.
+
+    Streamlit's own percent format drops trailing zeros, so a column's decimals differ.
+    """
+    return table.assign(**{name: table[name].astype(float) * 100 for name in columns})
+
+
+def _events_table(events: pd.DataFrame) -> pd.DataFrame:
+    """Fills newest first, as the Position events table shows them.
+
+    Holding time and P&L are blank on fills that open
     or add, and a group column nothing fills is left out.
     """
     table = events.assign(cost=events["commission"] + events["slippage"] + events["tax"])
     table = table.sort_values("ts", ascending=False)[list(_EVENT_COLUMNS)]
-    table["net_return"] = table["net_return"].astype(float) / 100
-    held = pd.to_numeric(table["periods_held"], errors="coerce")
-    table["periods_held"] = held.where(table["event_type"].isin(_EXIT_EVENTS))
+    # In percent points as the engine writes it, and a number even where no fill has one.
+    table["net_return"] = table["net_return"].astype(float)
+    for name in ("periods_held", "realized_pnl"):
+        value = pd.to_numeric(table[name], errors="coerce")
+        table[name] = value.where(table["event_type"].isin(_EXIT_EVENTS))
     return _without_empty(table, ("group_id",))
 
 
@@ -189,14 +223,21 @@ def _chosen_trade(key: str, table: pd.DataFrame) -> pd.Series | None:
 
 def render(selected: common.Selection) -> None:
     if selected.account_id is None:
-        st.info("This run has not written an equity curve yet.")
+        common.no_equity(selected.run)
         return
-    _open_positions(selected.run["run_id"], selected.account_id, selected.run["mode"])
+    if selected.run["mode"] in ("sim", "live"):
+        # The results on Performance are of all the runs of its deployment.
+        ui.finding(
+            ui.Finding("This run only", "for an earlier one, choose it under Run", clear=False)
+        )
+    _open_positions(selected.run, selected.account_id)
     _fills(selected)
 
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
-def _open_positions(run_id: str, account_id: str, mode: str) -> None:
+@common.says_when_unread("The open positions")
+def _open_positions(run: pd.Series, account_id: str) -> None:
+    run_id = run["run_id"]
     latest = db.query(queries.LATEST_EQUITY, (run_id, account_id))
     marks = db.query(queries.LATEST_MARKS, (run_id,))
     snapshot = queries.position_snapshot(
@@ -204,14 +245,24 @@ def _open_positions(run_id: str, account_id: str, mode: str) -> None:
         marks,
         float(latest["equity"].iloc[0]) if not latest.empty else None,
     )
-    ui.section_header("Open Positions", "Marked to the latest stored bar")
-    if snapshot.empty:
-        st.info("Flat: no open position.")
-    else:
-        shown = _without_empty(snapshot, _MARGIN_COLUMNS)
-        st.dataframe(shown, column_config=_SNAPSHOT_COLUMNS, hide_index=True)
+    ui.section_header(
+        "Open positions",
+        ui.Finding("No open position", clear=False)
+        if snapshot.empty
+        else ui.Finding("Marked to the latest stored bar"),
+    )
+    if not snapshot.empty:
+        shown = _in_percent(_without_empty(snapshot, _MARGIN_COLUMNS), "weight", "mtm_return")
+        st.dataframe(
+            shown,
+            column_config=_with_decimals(_SNAPSHOT_COLUMNS, shown),
+            hide_index=True,
+            placeholder="",
+        )
         if snapshot["market_price"].isna().any():
-            st.caption(f"A position without a mark has no stored bar. {common.missing_bars(mode)}")
+            st.caption(
+                f"A position without a mark has no stored bar. {common.missing_bars(run['mode'])}"
+            )
 
 
 def _held(run_id: str, account_id: str, symbol: str, marks: pd.DataFrame) -> pd.Series | None:
@@ -223,13 +274,42 @@ def _held(run_id: str, account_id: str, symbol: str, marks: pd.DataFrame) -> pd.
     return None if held.empty else held.iloc[0]
 
 
+_CLOSED_TRADES = "newest first · select a row to chart that trade"
+_PRICE_AND_FILLS = ui.tip(
+    "The run's fills on its price bars",
+    "Drag to pan, scroll to zoom: a closer view loads finer bars",
+    "Bars longer than the run's own are built from them; a fill sits on the bar that holds it",
+)
+
+
+def _subject(trade: pd.Series | None, held: pd.Series | None) -> ui.Finding | str:
+    """What the price chart is of: the trade chosen in the table, else the open position."""
+    if trade is not None:
+        when = f"{tz.local(trade['entry_at']):%Y-%m-%d %H:%M}"
+        return ui.Finding(
+            f"{str(trade['side']).capitalize()} trade entered {when}, returned "
+            f"{trade['net_return']:+.2%}",
+            "clear its row below for the newest bars",
+        )
+    if held is None:
+        return ""
+    return f"{str(held['side']).capitalize()} since {tz.local(held['entry_at']):%Y-%m-%d %H:%M}"
+
+
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
+@common.says_when_unread("The fills")
 def _fills(selected: common.Selection) -> None:
     run_id, account_id = selected.run["run_id"], selected.account_id
     events = common.history(queries.POSITION_EVENTS, (run_id, account_id))
     financing = common.history(queries.FINANCING_CASH_FLOWS, (run_id, account_id))
+    # Of the positions taken over from the run this one continues.
+    account = (run_id, account_id, account_id)
+    carried = (
+        db.query(queries.CARRIED_EVENTS, account),
+        db.query(queries.CARRIED_FINANCING, account),
+    )
     try:
-        trades, refused = queries.trade_list(events, financing), None
+        trades, refused = queries.trade_list(events, financing, carried), None
     except ValueError as exc:
         trades, refused = queries.trade_list(events.iloc[:0], financing.iloc[:0]), exc
 
@@ -241,11 +321,11 @@ def _fills(selected: common.Selection) -> None:
     fill_symbols = events["symbol"].dropna().unique().tolist() if not events.empty else []
     symbols = sorted({*bar_symbols, *fill_symbols})
     symbol = symbols[0] if symbols else None
-    # The symbol scopes this heading and the two tables below it, not Open Positions above.
+    # The symbol scopes this heading and the two tables below it, not Open positions above.
     with st.container(
         horizontal=True, vertical_alignment="center", gap="medium", key="librae_fills_head"
     ):
-        ui.section_header("Price And Fills", inline=True)
+        ui.section_header("Price and fills", inline=True, explanation=_PRICE_AND_FILLS)
         if len(symbols) > 1:
             ui.control_label("Symbol")
             symbol = st.selectbox(
@@ -282,6 +362,9 @@ def _fills(selected: common.Selection) -> None:
     else:
         # A chosen trade is the subject, so the open position matters only on the latest view.
         held = None if trade is not None else _held(run_id, account_id, symbol, marks)
+        subject_line = _subject(trade, held)
+        if subject_line:
+            ui.finding(subject_line)
         newest = marks.loc[marks["symbol"] == symbol, "ts"].max()
         chosen = st.session_state.get(f"librae_positions_bars_{run_id}")
         override = None if chosen in (None, common.AUTO) else chosen
@@ -327,7 +410,8 @@ def _fills(selected: common.Selection) -> None:
             st.info(f"No stored bars for {symbol} in this window.")
         else:
             step = interval_to_timedelta(resolution)
-            markers = queries.fill_markers(_fills_of(events, symbol))
+            fills = queries.with_carried(carried[0], events)
+            markers = queries.fill_markers(_fills_of(fills, symbol))
             # Fills before the first bar stay: the chart drops their markers but needs them
             # to know what was held when the window opens.
             markers = markers[markers["ts"] < bars["ts"].max() + step]
@@ -350,46 +434,41 @@ def _fills(selected: common.Selection) -> None:
                 charts.zoomable(spec, resolution, bounds, finer_below=finer, request=request),
                 key=key,
             )
-            built = (
-                f"{resolution} bars built from the run's {timeframe} bars, in UTC-aligned "
-                "buckets; each fill sits on the bar that holds it. "
-                if resolution != timeframe
-                else ""
-            )
-            st.caption(f"{built}Drag to pan, scroll to zoom: a closer view loads finer bars.")
 
-    ui.section_header(
-        "Closed Trades",
-        f"{symbol + ' · ' if symbol else ''}Newest first; select a row to chart that trade",
-    )
-    if refused is not None:
-        st.error(queries.trades_refused(refused))
-    elif table.empty:
-        st.info("No closed trades yet.")
+    if refused is not None or table.empty:
+        none = "" if refused is not None else ui.Finding("No closed trades", clear=False)
+        ui.section_header("Closed trades", none)
+        if refused is not None:
+            st.error(queries.trades_refused(refused))
     else:
+        ui.section_header(
+            "Closed trades",
+            ui.Finding(symbol or "", "newest first · select a row to chart that trade"),
+        )
         st.dataframe(
-            table,
+            _in_percent(table, "net_return"),
             column_config=_TRADE_COLUMNS,
             hide_index=True,
+            placeholder="",
             key=table_key,
             on_select="rerun",
             selection_mode="single-row",
         )
 
-    ui.section_header("Position Events", symbol or "")
-    if symbol is None:
-        st.info("No fills recorded for this account.")
-        return
-    _event_page(run_id, account_id, symbol)
-
-
-def _event_page(run_id: str, account_id: str, symbol: str) -> None:
-    """One page of the symbol's fills, newest first, read from the database page by page."""
     params = (run_id, account_id, symbol)
-    total = int(db.query(queries.POSITION_EVENT_COUNT, params)["events"].iloc[0])
+    total = 0
+    if symbol is not None:
+        total = int(db.query(queries.POSITION_EVENT_COUNT, params)["events"].iloc[0])
     if not total:
-        st.info(f"No fills recorded for {symbol}.")
+        ui.section_header("Position events", ui.Finding("No fills", clear=False))
         return
+    ui.section_header("Position events", ui.Finding(symbol, "newest first"))
+    _event_page(params, total)
+
+
+def _event_page(params: tuple[str, str, str], total: int) -> None:
+    """One page of the symbol's fills, newest first, read from the database page by page."""
+    run_id, account_id, symbol = params
     page_key = f"librae_positions_event_page_{run_id}_{account_id}"
     # Another symbol's table starts on its first page.
     if st.session_state.get(f"{page_key}_symbol") != symbol:
@@ -421,6 +500,11 @@ def _event_page(run_id: str, account_id: str, symbol: str) -> None:
             width=120,
         )
         first = (page - 1) * size
-        ui.control_note(f"{first + 1:,}–{min(first + size, total):,} of {total:,}, newest first")
-    rows = db.query(queries.POSITION_EVENT_PAGE, (*params, size, first))
-    st.dataframe(_events_table(rows), column_config=_EVENT_COLUMNS, hide_index=True)
+        ui.control_note(f"{first + 1:,}–{min(first + size, total):,} of {total:,}")
+    table = _events_table(db.query(queries.POSITION_EVENT_PAGE, (*params, size, first)))
+    st.dataframe(
+        table,
+        column_config=_with_decimals(_EVENT_COLUMNS, table),
+        hide_index=True,
+        placeholder="",
+    )
