@@ -57,6 +57,8 @@ _SIGNALS, _EFFECTIVENESS = "Signals", "Effectiveness"
 # The rows of a page of the list of signals, and its height, for eight of them and the header.
 LIST_ROWS = 5_000
 _LIST_HEIGHT = 9 * 35 + 2
+# As many rows as fit in that height with the header; a shorter list ends at its last row.
+_LIST_SHOWN = 9
 # The height of a row of a table of figures.
 _ROW_HEIGHT = 39
 # How many of the newest signals are measured first, for the parts of the page that show one.
@@ -1644,7 +1646,7 @@ def _list(reading: _Reading, shown: pd.Timestamp | None) -> None:
     st.dataframe(
         rows,
         column_config=_list_columns(reading, windows),
-        height=min(_LIST_HEIGHT, (len(rows) + 1) * 35 + 2),
+        height="content" if len(rows) <= _LIST_SHOWN else _LIST_HEIGHT,
         hide_index=True,
         placeholder="",
         key=table,
