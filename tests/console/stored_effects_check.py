@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -116,11 +117,11 @@ def agrees_with_the_page(
     *,
     since: pd.Timestamp,
     sells: bool,
+    zone: str = "Asia/Taipei",
 ) -> None:
     """Fail unless each figure of ``effect`` is the one the page has of the same bars.
 
-    It differs by design in the intervals, Newey-West's in place of the page's, and by a signal
-    or so in how many separate ones a period has, as the page starts to count anew in each.
+    It differs by design in the intervals, Newey-West's in place of the page's.
     """
     held = bars.rename_axis("ts").reset_index()
     decided = pd.DatetimeIndex(held["ts"][held["ts"] >= since])
@@ -160,22 +161,20 @@ def agrees_with_the_page(
         assert found.early == (ours.measured & ~enough).sum()
         line = queries.over_time(ours, until, enough)
         total = found.over_time["total"].cumsum()
-        hours = pd.DatetimeIndex(line["ts"]).floor("h")
-        by_hour = line["total"].groupby(hours).last()
-        pd.testing.assert_series_equal(total, by_hour, **same)
+        quarters = pd.DatetimeIndex(line["ts"]).floor("15min")
+        by_quarter = line["total"].groupby(quarters).last()
+        pd.testing.assert_series_equal(total, by_quarter, **same)
         periods = queries.calendar_periods(
-            decided[0], decided[-1], "Asia/Taipei", lambda each: np.ones(len(each.labels)), 1
+            decided[0], decided[-1], zone, lambda each: np.ones(len(each.labels)), 1
         )
         rows = queries.period_differences(ours, until, enough, periods)
         for part, edges in (
             (rows.iloc[:-1], periods.edges),
             (rows.iloc[-1:], periods.edges[[0, -1]]),
         ):
-            stored = differences_between(found.over_time, edges).set_index(part.index)
-            columns = ["count", "difference"]
+            stored = differences_between(found.over_time, edges, later).set_index(part.index)
+            columns = ["count", "separate", "difference"]
             pd.testing.assert_frame_equal(stored[columns], part[columns], **same)
-        # Counted over the whole run there is no second start.
-        assert np.isclose(stored["separate"].iloc[0], rows["separate"].iloc[-1])
 
 
 def check(cursor: object) -> None:
@@ -246,6 +245,47 @@ def check(cursor: object) -> None:
         timescale_writer.save_backtest_output(run, **saved)
         timescale_writer.save_backtest_output(run, **{**saved, "bars_by_symbol": None})
         assert rows(RUNS[0]) == (0, 0)
+
+        # Another save of the run, even of the same output, or its deletion, while it is measured
+        # drops the measurement, and the row it waits on is the one the other save leaves.
+        saves = timescale_writer._save_signal_effects
+
+        def after(meanwhile: Callable[[], object]) -> Callable[..., int]:
+            def late(*args: object, **kwargs: object) -> int:
+                with patch.object(timescale_writer, "_save_signal_effects", saves):
+                    meanwhile()
+                return saves(*args, **kwargs)
+
+            return late
+
+        def again() -> None:
+            timescale_writer.save_backtest_output(run, **{**saved, "bars_by_symbol": other_bars})
+
+        other_bars = {SYMBOL: some_bars(minutes, rng)}
+        with patch.object(timescale_writer, "_save_signal_effects", after(again)):
+            counts = timescale_writer.save_backtest_output(run, **saved)
+        kept = load_signal_effect(RUNS[0], SYMBOL, "entry", 1).by_bars
+        again()
+        left = load_signal_effect(RUNS[0], SYMBOL, "entry", 1).by_bars
+        assert counts["signal_effects"] == 0 and kept.equals(left)
+        with patch.object(timescale_writer, "_save_signal_effects", after(lambda: delete(RUNS[0]))):
+            assert timescale_writer.save_backtest_output(run, **saved)["signal_effects"] == 0
+        assert rows(RUNS[0]) == (0, 0)
+        print("a run saved again or deleted while it is measured keeps no figures of before")
+
+        # Signals of which none has a whole window: a count of zero, no averages, empty arrays.
+        last = pd.Series(1.0, index=minutes[-1:])
+        few = {"bars_by_symbol": saved["bars_by_symbol"], "signal_series_by_symbol": {SYMBOL: last}}
+        timescale_writer.save_backtest_output(run, **few)
+        effect = load_signal_effect(RUNS[0], SYMBOL, "entry", 0)
+        assert (effect.by_bars["count"] == 0).all() and effect.by_bars["change"].isna().all()
+        for found in effect.at.values():
+            assert (found.first, found.last, found.ended, found.early) == (None, None, 1, 0)
+            assert found.over_time.empty and found.shares["signals"].isna().all()
+            assert np.isfinite(found.shares["usual"]).all() and np.isnan(found.median)
+            edges = pd.DatetimeIndex(["2026-11-01", "2026-12-01"], tz="UTC")
+            assert differences_between(found.over_time, edges, 1)["count"].tolist() == [0]
+        print("signals without a whole window are stored and read as a count of zero")
 
         # A run that replaces another, or is deleted, leaves none of its rows behind.
         key = {"config_hash": "stored-effects-check", "backtest_revision": "r1"}

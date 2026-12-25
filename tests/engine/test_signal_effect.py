@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import itertools
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -99,7 +101,11 @@ CHANGES = pd.DatetimeIndex(
 )
 
 
-@pytest.mark.parametrize("block", [7, 32_768])
+# From one bar to nine and from there to 24 the windows grow by more than one doubling.
+@pytest.mark.parametrize(
+    ("block", "lengths"),
+    [(7, [*range(1, 11), 15, 24]), (32_768, [*range(1, 11), 15, 24]), (7, [1, 9, 24]), (7, [24])],
+)
 @pytest.mark.parametrize("sells", [False, True])
 @pytest.mark.parametrize(
     ("places", "changes"),
@@ -113,7 +119,7 @@ CHANGES = pd.DatetimeIndex(
     ],
 )
 def test_every_figure_is_that_of_a_loop_over_windows(
-    places, changes, sells, block, monkeypatch
+    places, changes, sells, block, lengths, monkeypatch
 ) -> None:
     monkeypatch.setattr(signal_effect, "_BLOCK", block)
     # An average is told from three windows on here, or no signal of so few bars had one.
@@ -122,7 +128,6 @@ def test_every_figure_is_that_of_a_loop_over_windows(
     # The market was closed for a while: a window counts bars, not hours.
     bars.loc[70:, "ts"] += pd.Timedelta(hours=40)
     fired = pd.DatetimeIndex(bars["ts"][list(places)])
-    lengths = [*range(1, 11), 15, 24]
     effect = measure_signal_effect(bars, fired, changes, lengths, "H1", sells=sells, detailed=[24])
     rows, changed = expected_rows(bars, list(places), changes, lengths, sells)
 
@@ -258,11 +263,13 @@ def test_input_it_cannot_measure_is_refused() -> None:
 def test_the_lengths_of_a_run_go_to_twice_what_it_holds(median_held) -> None:
     lengths, detailed = lengths_after(median_held, 100_000)
     usual = signal_effect.bars_after(median_held)
-    step = max(1, usual // 4)
-    # The usual number of bars and those that its reader steps to, a quarter at a time.
+    longest = max(2 * usual, 24)
+    # The usual number of bars and those on either side, evenly as far as twice as many or a day's.
+    step = longest // 8
     assert {1, usual, usual + step} <= set(detailed) <= set(lengths)
-    assert max(2 * usual, 24) - step < lengths[-1] <= max(2 * usual, 24)
-    assert len(detailed) <= 24 and len(lengths) <= 530
+    assert longest - step < lengths[-1] <= longest
+    assert set(np.diff(detailed[1:])) == {step}
+    assert 8 <= len(detailed) <= 11 and len(lengths) <= 530
     if lengths[-1] <= 500:
         assert lengths == list(range(1, lengths[-1] + 1))
     listed = {length for each in detailed for length in signal_effect.signal_lengths(each)}
@@ -297,25 +304,50 @@ def test_a_run_is_measured_from_its_first_decision_on() -> None:
     assert (effect.at[6].first, effect.at[6].last) == (bars["ts"][120], bars["ts"][160])
 
 
-def test_periods_add_up_hours_however_they_are_cut() -> None:
-    bars = random_bars(np.random.default_rng(10), 4_000)
-    bars["ts"] = pd.date_range("2024-01-01", periods=len(bars), freq="10min", tz="UTC")
+def test_a_period_has_its_own_signals_only_however_time_is_cut() -> None:
+    bars = random_bars(np.random.default_rng(10), 40_000)
+    bars["ts"] = pd.date_range("2024-01-01", periods=len(bars), freq="min", tz="UTC")
     fired = pd.DatetimeIndex(bars["ts"][np.random.default_rng(11).random(len(bars)) < 0.3])
-    found = measure_signal_effect(bars, fired, NO_CHANGES, [9], "M10", detailed=[9]).at[9]
+    found = measure_signal_effect(bars, fired, NO_CHANGES, [9], "M1", detailed=[9]).at[9]
     assert found.over_time["count"].max() > 1
-    edges = pd.DatetimeIndex(["2024-01-01", "2024-01-11 16:00", "2024-02-01", "2024-03-01"])
-    parts = differences_between(found.over_time, edges.tz_localize("UTC"))
-    whole = differences_between(found.over_time, edges.tz_localize("UTC")[[0, -1]]).iloc[0]
+    # The second day starts so in Kathmandu, a quarter of an hour off the zones of whole halves.
+    edges = pd.DatetimeIndex(["2024-01-01", "2024-01-11 18:15", "2024-02-01", "2024-03-01"])
+    edges = edges.tz_localize("UTC")
+    parts = differences_between(found.over_time, edges, 9)
+    whole = differences_between(found.over_time, edges[[0, -1]], 9).iloc[0]
 
     assert parts["count"].sum() == whole["count"] == len(fired) - found.early - found.ended
     average = np.average(parts["difference"][:2], weights=parts["count"][:2])
     assert average == pytest.approx(whole["difference"])
     assert parts["count"][2] == 0 and np.isnan(parts["difference"][2])
-    # The hours' ``together`` counts, for each signal, those in one stretch of nine bars.
-    places = bars["ts"].searchsorted(fired)
-    late = places[found.early : len(places) - found.ended]
-    assert whole["separate"] == pytest.approx(effective(late, 9))
+    late = fired[found.early : len(fired) - found.ended]
+    for (start, end), separate in zip(itertools.pairwise(edges), parts["separate"], strict=True):
+        own = late[(late >= start) & (late < end)]
+        assert separate == pytest.approx(effective(bars["ts"].searchsorted(own), 9))
+    assert whole["separate"] == pytest.approx(effective(bars["ts"].searchsorted(late), 9))
     assert (parts["error"][:2] > whole["error"]).all()
+
+    with pytest.raises(ValueError, match="15min"):
+        differences_between(found.over_time, edges + pd.Timedelta(minutes=5), 9)
+
+
+def test_a_period_does_not_count_signals_of_the_next_with_its_own() -> None:
+    bars = random_bars(np.random.default_rng(12), 2_000)
+    bars["ts"] = pd.date_range("2025-12-01", periods=len(bars), freq="h", tz="UTC")
+    # One in the last hour of January and nine from February's first on, ten bars together.
+    fired = pd.date_range("2026-01-31 23:00", periods=10, freq="h", tz="UTC")
+    found = measure_signal_effect(bars, fired, NO_CHANGES, [10], "H1", detailed=[10]).at[10]
+    edges = pd.DatetimeIndex(["2026-01-01", "2026-02-01", "2026-03-01"], tz="UTC")
+    parts = differences_between(found.over_time, edges, 10)
+    assert parts["count"].tolist() == [1, 9] and parts["separate"].tolist() == [1, 1]
+
+
+def test_bars_closer_than_a_minute_are_refused_and_not_miscounted() -> None:
+    bars = random_bars(np.random.default_rng(13), 2_000)
+    bars["ts"] = pd.date_range("2026-01-01", periods=len(bars), freq="s", tz="UTC")
+    fired = pd.DatetimeIndex(bars["ts"][1_000:])
+    with pytest.raises(ValueError, match="a minute apart"):
+        measure_signal_effect(bars, fired, NO_CHANGES, [1], "M1", detailed=[1])
 
 
 @pytest.mark.parametrize("kind", signal_effect_null.KINDS)

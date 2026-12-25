@@ -172,16 +172,21 @@ or two, and a stored backtest does not change, so it is worked out once.
   bars.
 - **What for.** Each symbol, signal type and, where they can be told apart, side
   (`signal_sides()`), at the numbers of bars later that `lengths_after()` gives: up to twice the
-  run's median holding time, 24 at least. Every number up to 500 has a row in `signal_effects`;
-  a longer way has 500 evenly spaced ones, as neighbours share nearly all their bars and a chart
-  cannot show them apart. Some of them, a quarter of the holding time apart, have a row in
-  `signal_effect_details` too. Longer ones are not stored: a reader offers what there is.
+  run's median holding time, 24 at least, and 48 for a run that closed no trade, twice the page's
+  default. Every number up to 500 has a row in `signal_effects`; a longer way has 500 evenly
+  spaced ones, as neighbours share nearly all their bars and a chart cannot show them apart. Some
+  eight to eleven of them, a quarter of the holding time apart where that is 12 bars or more, have
+  a row in `signal_effect_details` too. Longer ones are not stored: a reader offers what there is.
+- **From when.** From each symbol's first bar the run decided on, as `queries.SIGNAL_SYMBOLS` has it
+  too. Where the symbols' bars do not start on one grid, the first equity point is at the time a
+  bar was available, and that symbol's first decided bar is the first to be available by then.
 - **Missing is not zero.** `load_signal_effect()` gives None where a run has no rows: it was
   saved without bars or before these tables were, or its signals could not be measured, or are
   not yet. A measured run without a whole window has rows with a `count` of 0 and NULL averages.
 - **Consistency.** The rows go with the run (`ON DELETE CASCADE`). A save that writes the run
-  again clears them in the transaction that clears the bars they came from, so they are never
-  those of other bars.
+  again clears them in the transaction that clears the bars they came from, and a measurement is
+  stored only while the run is still of the save it was made from, so they are never those of
+  other bars. Both tables are read in one statement, so they are of one measurement.
 
 What the Signal page shows of a chosen number of bars, and where it is:
 
@@ -192,7 +197,7 @@ What the Signal page shows of a chosen number of bars, and where it is:
 | Whether every bar has a signal | `count` and `all_count` |
 | Signals measured, the first and the last, and why others are not | `count`, `first_signal_at`, `last_signal_at`, `crosses`, `ended`; those in `signal_events` that are in none of these share a bar with another, or came before the first decision |
 | Distribution and medians | `range_*`, `median`, `all_median`; `middle` tells the decimals to show |
-| Differences over time and their running total, by period in any time zone of whole hours, and over all | `hour_*`, added up by `differences_between()`; `early` ones left out |
+| Differences over time and their running total, by period and over all | `quarter_*`, added up by `differences_between()`; `early` ones left out. By quarter of an hour, as every time zone in use is whole quarters from UTC; an edge within one is refused |
 | Single signals: the list, the price chart | not here: `run_bars` and `signal_events` |
 
 ### Handling quantity ambiguity

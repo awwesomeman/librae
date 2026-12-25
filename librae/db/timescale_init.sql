@@ -564,14 +564,17 @@ CREATE TABLE IF NOT EXISTS signal_effect_details (
     range_signals   DOUBLE PRECISION[] NOT NULL,
     range_usual     DOUBLE PRECISION[] NOT NULL,
     range_beyond    BOOLEAN[] NOT NULL,
-    -- An entry per UTC hour with a signal: what to add up for any stretch of
-    -- time, without the early signals, that came too soon to be compared.
+    -- An entry per quarter of an hour with a signal: what to add up for any
+    -- stretch of time, without the early signals, that came too soon to be
+    -- compared. Its first signal is on the bar at that place in the run, and
+    -- each bit of places is a bar from there on, set where it has a signal.
     early           INTEGER NOT NULL,
-    hour_starts     TIMESTAMPTZ[] NOT NULL,
-    hour_count      INTEGER[] NOT NULL,
-    hour_total      DOUBLE PRECISION[] NOT NULL,
-    hour_squares    DOUBLE PRECISION[] NOT NULL,
-    hour_together   BIGINT[] NOT NULL,
+    quarter_starts  TIMESTAMPTZ[] NOT NULL,
+    quarter_count   INTEGER[] NOT NULL,
+    quarter_total   DOUBLE PRECISION[] NOT NULL,
+    quarter_squares DOUBLE PRECISION[] NOT NULL,
+    quarter_bar     INTEGER[] NOT NULL,
+    quarter_places  BIGINT[] NOT NULL,
     PRIMARY KEY (run_id, symbol, signal_type, side, bars_after),
     CONSTRAINT fk_signal_effect_details
         FOREIGN KEY (run_id, symbol, signal_type, side, bars_after)

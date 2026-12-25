@@ -11,9 +11,11 @@ import numpy as np
 import pandas as pd
 import psycopg2.extras
 import pytest
+from librae.backtest.engine import Backtest
 from librae.console import queries
 from librae.console.views import signals as page
 from librae.core import signal_effect
+from librae.core.cost_model import CostModel
 from librae.db import signal_effects, timescale_writer
 from librae.db.signal_effects import load_signal_effect, write_signal_effects
 
@@ -24,13 +26,18 @@ from tests.console.stored_effects_check import (
     agrees_with_the_page,
     some_bars,
 )
+from tests.engine.test_backtest_warmup import _24_7_and_xnys, _calendars_config, _FlipEach
 
 
 def measured(run, bars, signals):
     (subscription,) = run.run_metadata.primary_subscriptions
-    since = run.account.equity_curve[0].ts
     return timescale_writer._measure_signals(
-        subscription, bars, {"entry": signals, "exit": None}, run.position_events, since
+        subscription,
+        bars,
+        {"entry": signals, "exit": None},
+        run.position_events,
+        run.run_metadata.started_at,
+        run.account.equity_curve[0].ts,
     )
 
 
@@ -74,7 +81,46 @@ def test_every_figure_is_the_one_the_page_works_out(ts, how) -> None:
             how.get("timeframe", "H1"),
             since=pd.Timestamp(run.run_metadata.started_at),
             sells=side < 0,
+            zone="Asia/Kolkata",  # not whole hours from UTC
         )
+
+
+def test_each_symbol_is_measured_from_the_first_bar_the_engine_decided_on() -> None:
+    """Of symbols whose days start apart, the one whose bar ends first is decided on first, and
+    the account is valued as that bar is available, not at its start."""
+    data = _24_7_and_xnys()
+    for start in (None, "2026-01-06"):
+        config = _calendars_config({"A": "24/7", "B": "XNYS"}, 4, mode="backtest", start=start)
+        strategy = _FlipEach(pd.Timestamp("2026-01-26", tz="UTC"))
+        backtest = Backtest(data, strategy, config=config, cost_model=CostModel.zero())
+        backtest.run()
+        run = backtest.build_output()
+        first = run.account.equity_curve[0].ts
+        assert run.run_metadata.started_at < first
+        for subscription in run.run_metadata.primary_subscriptions:
+            symbol = subscription.symbol
+            bars = data.xs(symbol, level="symbol")
+            opens = {ctx.bars[symbol]["open"] for ctx in strategy.calls if symbol in ctx.bars}
+            assert bars["open"].is_unique
+            since = timescale_writer._first_decided(
+                subscription, bars.index, bars, run.run_metadata.started_at, first
+            )
+            assert bars["open"].isin(opens).tolist() == (bars.index >= since).tolist()
+
+
+def test_bars_and_signals_may_mix_zones_as_the_stored_ones_may() -> None:
+    rng = np.random.default_rng(5)
+    bars = some_bars(pd.date_range("2026-03-01", periods=300, freq="h", tz="UTC"), rng)
+    run, signals = a_run(bars), some_signals(bars, rng)
+
+    def mixed(index: pd.DatetimeIndex) -> pd.Index:
+        zones = ("UTC", "Asia/Taipei", "Asia/Kolkata")
+        return pd.Index([ts.tz_convert(zones[n % 3]) for n, ts in enumerate(index)], dtype=object)
+
+    moved = bars.set_axis(mixed(bars.index)).rename_axis("ts").reset_index()
+    found = measured(run, moved, signals.set_axis(mixed(signals.index)))
+    for which, effect in measured(run, bars, signals).items():
+        pd.testing.assert_frame_equal(found[which].by_bars, effect.by_bars)
 
 
 @pytest.mark.parametrize("traded", [(True, True), (True, False), (False, True), (False, False)])
@@ -101,11 +147,19 @@ def database(monkeypatch):
             tables[table].append(dict(zip(names, row, strict=True)))
 
     def read(sql: str, params: tuple) -> pd.DataFrame:
-        columns, table = re.search(r"SELECT (.*?)\s+FROM (\w+)", sql, re.DOTALL).groups()
-        names = [name.strip() for name in columns.split(",")]
-        keys = ("run_id", "symbol", "signal_type", "side")
-        rows = [row for row in tables[table] if tuple(row[key] for key in keys) == params]
-        return pd.DataFrame([[row[name] for name in names] for row in rows], columns=names)
+        names = re.search(r"SELECT (.*?)\s+FROM", sql, re.DOTALL).group(1).split(",")
+        keys = ("run_id", "symbol", "signal_type", "side", "bars_after")
+        details = {tuple(row[key] for key in keys): row for row in tables["signal_effect_details"]}
+        rows = [
+            row
+            for row in tables["signal_effects"]
+            if tuple(row[key] for key in keys[:-1]) == params
+        ]
+        rows = [row | details.get(tuple(row[key] for key in keys), {}) for row in rows]
+        return pd.DataFrame(
+            [[row.get(name.strip()) for name in names] for row in rows],
+            columns=[name.strip() for name in names],
+        )
 
     monkeypatch.setattr(psycopg2.extras, "execute_values", insert)
     return read
@@ -154,8 +208,9 @@ def test_a_run_without_stored_figures_says_so_and_does_not_read_as_zero(database
 
 @pytest.fixture
 def saving(monkeypatch):
-    """Saving a run with bars, with what happened on its connections in order."""
-    events = []
+    """Saving a run with bars, with what happened on its connections in order, and which save the
+    run is of as it is committed and as it has been measured."""
+    events, saves = [], [("7",), ("7",)]
 
     @contextmanager
     def get_conn(dsn=None):
@@ -163,7 +218,7 @@ def saving(monkeypatch):
         cursor = conn.cursor.return_value
         cursor.__enter__.return_value = cursor
         cursor.execute.side_effect = lambda sql, params=None: events.append(" ".join(sql.split()))
-        cursor.fetchone.return_value = None
+        cursor.fetchone.side_effect = lambda: saves[min(events.count("commit"), 1)]
         yield conn
         events.append("commit")
 
@@ -181,14 +236,15 @@ def saving(monkeypatch):
             a_run(bars), signal_series_by_symbol=signals, **kwargs
         )
 
-    return save, events
+    return save, events, saves
 
 
+ASKED = "SELECT xmin::text FROM backtest_runs WHERE run_id = %s FOR UPDATE"
 CLEARED = "DELETE FROM signal_effects WHERE run_id = %s"
 
 
 def test_the_signals_are_measured_once_the_run_is_committed(saving, monkeypatch) -> None:
-    save, events = saving
+    save, events, _ = saving
     measure = timescale_writer.measure_run_signals
 
     def measuring(*args, **kwargs):
@@ -200,12 +256,20 @@ def test_the_signals_are_measured_once_the_run_is_committed(saving, monkeypatch)
     # What an earlier save of the run left goes with the bars it was worked out from.
     first = events.index("commit")
     assert CLEARED in events[:first] and "measure" not in events[:first]
-    assert events[first + 1 :] == ["measure", "measure", CLEARED, "commit"]
+    assert events[first + 1 :] == ["measure", "measure", ASKED, CLEARED, "commit"]
     assert counts["signal_effects"] == 2 * 24
 
 
+@pytest.mark.parametrize("now", [("8",), None], ids=["saved again", "deleted"])
+def test_figures_of_a_run_that_is_no_longer_the_one_measured_are_dropped(saving, now) -> None:
+    save, events, saves = saving
+    saves[1] = now
+    counts = save()
+    assert events[-2:] == [ASKED, "commit"] and counts["signal_effects"] == 0
+
+
 def test_a_run_saved_without_bars_keeps_no_figures(saving) -> None:
-    save, events = saving
+    save, events, _ = saving
     counts = save(bars_by_symbol=None)
     assert CLEARED in events and events.count("commit") == 1
     assert "signal_effects" not in counts
@@ -218,17 +282,17 @@ def test_a_run_saved_without_bars_keeps_no_figures(saving) -> None:
 def test_a_failure_to_measure_or_store_loses_nothing_of_the_run(
     module, name, saving, monkeypatch, caplog
 ) -> None:
-    save, events = saving
+    save, events, _ = saving
     monkeypatch.setattr(module, name, MagicMock(side_effect=MemoryError("too much")))
     counts = save()
-    assert events[-1] == "commit" and counts["strategy_performance"] == 1
+    assert "commit" in events and counts["strategy_performance"] == 1
     assert counts["signal_effects"] == 0
     (record,) = caplog.records
     assert record.levelname == "WARNING" and RUNS[0] in record.getMessage()
 
 
 def test_standalone_signals_are_measured_too(saving, monkeypatch) -> None:
-    _, events = saving
+    _, events, _ = saving
     stored = MagicMock(return_value=24)
     monkeypatch.setattr(timescale_writer, "write_signal_effects", stored)
     rng = np.random.default_rng(4)

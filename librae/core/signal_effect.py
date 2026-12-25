@@ -49,6 +49,9 @@ _TIMES_HELD = 2
 # The most numbers of bars later that ``lengths_after`` gives, more than a chart shows apart. How
 # long a measurement takes goes with how many there are, and next to nothing with how large.
 _MOST_LENGTHS = 500
+# How long a stretch of time ``EffectAt.over_time`` adds signals up over. Every time zone in use is
+# whole quarters of an hour from UTC, so a day, a month or a year of any of them is whole ones too.
+_ADDED_OVER = "15min"
 # How many bars are worked on at once: few enough to stay in the processor's cache.
 _BLOCK = 32_768
 
@@ -68,9 +71,10 @@ class EffectAt:
     ``over_time`` compares each signal with what was known at its time: its change less the average
     over the windows of every bar that had ended with the signal's own bar or before. The ``early``
     signals, with less than ``WINDOWS_BEFORE`` windows' bars before them, are left out. It has a row
-    per hour with a signal, by its start, which ``differences_between`` adds up: the ``count`` of
-    signals, and the ``total`` and the sum of the ``squares`` of their differences. ``together`` adds
-    up, for each of them, how many signals its window shares bars with (``_stretches``).
+    per quarter of an hour with a signal, by its start, which ``differences_between`` adds up: the
+    ``count`` of signals, and the ``total`` and the sum of the ``squares`` of their differences.
+    ``bar`` is the place of the first of them among the bars, and ``places`` has a bit set for each,
+    the lowest for that first one and the next ones for the bars after it.
     """
 
     first: pd.Timestamp | None
@@ -126,15 +130,16 @@ def lengths_after(median_held: float | None, bars: int) -> tuple[list[int], list
     """The numbers of bars later to measure a run of so many ``bars`` at, and those of them to
     have an ``EffectAt`` for.
 
-    The latter are ``bars_after`` and every quarter of it more or less, up to ``_TIMES_HELD`` times
-    as many bars and to ``DEFAULT_BARS_AFTER`` at least, and one bar. The former are every number up
-    to the largest of those, or where they are more than ``_MOST_LENGTHS`` so many evenly spaced
-    ones, and the ``signal_lengths`` of each of the latter. None is so large that the run has no
-    window for it.
+    The largest is ``_TIMES_HELD`` times ``bars_after``, and ``DEFAULT_BARS_AFTER`` at least. The
+    latter are ``bars_after`` and every eighth of the largest more or less, which is a quarter of
+    ``bars_after`` where that is not small, and one bar. The former are every number up to the
+    largest of those, or where they are more than ``_MOST_LENGTHS`` so many evenly spaced ones, and
+    the ``signal_lengths`` of each of the latter. None is so large that the run has no window for
+    it.
     """
     usual = bars_after(median_held)
-    step = max(1, usual // 4)
     longest = max(_TIMES_HELD * usual, DEFAULT_BARS_AFTER)
+    step = longest // 8
     detailed = sorted({1, *range(usual % step or step, longest + 1, step)})
     detailed = [each for each in detailed if each < bars] or [1]
     if detailed[-1] <= _MOST_LENGTHS:
@@ -466,10 +471,14 @@ def _effect_at(
     average /= np.maximum(known, 1)
     change -= average
     del before, average, known
-    difference, together = change[late], _stretches(at[late], k)
+    difference, bar = change[late], at[late] - 1
     del change
-    hours = ts[at[late] - 1].floor("h")
-    first = np.flatnonzero(np.r_[True, hours[1:] != hours[:-1]][: len(hours)])
+    quarters = ts[bar].floor(_ADDED_OVER)
+    first = np.flatnonzero(np.r_[True, quarters[1:] != quarters[:-1]][: len(quarters)])
+    count = np.diff(first, append=len(quarters))
+    further = bar - np.repeat(bar[first], count)
+    if len(further) and further.max() > 62:
+        raise ValueError(f"bars must be a minute apart: more than 63 within {_ADDED_OVER}")
 
     def added(values: np.ndarray) -> np.ndarray:
         return np.add.reduceat(values, first) if len(first) else values
@@ -486,30 +495,41 @@ def _effect_at(
         early=int(np.count_nonzero(~late)),
         over_time=pd.DataFrame(
             {
-                "count": np.diff(first, append=len(hours)),
+                "count": count,
                 "total": added(difference),
                 "squares": added(difference**2),
-                "together": added(np.repeat(together, together)),
+                "bar": bar[first],
+                "places": added(np.left_shift(1, further)),
             },
-            index=hours[first].rename(None),
+            index=quarters[first].rename(None),
         ),
     )
 
 
-def differences_between(over_time: pd.DataFrame, edges: pd.DatetimeIndex) -> pd.DataFrame:
-    """What ``EffectAt.over_time`` adds up to from each of the ``edges`` to the next.
+def differences_between(
+    over_time: pd.DataFrame, edges: pd.DatetimeIndex, later: int
+) -> pd.DataFrame:
+    """What the ``EffectAt.over_time`` of so many bars ``later`` adds up to from each of the
+    ``edges`` to the next.
 
-    The ``count`` of signals, how many ``separate`` ones tell as much, their average ``difference``
-    from the average bar and half its 95% interval, ``error``: Student's t, with the separate ones
-    as observations. An edge that is not on a whole hour counts that hour with the time before it.
+    The ``count`` of signals, how many ``separate`` ones tell as much, of those alone
+    (``_effective``), their average ``difference`` from the average bar and half its 95% interval,
+    ``error``: Student's t, with the separate ones as observations. ValueError for an edge within a
+    quarter of an hour, whose signals are not told apart.
     """
+    if (edges != edges.floor(_ADDED_OVER)).any():
+        raise ValueError(f"edges must be whole multiples of {_ADDED_OVER} in UTC")
     place = over_time.index.searchsorted(edges)
-    sums = np.r_[np.zeros((1, 4)), np.cumsum(over_time.to_numpy(float), axis=0)][place]
-    count, total, squares, together = np.diff(sums, axis=0).T
+    sums = np.cumsum(over_time[["count", "total", "squares"]].to_numpy(float), axis=0)
+    count, total, squares = np.diff(np.r_[np.zeros((1, 3)), sums][place], axis=0).T
+    bits = over_time["places"].to_numpy("<i8").view(np.uint8).reshape(-1, 8)
+    row, further = np.nonzero(np.unpackbits(bits, axis=1, bitorder="little"))
+    bars = over_time["bar"].to_numpy(np.int64)[row] + further
+    parts = np.split(bars, row.searchsorted(place))[1:-1]
+    separate = np.array([_effective(each, later) for each in parts])
     with np.errstate(divide="ignore", invalid="ignore"):
         average = total / count
         spread = np.maximum(squares - count * average**2, 0) / (count - 1)
-        separate = np.where(count > 0, count**2 / together, 0.0)
         error = np.sqrt(spread / separate)
     enough = separate >= _FEWEST
     error[~enough] = np.nan
@@ -600,7 +620,8 @@ def signal_bars(
     if side:
         signals = signals[np.sign(signals["signal_value"]) == side]
     ts = pd.DatetimeIndex(bars["ts"])
-    at = np.unique(ts.searchsorted(pd.DatetimeIndex(signals["ts"]), side="right") - 1)
+    fired = pd.DatetimeIndex(pd.to_datetime(signals["ts"], utc=True))
+    at = np.unique(ts.searchsorted(fired, side="right") - 1)
     known = ts[at[at >= 0]]
     return known if pd.isna(since) else known[known >= since]
 

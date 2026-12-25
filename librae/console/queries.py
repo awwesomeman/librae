@@ -1806,7 +1806,10 @@ RUN_BARS_BETWEEN = """
 # ``since`` is the first bar the run decided on. An engine values the account on every bar it
 # decides and on none it only warms up on, whatever its mode, so the first equity point is that
 # bar. Its start time cannot tell: a source that lags at the start leaves the first decision on
-# an older bar. NULL for signals saved without an account, worked out over all of their bars.
+# an older bar. Where the symbols' bars do not start on one grid the point is at the time the bar
+# was available instead, later than a backtest's start, and the symbol's first bar decided on is
+# the first to be available by then or after. NULL for signals saved without an account, worked
+# out over all of their bars.
 #
 # ``signal_symbols_params`` binds it, giving the run to every part: joined to one another they
 # would be planned without knowing which run it is, and read the bars of others.
@@ -1819,8 +1822,18 @@ SIGNAL_SYMBOLS = """
       GROUP BY signal_type, symbol
     )
     SELECT c.signal_type, c.symbol, c.positive, c.negative, of_symbol.*,
-           (SELECT MIN(ts) FROM equity_curve WHERE run_id = %s) AS since
+           CASE WHEN valued.off_grid THEN COALESCE((
+             SELECT ts FROM run_bars
+             WHERE run_id = %s AND symbol = s.symbol AND available_at >= valued.first
+             ORDER BY ts LIMIT 1
+           ), valued.first) ELSE valued.first END AS since
     FROM (SELECT DISTINCT symbol FROM counted) s
+    LEFT JOIN (
+      SELECT e.ts AS first, r.mode = 'backtest' AND r.started_at < e.ts AS off_grid
+      FROM equity_curve e JOIN backtest_runs r USING (run_id)
+      WHERE e.run_id = %s
+      ORDER BY e.ts LIMIT 1
+    ) valued ON true
     CROSS JOIN LATERAL (
       SELECT traded.*, oldest.ts AS first_bar, newest.ts AS last_bar, newest.calendar_id,
              newest.session_mode, stored.bars
@@ -1871,7 +1884,7 @@ RUN_BARS = """
 
 def signal_symbols_params(run_id: str) -> tuple:
     """``SIGNAL_SYMBOLS``'s parameters: bars are counted to just past what the page holds."""
-    return (run_id, run_id, run_id, run_id, MOST_BARS + 1, run_id, run_id)
+    return (run_id, run_id, run_id, run_id, run_id, MOST_BARS + 1, run_id, run_id)
 
 
 # A run's signals of one symbol and type.

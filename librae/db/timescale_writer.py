@@ -839,36 +839,55 @@ def save_backtest_output(
         )
         counts["strategy_performance"] = 1
 
+        saved_as = _saved_as(cur, meta.run_id)
         cur.close()
 
     if bars_by_symbol:
         counts["signal_effects"] = _save_signal_effects(
             meta.run_id,
+            saved_as,
             meta.primary_subscriptions,
             bars_by_symbol,
             {"entry": entry_signals, "exit": exit_signals},
             events=output.position_events,
-            since=account.equity_curve[0].ts if account.equity_curve else None,
+            started_at=meta.started_at,
+            first_valued_at=account.equity_curve[0].ts if account.equity_curve else None,
             dsn=dsn,
         )
     return counts
 
 
+def _saved_as(cur: PgCursor, run_id: str) -> str | None:
+    """Which save a run's row is of: the transaction that wrote it. None for a deleted run.
+
+    ``run_at`` cannot tell, as one output saved twice has the same. The row stays locked, and one
+    that another save is writing is waited for.
+    """
+    cur.execute("SELECT xmin::text FROM backtest_runs WHERE run_id = %s FOR UPDATE", (run_id,))
+    row = cur.fetchone()
+    return None if row is None else row[0]
+
+
 def _save_signal_effects(
     run_id: str,
+    saved_as: str | None,
     subscriptions: Sequence[MarketDataSubscription],
     bars_by_symbol: Mapping[str, pd.DataFrame],
     signals_by_type: Mapping[str, Mapping[str, pd.Series]],
     *,
     events: Sequence[PositionEventRecord] = (),
-    since: datetime | None = None,
+    started_at: datetime | None = None,
+    first_valued_at: datetime | None = None,
     dsn: str | None = None,
 ) -> int:
     """Measure what a stored backtest's signals were followed by, and store that too.
 
     A run on millions of bars takes a minute or so, and the results are the run's own, so this
     is for once they are committed: whatever fails here is logged, and leaves the run without
-    figures that its reader is told are missing. Returns the number of rows stored.
+    figures that its reader is told are missing. Nothing is stored either once the run is no
+    longer the one ``saved_as``, but deleted or saved again, which measures it anew.
+    ``started_at`` and ``first_valued_at``, its first equity point, tell its first decision;
+    without them it is taken to start with its bars. Returns the number of rows stored.
     """
     logger.info("run_id=%s is stored; measuring what its signals were followed by", run_id)
     effects: dict[Signals, SignalEffect] = {}
@@ -883,7 +902,8 @@ def _save_signal_effects(
                 bars_by_symbol[symbol],
                 {kind: found.get(symbol) for kind, found in signals_by_type.items()},
                 events_of[symbol],
-                since,
+                started_at,
+                first_valued_at,
             )
         except Exception:
             logger.warning(
@@ -897,6 +917,9 @@ def _save_signal_effects(
         return 0
     try:
         with get_conn(dsn) as conn, conn.cursor() as cur:
+            if _saved_as(cur, run_id) != saved_as:
+                logger.info("run_id=%s was saved again or deleted while it was measured", run_id)
+                return 0
             return write_signal_effects(cur, run_id, effects)
     except Exception:
         logger.warning(
@@ -912,14 +935,18 @@ def _measure_signals(
     bars: pd.DataFrame,
     signals_by_type: Mapping[str, pd.Series | None],
     events: Sequence[PositionEventRecord],
-    since: datetime | None,
+    started_at: datetime | None,
+    first_valued_at: datetime | None,
 ) -> dict[Signals, SignalEffect]:
     """What one symbol's signals were followed by, each type and way they go apart."""
-    ts = pd.DatetimeIndex(bars.get("ts", bars.index))
-    prices = {name: bars[name].to_numpy(float) for name in ("open", "high", "low", "close")}
-    bars = pd.DataFrame({"ts": ts.tz_convert("UTC"), **prices}, copy=False)
+    # As ``write_run_bars`` stored them: it takes only times that have a zone.
+    ts = pd.DatetimeIndex(pd.to_datetime(bars.get("ts", bars.index), utc=True))
     if not ts.is_monotonic_increasing:
-        bars = bars.sort_values("ts", ignore_index=True)
+        order = ts.argsort()
+        ts, bars = ts[order], bars.iloc[order]
+    since = _first_decided(subscription, ts, bars, started_at, first_valued_at)
+    prices = {name: bars[name].to_numpy(float) for name in ("open", "high", "low", "close")}
+    bars = pd.DataFrame({"ts": ts, **prices}, copy=False)
     held = [event.periods_held for event in events if event.event_type == "close"]
     held = pd.Series([each for each in held if each is not None], dtype=float)
     changes = contract_changes(
@@ -945,12 +972,37 @@ def _measure_signals(
                 signals,
                 side,
                 sells=sells,
-                since=None if since is None else pd.Timestamp(since),
+                since=since,
                 contract_changes=changes,
                 median_held=held.median(),
                 timeframe=subscription.timeframe,
             )
     return found
+
+
+def _first_decided(
+    subscription: MarketDataSubscription,
+    ts: pd.DatetimeIndex,
+    bars: pd.DataFrame,
+    started_at: datetime | None,
+    first_valued_at: datetime | None,
+) -> pd.Timestamp | None:
+    """The start of the first of one symbol's ``bars`` that a backtest decided on, as
+    ``queries.SIGNAL_SYMBOLS`` finds it. None for all of them.
+
+    A run values its account at each decision, at the start of the bar where its symbols' bars
+    start on one grid. Where they do not it is when the bar was available, later than the run's
+    start, and the symbol's first bar decided on is the first to be available by then or after.
+    """
+    if first_valued_at is None:
+        return None
+    first = pd.Timestamp(first_valued_at)
+    if started_at is None or started_at >= first_valued_at:
+        return first
+    before = ts < first
+    available = bars[AVAILABLE_AT_COLUMN][before] if AVAILABLE_AT_COLUMN in bars else None
+    times = zip(*normalize_bar_times(ts[before], available, subscription), strict=True)
+    return next((start for start, available_at in times if available_at >= first), first)
 
 
 _RUN_BARS_INSERT_SQL = """INSERT INTO run_bars (
@@ -1727,7 +1779,7 @@ def save_signal_results(
             signal_series.index.max() if has_entry else exit_signal_series.index.max(),
             exit_signal_series.index.max() if has_exit else signal_series.index.max(),
         )
-        sig_count = 0
+        sig_count, saved_as = 0, None
 
         with get_conn() as conn:
             cur = conn.cursor()
@@ -1823,11 +1875,13 @@ def save_signal_results(
                     counts["run_bars"] = write_run_bars(
                         run_id, resolved_subscription, _input_bars(symbol_df), cur=cur
                     )
+                    saved_as = _saved_as(cur, run_id)
             cur.close()
 
         if store_bars:
             counts["signal_effects"] = _save_signal_effects(
                 run_id,
+                saved_as,
                 (resolved_subscription,),
                 {symbol: _input_bars(symbol_df)},
                 {"entry": {symbol: signal_series}, "exit": {symbol: exit_signal_series}},

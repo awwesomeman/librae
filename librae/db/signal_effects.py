@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 # ``signal_sides`` gives it.
 type Signals = tuple[str, str, int]
 
+_BY_QUARTER = ("count", "total", "squares", "bar", "places")
 _INSERT_EFFECTS = """
     INSERT INTO signal_effects
         (run_id, symbol, signal_type, side, bars_after,
@@ -34,21 +35,20 @@ _INSERT_DETAILS = """
         (run_id, symbol, signal_type, side, bars_after,
          first_signal_at, last_signal_at, crosses, ended, median, all_median, middle,
          range_low, range_high, range_signals, range_usual, range_beyond,
-         early, hour_starts, hour_count, hour_total, hour_squares, hour_together)
+         early, quarter_starts, quarter_count, quarter_total, quarter_squares, quarter_bar,
+         quarter_places)
     VALUES %s
 """
-_EFFECTS = """
+# In one statement, so that both are of the same measurement when the run is saved again.
+_SELECT = """
     SELECT bars_after, count, change, rises, mfe, mae, edge, change_error, edge_error, effective,
-           all_count, all_change, all_rises, all_mfe, all_mae, all_edge
-    FROM signal_effects
-    WHERE run_id = %s AND symbol = %s AND signal_type = %s AND side = %s
-    ORDER BY bars_after
-"""
-_DETAILS = """
-    SELECT bars_after, first_signal_at, last_signal_at, crosses, ended, median, all_median, middle,
+           all_count, all_change, all_rises, all_mfe, all_mae, all_edge,
+           first_signal_at, last_signal_at, crosses, ended, median, all_median, middle,
            range_low, range_high, range_signals, range_usual, range_beyond,
-           early, hour_starts, hour_count, hour_total, hour_squares, hour_together
-    FROM signal_effect_details
+           early, quarter_starts, quarter_count, quarter_total, quarter_squares, quarter_bar,
+           quarter_places
+    FROM signal_effects
+    LEFT JOIN signal_effect_details USING (run_id, symbol, signal_type, side, bars_after)
     WHERE run_id = %s AND symbol = %s AND signal_type = %s AND side = %s
     ORDER BY bars_after
 """
@@ -67,16 +67,14 @@ def write_signal_effects(
         for signals, effect in effects.items()
         for later, *row in effect.by_bars.itertuples()
     ]
-    details = [
+    psycopg2.extras.execute_values(cur, _INSERT_EFFECTS, rows, page_size=1000)
+    # A row can hold an entry per quarter of an hour of the run, so each is made and sent alone.
+    details = (
         (run_id, *signals, later, *_detail(found))
         for signals, effect in effects.items()
         for later, found in effect.at.items()
-    ]
-    if rows:
-        psycopg2.extras.execute_values(cur, _INSERT_EFFECTS, rows, page_size=1000)
-    if details:
-        # A row can hold an array of an entry per hour of the run, so each goes alone.
-        psycopg2.extras.execute_values(cur, _INSERT_DETAILS, details, page_size=1)
+    )
+    psycopg2.extras.execute_values(cur, _INSERT_DETAILS, details, page_size=1)
     return len(rows)
 
 
@@ -97,13 +95,13 @@ def load_signal_effect(
     """
     which = (run_id, symbol, signal_type, side)
     read = read or _read
-    rows = read(_EFFECTS, which)
+    rows = read(_SELECT, which)
     if rows.empty:
         return None
-    by_bars = rows.set_index("bars_after").rename_axis(None)
+    by_bars = rows.set_index("bars_after").rename_axis(None).loc[:, :"all_edge"]
     counts = [column for column in by_bars if column.endswith("count")]
     by_bars = by_bars.astype(float).astype(dict.fromkeys(counts, int))
-    details = read(_DETAILS, which).to_dict("records")
+    details = rows[rows["crosses"].notna()].to_dict("records")
     return SignalEffect(by_bars, {row["bars_after"]: _effect_at(row) for row in details})
 
 
@@ -120,7 +118,7 @@ def _scalar(value: Any) -> Any:
 
 
 def _detail(found: EffectAt) -> tuple:
-    shares, hours = found.shares, found.over_time
+    shares, quarters = found.shares, found.over_time
     return (
         *(None if ts is None else ts.to_pydatetime() for ts in (found.first, found.last)),
         found.crosses,
@@ -128,8 +126,8 @@ def _detail(found: EffectAt) -> tuple:
         *map(_scalar, (found.median, found.all_median, found.middle)),
         *(shares[name].tolist() for name in ("low", "high", "signals", "usual", "beyond")),
         found.early,
-        list(hours.index.to_pydatetime()),
-        *(hours[name].tolist() for name in ("count", "total", "squares", "together")),
+        list(quarters.index.to_pydatetime()),
+        *(quarters[name].tolist() for name in _BY_QUARTER),
     )
 
 
@@ -143,7 +141,6 @@ def _effect_at(row: Mapping[str, Any]) -> EffectAt:
     ends = (row["first_signal_at"], row["last_signal_at"])
     first, last = (None if pd.isna(ts) else times([ts])[0] for ts in ends)
     names = ("low", "high", "signals", "usual", "beyond")
-    hourly = ("count", "total", "squares", "together")
     return EffectAt(
         first=first,
         last=last,
@@ -155,6 +152,7 @@ def _effect_at(row: Mapping[str, Any]) -> EffectAt:
         shares=pd.DataFrame({name: row[f"range_{name}"] for name in names}),
         early=int(row["early"]),
         over_time=pd.DataFrame(
-            {name: row[f"hour_{name}"] for name in hourly}, index=times(row["hour_starts"])
+            {name: row[f"quarter_{name}"] for name in _BY_QUARTER},
+            index=times(row["quarter_starts"]),
         ),
     )

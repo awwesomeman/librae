@@ -264,6 +264,22 @@ def check_choices(cursor: object) -> None:
     trades = found()
     assert trades["median_held"] == 7 and trades["short"] and not trades["long"]
     assert trades["rolled"] and trades["since"] == pd.Timestamp("2026-03-04 04:00", tz="UTC")
+    # A start before the first point says that bars are decided on as they are available: the bar
+    # that is so at that point, and not the one before it, is the symbol's first.
+    bars = _read(cursor, "SELECT DISTINCT ts, available_at FROM run_bars WHERE run_id = %s", (RUN,))
+    bar = bars.sort_values("ts").iloc[10]
+    cursor.execute("DELETE FROM equity_curve WHERE run_id = %s AND ts > %s", (RUN, trades["since"]))
+    cursor.execute("UPDATE equity_curve SET ts = %s WHERE run_id = %s", (bar["available_at"], RUN))
+    for mode, start, since in (
+        ("backtest", bar["ts"], bar["ts"]),
+        ("backtest", bar["available_at"], bar["available_at"]),
+        ("sim", bar["ts"], bar["available_at"]),
+    ):
+        cursor.execute(
+            "UPDATE backtest_runs SET mode = %s, started_at = %s WHERE run_id = %s",
+            (mode, start, RUN),
+        )
+        assert found()["since"] == since
 
 
 def main() -> None:
