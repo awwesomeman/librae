@@ -117,7 +117,7 @@ def _account(kept: _Database, history: pd.DataFrame | None = None, run_id: str |
 def _same_trades(found: pd.DataFrame, expected: pd.DataFrame) -> None:
     order = ["exit_at", "symbol", "entry_at"]
     found, expected = (
-        trades.drop(columns=["run_id", "held_by"]).sort_values(order, ignore_index=True)
+        trades.drop(columns=["run_id", "held_by", "stretch"]).sort_values(order, ignore_index=True)
         for trades in (found, expected)
     )
     pd.testing.assert_frame_equal(found, expected, check_dtype=False)
@@ -179,7 +179,7 @@ def test_a_trade_names_the_run_that_closed_it_and_every_run_that_held_it() -> No
 
     [trade] = trades.to_dict("records")
     assert (trade["run_id"], trade["held_by"]) == (third, [first, second, third])
-    assert trade["entry_at"] == _hour(2) and trade["opening_price"] == trade["entry_price"]
+    assert trade["entry_at"] == _hour(2) and trade["stretch"].runs == (first, second, third)
     # The first run paid part of its financing; its position in PERP is held on, not left open.
     assert not _rows(sim.db.payments, [first]).empty
     assert (figures["left_open"], figures["left_open_pnl"]) == (0, 0)
@@ -210,11 +210,12 @@ def test_each_run_lists_its_own_exits_with_all_their_costs_and_financing() -> No
     )
 
 
-def test_excursions_of_a_trade_cover_the_bars_of_every_run_that_held_it() -> None:
-    options, polls = _ALL[_HELD]
+@pytest.mark.parametrize("scenario", [_HELD, _LONG])
+def test_excursions_of_a_trade_cover_the_bars_of_every_run_that_held_it(scenario) -> None:
+    options, polls = _ALL[scenario]
     bars = pd.DataFrame({"ts": pd.date_range(_hour(0), periods=9, freq="h")})
     bars = bars.assign(open=100.0, close=100.0, low=100.0, high=100.0)
-    # The trade is held from 02:00 to 06:00: worst in the second run, best in the third.
+    # The one held from 02:00 to 06:00 is worst off in the second run and best off in the third.
     bars.loc[3, "low"], bars.loc[5, "high"] = 60.0, 210.0
 
     def excursions(sim: _Sim) -> pd.DataFrame:

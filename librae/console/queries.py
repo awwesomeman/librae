@@ -749,6 +749,29 @@ def with_deployment_returns(
     return out
 
 
+@dataclass(frozen=True, eq=False)
+class Stretch:
+    """A time a position was held, from one of its entries to its next one or to an exit.
+
+    Its ``average`` entry price is the same all through, as an exit leaves it as it is. ``runs``
+    held the position, oldest first, and ``contract`` is a rolled series' at the end, None or NaN
+    for another symbol. ``before`` is the stretch the entry it starts with ended, None for the
+    position's first, and ``kept`` the share of the position after that entry it held before it.
+    """
+
+    symbol: str
+    side: str
+    runs: tuple[str, ...]
+    start: pd.Timestamp
+    start_price: float
+    end: pd.Timestamp
+    end_price: float
+    average: float
+    contract: object
+    before: Stretch | None
+    kept: float
+
+
 def pooled_trades(
     events: pd.DataFrame, financing: pd.DataFrame, runs: pd.DataFrame | None = None
 ) -> pd.DataFrame:
@@ -759,8 +782,9 @@ def pooled_trades(
     one run, before they are pooled: a position that a run took over from the one it continues
     is one trade with its original entry. ``run_id`` is the run that closed it, for a multi-leg
     trade the account's last with a fill, and ``held_by`` the runs that held it, oldest first.
-    ``opening_price`` is that of the fill that opened the trade, NaN when no run in ``events``
-    recorded it.
+    ``stretch`` is the last ``Stretch`` a single-leg trade was held over, from the position's
+    latest entry to the trade's exit, and leads to those before it. It is None when no run in
+    ``events`` recorded the fill that opened the position, as others may be missing too.
     """
     parts = []
     if not events.empty:
@@ -778,42 +802,24 @@ def pooled_trades(
                 parts.append(_with_fills(trades, rows, origin.index[origin == key]))
     if not parts:
         empty = closed_trades(events.iloc[:0], financing.iloc[:0])
-        return empty.assign(
-            entry_price=np.nan,
-            exit_price=np.nan,
-            contract=None,
-            run_id=None,
-            held_by=None,
-            opening_price=np.nan,
-        )
-    trades = pd.concat(parts, ignore_index=True)
-    opened = events[events["event_type"] == "open"].drop_duplicates(["symbol", "ts"], keep="last")
-    prices = pd.Series(
-        opened["price"].astype(float).to_numpy(),
-        index=[opened["symbol"], pd.to_datetime(opened["ts"], utc=True)],
-    )
-    keys = [trades["symbol"], pd.to_datetime(trades["entry_at"], utc=True)]
-    return trades.assign(opening_price=prices.reindex(pd.MultiIndex.from_arrays(keys)).to_numpy())
+        return empty.assign(run_id=None, held_by=None, stretch=None)
+    return pd.concat(parts, ignore_index=True)
 
 
 def _with_fills(trades: pd.DataFrame, events: pd.DataFrame, runs: pd.Index) -> pd.DataFrame:
     """One account's ``trades`` with the runs that closed and held each, and a single-leg trade's
-    average entry and exit fill price and contract. ``runs`` are the account's, in order.
+    last stretch. ``runs`` are the account's, in order.
 
     ``closed_trades`` keeps exits in event order, so an account's single-leg trades are its exits
-    without a group, one for one. A multi-leg trade has no one price and keeps NaN. ``contract``
-    is missing, None or NaN, where the symbol is not a rolled series.
+    without a group, one for one. A multi-leg trade has no one price to measure a move from and
+    keeps None.
     """
-    out = trades.assign(
-        entry_price=np.nan, exit_price=np.nan, contract=None, run_id=events["run_id"].iloc[-1]
-    )
-    exits = events[events["event_type"].isin(("reduce", "close")) & events["group_id"].isna()]
+    out = trades.assign(run_id=events["run_id"].iloc[-1], stretch=None)
+    ours = events["event_type"].isin(("reduce", "close")) & events["group_id"].isna()
+    exits = events[ours]
     single = out["group_id"].isna().to_numpy()
     if single.sum() != len(exits):
         raise ValueError("closed trades do not match the run's exit events")
-    out.loc[single, "entry_price"] = exits["entry_price"].astype(float).to_numpy()
-    out.loc[single, "exit_price"] = exits["price"].astype(float).to_numpy()
-    out.loc[single, "contract"] = exits["contract"].to_numpy()
     out.loc[single, "run_id"] = exits["run_id"].to_numpy()
     opened = events[events["event_type"] == "open"]
     openers = dict(
@@ -826,7 +832,47 @@ def _with_fills(trades: pd.DataFrame, events: pd.DataFrame, runs: pd.Index) -> p
             out["symbol"], out["entry_at"], out["run_id"], strict=True
         )
     ]
+    last = pd.Series(_last_stretches(events, runs), index=events.index, dtype=object)
+    out.loc[single, "stretch"] = last[ours].to_numpy()
     return out
+
+
+def _last_stretches(events: pd.DataFrame, runs: pd.Index) -> list[Stretch | None]:
+    """The ``Stretch`` each of one account's ``events`` ended, None for one that opens a position
+    and where the position's own opening is not among them."""
+    names = tuple(runs)
+    place = {run_id: number for number, run_id in enumerate(names)}
+    ended: list[Stretch | None] = []
+    # Of each symbol held: when it was opened, its latest entry, and the ``before`` and ``kept``
+    # of a stretch that starts there.
+    held: dict[str, tuple] = {}
+    for event in events.itertuples(index=False):
+        stretch = None
+        if event.event_type == "open":
+            held[event.symbol] = (event.ts, event, None, 1.0)
+        elif event.symbol in held and held[event.symbol][0] == event.entry_at:
+            opened_at, entry, before, kept = held[event.symbol]
+            stretch = Stretch(
+                symbol=event.symbol,
+                side=event.side,
+                runs=names[place[entry.run_id] : place[event.run_id] + 1],
+                start=entry.ts,
+                start_price=float(entry.price),
+                end=event.ts,
+                end_price=float(event.price),
+                average=float(entry.entry_price),
+                contract=event.contract,
+                before=before,
+                kept=kept,
+            )
+            if event.event_type == "add":
+                quantity = float(event.remaining_quantity)
+                share = 1 - float(event.fill_quantity) / quantity
+                held[event.symbol] = (opened_at, event, stretch, share)
+        if event.event_type == "close":
+            held.pop(event.symbol, None)
+        ended.append(stretch)
+    return ended
 
 
 def trade_stats(trades: pd.DataFrame) -> dict[str, float]:
@@ -851,80 +897,79 @@ def trade_stats(trades: pd.DataFrame) -> dict[str, float]:
     }
 
 
-# What a trade's bars say of it: how many there are, how many stored versions they have, and the
-# lowest and highest price that counts. Inside a bar the order of prices is unknown, so a bar
-# holding the entry fill counts only its close, the one price known to follow the fill, and a bar
-# holding the exit fill only its open; one holding both adds nothing to the fills.
+# What a stretch's bars say of it: how many there are, how many stored versions they have, and
+# the lowest and highest price that counts. Inside a bar the order of prices is unknown, so a bar
+# holding the fill it starts with counts only its close, the one price known to follow the fill,
+# and a bar holding the fill it ends with only its open; one holding both adds nothing to them.
 _HELD_PRICES = """count(DISTINCT ts) AS bars, count(*) AS versions,
-        min(CASE WHEN ts > t.entry_at OR (ts = t.entry_at AND open = t.opening_price)
+        min(CASE WHEN ts > t.start_at OR (ts = t.start_at AND open = t.start_price)
                  THEN CASE WHEN ts <= t.whole_to THEN low ELSE open END
                  WHEN ts <= t.whole_to THEN close END) AS low,
-        max(CASE WHEN ts > t.entry_at OR (ts = t.entry_at AND open = t.opening_price)
+        max(CASE WHEN ts > t.start_at OR (ts = t.start_at AND open = t.start_price)
                  THEN CASE WHEN ts <= t.whole_to THEN high ELSE open END
                  WHEN ts <= t.whole_to THEN close END) AS high"""
 _HELD_BARS = """FROM run_bars
         WHERE run_id = t.run_id AND symbol = t.symbol AND ts >= t.since AND ts <= t.until"""
 
-# Each closed trade's lowest and highest price while held, from its run's stored bars at their
-# last version, as RUN_BARS reads them. A fill at a bar's open, as a market order on the next bar
-# is, leaves that bar whole. Backtest and sim stamp every fill with its bar's start, a limit or
-# stop reached inside the bar included: an opening fill's price tells the two apart, and an exit's
-# bar counts only its open either way. Bars of a rolled series count whole up to its switch, as an
-# exit there trades the expiring contract and the bar is the next one's. This is the library's
-# ``compute_trade_lifecycle_outcomes`` for one exit. ``bars`` counts the stored bars the trade's
-# span touched: none means the run stored no bars there, not a quiet market. The parameters are
-# ``excursion_params``'s.
+# The lowest and highest price over each ``Stretch`` of closed trades, from its runs' stored bars
+# at their last version, as RUN_BARS reads them. A fill at a bar's open, as a market order on the
+# next bar is, leaves that bar whole. Backtest and sim stamp every fill with its bar's start, a
+# limit or stop reached inside the bar included: the price of the fill it starts with tells the
+# two apart, and the bar it ends in counts only its open either way. Bars of a rolled series count
+# whole up to its switch, as an exit there trades the expiring contract and the bar is the next
+# one's. ``bars`` counts the stored bars the stretch touched: none means the run stored no bars
+# there, not a quiet market. The parameters are ``excursion_params``'s.
 #
-# A long run's trades hold millions of bars, so each bar must cost little. ``once`` reads a trade's
-# bars from the (run_id, symbol, ts, available_at, prices) index alone, in its order: no table
-# page, no sort. That index lacks ``observed_at``, which says what version is the last, so only a
-# trade with a bar of several versions reads its bars again, from the table, in ``last``. The
-# bounds are worked out in ``held``, once per trade and not per bar.
+# A long run's trades hold millions of bars, so each bar must cost little. ``once`` reads a
+# stretch's bars from the (run_id, symbol, ts, available_at, prices) index alone, in its order: no
+# table page, no sort. That index lacks ``observed_at``, which says what version is the last, so
+# only a stretch with a bar of several versions reads its bars again, from the table, in ``last``.
+# The bounds are worked out in ``held``, once per stretch and not per bar.
 #
-# The bars a trade was filled in are looked up in ``filled``, as a bar can be shorter than the
+# The bars its two fills fell in are looked up in ``filled``, as a bar can be shorter than the
 # run's bar length: a session's last one ends with it, and the next session's first can start
-# sooner than that length after it. ``entry_bar`` is the last to start by the entry and
-# ``exit_bar`` by the exit. The bar before the exit's has ended whatever its length, so
-# ``whole_to``, the last start of a bar known to have ended by the exit, is just before
-# ``exit_bar``, or a bar length before the exit where that bar had ended too. Where several runs
-# held a trade each stored only the bars of its own time, so it goes by the latest any has. No
-# bar is shorter than a minute, so minute bars, whose runs have the most trades, need no look.
+# sooner than that length after it. ``start_bar`` is the last to start by the first fill and
+# ``end_bar`` by the second. The bar before the latter has ended whatever its length, so
+# ``whole_to``, the last start of a bar known to have ended by then, is just before ``end_bar``,
+# or a bar length before the fill where that bar had ended too. Where several runs held the
+# position each stored only the bars of its own time, so it goes by the latest any has. No bar is
+# shorter than a minute, so minute bars, whose runs have the most trades, need no look.
 TRADE_EXCURSIONS = f"""
     WITH asked AS MATERIALIZED (
-      SELECT trade, run_id, symbol, opening_price, switched, make_interval(secs => step) AS length,
-        to_timestamp(entry_s) AS entry_at, to_timestamp(exit_s) AS exit_at
+      SELECT stretch, run_id, symbol, start_price, switched, make_interval(secs => step) AS length,
+        to_timestamp(start_s) AS start_at, to_timestamp(end_s) AS end_at
       FROM unnest(%s::int[], %s::int[], %s::float8[], %s::float8[], %s::float8[], %s::bool[])
-        AS t(trade, series, entry_s, exit_s, opening_price, switched)
+        AS t(stretch, series, start_s, end_s, start_price, switched)
       JOIN unnest(%s::text[], %s::text[], %s::int[]) WITH ORDINALITY
         AS s(run_id, symbol, step, series) USING (series)
     ), filled AS MATERIALIZED (
-      SELECT a.*, max(entry.ts) OVER (PARTITION BY trade) AS entry_bar,
-        max(leaving.ts) OVER (PARTITION BY trade) AS exit_bar
+      SELECT a.*, max(starting.ts) OVER (PARTITION BY stretch) AS start_bar,
+        max(ending.ts) OVER (PARTITION BY stretch) AS end_bar
       FROM asked a
       LEFT JOIN LATERAL (
         SELECT ts FROM run_bars
         WHERE run_id = a.run_id AND symbol = a.symbol
           AND a.length > interval '1 minute'
-          AND ts > a.entry_at - a.length AND ts <= a.entry_at
+          AND ts > a.start_at - a.length AND ts <= a.start_at
         ORDER BY ts DESC LIMIT 1
-      ) entry ON true
+      ) starting ON true
       LEFT JOIN LATERAL (
         SELECT ts FROM run_bars
         WHERE run_id = a.run_id AND symbol = a.symbol AND NOT a.switched
           AND a.length > interval '1 minute'
-          AND ts > a.exit_at - a.length AND ts <= a.exit_at
+          AND ts > a.end_at - a.length AND ts <= a.end_at
         ORDER BY ts DESC LIMIT 1
-      ) leaving ON true
+      ) ending ON true
     ), held AS MATERIALIZED (
-      SELECT trade, run_id, symbol, opening_price, entry_at,
-        COALESCE(entry_bar, entry_at - length + interval '1 microsecond') AS since,
-        exit_at - CASE WHEN switched THEN interval '1 microsecond' ELSE interval '0' END AS until,
-        CASE WHEN switched THEN exit_at - interval '1 microsecond'
-             ELSE GREATEST(exit_at - length, exit_bar - interval '1 microsecond')
+      SELECT stretch, run_id, symbol, start_price, start_at,
+        COALESCE(start_bar, start_at - length + interval '1 microsecond') AS since,
+        end_at - CASE WHEN switched THEN interval '1 microsecond' ELSE interval '0' END AS until,
+        CASE WHEN switched THEN end_at - interval '1 microsecond'
+             ELSE GREATEST(end_at - length, end_bar - interval '1 microsecond')
              END AS whole_to
       FROM filled
     )
-    SELECT t.trade, once.bars,
+    SELECT t.stretch, once.bars,
       CASE WHEN once.versions > once.bars THEN last.low ELSE once.low END AS low,
       CASE WHEN once.versions > once.bars THEN last.high ELSE once.high END AS high
     FROM held t
@@ -958,48 +1003,65 @@ RUN_TIMEFRAMES = """
 MAX_EXCURSION_BARS = 6_000_000
 
 
+def _stretches(trades: pd.DataFrame) -> list[Stretch]:
+    """Every ``Stretch`` of ``pooled_trades`` rows once, each after the one before it.
+
+    The exits of one position share those up to its last entry before them.
+    """
+    found: dict[Stretch, None] = {}
+    for stretch in trades["stretch"].dropna():
+        chain = []
+        while stretch is not None and stretch not in found:
+            chain.append(stretch)
+            stretch = stretch.before
+        found.update(dict.fromkeys(reversed(chain)))
+    return list(found)
+
+
 def excursion_params(trades: pd.DataFrame, timeframes: pd.DataFrame) -> tuple[tuple | None, int]:
-    """``TRADE_EXCURSIONS``'s parameters for ``pooled_trades`` rows with a single symbol.
+    """``TRADE_EXCURSIONS``'s parameters for the stretches of ``pooled_trades`` rows.
 
-    Parallel arrays, first one entry per trade: its index, its series, its entry and exit time in
-    epoch seconds, the price of the fill that opened it and whether the exit time is a switch of
-    contract. Then one entry per series, counted from one: a run, a symbol and the run's bar
-    length in seconds. Thousands of trades share a few series and are sent to the server on every
-    first read, so each names its own by number.
+    Parallel arrays, first one entry per stretch: its place in ``_stretches``, its series, its
+    start and end in epoch seconds, the price of the fill it starts with and whether its end is a
+    switch of contract. Then one entry per series, counted from one: a run, a symbol and the run's
+    bar length in seconds. Thousands of stretches share a few series and are sent to the server on
+    every first read, so each names its own by number.
 
-    A trade held by several runs has an entry for each, as each stored the bars of its own time.
-    ``timeframes`` is ``RUN_TIMEFRAMES``. Also returns how many bar lengths the trades are held
-    for, to hold against ``MAX_EXCURSION_BARS``; the parameters are None with no trade to read.
+    A stretch held by several runs has an entry for each, as each stored the bars of its own time.
+    ``timeframes`` is ``RUN_TIMEFRAMES``. Also returns how many bar lengths the stretches last, to
+    hold against ``MAX_EXCURSION_BARS``; the parameters are None with none to read.
     """
     steps = {
         row.run_id: bucket_seconds(row.timeframe) for row in timeframes.itertuples(index=False)
     }
-    single = trades[trades["entry_price"].notna()].explode("held_by")
-    single = single[single["held_by"].isin(steps)]
-    if single.empty:
+    columns = ["symbol", "runs", "start", "end", "start_price", "contract"]
+    rows = [[getattr(stretch, name) for name in columns] for stretch in _stretches(trades)]
+    held = pd.DataFrame(rows, columns=columns).explode("runs")
+    held = held[held["runs"].isin(steps)]
+    if held.empty:
         return None, 0
-    step = single["held_by"].map(steps).astype(int)
-    entry_at = pd.to_datetime(single["entry_at"], utc=True)
-    exit_at = pd.to_datetime(single["exit_at"], utc=True)
+    step = held["runs"].map(steps).astype(int)
+    start = pd.to_datetime(held["start"], utc=True)
+    end = pd.to_datetime(held["end"], utc=True)
     switch = pd.Series(
         [
-            contract_end(contract, start, end) if isinstance(contract, str) else None
-            for contract, start, end in zip(single["contract"], entry_at, exit_at, strict=True)
+            contract_end(contract, since, until) if isinstance(contract, str) else None
+            for contract, since, until in zip(held["contract"], start, end, strict=True)
         ],
-        index=single.index,
-        dtype=entry_at.dtype,
+        index=held.index,
+        dtype=start.dtype,
     )
-    exit_at = switch.fillna(exit_at)
-    lengths = (exit_at - entry_at).dt.total_seconds() / step + 2
-    bars = int(lengths[~single.index.duplicated()].sum())
-    names = pd.MultiIndex.from_arrays([single["held_by"].astype(str), single["symbol"].astype(str)])
+    end = switch.fillna(end)
+    lengths = (end - start).dt.total_seconds() / step + 2
+    bars = int(lengths[~held.index.duplicated()].sum())
+    names = pd.MultiIndex.from_arrays([held["runs"].astype(str), held["symbol"].astype(str)])
     series, distinct = names.factorize()
     return (
-        [int(i) for i in single.index],
+        [int(i) for i in held.index],
         (series + 1).tolist(),
-        [at.timestamp() for at in entry_at],
-        [at.timestamp() for at in exit_at],
-        single["opening_price"].tolist(),
+        [at.timestamp() for at in start],
+        [at.timestamp() for at in end],
+        held["start_price"].tolist(),
         switch.notna().tolist(),
         distinct.get_level_values(0).tolist(),
         distinct.get_level_values(1).tolist(),
@@ -1008,26 +1070,48 @@ def excursion_params(trades: pd.DataFrame, timeframes: pd.DataFrame) -> tuple[tu
 
 
 def with_excursions(trades: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
-    """``trades`` with ``mae`` and ``mfe``: the worst move against and best move for each, held.
+    """``trades`` with ``mae`` and ``mfe``: the largest open loss and open profit of each, held.
 
-    Both are fractions of the entry price, from the lowest and highest price of
-    ``TRADE_EXCURSIONS`` ``rows`` and the two fills; a long's adverse move is down and a
-    short's up. A trade without stored bars, or not in ``rows``, has neither.
+    Open P&L is that of the quantity the trade closed, as much of it as was held at the time, at
+    the average entry price of the time and before costs. Both are fractions of the trade's entry
+    notional, what its net return is a fraction of. P&L that other exits of the position realized
+    is in neither, as each is a trade of its own. For a trade of one entry they are the worst and
+    best price's distance from it, as a fraction of it.
+
+    An entry leaves a share ``kept`` of the position to what was held before, and an exit closes
+    every part of it alike. So the largest loss up to an entry, per unit held, counts for ``kept``
+    of itself after it. ``rows`` is ``TRADE_EXCURSIONS``'s; the fills count as well. A trade with a
+    stretch without stored bars, or not in ``rows``, has neither figure.
     """
     out = trades.assign(mae=np.nan, mfe=np.nan)
     seen = rows[rows["bars"] > 0].astype({"low": float, "high": float})
-    if seen.empty:
-        return out
-    seen = seen.groupby("trade").agg({"low": "min", "high": "max"})
-    at = out.index.intersection(seen.index)
-    entry = out.loc[at, "entry_price"].astype(float)
-    fills = out.loc[at, ["entry_price", "exit_price"]].astype(float)
-    low = pd.concat([seen.loc[at, "low"], fills], axis=1).min(axis=1)
-    high = pd.concat([seen.loc[at, "high"], fills], axis=1).max(axis=1)
-    long = out.loc[at, "side"] != "short"
-    base = entry.where(entry > 0)
-    out.loc[at, "mae"] = (entry - low).where(long, high - entry) / base
-    out.loc[at, "mfe"] = (high - entry).where(long, entry - low) / base
+    lowest, highest = (
+        getattr(seen.groupby("stretch")[name], pick)().to_dict()
+        for name, pick in (("low", "min"), ("high", "max"))
+    )
+    # The largest loss and profit up to a stretch's end, in price per unit held then.
+    largest: dict[Stretch, tuple[float, float]] = {}
+    for number, stretch in enumerate(_stretches(trades)):
+        before = stretch.before
+        if number not in lowest or (before is not None and before not in largest):
+            continue
+        fills = stretch.start_price, stretch.end_price
+        low, high = np.fmin(min(fills), lowest[number]), np.fmax(max(fills), highest[number])
+        loss, profit = stretch.average - low, high - stretch.average
+        if stretch.side == "short":
+            loss, profit = profit, loss
+        if before is not None:
+            earlier = largest[before]
+            loss = max(loss, stretch.kept * earlier[0])
+            profit = max(profit, stretch.kept * earlier[1])
+        largest[stretch] = loss, profit
+    measured = {
+        index: tuple(moved / stretch.average for moved in largest[stretch])
+        for index, stretch in trades["stretch"].dropna().items()
+        if stretch in largest and stretch.average > 0
+    }
+    if measured:
+        out.loc[list(measured), ["mae", "mfe"]] = list(measured.values())
     return out
 
 

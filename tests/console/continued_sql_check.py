@@ -17,7 +17,14 @@ import pandas as pd
 import psycopg2
 from librae.console import queries
 
-from tests.trade_excursion_contract import SESSION_BARS, SESSION_CASES, session_time
+from tests.trade_excursion_contract import (
+    HOURS,
+    RESIZED_CASES,
+    SESSION_BARS,
+    SESSION_CASES,
+    position_events,
+    session_time,
+)
 
 OLD, MID, NEW, ALONE, ITSELF, LEFT, RIGHT = RUNS = tuple(
     f"continued-sql-check-{name}"
@@ -222,52 +229,76 @@ def check_long_run(cursor: object) -> None:
     assert 0.28 < result["period_sharpe"] < 0.32
 
 
-def check_excursions(cursor: object) -> None:
-    """Trades over a session that ends in a short bar, held by one run and by two."""
-    names, bars = ["continued-sql-check-day", "continued-sql-check-night"], SESSION_BARS
-    night = bars["ts"] >= session_time("15:00")
-    stored = {names[0]: bars, names[1]: bars[night]}
-    for run, own in stored.items():
-        cursor.execute(
-            "INSERT INTO backtest_runs (run_id, strategy_name, symbols, timeframe, mode,"
-            " primary_subscriptions, started_at) VALUES (%s, %s, '[\"A\"]', 'H4', 'sim', '[]', %s)",
-            (run, run, bars["ts"].iloc[0]),
-        )
-        cursor.executemany(
-            "INSERT INTO run_bars (ts, run_id, symbol, timeframe, calendar_id, session_mode,"
-            " data_source, instrument_type, available_at, open, high, low, close) VALUES"
-            " (%s, %s, 'A', 'H4', 'XTAIFEX', 'extended', 'test', 'contract_monthly', %s, %s, %s, %s, %s)",
-            [
-                (bar.ts, run, bar.ts, bar.open, bar.high, bar.low, bar.close)
-                for bar in own.itertuples()
-            ],
-        )
-    cases = [case.values for case in SESSION_CASES]
-    trades = pd.DataFrame(
-        {
-            "side": "long",
-            "entry_price": [entry[1] for entry, *_ in cases],
-            "exit_price": [exit_[1] for _, exit_, *_ in cases],
-        }
+def _store_bars(cursor: object, run: str, timeframe: str, bars: dict[str, pd.DataFrame]) -> None:
+    """A run and the ``bars`` it stored of each symbol."""
+    cursor.execute(
+        "INSERT INTO backtest_runs (run_id, strategy_name, symbols, timeframe, mode,"
+        " primary_subscriptions, started_at) VALUES (%s, %s, '[\"A\"]', %s, 'sim', '[]', now())",
+        (run, run, timeframe),
     )
-    for held_by in (1, 2):
-        each = [number for number in range(len(cases)) for _ in range(held_by)]
-        params = (
-            each,
-            [*range(1, held_by + 1)] * len(cases),
-            [session_time(cases[number][0][0]).timestamp() for number in each],
-            [session_time(cases[number][1][0]).timestamp() for number in each],
-            [cases[number][0][1] for number in each],
-            [False] * len(each),
-            names[:held_by],
-            ["A"] * held_by,
-            [4 * 3600] * held_by,
-        )
-        cursor.execute(queries.TRADE_EXCURSIONS, params)
-        found = pd.DataFrame(cursor.fetchall(), columns=["trade", "bars", "low", "high"])
-        out = queries.with_excursions(trades, found)
-        wanted = pd.DataFrame([case[2:] for case in cases], columns=["mfe", "mae"]) / 100
-        pd.testing.assert_frame_equal(out[["mfe", "mae"]], wanted)
+    cursor.executemany(
+        "INSERT INTO run_bars (ts, run_id, symbol, timeframe, calendar_id, session_mode,"
+        " data_source, instrument_type, available_at, open, high, low, close) VALUES"
+        " (%s, %s, %s, %s, 'XTAIFEX', 'extended', 'test', 'contract_monthly', %s, %s, %s, %s, %s)",
+        [
+            (bar.ts, run, symbol, timeframe, bar.ts, bar.open, bar.high, bar.low, bar.close)
+            for symbol, own in bars.items()
+            for bar in own.itertuples()
+        ],
+    )
+
+
+def _read_excursions(cursor: object, positions: list[pd.DataFrame], runs: list[str]) -> list:
+    """The MAE and MFE of each exit of one account's ``positions``, as Performance reads them."""
+    events = pd.concat(positions, ignore_index=True)
+    trades = queries.pooled_trades(
+        events, pd.DataFrame(), pd.DataFrame({"origin": runs[0]}, index=runs)
+    )
+    cursor.execute(queries.RUN_TIMEFRAMES, (runs,))
+    timeframes = pd.DataFrame(cursor.fetchall(), columns=["run_id", "timeframe"])
+    params, _ = queries.excursion_params(trades, timeframes)
+    cursor.execute(queries.TRADE_EXCURSIONS, params)
+    rows = pd.DataFrame(cursor.fetchall(), columns=["stretch", "bars", "low", "high"])
+    # By position, and then in the order of its exits.
+    trades = queries.with_excursions(trades, rows).sort_values("symbol", kind="stable")
+    return trades[["mae", "mfe"]].to_numpy().tolist()
+
+
+def check_excursions(cursor: object) -> None:
+    """Trades over a session that ends in a short bar, held by one run and by two, and trades of
+    positions added to and reduced."""
+    day, night, resized = (f"continued-sql-check-{name}" for name in ("day", "night", "resized"))
+    cases = [case.values for case in SESSION_CASES]
+    symbols = [f"S{number}" for number in range(len(cases))]
+    late = SESSION_BARS[SESSION_BARS["ts"] >= session_time("15:00")]
+    _store_bars(cursor, day, "H4", dict.fromkeys(symbols, SESSION_BARS))
+    _store_bars(cursor, night, "H4", dict.fromkeys(symbols, late))
+    wanted = [[mae / 100, mfe / 100] for *_, mfe, mae in cases]
+    for runs in ([day], [day, night]):
+        positions = [
+            position_events(
+                [
+                    (session_time(entry[0]), "open", 1, entry[1], day),
+                    (session_time(exit_[0]), "close", 1, exit_[1], runs[-1]),
+                ],
+                symbol=symbol,
+            )
+            for symbol, (entry, exit_, *_) in zip(symbols, cases, strict=True)
+        ]
+        found = _read_excursions(cursor, positions, runs)
+        pd.testing.assert_frame_equal(pd.DataFrame(found), pd.DataFrame(wanted))
+
+    bars, positions, wanted = {}, [], []
+    for number, case in enumerate(RESIZED_CASES):
+        fills, rows, exits = case.values
+        symbol = f"R{number}"
+        bars[symbol] = pd.DataFrame(rows, columns=["open", "high", "low", "close"], dtype=float)
+        bars[symbol]["ts"] = HOURS[: len(rows)]
+        positions.append(position_events([(*fill, resized) for fill in fills], symbol=symbol))
+        wanted += [[loss / value, profit / value] for loss, profit, value in exits]
+    _store_bars(cursor, resized, "H1", bars)
+    found = _read_excursions(cursor, positions, [resized])
+    pd.testing.assert_frame_equal(pd.DataFrame(found), pd.DataFrame(wanted))
 
 
 def main() -> None:
@@ -282,7 +313,7 @@ def main() -> None:
             check_long_run(cursor)
             print("a long run is read day by day")
             check_excursions(cursor)
-            print("a trade's excursions go by the bars stored")
+            print("a trade's excursions go by the bars stored and the quantity held")
     finally:
         connection.rollback()
         connection.close()

@@ -633,7 +633,7 @@ def test_trade_excursions_chart_each_trades_mae_against_its_return_after_the_pag
     assert not app.exception
     # The slow read of every trade's bars comes last, so the rest of the page draws first.
     headings = [e.proto.body for e in app.get("html") if "section-heading" in e.proto.body]
-    assert ">MAE / MFE<" in headings[-1] and "Worst and best price move" in headings[-1]
+    assert ">MAE / MFE<" in headings[-1] and "open loss and open profit" in headings[-1]
     assert any(">Trade returns<" in h for h in headings[:-1])
     figures = [json.loads(c.proto.spec)["data"] for c in app.get("plotly_chart")]
     (scatter,) = [data for data in figures if data[0]["type"] == "scattergl"]

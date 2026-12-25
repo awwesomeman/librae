@@ -338,25 +338,36 @@ trades: a backtest's whole run, or a deployment's runs, under Deployment P&L.
 With fewer than five distinct returns its bars are narrow and its axis includes
 zero, so a single trade does not fill the chart.
 
-The MAE / MFE section, at the end of Performance, rests on each
-single-leg closed trade's maximum adverse and favourable excursion: MAE is the
-worst move against the trade while held and MFE the best move for it, as
-fractions of its average entry price, from the run's stored bars at their last
-version and the two fills (`queries.TRADE_EXCURSIONS`, one index range read per
-trade, and a second from the table only where a bar was stored in several
-versions). Inside a bar the order of prices is unknown, so a bar holding the entry
-fill counts only its close, one holding the exit fill only its open, and one
-holding both nothing but the fills; an entry at a bar's open, as a market order
-on the next bar is, leaves that bar whole. Which bars those are goes by the bars stored, as
-a session's last bar can be shorter than the others. Backtest and sim stamp a limit or stop
-reached inside a bar with the bar's start too, so an entry is at the open only
-when its fill price is the bar's open. A trade of a rolled series ends at its
+The MAE / MFE section, at the end of Performance, rests on each single-leg closed
+trade's maximum adverse and favourable excursion: its largest open loss and largest
+open profit while held, as fractions of its entry value, the average entry price times the
+quantity closed, as
+[TradingView](https://www.tradingview.com/pine-script-docs/concepts/strategies/) defines
+them. The trade's return is a fraction of the same value. For a position opened once they are
+the worst and best price's distance from the entry price.
+
+Every exit is a trade of its own, so what others of the position realized is in neither
+figure. Where a position was added to, open P&L goes by the quantity and the average
+entry price of the time: for a unit bought at 100 that falls to 90 and one added at 110, the
+loss before the addition is 10 of an entry value of 210. An exit closes each entry's
+units in proportion, as the average entry price does. `compute_trade_lifecycle_outcomes()`
+follows the same rule for a position opened once. For one added to it reports the largest
+move as a percent of the average entry price of the time, whatever the quantity.
+
+Prices come from the run's stored bars at their last version and the fills
+(`queries.TRADE_EXCURSIONS`, one index range read per time between two entries or up to an
+exit, and a second from the table only where a bar was stored in several versions). Inside a
+bar the order of prices is unknown, so a bar holding an entry counts only its open for the
+time before it and only its close for the time after, and a bar holding the exit only its
+open. A bar holding both ends of such a time adds nothing to the fills, and an entry at a
+bar's open, as a market order on the next bar is, leaves that bar whole. Which bars those are
+goes by the bars stored, as a session's last bar can be shorter than the others. Backtest and
+sim stamp a limit or stop reached inside a bar with the bar's start too, so an entry is at the
+open only when its fill price is the bar's open. A trade of a rolled series ends at its
 contract's last bar: an exit on the switch bar trades the expiring contract, and
-that bar's prices are the next one's. `compute_trade_lifecycle_outcomes()`
-follows the same rule for a position opened once. Where one was added to, the console measures
-the whole trade from its final average entry price, the time before the addition included; the
-library measures that time from the entry price of then, so the two differ: the
-console's MAE is larger after adding to a winner and smaller after averaging down. A multi-leg trade, or one with no stored bars, has
+that bar's prices are the next one's.
+
+A multi-leg trade, or one with no stored bars for part of the time it was held, has
 none: the section gives the reason in place of figures where every trade has several legs
 or no bar is stored. Its tiles are Avg MAE, Worst MAE, Avg MFE and Edge ratio, average MFE over average
 MAE with both in its hover; unlike Faith's e-ratio it is not normalized by

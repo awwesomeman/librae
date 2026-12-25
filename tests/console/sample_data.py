@@ -233,43 +233,43 @@ def event_page(events: pd.DataFrame, sql: str, params: tuple) -> pd.DataFrame:
 def trade_excursions(params: tuple, bars_of) -> pd.DataFrame:
     """``TRADE_EXCURSIONS`` over the bars ``bars_of(run_id, symbol, start, end)`` returns.
 
-    A bar wholly inside the trade counts its low and high, one holding the entry its close, one
-    holding the exit its open, one holding both nothing, as the SQL's CASE does. The switch bar
-    a contract's last trade exits on is not one of its bars.
+    A bar wholly inside the stretch counts its low and high, one holding the fill it starts with
+    its close, one holding the fill it ends with its open, one holding both nothing, as the SQL's
+    CASE does. The switch bar a contract's last trade exits on is not one of its bars.
 
-    The bar holding a fill is the last to start by then in any of the trade's runs, and the one
-    before the exit's has ended, whatever the run's bar length.
+    The bar holding a fill is the last to start by then in any of the stretch's runs, and the one
+    before the last has ended, whatever the run's bar length.
     """
     rows = []
     named = list(zip(*params[6:], strict=True))
 
-    def filled_in(trade: int, at: pd.Timestamp) -> pd.Timestamp:
+    def filled_in(stretch: int, at: pd.Timestamp) -> pd.Timestamp:
         """The start of the bar holding ``at``; NaT where none is stored."""
         found = [pd.NaT]
         for other, series in zip(params[0], params[1], strict=True):
             run_id, symbol, seconds = named[series - 1]
-            if other == trade:
+            if other == stretch:
                 since = at - pd.Timedelta(seconds=seconds)
                 starts = bars_of(run_id, symbol, since, at)["ts"]
                 found.append(starts[(starts > since) & (starts <= at)].max())
         return pd.Series(found, dtype="datetime64[ns, UTC]").max()
 
-    for trade, series, entry_s, exit_s, price, switched in zip(*params[:6], strict=True):
+    for stretch, series, start_s, end_s, price, switched in zip(*params[:6], strict=True):
         run_id, symbol, seconds = named[series - 1]
-        entry_at, exit_at = (pd.Timestamp(at, unit="s", tz="UTC") for at in (entry_s, exit_s))
+        start_at, end_at = (pd.Timestamp(at, unit="s", tz="UTC") for at in (start_s, end_s))
         step = pd.Timedelta(seconds=seconds)
-        bars = bars_of(run_id, symbol, entry_at - step, exit_at)
-        entry_bar, exit_bar = (filled_in(trade, at) for at in (entry_at, exit_at))
-        since = entry_at if pd.isna(entry_bar) else entry_bar
-        bars = bars[(bars["ts"] >= since) & (bars["ts"] <= exit_at)]
-        bars = bars[~(switched & (bars["ts"] == exit_at))]
-        from_open = (bars["ts"] > entry_at) | ((bars["ts"] == entry_at) & (bars["open"] == price))
-        to_close = switched | (bars["ts"] + step <= exit_at) | (bars["ts"] < exit_bar)
+        bars = bars_of(run_id, symbol, start_at - step, end_at)
+        start_bar, end_bar = (filled_in(stretch, at) for at in (start_at, end_at))
+        since = start_at if pd.isna(start_bar) else start_bar
+        bars = bars[(bars["ts"] >= since) & (bars["ts"] <= end_at)]
+        bars = bars[~(switched & (bars["ts"] == end_at))]
+        from_open = (bars["ts"] > start_at) | ((bars["ts"] == start_at) & (bars["open"] == price))
+        to_close = switched | (bars["ts"] + step <= end_at) | (bars["ts"] < end_bar)
         whole, first, last = from_open & to_close, ~from_open & to_close, from_open & ~to_close
         lows = pd.concat([bars["low"][whole], bars["close"][first], bars["open"][last]])
         highs = pd.concat([bars["high"][whole], bars["close"][first], bars["open"][last]])
-        rows.append((trade, len(bars), lows.min(), highs.max()))
-    return pd.DataFrame(rows, columns=["trade", "bars", "low", "high"])
+        rows.append((stretch, len(bars), lows.min(), highs.max()))
+    return pd.DataFrame(rows, columns=["stretch", "bars", "low", "high"])
 
 
 def bar_buckets(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
@@ -606,8 +606,7 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
     frame = query(sql, params)
     if sql == queries.TRADE_EVENTS and params[1] == "USD-main":
         earlier = "run-trend-2" if "run-trend-2" in params[0] else "first"
-        # Each trade fills at the open of the bars it spans, so its excursions are the bars',
-        # except the first's, which counts its close: these rows hold no opening fill.
+        # Each trade fills at the open of the bars it spans, so its excursions are the bars'.
         opens = query(queries.RUN_BARS_BETWEEN, ("run-trend", "BTCUSDT", days[0], end))
         opens = opens.set_index("ts")["open"]
         closes = (
@@ -623,10 +622,14 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
             )
         )
         closes["notional"] = closes["price"] * closes["fill_quantity"]
-        held = closes.iloc[[2]].assign(
-            event_type="open", entry_at=days[3], realized_pnl=0.0, remaining_quantity=0.2
+        # Each run opened the trades it closed, and the last bought once more.
+        opened = closes.assign(ts=closes["entry_at"], price=closes["entry_price"])
+        held = closes.iloc[[2]].assign(entry_at=days[3])
+        opened = pd.concat([opened, held]).assign(
+            event_type="open", realized_pnl=0.0, remaining_quantity=0.2
         )
-        rows = pd.concat([closes, held], ignore_index=True)
+        rows = pd.concat([closes, opened], ignore_index=True)
+        rows = rows.sort_values(["ts", "event_type"], kind="stable", ignore_index=True)
         return rows[rows["run_id"].isin(params[0])]
     if long is not None:
         frame = pd.concat([frame, long], ignore_index=True)

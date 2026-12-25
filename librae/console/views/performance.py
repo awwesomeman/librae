@@ -50,7 +50,7 @@ _PROFIT_FACTOR = ui.tip(
 
 _TRADE_SHARPE = "Mean ÷ standard deviation of trade returns"
 _PER_TRADE_RETURNS = "Net return per closed trade, not annualized"
-_MAE = "% of the final average entry price, from stored bars' highs and lows"
+_MAE = "% of entry value; stored highs and lows against the average entry price at the time"
 
 
 def _trade_t(kpi: dict) -> str:
@@ -287,7 +287,7 @@ def _excursions(trades: pd.DataFrame) -> tuple[pd.DataFrame, str]:
     return queries.with_excursions(trades, rows), ""
 
 
-_NO_EXCURSIONS = pd.DataFrame(columns=["trade", "bars", "low", "high"])
+_NO_EXCURSIONS = pd.DataFrame(columns=["stretch", "bars", "low", "high"])
 
 
 def _trade_figures(
@@ -747,9 +747,9 @@ def _trade_excursions(selected: common.Selection) -> None:
     run_ids, what, runs = scope
     account_id = selected.account_id
     note = ui.tip(
-        "Worst and best price move while each closed trade was held",
+        "Largest open loss and open profit of each closed trade while held",
         f"Of every closed trade of the {what}",
-        "Further right: price went further against the trade. Higher: it returned more",
+        "Further right: a larger open loss. Higher: the trade returned more",
     )
     try:
         trades, why = _trades(run_ids, account_id, what, runs)
@@ -759,8 +759,8 @@ def _trade_excursions(selected: common.Selection) -> None:
         return
     if trades is not None and trades.empty:
         return
-    # A multi-leg trade has no one entry price to measure a move from (``pooled_trades``).
-    if trades is not None and trades["entry_price"].isna().all():
+    # A multi-leg trade has no one price to measure a move from (``pooled_trades``).
+    if trades is not None and trades["group_id"].notna().all():
         ui.section_header(
             "MAE / MFE",
             ui.Finding(
@@ -797,19 +797,19 @@ def _trade_excursions(selected: common.Selection) -> None:
                     "Avg MAE",
                     _fmt(kpi["avg_mae"], ".2%"),
                     "",
-                    ui.tip("Average worst move against a trade while held", _MAE, measured),
+                    ui.tip("Average of each trade's largest open loss while held", _MAE, measured),
                 ),
                 (
                     "Worst MAE",
                     _fmt(kpi["worst_mae"], ".2%"),
                     "",
-                    ui.tip("Largest move against any one trade while held", _MAE, measured),
+                    ui.tip("Largest open loss of any one trade while held", _MAE, measured),
                 ),
                 (
                     "Avg MFE",
                     _fmt(kpi["avg_mfe"], ".2%"),
                     "",
-                    ui.tip("Average best move for a trade while held", _MAE, measured),
+                    ui.tip("Average largest open profit of a trade while held", _MAE, measured),
                 ),
                 (
                     "Edge ratio",

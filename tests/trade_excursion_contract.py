@@ -1,4 +1,4 @@
-"""Golden trade excursions shared by the library's tests and the console's SQL stand-in."""
+"""Golden trade excursions shared by the library's tests, the console's and its SQL check."""
 
 from __future__ import annotations
 
@@ -85,7 +85,120 @@ def session_time(clock: str) -> pd.Timestamp:
     return pd.Timestamp(f"2026-11-10 {clock}+08:00").tz_convert("UTC")
 
 
+HOURS = [pd.Timestamp("2026-03-01", tz="UTC") + pd.Timedelta(hours=hour) for hour in range(5)]
+
+
+def minute(hour: int, past: int) -> pd.Timestamp:
+    """``past`` minutes into the bar of ``HOURS[hour]``."""
+    return HOURS[hour] + pd.Timedelta(minutes=past)
+
+
+# The fills of a long as (time, type, quantity, price), each bar's (open, high, low, close), and
+# each exit's largest open loss and open profit in money with the entry value they are held
+# against.
+RESIZED_CASES = [
+    pytest.param(
+        [(HOURS[0], "open", 1, 100), (HOURS[1], "add", 1, 110), (HOURS[2], "close", 2, 115)],
+        [(100, 112, 90, 110), (110, 120, 104, 115), (115, 200, 10, 115)],
+        # One unit lost 10 before the second came at 110, and two at 105 on average gained 15 each.
+        [(10, 30, 210)],
+        id="added-to-a-winner",
+    ),
+    pytest.param(
+        [(HOURS[0], "open", 1, 100), (HOURS[1], "add", 1, 90), (HOURS[2], "close", 2, 95)],
+        [(100, 104, 88, 90), (90, 101, 80, 95), (95, 200, 10, 95)],
+        [(30, 12, 190)],
+        id="averaged-down",
+    ),
+    pytest.param(
+        [(HOURS[0], "open", 2, 100), (HOURS[1], "reduce", 1, 110), (HOURS[2], "close", 1, 105)],
+        [(100, 112, 90, 110), (110, 115, 80, 105), (105, 200, 10, 105)],
+        # What the first exit realized is not the second's.
+        [(10, 12, 100), (20, 15, 100)],
+        id="reduced",
+    ),
+    pytest.param(
+        [
+            (HOURS[0], "open", 2, 100),
+            (HOURS[1], "reduce", 1, 108),
+            (HOURS[2], "add", 3, 120),
+            (HOURS[3], "reduce", 2, 118),
+            (HOURS[4], "close", 2, 116),
+        ],
+        [
+            (100, 109, 90, 108),
+            (108, 121, 60, 120),
+            (120, 125, 110, 118),
+            (118, 130, 84, 116),
+            (116, 200, 10, 116),
+        ],
+        # A quarter of the four units at 115 was held before the add: half a unit of each exit's
+        # two, which lost 40 a unit.
+        [(10, 9, 100), (20, 20, 230), (62, 30, 230)],
+        id="reduced-then-added-to",
+    ),
+    pytest.param(
+        [
+            (minute(0, 10), "open", 1, 100),
+            (minute(0, 20), "add", 1, 104),
+            (minute(0, 30), "reduce", 1, 103),
+            (minute(1, 10), "close", 1, 101),
+        ],
+        [(100, 200, 10, 106), (99, 200, 10, 101)],
+        # Of the first bar only the fills are known until the last, then its close, and of the
+        # second its open.
+        [(0, 2, 102), (3, 4, 102)],
+        id="several-fills-inside-a-bar",
+    ),
+    pytest.param(
+        [(HOURS[0], "open", 1, 100), (HOURS[0], "add", 1, 96), (HOURS[1], "close", 2, 97)],
+        [(100, 200, 10, 95), (97, 200, 10, 97)],
+        # A limit reached inside the bar that opened the position, stamped with its start.
+        [(6, 0, 196)],
+        id="opened-and-added-to-in-one-bar",
+    ),
+]
+
+
 def trade_excursion_bars(rows: list[tuple[float, float, float, float]]) -> pd.DataFrame:
     """Hourly bars of ``rows`` from the start the cases count minutes from."""
     index = pd.date_range("2026-01-01", periods=len(rows), freq="h", tz="UTC")
     return pd.DataFrame(rows, columns=["open", "high", "low", "close"], index=index, dtype=float)
+
+
+def position_events(fills: list[tuple], side: str = "long", symbol: str = "A") -> pd.DataFrame:
+    """The events of one position from its ``fills``: a time, type, quantity, price and, where
+    it is not ``r``, the run."""
+    rows, held, average = [], 0.0, 0.0
+    for at, event_type, quantity, price, *run_id in fills:
+        entry = event_type in ("open", "add")
+        if entry:
+            average = (held * average + quantity * price) / (held + quantity)
+        held += quantity if entry else -quantity
+        rows.append(
+            {
+                "ts": at,
+                "run_id": run_id[0] if run_id else "r",
+                "symbol": symbol,
+                "side": side,
+                "event_type": event_type,
+                "fill_quantity": float(quantity),
+                "remaining_quantity": held,
+                "price": float(price),
+                "entry_price": average,
+                "entry_at": fills[0][0],
+                "notional": float(quantity * price),
+                "realized_pnl": 0.0,
+                "commission": 0.0,
+                "slippage": 0.0,
+                "tax": 0.0,
+                "entry_commission": 0.0,
+                "entry_slippage": 0.0,
+                "entry_tax": 0.0,
+                "group_id": None,
+                "periods_held": 1,
+                "reason": "",
+                "contract": None,
+            }
+        )
+    return pd.DataFrame(rows)
