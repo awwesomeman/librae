@@ -526,7 +526,7 @@ they can label a standalone analysis without a portfolio backtest.
 without a run ID are not selectable in the console.
 
 **Bars after signal** is how many bars after a signal the page follows price for. It starts at
-the median holding time of the run's closed trades, or `queries.DEFAULT_BARS_AFTER` where
+the median holding time of the run's closed trades, or `signal_effect.DEFAULT_BARS_AFTER` where
 there are none, and the note after it says which on hover, with how long the bars last. A change counts from the open of the bar after the
 signal, the earliest price a trade could get, to the open N bars later, so a market closure
 between two bars is in it. That is price's move over a trade with market orders whose
@@ -567,14 +567,23 @@ says nothing about whether they work.
   A long run's list starts with what became of the newest, and the rest follows.
 
 **Effectiveness** is for whether the signals work: what price did after them, against all bars.
-It measures every signal of the chosen kind once it is opened, and says how many of
-them it could and over which dates; why the others are left out is on hover, with a count for each
+It covers every signal of the chosen kind, and says how many of
+them have a whole window and over which dates; why the others are left out is on hover, with a count for each
 reason. Long and short signals that cannot be told apart are not measured: a rise is good for one
 and bad for the other, so any figure of both would hide what they do.
 
+Every figure comes from `librae/core/signal_effect.py`, over every bar of the run. A backtest has
+them [stored with it](../architecture/database.md#signal-effects), and they are read as they are.
+For a run without them, a sim, a live run or an older backtest, the page reads the run's bars and
+works them out with the same `measure_run_signals()`, up to `queries.MOST_MEASURED` bars; past
+that it says so, and what to do instead. The limit is the console's own choice, for a wait of some
+seconds. Figures are there for the numbers of bars that `signal_effect.lengths_after()` gives:
+**+** and **-** go from one to the next, and for any other number entered the page shows the
+nearest and names it. The **Signals** section follows each signal for the number entered.
+
 - **Average price change after a signal**, against the average bar: every bar of the run
   since its first decision, with a signal or without. The line under the title has the average at
-  the last bar followed, its 95% range and the average bar's: price can rise after a signal and
+  the last bar followed, the average bar's, and the difference of the two with its 95% range: price can rise after a signal and
   still be lower than after the average bar. The shorter lengths only show the way there, as the more of them are looked at,
   the likelier one differs by chance. The 95% range widens with the length because price moves
   more over more bars.
@@ -591,7 +600,7 @@ and bad for the other, so any figure of both would hide what they do.
   where any does.
 
 The dashed lines are the average over all bars, those with a signal among them. The two charts
-follow the averages bar by bar (**Time after signal**), for whether a difference builds up or
+have a point for every number of bars there is a figure for (**Time after signal**), for whether a difference builds up or
 fades, and end in a dot, filled where the difference there is clear. For sell signals each chart
 that goes up and down names the favorable way. **Over time** is for whether the change was there all along, or only for a while:
 
@@ -615,17 +624,26 @@ that goes up and down names the favorable way. **Over time** is for whether the 
   `queries.MOST_PERIODS`. The half and that limit are the console's own choices, not conventions.
   Where not even years qualify, there is no chart and no table by period.
 
-Every range on the page, the shade and the bars' whiskers are a 95% confidence interval, 1.96
-standard errors either side. A difference is clear, and drawn dark or filled, where all of its range is
-on one side of the average bar.
+Every range on the page, the shade and the bars' whiskers are a 95% confidence interval of the
+difference from the average bar. The lines and tables give the difference
+beside it, and the shade in **Time after signal** is drawn around the signals' own average, so
+the dashed line is outside it exactly where the difference is clear. Where every bar has a signal
+the range is of that average alone. A difference is clear, and drawn dark or filled, where all of its range
+is on one side of the average bar.
 The line under a chart's title has the range at the chosen number of bars alone; the
-shorter lengths in the table do not change it. Signals closer together than a length share most of its bars, so the standard
-error divides by the signals that do not overlap: taken in order, each window starting
-after the last one counted has ended. Where one of those stands for a streak of signals and
-others for one each, the average is mostly the streak's, and it divides by fewer: by as
-many as would tell as much if all counted alike, the separate signals. With fewer than
-`queries.FEW_SIGNALS` of those the page says so and gives no figure or chart, however many
-signals there are and even where that many do not overlap.
+shorter lengths in the table do not change it.
+
+Signals closer together than a length share most of its bars, so they tell less than as many apart.
+**Time after signal** allows for that with Newey and West's (1987) standard error, the usual one for
+returns over windows that overlap, and Student's t. It is known to come out somewhat narrow where
+the signals are few for the bars followed; `tests/engine/signal_effect_null.py` counts how often a
+signal that means nothing is then called clear. **Over time** divides by the separate signals of
+each period instead: as many as would tell as much if no two shared a bar and all counted alike.
+
+A figure is shown from `queries.FEW_SIGNALS` separate signals on (`effective` in `SignalEffect`),
+the common rule of thumb for an average; with fewer the page says so and gives no figure or chart,
+however many signals there are. Where nearly every bar has a signal, the bars without one are the
+few that count.
 
 A signal's sign is the side of the position it opens or closes, as
 [the schema](../architecture/database.md#signal-inputs) says. A run that stores both
@@ -649,25 +667,14 @@ expiring month's last trade for a venue's alias. A rolled series that has not
 filled yet is read as an alias, and other markets' futures are not checked, nor
 are bars from before the calendar starts in 2000.
 
-The console holds a run of up to `queries.MOST_BARS` bars whole and measures it in
-memory. A longer one stays in the database: `queries.SIGNAL_WINDOWS` reads the prices of
-each window through the index, `queries.AVERAGE_BAR` passes over the bars once, and the
-console works out the same figures from their rows. Two of them are then samples, which
-the page says on hover:
+The console holds a run of up to `queries.MOST_BARS` bars whole. A longer one stays in the
+database, and the list and the chart read the prices of each signal's window through the index
+(`queries.SIGNAL_WINDOWS`).
 
-- The average bar counts one bar in so many, by the run's length.
-- Its MFE and MAE, which take every price on the way, and its distribution are of the bars trading
-  at `queries.EXCURSION_TIMES` random times.
-
-What each of them can be off by for being a sample is added to the ranges of **Time after
-signal**, except where every bar has a signal and nothing is compared with the average bar.
-For the average change that counts where many signals are followed for a few bars, and hardly
-over many bars.
-
-The newest signals are measured first, so a long run's chart is drawn before the rest of the
-list or Effectiveness. Those are measured on a thread of their own: Streamlit draws one part of
-a page at a time for a reader, so measured by the page itself they would keep a drag waiting.
-The more signals and the more bars after each, the longer they take. Many windows are read a
+The newest signals are read first, so a long run's chart is drawn before the rest of the
+list. That, and what Effectiveness has to work out, is done on a thread of its own: Streamlit draws one part of
+a page at a time for a reader, so done by the page itself it would keep a drag waiting.
+The more signals and the more bars after each, the longer the list takes. Many windows are read a
 part at a time (`queries.WINDOW_BARS`), so that no one statement comes near the statement
 timeout; after `signals._MOST_MEASURING` seconds in all the page says that they are missing.
 
@@ -676,7 +683,7 @@ click on what is loaded asks the database for nothing. A sim or live run's is re
 the run has recorded a bar, a signal or a trade, which the page tells from
 `queries.SIGNAL_SYMBOLS`, or after `signals._STALE_SECONDS`, as a stored bar can be corrected.
 A measurement under way goes on first. Meanwhile Effectiveness shows its last answer for the
-same signals and number of bars, counts and dates included, and says that it is measuring only
+same signals, counts and dates included, and says that it is measuring only
 where it has none.
 
 The two sections are a Streamlit fragment of their own: going from one to the other, or from one
@@ -691,8 +698,8 @@ one to come free.
 
 Do not collect a run's bars into an array in the database: the planner can copy it for
 every signal, and a long run then exhausts the server's memory.
-`tests/console/signal_sql_check.py` holds the queries to a plain loop on a TimescaleDB, and
-the two ways of measuring a run to each other.
+`tests/console/signal_sql_check.py` holds the queries to a plain loop on a TimescaleDB, and the
+figures stored with a backtest to those worked out on opening it.
 
 - `LIBRAE_CONSOLE_DSN` must name a role that can only `SELECT`: the reference
   schema's `console_reader` (password `POSTGRES_CONSOLE_PASSWORD`). The

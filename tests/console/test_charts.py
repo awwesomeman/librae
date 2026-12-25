@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from librae.console import charts, queries
+from librae.core.signal_effect import distribution
 
 NOW = pd.Timestamp("2026-03-01 12:00", tz="UTC")
 FRONTEND = Path(charts.__file__).with_name("frontend")
@@ -771,28 +772,35 @@ def test_a_candle_with_several_signals_gets_one_mark() -> None:
 
 
 def test_an_average_is_drawn_in_the_form_asked_for_without_the_steps_that_have_none() -> None:
-    ratio = pd.Series([np.nan, 2.0, 1.5], index=[1, 2, 3])
-    error = pd.Series([np.nan, 0.6, 0.4], index=[1, 2, 3])
-    usual = pd.Series([1.0, 1.1], index=[1, 3])
-    times = ["1 h", "2 h", "3 h"]
-    fig = charts.signal_path(ratio, error, usual, form=".2f", times=times)
+    steps = [1, 2, 3, 4, 5]
+    ratio = pd.Series([np.nan, 2.0, 1.7, 1.6, 1.5], index=steps)
+    error = pd.Series([np.nan, 0.6, 0.5, np.nan, 0.4], index=steps)
+    usual = pd.Series([1.0, 1.1], index=[1, 5])
+    times = [f"{n} h" for n in steps]
+    how = {"form": ".2f", "times": times, "more": ["", "<br>two", "", "", "<br>five"]}
+    ends = (ratio - error, ratio + error)
+    fig = charts.signal_path(ratio, ends, usual, **how)
     shade, dashed, line = fig.data
-    assert list(line.x) == [2, 3] and list(shade.y) == pytest.approx([2.6, 1.9, 1.1, 1.4])
+    assert list(line.x) == [2, 3, 4, 5]
+    # Nothing is shaded where there is no range, nor from one side of that to the other.
+    assert list(shade.x) == [2, 3, 3, 2, None, 5, 5]
+    assert [y for y in shade.y if y] == pytest.approx([2.6, 2.2, 1.2, 1.4, 1.9, 1.1])
     assert dashed.line.dash == "dash" and list(dashed.y) == [1.0, 1.1]
-    said = ["2 bars (2 h)", "<br>95% range: 1.40 to 2.60"]
-    assert list(line.customdata[0]) == said and list(dashed.customdata[1]) == ["3 bars (3 h)", ""]
+    assert list(line.customdata[0]) == ["2 bars (2 h)", "<br>two"]
+    assert list(line.customdata[3]) == ["5 bars (5 h)", "<br>five"]
+    assert list(dashed.customdata[1]) == ["5 bars (5 h)", ""]
     assert "%{y:.2f}" in line.hovertemplate and fig.layout.yaxis.tickformat == ".2~f"
     # The axis holds the shade and the dashed line, not zero, and every step.
     low, high = fig.layout.yaxis.range
     assert 0.5 < low < 1.0 and high > 2.6
-    assert list(fig.layout.xaxis.range) == [1, 3]
+    assert list(fig.layout.xaxis.range) == [1, 5]
     # It ends in a dot, filled only where the difference there is clear.
-    ends = [
-        charts.signal_path(ratio, error, usual, form=".2f", times=times, clear=clear).data[-1]
+    dots = [
+        charts.signal_path(ratio, ends, usual, **how, clear=clear).data[-1]
         for clear in (True, False)
     ]
-    assert [(*end.x, *end.y) for end in ends] == [(3, 1.5)] * 2
-    assert [end.marker.color for end in ends] == [line.line.color, "#ffffff"]
+    assert [(*dot.x, *dot.y) for dot in dots] == [(5, 1.5)] * 2
+    assert [dot.marker.color for dot in dots] == [line.line.color, "#ffffff"]
 
 
 @pytest.mark.parametrize(
@@ -808,12 +816,17 @@ def test_an_average_is_drawn_in_the_form_asked_for_without_the_steps_that_have_n
 )
 def test_the_bars_after_a_signal_are_marked_evenly_back_from_the_last(last, ticks) -> None:
     line = pd.Series(1.0, index=range(1, last + 1))
-    fig = charts.signal_path(line, 0 * line, line, form=".2f", times=[""] * last)
+    fig = charts.signal_path(
+        line, (line, line), line, form=".2f", times=[""] * last, more=[""] * last
+    )
     assert list(fig.layout.xaxis.tickvals) == ticks
 
 
 _YEAR = (pd.Timestamp("2024-01-01", tz="UTC"), pd.Timestamp("2025-01-01", tz="UTC"))
-_HOURS = pd.date_range("2024-01-10", periods=5_000, freq="h", tz="UTC")
+_ADDED_UP = pd.DataFrame(
+    {"count": np.arange(1, 5_001), "total": np.arange(5_000.0)},
+    index=pd.date_range("2024-01-10", periods=5_000, freq="h", tz="UTC"),
+)
 _QUARTERS = pd.DataFrame(
     {
         "starts": pd.to_datetime(["2024-01-01", "2024-07-01"], utc=True),
@@ -829,8 +842,7 @@ _QUARTERS = pd.DataFrame(
 
 
 def test_a_line_over_many_signals_keeps_its_ends_and_says_how_many_it_adds_up() -> None:
-    total = pd.Series(np.arange(5_000.0))
-    (line,) = charts.signal_total(_HOURS, total, _YEAR, decimals=2, height=200).data
+    (line,) = charts.signal_total(_ADDED_UP, _YEAR, decimals=2, height=200).data
     assert len(line.y) == 2_000 and (line.y[0], line.y[-1]) == (0, 4_999)
     assert (np.asarray(line.y) + 1 == line.customdata).all()
 
@@ -848,8 +860,7 @@ def test_the_periods_bars_show_their_interval_under_the_same_dates_as_the_line()
     low, high = fig.layout.yaxis.range
     assert low < -0.03 and high > 0.04
     # Wide labels, such as of a large total, do not move one chart's dates from the other's.
-    total = pd.Series(np.arange(5_000.0))
-    above = charts.signal_total(_HOURS, total, _YEAR, decimals=2, height=300)
+    above = charts.signal_total(_ADDED_UP, _YEAR, decimals=2, height=300)
     for axis in ("xaxis", "yaxis"):
         assert fig.layout[axis].automargin is above.layout[axis].automargin is False
     assert fig.layout.xaxis.range == above.layout.xaxis.range
@@ -859,7 +870,7 @@ def test_the_periods_bars_show_their_interval_under_the_same_dates_as_the_line()
 def test_a_distribution_names_its_bars_and_outline_and_marks_what_lies_beyond() -> None:
     draws = np.random.default_rng(1)
     signals, usual = np.r_[draws.normal(0, 0.01, 500), 0.5], draws.normal(0, 0.01, 2_000)
-    shares = queries.distribution(signals, usual)
+    shares = distribution(signals, usual)
     fig = charts.signal_distribution(shares, compared=True)
     bars, outline, hollow = fig.data
     assert list(bars.y) == list(shares["signals"])
@@ -872,7 +883,7 @@ def test_a_distribution_names_its_bars_and_outline_and_marks_what_lies_beyond() 
     assert sum("or higher" in note for note in notes) == 1
     assert not any("or lower" in note for note in notes)
 
-    alone = charts.signal_distribution(queries.distribution(signals, usual[:0]), compared=False)
+    alone = charts.signal_distribution(distribution(signals, usual[:0]), compared=False)
     assert [each.name for each in alone.data] == ["With signal"]
 
 
