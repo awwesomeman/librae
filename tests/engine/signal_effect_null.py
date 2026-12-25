@@ -62,6 +62,13 @@ def _bursts(rng: np.random.Generator) -> tuple[pd.DataFrame, np.ndarray]:
     return bars, fired[fired < BARS]
 
 
+def _one_long_run(rng: np.random.Generator) -> tuple[pd.DataFrame, np.ndarray]:
+    bars, places = _some(rng, 30)
+    whole = rng.integers(30)
+    fired = np.r_[np.delete(places, whole), places[whole] + np.arange(100)]
+    return bars, np.unique(fired[fired < BARS])
+
+
 def _volatile(rng: np.random.Generator) -> tuple[pd.DataFrame, np.ndarray]:
     level, noise = np.zeros(BARS), rng.normal(0, 0.12, BARS)
     for i in range(1, BARS):
@@ -78,12 +85,13 @@ KINDS = {
     "sparse, 200": _sparse,
     "bursts, 60 of 10 bars": _bursts,
     "few, 30": _few,
+    "29 and a run of 100": _one_long_run,
     "in volatile times": _volatile,
 }
 
 
 def one_run(kind: str, seed: int) -> pd.DataFrame:
-    """Whether each interval leaves out zero, and how many windows do not overlap."""
+    """Whether each interval leaves out zero, and how many signals they count as."""
     rng = np.random.default_rng([list(KINDS).index(kind), seed])
     bars, places = KINDS[kind](rng)
     none = pd.DatetimeIndex([], tz="UTC")
@@ -93,7 +101,7 @@ def one_run(kind: str, seed: int) -> pd.DataFrame:
         {
             "change": (found["change"] - found["all_change"]).abs() > found["change_error"],
             "edge": (found["edge"] - found["all_edge"]).abs() > found["edge_error"],
-            "apart": found["apart"],
+            "effective": found["effective"],
         }
     )
 
@@ -106,11 +114,19 @@ def rates(kind: str, runs: int, pool: ProcessPoolExecutor | None = None) -> pd.D
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runs", type=int, default=2_000)
+    parser.add_argument("--runs", type=int, default=1_000)
     runs = parser.parse_args().runs
     with ProcessPoolExecutor(4) as pool:
         table = pd.concat({kind: rates(kind, runs, pool) for kind in KINDS})
-    print(table.to_string(formatters={"change": "{:.1%}".format, "edge": "{:.1%}".format}))
+    print(
+        table.to_string(
+            formatters={
+                "change": "{:.1%}".format,
+                "edge": "{:.1%}".format,
+                "effective": "{:,.0f}".format,
+            }
+        )
+    )
     return 0
 
 

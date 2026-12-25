@@ -1,9 +1,9 @@
 """What price did after a signal against after every bar of the run, at each number of bars later.
 
-``measure_signal_effect`` works from a run's bars in memory. A window starts at the open of the bar
-after a signal's, and the one ``k`` bars long ends at the close ``k`` bars after that start bar. It
-is left out where the run has no such bar, and where it holds a contract change: prices on either
-side are two contracts'.
+``measure_signal_effect`` works from a run's bars in memory. A window of ``k`` bars
+starts at the open of the bar after a signal's and ends at the close of the ``k``-th bar from
+there, that first one included. It is left out where the run has too few bars, and where it holds a
+contract change: prices on either side are two contracts'.
 
 Windows that share bars are not separate observations, so the intervals are Newey-West's
 (``_half_width``). Each average, and a ratio of two (by the delta method), is to first order a sum
@@ -25,8 +25,9 @@ import pandas as pd
 
 from librae.core.utils import interval_to_timedelta
 
-# The bars the Bartlett weights reach over, in windows. Weights over one window alone would take in
-# every lag at which windows share bars, but shrink what they share by a third.
+# The bars the Bartlett weights reach over, in windows. Over one window alone they would take in
+# every lag at which windows share bars but count the variance as little as two thirds of what it
+# is; over so many windows, as little as 1 - 1 / (3 * windows) of it.
 _WINDOWS_WEIGHED = 3
 
 
@@ -34,12 +35,13 @@ _WINDOWS_WEIGHED = 3
 class SignalEffect:
     """What price did after a run's signals, and after every bar, as fractions of the start price.
 
-    ``by_bars`` has a row per number of bars later, from 1 on. For the signals, and with ``all_``
+    ``by_bars`` has a row per number of bars later, from 1, the bar after the signal's, on. For the signals, and with ``all_``
     before the name for every bar with a signal or without: the ``count`` of windows, the average
     ``change``, the share that ``rises``, the average maximum favorable and adverse excursion
     ``mfe`` and ``mae``, and ``edge``, the one over the other. ``change_error`` and ``edge_error``
-    are half the 95% interval of the signals' ``change`` and ``edge`` less every bar's. ``apart`` is
-    how many of the signals' windows share no bar: with few, neither interval is to be relied on.
+    are half the 95% interval of the signals' ``change`` and ``edge`` less every bar's. ``effective``
+    is how many signals whose windows share no bar their average is as sure as (``_effective``):
+    with few, neither interval is to be relied on.
 
     The other two are at the largest number of bars only. ``signals`` has a row per signal, by its
     bar's time: its ``change``, NaN where its window is left out, and the ``average`` over the
@@ -99,16 +101,16 @@ def measure_signal_effect(
     rows = []
     for k in range(1, horizon + 1):
         # Every array is by the bar its window starts at, up to the last one the run has whole.
-        size = max(count - k, 0)
+        size = max(count - k + 1, 0)
         # No signal is known before the first bar, so no window starts there.
-        out = [slice(0, 1), *(slice(max(first - k, 0), last + 1) for first, last in gaps)]
+        out = [slice(0, 1), *(slice(max(first - k + 1, 0), last + 1) for first, last in gaps)]
         for each in out:
             kept[each] = False
         whole = kept[:size]
-        np.maximum(highest[:size], high[k:], out=highest[:size])
-        np.minimum(lowest[:size], low[k:], out=lowest[:size])
+        np.maximum(highest[:size], high[k - 1 :], out=highest[:size])
+        np.minimum(lowest[:size], low[k - 1 :], out=lowest[:size])
         moved, up, down = space[:3, :size]
-        for to, move in ((close[k:], moved), (highest[:size], up), (lowest[:size], down)):
+        for to, move in ((close[k - 1 :], moved), (highest[:size], up), (lowest[:size], down)):
             np.divide(to, price[:size], out=move)
             move -= 1
             _clear(move, out)
@@ -119,9 +121,9 @@ def measure_signal_effect(
         at = at[whole[at]]
         ours = _averages(moved[at], mfe[at], mae[at], len(at))
         every = _averages(moved, mfe, mae, int(np.count_nonzero(whole)))
-        row = {**ours, "change_error": np.nan, "edge_error": np.nan, "apart": _groups(at, k + 1)[0]}
-        reach = _WINDOWS_WEIGHED * (k + 1)
-        observed = _groups(at, reach)[1]
+        row = {**ours, "change_error": np.nan, "edge_error": np.nan, "effective": _effective(at, k)}
+        reach = _WINDOWS_WEIGHED * k
+        observed = _effective(at, reach)
         term, sums = space[3, :size], space[4, : size + 1]
         if len(at):
             np.subtract(every["change"], moved, out=term)
@@ -140,7 +142,7 @@ def measure_signal_effect(
     # What the last pass, at ``horizon``, left.
     change = np.full(len(places), np.nan)
     change[np.isin(places + 1, at)] = moved[at]
-    ended = np.maximum(places - horizon + 1, 0)
+    ended = np.maximum(places - horizon + 2, 0)
     total, known = np.r_[0.0, np.cumsum(moved)], np.r_[0, np.cumsum(whole)]
     average = np.full(len(places), np.nan)
     np.divide(total[ended], known[ended], out=average, where=known[ended] > 0)
@@ -188,22 +190,23 @@ def _averages(moved: np.ndarray, mfe: np.ndarray, mae: np.ndarray, count: int) -
     }
 
 
-def _groups(at: np.ndarray, length: int) -> tuple[int, float]:
-    """How many of the signals ``at`` these bars are ``length`` apart, taken in order, and how many
-    that count alike their average is as sure as.
+def _effective(at: np.ndarray, length: int) -> float:
+    """How many signals ``length`` bars apart the average over the ones ``at`` these bars is as sure
+    as.
 
-    Each stands for itself and those up to the next one. Where some stand for more signals than
-    others the average is mostly theirs, and is as uncertain as one over fewer.
+    Taken in order, each that is so far from the last one taken stands for itself and those up to
+    the next. Where some stand for more signals than others the average is mostly theirs, so a
+    long run of signals beside a few single ones is worth little more than one.
     """
     if not len(at):
-        return 0, 0.0
+        return 0.0
     following = np.searchsorted(at, at + length).tolist()
     first, place = [], 0
     while place < len(at):
         first.append(place)
         place = following[place]
     stands_for = np.diff(first, append=len(at))
-    return len(first), len(at) ** 2 / float((stands_for**2).sum())
+    return len(at) ** 2 / float((stands_for**2).sum())
 
 
 def _half_width(terms: np.ndarray, reach: int, observed: float, sums: np.ndarray) -> float:

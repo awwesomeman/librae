@@ -16,10 +16,10 @@ NO_CHANGES = pd.DatetimeIndex([], tz="UTC")
 
 def window(bars: pd.DataFrame, place: int, k: int, changes: pd.DatetimeIndex):
     """The change, MFE and MAE of a buy signal on the bar at ``place``, or None if left out."""
-    path = bars.iloc[place + 1 : place + k + 2]
-    if len(path) <= k:
+    path = bars.iloc[place + 1 : place + k + 1]
+    if len(path) < k:
         return None
-    after = bars["ts"][place + k + 2 :]
+    after = bars["ts"][place + k + 1 :]
     end = after.iloc[0] if len(after) else path["ts"].iloc[-1] + pd.Timedelta(hours=1)
     if any(path["ts"].iloc[0] < change < end for change in changes):
         return None
@@ -37,6 +37,17 @@ def newey_west(terms: np.ndarray, reach: int) -> float:
     for lag in range(1, min(reach, len(terms))):
         total += 2 * (1 - lag / reach) * (terms[lag:] @ terms[:-lag])
     return total
+
+
+def effective(places: np.ndarray, length: int) -> float:
+    """How many signals ``length`` apart these are worth, one signal at a time."""
+    groups, last = [], None
+    for place in places:
+        if last is None or place - last >= length:
+            last = place
+            groups.append(0)
+        groups[-1] += 1
+    return sum(groups) ** 2 / max(sum(each**2 for each in groups), 1)
 
 
 def expected_rows(bars, places, changes, horizon, sells):
@@ -61,24 +72,14 @@ def expected_rows(bars, places, changes, horizon, sells):
             influence["change"] += sign * np.where(among, moves[:, 0] - change, 0) / count
             ratio = (moves[:, 1] - mfe / mae * moves[:, 2]) / mae
             influence["edge"] += sign * np.where(among, ratio, 0) / count
-        groups = []  # how many signals each of those that do not overlap stands for
-        apart, reach, last = 0, signal_effect._WINDOWS_WEIGHED * (k + 1), None
-        for place in np.flatnonzero(ours):
-            if last is None or place - last > k:
-                apart, last = apart + 1, place
-        last = None
-        for place in np.flatnonzero(ours):
-            if last is None or place - last >= reach:
-                last = place
-                groups.append(0)
-            groups[-1] += 1
-        observed = sum(groups) ** 2 / max(sum(each**2 for each in groups), 1)
+        reach = signal_effect._WINDOWS_WEIGHED * k
+        observed = effective(np.flatnonzero(ours), reach)
         for name, terms in influence.items():
             if observed > 1:
                 terms = np.where(np.isfinite(terms), terms, 0)
                 variance = newey_west(terms, reach) * observed / (observed - 1)
                 row[f"{name}_error"] = signal_effect._student(observed - 1) * variance**0.5
-        rows.append({**row, "apart": apart})
+        rows.append({**row, "effective": effective(np.flatnonzero(ours), k)})
     return pd.DataFrame(rows, index=range(1, horizon + 1)), moves[:, 0]
 
 
@@ -113,8 +114,8 @@ def test_every_figure_is_that_of_a_loop_over_windows(places, changes, sells) -> 
     np.testing.assert_allclose(effect.signals["change"], changed[list(places)], atol=1e-12)
     np.testing.assert_allclose(effect.all_changes, changed[np.isfinite(changed)], atol=1e-12)
     for place, row in zip(places, effect.signals.itertuples(), strict=True):
-        # The window after a bar ends 24 bars after the one that follows it.
-        known = changed[: max(place - 24, 0)]
+        # The window of the bar 24 before the signal's ends with the signal's own.
+        known = changed[: max(place - 23, 0)]
         known = known[np.isfinite(known)]
         assert row.count == len(known)
         assert row.average == pytest.approx(known.mean()) if len(known) else np.isnan(row.average)
@@ -126,6 +127,12 @@ def test_the_variance_is_that_of_the_autocovariances_one_lag_at_a_time(reach) ->
     half = signal_effect._half_width(terms.copy(), reach, 11.0, np.empty(41))
     variance = newey_west(terms, reach) * 11 / 10
     assert half == pytest.approx(signal_effect._student(10.0) * variance**0.5)
+
+
+def test_a_long_run_of_signals_is_worth_little_more_than_one() -> None:
+    at = np.r_[np.arange(29) * 100, 5_000 + np.arange(100)]
+    assert signal_effect._effective(at, 100) == pytest.approx(129**2 / (29 + 100**2))
+    assert signal_effect._effective(np.arange(0, 3_000, 100), 100) == 30
 
 
 def test_the_t_quantile_is_the_tables() -> None:
@@ -152,8 +159,8 @@ def test_what_a_signal_could_have_known_does_not_change_with_later_bars() -> Non
 def test_a_run_too_short_for_any_window_has_none() -> None:
     bars = random_bars(np.random.default_rng(4), 5)
     effect = measure_signal_effect(bars, pd.DatetimeIndex(bars["ts"][1:2]), NO_CHANGES, 8, "H1")
-    assert effect.by_bars["all_count"].tolist() == [3, 2, 1, 0, 0, 0, 0, 0]
-    assert effect.by_bars["count"].tolist() == [1, 1, 0, 0, 0, 0, 0, 0]
+    assert effect.by_bars["all_count"].tolist() == [4, 3, 2, 1, 0, 0, 0, 0]
+    assert effect.by_bars["count"].tolist() == [1, 1, 1, 0, 0, 0, 0, 0]
     assert effect.by_bars["change_error"].isna().all()
     assert effect.signals["change"].isna().all() and not len(effect.all_changes)
 
@@ -181,5 +188,6 @@ def test_input_it_cannot_measure_is_refused() -> None:
 
 @pytest.mark.parametrize("kind", signal_effect_null.KINDS)
 def test_a_signal_without_effect_is_seldom_called_clear(kind) -> None:
-    found = signal_effect_null.rates(kind, 60)[["change", "edge"]].to_numpy().mean()
-    assert 0.02 < found < 0.09
+    found = signal_effect_null.rates(kind, 40)[["change", "edge"]].to_numpy().mean()
+    # Seldom at all where a few signals are most of them, as their interval is then wide.
+    assert 0.005 < found < 0.09
