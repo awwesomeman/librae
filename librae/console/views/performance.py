@@ -148,6 +148,7 @@ def _stored_summary(run_id: str, account_id: str) -> dict:
 
 
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
+@common.says_when_unread("The results")
 def _summary(selected: common.Selection) -> None:
     """A backtest's results over the whole run."""
     run_id, account_id = selected.run["run_id"], selected.account_id
@@ -393,6 +394,7 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
 
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
+@common.says_when_unread("The last equity and open positions")
 def _account_now(run_id: str, account_id: str, currency: str | None) -> None:
     """A backtest's last equity and the positions it still held."""
     latest = db.query(queries.LATEST_EQUITY, (run_id, account_id))
@@ -445,6 +447,7 @@ def _account_now(run_id: str, account_id: str, currency: str | None) -> None:
 
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
+@common.says_when_unread("The deployment’s results")
 def _deployment(selected: common.Selection) -> None:
     """The deployment's results, then the selected run's exposure and open positions.
 
@@ -598,6 +601,7 @@ def _excursion_chart(trades: pd.DataFrame, key: str) -> None:
 
 
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
+@common.says_when_unread("The charts")
 def _history(selected: common.Selection) -> None:
     """A backtest's equity chart, exposure chart, and trade returns."""
     run_id, account_id = selected.run["run_id"], selected.account_id
@@ -660,6 +664,7 @@ _EDGE = "Not volatility-normalized (Faith's e-ratio uses ATR); measured to exit"
 
 
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
+@common.says_when_unread("The trades’ excursions")
 def _trade_excursions(selected: common.Selection) -> None:
     """MAE, MFE and the edge ratio of every closed trade, beside a chart of MAE against return.
 

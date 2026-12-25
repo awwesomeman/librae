@@ -146,6 +146,7 @@ _RUN_COLUMNS = _COLUMNS | {
 }
 
 
+@common.says_when_unread("Parts of this page")
 def render() -> None:
     ui.page_topline("Overview")
     ui.page_title(
@@ -156,6 +157,7 @@ def render() -> None:
 
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
+@common.says_when_unread("The runs")
 def _overview() -> None:
     # The choice is drawn above the table but read first: the counts above follow it.
     latest = st.session_state.get(_SCOPE_KEY, LATEST) == LATEST

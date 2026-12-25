@@ -12,6 +12,7 @@ def render(selected: common.Selection) -> None:
 
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
+@common.says_when_unread("The runtime events")
 def _events(run_id: str, mode: str) -> None:
     events = db.query(queries.RUNTIME_EVENTS, (run_id, queries.RECENT_EVENTS))
     if events.empty:

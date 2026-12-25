@@ -2134,6 +2134,67 @@ def test_a_timed_out_read_names_what_is_missing_and_leaves_the_rest_of_the_page(
     assert still_drawn in _page_text(app)
 
 
+@pytest.mark.parametrize("lists_read", [False, True])
+@pytest.mark.parametrize("page", ["runs", "signal", *SECTIONS])
+def test_a_page_says_why_it_shows_nothing_where_the_database_refuses(
+    page, lists_read, monkeypatch, caplog
+) -> None:
+    import psycopg2
+
+    from tests.console.sample_data import query
+
+    lists = (queries.RUNS, queries.SIGNAL_RUNS, queries.STRATEGY_RUNS, queries.RUN_ACCOUNTS)
+
+    def read(sql, params=()):
+        if lists_read and sql in lists:
+            return with_signal_runs(query)(sql, params)
+        raise psycopg2.OperationalError('too many connections for role "reader"')
+
+    monkeypatch.setattr(db, "query", read)
+    if page in SECTIONS:
+        app = _strategy_app(page)
+    else:
+        app = AppTest.from_string(f"from librae.console.views import {page}\n{page}.render()")
+    app.run()
+    assert not app.exception and app.error
+    for error in app.error:
+        assert "the database did not answer or refused the connection" in error.value
+        assert "Press Refresh, or reload the page, to try again." in error.value
+    assert "too many connections" in caplog.text  # the cause is the operator's to read
+
+
+def test_a_measurement_that_failed_is_told_at_once_and_begun_again(monkeypatch) -> None:
+    from psycopg2.errors import QueryCanceled
+
+    begun = _measured_by_hand(monkeypatch)
+    app = _effectiveness_page(monkeypatch, "run-signal-direction")
+    assert "Measuring 200 signals…" in _page_text(app) and len(begun) == 2
+    signals, average = (measured for measured, _ in begun)
+    average.set_exception(QueryCanceled("canceling statement due to statement timeout"))
+    app.run()  # the other one is still under way
+    assert not app.exception and "Measuring" not in _page_text(app)
+    (error,) = app.error
+    assert "The averages after a signal are not shown: reading them took too long" in error.value
+    # Only what failed is measured again, and the answer follows.
+    app.run()
+    assert len(begun) == 3 and not signals.done() and "Measuring" in _page_text(app)
+    _measure(begun)
+    app.run()
+    assert not app.exception and not app.error and app.get("plotly_chart")
+
+
+def test_a_list_that_could_not_be_measured_is_not_read_again_by_the_page(monkeypatch) -> None:
+    import psycopg2
+
+    begun = _measured_by_hand(monkeypatch)
+    app = _signal_page(monkeypatch, "run-signal-direction")
+    ((listed, _),) = begun
+    listed.set_exception(psycopg2.OperationalError("server closed the connection unexpectedly"))
+    app.run()
+    assert not app.exception
+    assert any("The list of signals are not shown" in error.value for error in app.error)
+
+
 def _long_reading(monkeypatch):
     """What the Signal page asks of a run read as a long one is, without the page."""
     from librae.console.views import signals

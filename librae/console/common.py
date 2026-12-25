@@ -10,6 +10,7 @@ own, so a refresh re-reads the status and leaves the rest of the page alone.
 from __future__ import annotations
 
 import functools
+import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -17,12 +18,15 @@ from html import escape
 from typing import Literal
 
 import pandas as pd
+import psycopg2
 import streamlit as st
 from psycopg2.errors import QueryCanceled
 from streamlit.delta_generator import DeltaGenerator
 
 from librae.console import db, queries, tz, ui
 from librae.core.run_config import HEARTBEAT_STALE_AFTER_POLLS
+
+_logger = logging.getLogger(__name__)
 
 REFRESH_ENV = "LIBRAE_CONSOLE_REFRESH_SECONDS"
 REFRESH_SECONDS = int(os.environ.get(REFRESH_ENV) or 30)
@@ -96,11 +100,20 @@ def sidebar() -> None:
         )
 
 
+def _why_unread(error: psycopg2.OperationalError) -> str:
+    if isinstance(error, QueryCanceled):
+        return "reading them took too long"
+    if isinstance(error, db.ConsoleBusy):
+        return "the console was busy with other reads"
+    return "the database did not answer or refused the connection"
+
+
 def says_when_unread(what: str) -> Callable:
-    """Make a part of a page say that ``what`` is missing when one of its reads times out.
+    """Make a part of a page say that ``what`` is missing, why, and what the reader can do, when
+    one of its reads times out or gets no answer.
 
     The rest of the page still draws. It goes under ``st.fragment``, which would show the
-    timeout as a program error.
+    failure as a program error.
     """
 
     def decorate(draw: Callable) -> Callable:
@@ -108,8 +121,12 @@ def says_when_unread(what: str) -> Callable:
         def drawn(*args: object, **kwargs: object) -> object:
             try:
                 return draw(*args, **kwargs)
-            except QueryCanceled:
-                st.error(f"{what} are not shown: reading them took too long.")
+            except psycopg2.OperationalError as error:
+                _logger.warning("%s are not shown", what, exc_info=True)
+                st.error(
+                    f"{what} are not shown: {_why_unread(error)}. "
+                    "Press Refresh, or reload the page, to try again."
+                )
                 return None
 
         return drawn

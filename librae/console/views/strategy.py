@@ -155,6 +155,7 @@ _SECTIONS = {
 }
 
 
+@common.says_when_unread("Parts of this page")
 def render() -> None:
     ui.page_topline("Strategy")
     header = common.run_selectors()

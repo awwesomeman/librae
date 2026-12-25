@@ -296,6 +296,10 @@ def _let_go(reading: _Reading, work: Callable, *args: object) -> None:
     reading.held.let_go(("later", work.__name__, reading, *args))
 
 
+def _failed(measured: Future) -> bool:
+    return measured.done() and not measured.cancelled() and measured.exception() is not None
+
+
 def _done(*pending: Future) -> bool:
     """Whether these are measured, after a moment to finish."""
     return not wait(pending, timeout=PATIENCE).not_done
@@ -303,8 +307,9 @@ def _done(*pending: Future) -> bool:
 
 @st.fragment(run_every=_LOOKS_EVERY)
 def _look_again(pending: list[Future]) -> None:
-    """Draw the page again once these are measured. Until then it answers its reader."""
-    if all(each.done() for each in pending):
+    """Draw the page again once these are measured, or one could not be. Until then it answers its
+    reader."""
+    if all(each.done() for each in pending) or any(map(_failed, pending)):
         st.session_state[_MEASURED_KEY] = True
         st.rerun()
 
@@ -890,7 +895,7 @@ def _all(reading: _Reading) -> None:
     held, every_signal = reading.held, (0, len(_fired(reading)))
     pending = [_later(reading, _listed, *every_signal), _later(reading, _average_bar)]
     held.answers()[reading] = pending
-    if not _done(*pending):
+    if not (_done(*pending) or any(map(_failed, pending))):
         if reading in held.earlier:
             before, measured = held.earlier[reading]
             _answer(replace(reading, held=before), *(each.result() for each in measured))
@@ -898,12 +903,11 @@ def _all(reading: _Reading) -> None:
             st.html(f'<p class="signal-note">Measuring {every_signal[1]:,} signals…</p>')
         _look_again(pending)
         return
-    try:
-        measured = [each.result() for each in pending]
-    except Exception:
-        _let_go(reading, _listed, *every_signal)  # the next refresh tries again
-        _let_go(reading, _average_bar)
-        raise
+    for each, work in zip(pending, ((_listed, *every_signal), (_average_bar,)), strict=True):
+        if _failed(each):
+            _let_go(reading, *work)  # the next refresh tries again
+            each.result()
+    measured = [each.result() for each in pending]
     held.earlier.pop(reading, None)
     _answer(reading, *measured)
 
@@ -1525,7 +1529,8 @@ def _list(reading: _Reading, shown: pd.Timestamp | None) -> None:
             pending = [_later(reading, _listed, first, last)]
         if not pending or _done(*pending):
             try:
-                windows, pending = _listed(reading, first, last), []
+                windows = pending[0].result() if pending else _listed(reading, first, last)
+                pending = []
             except Exception:
                 _let_go(reading, _listed, first, last)
                 raise

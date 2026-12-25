@@ -210,6 +210,7 @@ def render(selected: common.Selection) -> None:
 
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
+@common.says_when_unread("The open positions")
 def _open_positions(run_id: str, account_id: str, mode: str) -> None:
     latest = db.query(queries.LATEST_EQUITY, (run_id, account_id))
     marks = db.query(queries.LATEST_MARKS, (run_id,))
@@ -238,6 +239,7 @@ def _held(run_id: str, account_id: str, symbol: str, marks: pd.DataFrame) -> pd.
 
 
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
+@common.says_when_unread("The fills")
 def _fills(selected: common.Selection) -> None:
     run_id, account_id = selected.run["run_id"], selected.account_id
     events = common.history(queries.POSITION_EVENTS, (run_id, account_id))
