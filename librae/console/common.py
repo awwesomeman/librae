@@ -561,19 +561,23 @@ def read_at(states: pd.DataFrame) -> pd.Timestamp:
 
 
 def as_of(ts: object) -> None:
-    """Caption a page with the time of its newest data; only the overview, which has no header."""
+    """Caption the overview, which has no run's header, with the time of its newest equity point
+    and of this read. Not the point's age: that grows while the markets are closed."""
     if ts is None or pd.isna(ts):
         st.caption("No data yet.")
         return
     stamp = pd.Timestamp(ts)
-    current = now()
     st.html(
         '<div class="data-timestamp">'
         + ui.hint(
-            f"Latest Data {queries.format_age(current - stamp)} ago",
-            ui.tip("Newest equity update across all runs", f"At: {tz.label(stamp)}"),
+            f"Newest equity point {tz.local(stamp):%Y-%m-%d %H:%M}",
+            ui.tip(
+                "Latest bar for which a run shown here recorded equity",
+                "Does not move while the markets are closed",
+                "Updated, in the table: when a run last reported, bar or not",
+            ),
         )
-        + f"<span>Checked {tz.label(current, '%H:%M:%S')}</span></div>"
+        + f"<span>Checked {tz.label(now(), '%H:%M:%S')}</span></div>"
     )
 
 

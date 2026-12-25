@@ -214,8 +214,11 @@ Use **Overview** for the recent run directory; clicking a strategy name opens
 Since share one scope per view. Under **Latest** a sim or live row stands for its
 strategy: the four cover the whole deployment, match the Strategy page and are
 blank where the run has no deployment figures. Under **All** a row is one run
-and the four are that run's own; a run older than the deployment history read
-has no drawdown. A backtest reads the same in both. **Strategy** has two surfaces: the list
+and the four are that run's own, named Run Return, Run Drawdown, Run Equity and Run Start as
+they can differ from the same run's under Latest; a run older than the deployment history read
+has no drawdown. A backtest reads the same in both, and its Status is Finished. Below the
+table are the time of the newest equity point among the rows and of the last read. **Strategy**
+has two surfaces: the list
 of strategies, then the chosen strategy's own panel. The panel's header holds
 everything that belongs to the whole run, once: the name, timeframe and one
 status chip; the Mode, Run and Account controls; when the run last updated, its

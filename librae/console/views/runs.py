@@ -27,7 +27,7 @@ _COLUMNS = {
             "Run state, the same as in the strategy header",
             "Stalled: no report for 3 check intervals, or data late",
             "Market closed: running, waiting for the open",
-            "Not Polling: a backtest, which does not run live",
+            "Finished: a backtest",
         ),
     ),
     # Percent figures are stored in percent points so the KPIs' signed format applies.
@@ -60,11 +60,12 @@ _COLUMNS = {
             "Start of what Return, Max Drawdown and Equity cover",
             "Sim and live: when the deployment's first run started",
             f"Sim and live blank: {_NO_DEPLOYMENT}",
-            "Backtest: when the run started",
+            "Backtest: the first bar of its data",
         ),
     ),
     "equity_text": st.column_config.TextColumn(
         "Equity",
+        alignment="right",
         help=ui.help_tip(
             "Equity, in the account's currency",
             "Sim and live: starting capital + the whole deployment's net P&L, as on the "
@@ -73,9 +74,10 @@ _COLUMNS = {
             "Backtest: the run's latest equity",
         ),
     ),
-    "positions": st.column_config.TextColumn(
+    "positions": st.column_config.NumberColumn(
         "Positions",
-        help=ui.help_tip("Open positions at the latest equity point", "flat: none open"),
+        format="%d",
+        help=ui.help_tip("Open positions at the latest equity point", "Blank: no equity yet"),
     ),
     "freshness": st.column_config.TextColumn(
         "Data",
@@ -107,10 +109,11 @@ _COLUMNS = {
         ),
     ),
 }
-# The All view's: a row is one run, so its results are that run's alone.
+# The All view's: a row is one run, so its results are that run's alone, and are named so: the
+# same run can show others in the Latest view.
 _RUN_COLUMNS = _COLUMNS | {
     "return_pct": st.column_config.NumberColumn(
-        "Return",
+        "Run Return",
         format="%+.2f%%",
         help=ui.help_tip(
             "This run's own return",
@@ -119,7 +122,7 @@ _RUN_COLUMNS = _COLUMNS | {
         ),
     ),
     "max_drawdown_pct": st.column_config.NumberColumn(
-        "Max Drawdown",
+        "Run Drawdown",
         format="%.2f%%",
         help=ui.help_tip(
             "This run's own largest fall from a previous high",
@@ -129,14 +132,15 @@ _RUN_COLUMNS = _COLUMNS | {
         ),
     ),
     "since": st.column_config.DatetimeColumn(
-        "Since",
+        "Run Start",
         width=tz.DATE_WIDTH,
         format=tz.DATE_FORMAT,
         timezone=tz.NAME,
-        help=ui.help_tip("When this run started"),
+        help=ui.help_tip("When this run started", "Backtest: the first bar of its data"),
     ),
     "equity_text": st.column_config.TextColumn(
-        "Equity",
+        "Run Equity",
+        alignment="right",
         help=ui.help_tip(
             "This run's own latest equity, in the account's currency",
             "Cash plus open positions at the latest close",
@@ -150,7 +154,7 @@ def render() -> None:
     ui.page_topline("Overview")
     ui.page_title(
         "Overview",
-        "Monitor strategy runs and accounts. Open a strategy to inspect its performance and activity.",
+        "Where each strategy stands. Click its name to open it.",
     )
     _overview()
 
@@ -215,11 +219,18 @@ def _overview() -> None:
             f"Of: {counted}",
         ),
     )
-    ui.section_header(
-        "Run Directory",
-        ("Newest run of each strategy and mode" if latest else f"Latest {queries.RECENT_RUNS} runs")
-        + " · Open a strategy name",
-    )
+    if latest:
+        shown = ui.Finding(
+            "Newest run of each strategy and mode",
+            "sim and live results cover the whole deployment",
+        )
+    else:
+        full = table["run_id"].nunique() >= queries.RECENT_RUNS
+        shown = ui.Finding(
+            f"Latest {queries.RECENT_RUNS} runs" if full else "Every run",
+            "results are each run's own",
+        )
+    ui.section_header("Run Directory", shown)
     with st.container(horizontal=True, vertical_alignment="center", gap="small", width="content"):
         ui.control_label(
             "Show",
@@ -319,11 +330,8 @@ def directory_rows(
         else f"{equity:,.0f}" + (f" {currency}" if isinstance(currency, str) else "")
         for equity, currency in zip(out["equity"], out["currency"], strict=True)
     ]
-    out["positions"] = [
-        None if pd.isna(count) else ("flat" if int(count) == 0 else str(int(count)))
-        for count in out["open_positions"]
-    ]
-    out["status"] = out["status"].map(lambda status: ui.STATE_LABELS.get(status, "Not Polling"))
+    out["positions"] = out["open_positions"].astype("Int64")
+    out["status"] = out["status"].map(lambda status: ui.STATE_LABELS.get(status, "Finished"))
     out["freshness"] = [freshness_label(row) for _, row in out.iterrows()]
     out["mode"] = out["mode"].str.title()
     out["version"] = out["strategy_version"].map(queries.version_label)

@@ -2558,7 +2558,7 @@ def test_overview_distinguishes_missing_historical_and_delayed_equity(monkeypatc
     assert table["status"]["run-carry"] == table["status"]["run-breakout"] == "Stalled"
     assert table["status"]["run-basis-spread"] == "Bankrupt"
     assert table["status"][STOPPED_RUN] == "Stopped"
-    assert table["status"]["run-backtest"] == "Not Polling"
+    assert table["status"]["run-backtest"] == "Finished"
     assert "behind" not in table.columns
     assert not app.dataframe[0].proto.selection_mode
     # A run waiting for its market is still running; the stalled and bankrupt need attention,
@@ -3279,7 +3279,7 @@ def test_run_level_things_sit_in_the_header_once_and_no_section_repeats_them(mon
                 e.proto.body for e in app.get("html") if 'class="strategy-head' not in e.proto.body
             )
             assert "data-timestamp" not in body and "bar</button>" not in body
-            assert "Latest Data" not in body and "Checked " not in body
+            assert "Newest equity point" not in body and "Checked " not in body
     # The one place a run's freshness lives is its header.
     meta = _html(app, 'class="strategy-head-meta"')
     assert "Updated " in meta and "Latest bar " in meta and "Signals checked on the " in meta
@@ -3622,8 +3622,9 @@ def test_the_run_directory_puts_status_before_the_results(monkeypatch) -> None:
     assert rows.loc["run-trend", "max_drawdown_pct"] == pytest.approx(0.0)
     assert rows.loc["run-trend", "equity_text"] == "115,800 USD"
     assert rows.loc["run-backtest", "equity_text"] == f"{FINAL_EQUITY['run-backtest']:,.0f} USD"
-    assert rows.loc["run-trend", "positions"] == "2"
-    assert rows.loc["run-backtest", "positions"] == "flat"
+    assert rows.loc["run-trend", "positions"] == 2
+    assert rows.loc["run-backtest", "positions"] == 0
+    assert pd.isna(rows.loc["run-signals", "positions"])
     assert pd.isna(rows.loc["run-signals", "equity_text"])
     assert labels["return_pct"]["type_config"]["format"] == "%+.2f%%"
     assert "every equity point" in labels["max_drawdown_pct"]["help"]
@@ -3662,7 +3663,11 @@ def test_each_directory_view_keeps_a_rows_results_to_one_scope(monkeypatch) -> N
         assert "deployment" in helps[0][name]["help"].split("Backtest")[0]
         assert helps[1][name]["help"].startswith("This run's own")
     assert "deployment's first run" in helps[0]["since"]["help"]
-    assert helps[1]["since"]["help"] == "When this run started"
+    assert helps[1]["since"]["help"].startswith("When this run started")
+    # One run's Equity can differ between the views, so their columns are not named alike.
+    named = [[shown[name]["label"] for name in (*names, "since")] for shown in helps]
+    assert named[0] == ["Return", "Max Drawdown", "Equity", "Since"]
+    assert named[1] == ["Run Return", "Run Drawdown", "Run Equity", "Run Start"]
 
 
 def test_runtime_events_list_the_event_types_the_engine_writes(monkeypatch) -> None:
@@ -4817,14 +4822,29 @@ def test_the_run_directory_shows_each_strategys_newest_run_per_mode_by_default(
     assert "run-trend-2" not in shown["run_id"].tolist()  # an older sim run of Momentum Trend
     assert app.metric[0].value == str(len(newest))
     assert "newest run of each strategy and mode" in app.metric[0].help
-    caption = " ".join(e.proto.body for e in app.get("html") if "Run Directory" in e.proto.body)
-    assert "Newest run of each strategy and mode" in caption
+    line = _finding(app, "Run Directory")
+    assert line.text == "Newest run of each strategy and mode"
+    assert line.more == "sim and live results cover the whole deployment"
 
     every = _overview_app("All")
     assert every.metric[0].value == str(len(runs))
     assert f"latest {queries.RECENT_RUNS} runs recorded" in every.metric[2].help
-    caption = " ".join(e.proto.body for e in every.get("html") if "Run Directory" in e.proto.body)
-    assert f"Latest {queries.RECENT_RUNS} runs" in caption
+    # Only a directory that is cut at the limit says so.
+    assert _finding(every, "Run Directory").text == "Every run"
+    monkeypatch.setattr(queries, "RECENT_RUNS", len(runs))
+    assert _finding(_overview_app("All"), "Run Directory").text == f"Latest {len(runs)} runs"
+
+
+def test_the_overview_dates_its_newest_equity_point(monkeypatch) -> None:
+    """Its age would grow with the markets closed, and read as a fault beside Updated."""
+    from tests.console.sample_data import query
+
+    monkeypatch.setattr(db, "query", query)
+    app = _overview_app()
+    newest = tz.local(query(queries.ACCOUNT_OVERVIEW_LATEST)["last_equity_at"].max())
+    foot = next(e.proto.body for e in app.get("html") if "data-timestamp" in e.proto.body)
+    assert f">Newest equity point {newest:%Y-%m-%d %H:%M}</button>" in foot
+    assert " ago" not in foot
 
 
 def test_the_latest_view_picks_runs_in_sql_before_the_recent_run_limit() -> None:
