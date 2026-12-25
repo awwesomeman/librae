@@ -977,9 +977,9 @@ def compute_signal_outcomes(
     reference bar, two after the signal's, so an offset ends at the same close
     whichever price is the reference. From an "open" reference, MFE and MAE
     include the reference bar's own high and low, as the return includes its
-    move; from any other only its close. The console's Signal page counts the
-    reference bar as the first: its N bars after a signal are offset N - 1 here from
-    an "open" reference, and its 1, that bar alone, has none. Results are gross
+    move; from any other only its close. The console's Signal page ends at an open
+    instead: its N bars after a signal are those of offset N - 1 from an "open"
+    reference, and on to the open after them. Results are gross
     hypothetical outcomes, not executable fills, and are returned in percentage
     points.
 

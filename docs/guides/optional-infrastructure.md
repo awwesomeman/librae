@@ -528,9 +528,15 @@ without a run ID are not selectable in the console.
 **Bars after signal** is how many bars after a signal the page follows price for. It starts at
 the median holding time of the run's closed trades, or `queries.DEFAULT_BARS_AFTER` where
 there are none, and the note after it says which on hover, with how long the bars last. A change counts from the open of the bar after the
-signal, the earliest price a trade could get, to the close of the last bar followed: N bars are
-the N after the signal's own, and 1 is the next bar from its open to its close. A trade's
-`periods_held` counts bars the same way, from the one it was filled in. The rest of the page is
+signal, the earliest price a trade could get, to the open N bars later, so a market closure
+between two bars is in it. That is price's move over a trade with market orders whose
+`periods_held` is N, and windows one after another leave no time out. Forward returns are
+usually taken this way, from one price to the same kind of price N bars on:
+[Alphalens](https://github.com/stefan-jansen/alphalens-reloaded/blob/main/src/alphalens/utils.py)
+has the next price available as the buy price and the one N periods after it as the sell price,
+and [Qlib](https://github.com/microsoft/qlib/blob/main/docs/component/data.rst) labels a day by
+the change from the next day's close to that of the day after. The highest and lowest price on
+the way are those of the N bars and of the open it ends at. The rest of the page is
 in two sections, chosen as the Strategy page's are.
 
 **Signals** is for checking that signals appear where the strategy means them to. One example
@@ -555,8 +561,9 @@ says nothing about whether they work.
   read, one mark per candle.
 - Under the chart, the list has every signal, newest first, with what became of it. It sorts
   by any column, and a click on a row takes the chart to that signal; the one in the chart is
-  marked. A signal without all of its bars says why: the run ended, or a futures contract
-  changed. In a sim or live run it shows the price so far. A page holds `signals.LIST_ROWS`.
+  marked. A signal whose window is not whole says why: the run ended before the open it ends at,
+  or a futures contract changed. In a sim or live run it shows the last close so far, and the
+  window is whole once the run has stored the bar after it. A page holds `signals.LIST_ROWS`.
   A long run's list starts with what became of the newest, and the rest follows.
 
 **Effectiveness** is for whether the signals work: what price did after them, against all bars.
@@ -589,8 +596,8 @@ fades, and end in a dot, filled where the difference there is clear. For sell si
 that goes up and down names the favorable way. **Over time** is for whether the change was there all along, or only for a while:
 
 - Each signal's change over the bars followed, less the average bar's until then, is added up in
-  the order the signals came. Until then means the windows that had ended with the signal's own
-  bar, so nothing that came later moves an earlier point. A signal is left out until as much of
+  the order the signals came. Until then means the windows that had ended by the open of the
+  signal's own bar, so nothing that came later moves an earlier point. A signal is left out until as much of
   the run has passed as `queries.FEW_SIGNALS` windows that do not overlap.
 - The line plots a forecast's gain over the average so far, as studies of
   return prediction do. It keeps going one way where the difference was there all along, and one
@@ -635,7 +642,8 @@ Bars a halted run went on
 storing are not told apart and count.
 
 A TAIFEX index futures series jumps where it goes over to its next contract, and
-stored bars do not name theirs. A signal whose bars after it cross the change is left out, as
+stored bars do not name theirs. A signal whose window crosses the change, or ends at the next
+contract's first open, is left out, as
 is a bar it is compared with. The run's newest
 bar counts as ending one bar after it starts. The time comes from the exchange calendar: the
 start of the roll session for a series librae rolls, which its fills show by naming their contract, and the
@@ -735,11 +743,9 @@ the two ways of measuring a run to each other.
   a backtest only when saved with `store_bars=True`, so one saved without it
   has no price chart, no mark for its open positions, and no signal
   measurements.
-- Signal returns and ranges are those of `librae.compute_signal_outcomes()` from the next
-  bar's open, so the console and an offline report measure the same thing: N bars after a
-  signal are its offset N − 1, which
-  [counts from the bar after](signal-outcome-analysis.md#interpretation). The range is its
-  MFE plus its MAE.
+- Signal returns end at an open, where `librae.compute_signal_outcomes()`
+  [ends at a close](signal-outcome-analysis.md#interpretation), so the two differ by the step
+  from that close to the next open.
 
 To look at the pages before running a real strategy, load the bundled fake
 rows into a development database:

@@ -384,7 +384,7 @@ def _controls(run: pd.Series, held: _Held) -> _Reading | None:
                 help=ui.help_tip(
                     "How many bars after a signal price is followed for",
                     "From the open of the next bar, the earliest price a trade could get, to the "
-                    "close of the last of them; 1 is that next bar alone",
+                    "open that many bars later, as a trade held for them",
                     "Applies to everything on this page",
                 ),
                 key=f"librae_signal_after_{run_id}_{symbol}",
@@ -552,7 +552,7 @@ def _average_bar(reading: _Reading) -> tuple[pd.DataFrame, pd.DataFrame, np.ndar
     # Read at the times of both signs' signals, so that going from one to the other keeps it.
     both = _fired(replace(reading, choice=replace(reading.choice, side=0)))
     params = queries.average_bar_params(
-        reading.run_id, reading.symbol, since, changes, horizon, reading.timeframe, both, every
+        reading.run_id, reading.symbol, since, changes, horizon, both, every
     )
     # One after the other, as both keep the server busy, and so does what followed the signals, which
     # is read meanwhile: more of these at once slow each other towards the statement timeout.
@@ -721,10 +721,10 @@ def _price_head(reading: _Reading, signal: pd.Timestamp, resolution: str) -> Non
     """What price did after the one signal shown, from the bars its chart opens on."""
     _, changes = _spans(reading)
     bars = _around(reading, signal)
-    (row,) = queries.measure_windows(
+    window = queries.measure_windows(
         bars, pd.DatetimeIndex([signal]), changes, reading.horizon, reading.timeframe
-    ).rows.itertuples()
-    ended = int((bars["ts"] > signal).sum()) >= reading.horizon
+    )
+    (row,), (ended,) = window.rows.itertuples(), window.measured
     finding = _outcome(row, ended=ended, running=reading.mode != "backtest")
     if resolution != reading.timeframe:
         size = queries.horizon_time(1, resolution, ALWAYS_OPEN_CALENDAR)
@@ -752,7 +752,7 @@ def _outcome(row: object, *, ended: bool, running: bool) -> ui.Finding:
     way = "rose" if moved > 0 else "fell" if moved < 0 else "ended where it began"
     if ended:
         return ui.Finding(f"Price {way} after this signal", "one example, not evidence")
-    why = "its bars are not complete yet" if running else "the run ended before its last bar"
+    why = "its last price is not known yet" if running else "the run ended before its last price"
     return ui.Finding(f"Price {way} so far" if running else f"Price {way} until the end", why)
 
 
@@ -1059,10 +1059,10 @@ def _coverage(
     if missing := total - len(times):
         ahead = _count(reading.horizon)
         reasons = {
-            "crosses": f"a futures contract change falls within the {ahead} after",
-            "ended": f"the run ended before the {ahead} after were complete"
+            "crosses": f"the futures contract changed by the end of the {ahead} after",
+            "ended": f"the run ended before the open after the {ahead}"
             if reading.mode == "backtest"
-            else f"the {ahead} after are not complete yet",
+            else f"the open after the {ahead} is not known yet",
             "unlisted": "on the same bar as another, or before the run’s first decision",
             "early": "too few bars came before to know the average bar",
         }
@@ -1218,7 +1218,7 @@ def _change(
         else _compared(difference, error, decimals),
         level=3,
         explanation=ui.tip(
-            "From the next bar’s open to the close of the last bar counted",
+            "From the next bar’s open to the open that many bars later",
             _LINE_ALONE if alone else _LINES,
             *([] if alone else [_RIGHT_END]),
         ),
@@ -1707,6 +1707,8 @@ def _list_columns(reading: _Reading, windows: queries.Windows) -> dict[str, obje
             f"Price {_count(reading.horizon)} later"
             + ("" if reading.mode == "backtest" else ", or now"),
             format=price,
+            help="The open that many bars after the next bar’s"
+            + ("" if reading.mode == "backtest" else ". Until then, the last close"),
         ),
         "change": column.NumberColumn("Change", format="%+.2f%%"),
         "range": column.NumberColumn(

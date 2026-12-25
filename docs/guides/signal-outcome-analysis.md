@@ -39,9 +39,9 @@ pattern.
   bars after it, which is N + 1 bars after the signal's. That close is the same
   whichever field is selected: from `open` an offset spans the reference bar and
   N more, from `close` N bars.
-- The console's **Bars after signal** counts the reference bar as the first, so its N is
-  offset N − 1 from `open`. Its 1 is the reference bar alone, open to close, which has no
-  offset here.
+- The console's **Bars after signal** counts the reference bar as the first and ends at an open,
+  as a trade with market orders does: its N goes from the reference bar's open to the open N bars
+  later. Offset N − 1 from `open` holds the same bars and ends at the close just before that open.
 - `direction` is explicit and independent of whether the source event is
   labeled entry or exit.
 - Returns, MFE, and MAE are gross hypothetical percentage outcomes. They do

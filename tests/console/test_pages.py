@@ -1792,7 +1792,7 @@ def test_a_live_run_is_measured_again_in_time_as_a_bar_can_be_corrected(monkeypa
     app.run()
     before = _told(app)
     bars, fired = sample("run-signal-direction")
-    _sampled(monkeypatch, bars.assign(close=bars["close"].mean()), **fired)
+    _sampled(monkeypatch, bars.assign(open=bars["open"].mean()), **fired)
     clock.now += signals._STALE_SECONDS - 1
     app.run()
     assert _told(app) == before and len(begun) == 2
@@ -1958,7 +1958,7 @@ def test_too_few_signals_get_no_answer_interval_or_chart(mode, monkeypatch) -> N
             "many of the 77 signals are within 24 bars of one another. Together they tell as much "
             "as 5 separate",
         ),
-        (slice(-40, None), "16 of 40 signals can be measured over 24 bars"),
+        (slice(-40, None), "15 of 40 signals can be measured over 24 bars"),
     ],
 )
 def test_enough_signals_can_still_be_too_few_to_judge(fired, why, monkeypatch) -> None:
@@ -1983,7 +1983,7 @@ def test_a_sims_warmup_is_not_what_its_signals_are_compared_with(monkeypatch) ->
     assert all(row[4] == "–" and row[1] != "–" for row in excursions)
     text = _page_text(app)
     assert "every bar has a signal, so there is no other to compare with" in text
-    assert f"976 of 1,000 signals, {tz.local(decided.iloc[0]):%Y-%m-%d} to " in text
+    assert f"975 of 1,000 signals, {tz.local(decided.iloc[0]):%Y-%m-%d} to " in text
 
 
 def _left_out(app: AppTest) -> tuple[int, int, int, list[int]]:
@@ -2013,8 +2013,8 @@ def test_every_signal_left_out_is_counted_under_one_reason(most, monkeypatch) ->
     crossing, ended, unlisted = reasons
     assert crossing > 0 and (ended, unlisted) == (7, 10)
     text = unescape(_page_text(app))
-    assert ": a futures contract change falls within the 24 bars after" in text
-    assert ": the run ended before the 24 bars after were complete" in text
+    assert ": the futures contract changed by the end of the 24 bars after" in text
+    assert ": the run ended before the open after the 24 bars" in text
 
 
 def test_signals_left_out_for_a_contract_change_are_not_said_to_lack_bars(monkeypatch) -> None:
@@ -2030,7 +2030,7 @@ def test_signals_left_out_for_a_contract_change_are_not_said_to_lack_bars(monkey
 
     text = _page_text(_effectiveness_page(monkeypatch, "run-signal-random", SIGNAL_SYMBOLS=futures))
     assert "0 of 144 signals can be measured over 24 bars, at least 30 needed." in text
-    assert "144: a futures contract change falls within the 24 bars after" in text
+    assert "144: the futures contract changed by the end of the 24 bars after" in text
 
 
 def test_the_list_says_what_became_of_every_signal(monkeypatch) -> None:
