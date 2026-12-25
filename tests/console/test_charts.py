@@ -822,7 +822,7 @@ _QUARTERS = pd.DataFrame(
         "error": [0.03, 0.01],
         "count": [40, 50],
         "clear": [False, True],
-        "likely": ["−2.000% to +4.000%", "−3.000% to −1.000%"],
+        "likely": ["-2.000% to +4.000%", "-3.000% to -1.000%"],
     },
     index=["2024 Q1", "2024 Q3"],
 )

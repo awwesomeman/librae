@@ -756,7 +756,7 @@ def _name_favorable(fig: go.Figure, way: Literal["up", "down"] | None) -> None:
 
 def _ranges(low: pd.Series, high: pd.Series, form: str) -> list[str]:
     ends = zip(low, high, strict=True)
-    return [f"{a:{form}} to {b:{form}}".replace("-", "−") for a, b in ends]
+    return [f"{a:{form}} to {b:{form}}" for a, b in ends]
 
 
 def signal_path(
@@ -994,7 +994,7 @@ def signal_distribution(shares: pd.DataFrame, *, compared: bool) -> go.Figure:
     fig.update_yaxes(title_text="Share")
     # As many decimals as say where an edge is.
     places = next(n for n in range(12) if np.allclose(np.round(100 * edges[0], n), 100 * edges[0]))
-    at_edge = [f"{edge:+.{places}%}".replace("-", "−") for edge in edges]
+    at_edge = [f"{edge:+.{places}%}" for edge in edges]
     names = [f"{low} to {high}" for low, high in pairwise(at_edge)]
     ends = {
         0: (f"{at_edge[1]} or lower", "left"),

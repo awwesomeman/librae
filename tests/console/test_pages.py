@@ -657,7 +657,7 @@ def test_the_signal_page_prints_the_figures_the_queries_work_out(run_id, monkeyp
     assert [row[0] for row in change] == [row[0] for row in excursions] == list(lengths)
 
     def numbers(cells: list[str]) -> list[float]:
-        return [float(n) for n in re.findall(r"[-\d.]+", " ".join(cells).replace("−", "-"))]
+        return [float(n) for n in re.findall(r"[-\d.]+", " ".join(cells))]
 
     for moved, reached in zip(change, excursions, strict=True):
         want, usual = (rows.loc[lengths[moved[0]]] for rows in (summary, average))
@@ -766,7 +766,7 @@ def test_an_average_over_some_bars_widens_the_interval_by_its_own_error(monkeypa
     app = _effectiveness_page(monkeypatch, "run-signal-direction", AVERAGE_BAR=far_off)
     assert ">Can’t tell from these signals<" in _page_text(app)
     low, high = _figure_rows(app)[0][-1][3].split(" to ")
-    assert low.startswith("−") and high.startswith("+")
+    assert low.startswith("-") and high.startswith("+")
     # The shade of the ratio has the same error as the line above it.
     ratio = next(c for c in app.get("plotly_chart") if "%{y:.2f}" in c.proto.spec)
     shade = json.loads(ratio.proto.spec)["data"][0]["y"]
@@ -837,9 +837,9 @@ def test_only_a_range_on_one_side_of_the_average_bar_is_called_a_difference(
 def test_a_range_that_leaves_out_zero_is_not_rounded_to_reach_it() -> None:
     from librae.console.views import signals
 
-    assert signals._range(0.0022, 0.0056, 2) == "−0.34% to +0.78%"
+    assert signals._range(0.0022, 0.0056, 2) == "-0.34% to +0.78%"
     assert signals._range(0.00031, 0.0003, 2) == "+0.001% to +0.061%"
-    assert signals._range(-0.00031, 0.0003, 2) == "−0.061% to −0.001%"
+    assert signals._range(-0.00031, 0.0003, 2) == "-0.061% to -0.001%"
     assert signals._range(0.0003, 0.0003, 2) == "0.00% to +0.06%"
     assert signals._range(0.01, float("nan"), 2) == "–"
     assert signals._edge_range(0.5, 0.8) == "0.00 to 1.30"  # a ratio is never below zero
@@ -856,7 +856,7 @@ def test_a_rise_smaller_than_the_average_bars_is_not_called_a_fall(monkeypatch) 
     _sampled(monkeypatch, bars, **signals)
     app = _effectiveness_page(monkeypatch, "run-signal-random")
     (*_, (_, after, _, difference)), _ = _figure_rows(app)
-    assert after.startswith("+") and difference.count("−") == 2
+    assert after.startswith("+") and difference.count("-") == 2
     text = _page_text(app)
     assert ">Lower than after the average bar<" in text and "fall" not in text
 
@@ -941,7 +941,7 @@ def test_over_time_the_differences_are_added_up_and_listed_by_quarter(most, monk
     quarter = line.groupby(line["ts"].dt.quarter)["difference"]
     assert [row[1] for row in table] == [*map(str, quarter.count())]
     told = [(row, mean) for row, mean in zip(table, quarter.mean(), strict=True) if row[2] != "–"]
-    listed = [float(row[2].rstrip("%").replace("−", "-")) for row, _ in told]
+    listed = [float(row[2].rstrip("%")) for row, _ in told]
     assert listed == pytest.approx([100 * mean for _, mean in told], abs=0.0051)
     # The heading counts the quarters that have enough signals to be drawn, and only those.
     higher = sum(value > 0 for value in listed)
@@ -4258,7 +4258,7 @@ def test_a_bankrupt_account_says_so_on_the_performance_page(monkeypatch) -> None
     assert not app.exception
     note = _html(app, 'class="state-note"')
     assert "state-bankrupt" in note and "Equity reached zero or below." in note
-    assert "can go below \u2212100%" in note
+    assert "can go below -100%" in note
 
 
 def test_margin_calls_are_listed_as_sentences(monkeypatch) -> None:

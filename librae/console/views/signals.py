@@ -1106,7 +1106,7 @@ def _percent(value: float, decimals: int, *, signed: bool = True) -> str:
     if not math.isfinite(value):
         return _NONE
     text = f"{value:{'+' if signed else ''}.{decimals}%}"
-    return text.lstrip("+-") if float(text.rstrip("%")) == 0 else text.replace("-", "−")
+    return text.lstrip("+-") if float(text.rstrip("%")) == 0 else text
 
 
 def _edge(value: float) -> str:
