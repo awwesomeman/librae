@@ -554,7 +554,7 @@ fades. **Over time** is for whether the change was there all along, or only for 
   above the average bar and those whose difference is clear, larger than its ±, either way. One
   with too few signals has no bar, is not counted, and only says how many it has.
 - The period is the shortest of the three in which at least half of those with any signals, and two
-  or more, have `queries.FEW_SIGNALS` that do not overlap (`queries.calendar_periods`), so more
+  or more, have `queries.FEW_SIGNALS` separate ones (`queries.calendar_periods`), so more
   bars after a signal can make it longer. Months and quarters are used up to
   `queries.MOST_PERIODS`. The half and that limit are the console's own choices, not conventions.
   Where not even years qualify, the table has all the signals in one row and there is no chart by
@@ -566,8 +566,9 @@ shorter lengths in the table do not change it. Signals closer together than a le
 error divides by the signals that do not overlap: taken in order, each window starting
 after the last one counted has ended. Where one of those stands for a streak of signals and
 others for one each, the average is mostly the streak's, and it divides by fewer: by as
-many as would tell as much if all counted alike. With fewer than `queries.FEW_SIGNALS`
-signals that do not overlap the page gives no reading, interval or chart. An interval that
+many as would tell as much if all counted alike, the separate signals. With fewer than
+`queries.FEW_SIGNALS` of those the page gives no reading, interval or chart, however many
+signals there are and even where that many do not overlap. An interval that
 takes in no difference does not show there is none, only that these signals cannot tell.
 
 A signal's sign is the side of the position it opens or closes, as
@@ -602,7 +603,9 @@ the page says on hover:
   at `queries.EXCURSION_TIMES` random times.
 
 What each of them can be off by for being a sample is added to the intervals of **Time after
-signal**. For the average change that counts where many signals are followed for a few bars, and hardly over many bars.
+signal**, except where every bar has a signal and nothing is compared with the average bar.
+For the average change that counts where many signals are followed for a few bars, and hardly
+over many bars.
 
 The newest signals are measured first, so a long run's chart is drawn before the rest of the
 list or Effectiveness. Those are measured on a thread of their own: Streamlit draws one part of

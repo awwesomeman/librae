@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from itertools import pairwise
 
 import numpy as np
@@ -886,7 +887,7 @@ def test_the_signal_figures_match_ones_worked_out_by_hand() -> None:
     assert moves.measured.tolist() == [True, True, False]
     row, average = queries.signal_summary(moves).iloc[-1], _average(bars, 2)
 
-    assert row["count"] == 2 and row["apart"] == 2 and row["rises"] == 1.0
+    assert row["count"] == 2 and row["separate"] == 2 and row["rises"] == 1.0
     assert row["change"] == pytest.approx(0.03)  # (2 + 4) / 2
     # 1.96 standard errors: the deviation of 2 and 4 is √2, over √2 of them.
     assert row["change_error"] == pytest.approx(0.0196)
@@ -919,7 +920,7 @@ def test_the_ratio_of_excursions_is_as_uncertain_as_its_draws_are_apart() -> Non
         bars = pd.DataFrame({"ts": ts, "open": 100.0, "close": 100.0})
         bars = bars.assign(high=100 * (1 + up), low=100 * (1 - down))
         row = queries.signal_summary(_moves(bars["ts"].iloc[: 2 * count - 1 : 2], bars, 1)).iloc[-1]
-        assert row["apart"] == count
+        assert row["separate"] == count
         ratios.append(row["edge"])
         said.append(row["edge_error"])
     assert np.mean(ratios) == pytest.approx(1.0, abs=0.01)
@@ -997,16 +998,17 @@ def test_only_windows_that_share_no_bar_count() -> None:
     bars = _days([(101, 99, 100 + day % 2) for day in range(60)])
     burst = queries.signal_summary(_moves(bars["ts"].iloc[10:20], bars, 24)).iloc[-1]
     # Ten signals that share their bars are one observation, which has no error to tell.
-    assert burst["count"] == 10 and burst["apart"] == 1 and np.isnan(burst["change_error"])
+    assert burst["count"] == 10 and burst["separate"] == 1 and np.isnan(burst["change_error"])
     # One bar after each is a bar of its own; two bars are shared with the next signal.
     for horizon, count in ((1, 10), (2, 5)):
         apart = queries.signal_summary(_moves(bars["ts"].iloc[10:20], bars, horizon)).iloc[-1]
-        assert apart["apart"] == count
+        assert apart["separate"] == count
     two = _moves(bars["ts"].iloc[[0, 1, 23, 24]], bars, 24)
     row = queries.signal_summary(two).iloc[-1]
-    assert row["apart"] == 2
     changes = two.changes[:, -1]
-    # One stands for three signals and the other for one: as sure as 4² / (3² + 1²) that count alike.
+    # Two do not overlap. One stands for three signals and the other for itself, so they are as
+    # sure as 4² / (3² + 1²) that count alike.
+    assert row["separate"] == pytest.approx(1.6)
     assert row["change_error"] == pytest.approx(1.96 * changes.std(ddof=1) / 1.6**0.5)
 
 
@@ -1027,22 +1029,44 @@ def test_a_streak_of_signals_does_not_make_the_average_look_surer_than_it_is() -
     assert called <= 10  # 5 are expected
 
 
+def test_a_streak_beside_lone_signals_is_worth_few_of_them() -> None:
+    """Thirty windows that do not overlap, one of which stands for a hundred signals in a row."""
+    bars = _days([(101, 99, 100 + day % 3) for day in range(3_300)])
+    places = [*range(0, 2_900, 100), *range(3_000, 3_100)]
+    windows = _moves(bars["ts"].iloc[places], bars, 100)
+    worth = 129**2 / (29 + 100**2)
+    assert queries.signal_summary(windows)["separate"].iloc[-1] == pytest.approx(worth)
+    # One bar after each shares nothing.
+    assert queries.signal_summary(windows)["separate"].iloc[0] == 129
+    # The periods to compare are picked, and each judged, by the same count.
+    halves = queries.Periods(
+        "part", pd.DatetimeIndex(bars["ts"].iloc[[0, 2_950, 3_299]]), ["lone", "streak"]
+    )
+    everything = np.ones(len(places), dtype=bool)
+    assert queries.separate_by_period(windows, everything, halves).tolist() == [29, 1]
+
+
 def test_signals_that_stand_for_as_many_each_all_count() -> None:
     bars = _days([(101, 99, 100 + day % 3) for day in range(400)])
     for places in (np.arange(0, 300, 7), np.arange(300)):  # apart, and on every bar
         moves = _moves(bars["ts"].iloc[places], bars, 5)
         row, changes = queries.signal_summary(moves).iloc[-1], moves.changes[:, -1]
-        assert row["apart"] == len(places) / (1 if places[1] > 5 else 5)
+        assert row["separate"] == len(places) / (1 if places[1] > 5 else 5)
         assert row["change_error"] == pytest.approx(
-            1.96 * changes.std(ddof=1) / np.sqrt(row["apart"])
+            1.96 * changes.std(ddof=1) / np.sqrt(row["separate"])
         )
+
+
+def _counted(observed: object) -> Callable[[queries.Periods], np.ndarray]:
+    """How many of the times ``observed`` each of some periods has."""
+    return lambda periods: np.bincount(periods.of(observed), minlength=len(periods.labels))
 
 
 def _periods(first: str, last: str, *observed: pd.DatetimeIndex) -> tuple[str, list[str]]:
     found = queries.calendar_periods(
         *(pd.Timestamp(ts, tz="UTC") for ts in (first, last)),
         "UTC",
-        pd.DatetimeIndex(np.concatenate(observed), tz="UTC"),
+        _counted(pd.DatetimeIndex(np.concatenate(observed), tz="UTC")),
         30,
     )
     assert len(found.edges) == max(len(found.labels), 1) + 1
@@ -1085,7 +1109,7 @@ def test_a_period_starts_at_midnight_where_the_reader_is(zone) -> None:
     """Havana sets its clocks back at midnight, onto the hour that ends the day before."""
     first, last = (pd.Timestamp(ts, tz="UTC") for ts in ("2026-06-10", "2026-12-20"))
     days = pd.date_range(first, last, freq="h")
-    periods = queries.calendar_periods(first, last, zone, days, 30)
+    periods = queries.calendar_periods(first, last, zone, _counted(days), 30)
     local = periods.edges.tz_convert(zone)
     assert local.strftime("%Y-%m").tolist() == [*periods.labels, "2027-01"]
     assert set(local.hour) == {0}
@@ -1137,14 +1161,18 @@ def test_each_signal_is_added_up_against_the_average_known_by_then(monkeypatch) 
     assert rows["count"].tolist() == [1, 2, 3]
     assert rows["difference"].tolist() == pytest.approx([0.01, 0.005, 0.02 / 3])
     # The windows of bars 3 and 4 share a bar, so they are one observation, and say no error.
-    assert rows["apart"].tolist() == [1, 1, 2] and np.isnan(rows["error"].iloc[1])
+    assert rows["separate"].tolist() == pytest.approx([1, 1, 3**2 / (1 + 2**2)]) and np.isnan(
+        rows["error"].iloc[1]
+    )
 
 
 def test_a_periods_error_is_half_its_95_percent_interval() -> None:
     bars, _ = sample("run-signal-random")
     line, windows, until, enough = _differences(bars, np.arange(0, 8_000, 10), 5)
     first, last = bars["ts"].iloc[[0, -1]]
-    periods = queries.calendar_periods(first, last, "UTC", line["ts"], queries.FEW_SIGNALS)
+    periods = queries.calendar_periods(
+        first, last, "UTC", _counted(line["ts"]), queries.FEW_SIGNALS
+    )
     assert periods.unit == "month"
     rows = queries.period_differences(windows, until, enough, periods)
     # Five bars each, ten apart: every signal is an observation of its own.

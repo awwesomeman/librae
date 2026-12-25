@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -2533,7 +2534,7 @@ def fill_markers(events: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-# Below this many non-overlapping signals an average says little, and the page says so.
+# Below this many separate signals (``_separate``) an average says little, and the page says so.
 FEW_SIGNALS = 30
 # How many bars after a signal the Signal page follows price for when no closed trade says how
 # long the run holds.
@@ -2698,16 +2699,20 @@ ENOUGH_PERIODS = 0.5
 
 
 def calendar_periods(
-    first: pd.Timestamp, last: pd.Timestamp, zone: str, observed: object, fewest: float
+    first: pd.Timestamp,
+    last: pd.Timestamp,
+    zone: str,
+    count: Callable[[Periods], np.ndarray],
+    fewest: float,
 ) -> Periods:
     """The periods to compare averages by, for observations made between ``first`` and ``last``.
 
     The shortest of months, quarters and years, in the time zone ``zone``, in which at least
-    ``ENOUGH_PERIODS`` of those with any of the times ``observed``, and two or more, have ``fewest``
-    of them, and which are at most ``MOST_PERIODS``; there may be any number of years. Where not
-    even years do, all is one stretch without a ``unit`` or ``labels``.
+    ``ENOUGH_PERIODS`` of those with any observation, and two or more, have ``fewest`` of them,
+    and which are at most ``MOST_PERIODS``; there may be any number of years. Where not even years
+    do, all is one stretch without a ``unit`` or ``labels``.
 
-    ``observed`` has a time per observation that counts on its own, such as non-overlapping windows.
+    ``count`` tells how many observations each of some periods has.
     """
     for unit, freq, label in (
         ("month", "M", "%Y-%m"),
@@ -2715,10 +2720,10 @@ def calendar_periods(
         ("year", "Y", "%Y"),
     ):
         periods = _calendar(first, last, zone, unit, freq, label)
-        counts = np.bincount(periods.of(observed), minlength=len(periods.labels))
-        enough = (counts >= fewest).sum()
-        few_rows = unit == "year" or len(periods.labels) <= MOST_PERIODS
-        if few_rows and enough >= max(2, ENOUGH_PERIODS * (counts > 0).sum()):
+        if unit != "year" and len(periods.labels) > MOST_PERIODS:
+            continue
+        counts = count(periods)
+        if (counts >= fewest).sum() >= max(2, ENOUGH_PERIODS * (counts > 0).sum()):
             return periods
     months = _calendar(first, last, zone, "month", "M", "%Y-%m")
     return Periods("", months.edges[[0, -1]], [])
@@ -2926,17 +2931,14 @@ def average_bar_params(
 def signal_summary(windows: Windows, *, sells: bool = False, whole: bool = False) -> pd.DataFrame:
     """What followed the bars of ``windows`` on average, one row per step.
 
-    Each step covers every bar with that many bars after it: ``count``, of which ``apart`` have
-    windows that do not overlap. ``change`` is the average, ``rises`` the share price was higher
+    Each step covers every bar with that many bars after it: ``count``, which tell as much as
+    ``separate`` ones would (``_separate``). ``change`` is the average, ``rises`` the share price was higher
     after. ``mfe`` and ``mae`` are the average maximum favorable and adverse excursion: the
     furthest price went up and down, or down and up where the signals are ``sells``. ``edge`` is
     the one over the other.
 
     The two errors are half the 95% interval of the average change and of ``edge``, 1.96 standard
-    errors: signals closer than a window share most of its bars, so only the non-overlapping ones
-    count as observations. NaN below two of them. Where some stand for more signals than others
-    the average is mostly theirs, and is as uncertain as one over fewer signals that count alike.
-    The error of ``edge`` is that of a ratio of two averages over the same signals (the delta
+    errors, over the ``separate`` signals. NaN where those are not more than one. The error of ``edge`` is that of a ratio of two averages over the same signals (the delta
     method). Both are 0 for the ``whole`` of what is asked about, such as every bar of a run.
     """
     rows = [
@@ -2954,11 +2956,11 @@ def _averages(windows: Windows, column: int, *, sells: bool, whole: bool) -> dic
     count = len(change)
     if not count:
         none = dict.fromkeys(("change", "rises", "mfe", "mae", "edge"), np.nan)
-        return {"count": 0, "apart": 0, **none, "change_error": np.nan, "edge_error": np.nan}
+        return {"count": 0, "separate": 0.0, **none, "change_error": np.nan, "edge_error": np.nan}
     edge = _ratio(mfe.mean(), mae.mean())
     row = {
         "count": count,
-        "apart": count,
+        "separate": float(count),
         "change": change.mean(),
         "rises": (change > 0).mean(),
         "mfe": mfe.mean(),
@@ -2968,29 +2970,34 @@ def _averages(windows: Windows, column: int, *, sells: bool, whole: bool) -> dic
         "edge_error": 0.0,
     }
     if not whole:
-        row["apart"], alike = _apart(windows, among, column)
-        row["change_error"] = _error(change, alike)
-        row["edge_error"] = _ratio(_error(mfe - edge * mae, alike), mae.mean())
+        separate = row["separate"] = _separate(windows, among, column)
+        row["change_error"] = _error(change, separate)
+        row["edge_error"] = _ratio(_error(mfe - edge * mae, separate), mae.mean())
     return row
 
 
-def observations(windows: Windows, among: np.ndarray) -> pd.DatetimeIndex:
-    """The times of the ``among`` whose whole windows do not overlap, taken in order."""
-    starts = windows.rows["starts"].to_numpy()[among]
-    kept = non_overlapping(starts, windows.ends[among, -1])
-    return pd.DatetimeIndex(windows.rows["ts"])[among][kept]
+def _separate(windows: Windows, among: np.ndarray, column: int) -> float:
+    """How many signals with windows of their own would tell as much as those ``among`` do.
 
-
-def _apart(windows: Windows, among: np.ndarray, column: int) -> tuple[int, float]:
-    """How many of the windows ``among`` do not overlap at a step, and how many that count alike
-    their average is as sure as."""
+    Signals closer than a window share most of its bars, so only the ones that do not overlap,
+    taken in order, count as observations, each standing for itself and those up to the next.
+    Where some stand for more signals than others the average is mostly theirs, and is as
+    uncertain as one over fewer signals that count alike: the square of the signals over the sum
+    of the squares of what each stands for (Kish's effective sample size).
+    """
     starts = windows.rows["starts"].to_numpy()[among]
     if not len(starts):
-        return 0, 0.0
+        return 0.0
     first = np.flatnonzero(non_overlapping(starts, windows.ends[among, column]))
-    # How many signals each stands for: itself and those up to the next one.
     stands_for = np.diff(first, append=len(starts))
-    return len(first), len(starts) ** 2 / (stands_for**2).sum()
+    return len(starts) ** 2 / (stands_for**2).sum()
+
+
+def separate_by_period(windows: Windows, among: np.ndarray, periods: Periods) -> np.ndarray:
+    """How many ``_separate`` signals each period has of those ``among``, over whole windows."""
+    period = periods.of(windows.rows["ts"])
+    each = range(len(periods.labels))
+    return np.array([_separate(windows, among & (period == n), -1) for n in each])
 
 
 def _error(values: np.ndarray, observations: float) -> float:
@@ -3147,17 +3154,17 @@ def period_differences(
     windows: Windows, until: pd.DataFrame, enough: np.ndarray, periods: Periods
 ) -> pd.DataFrame:
     """The average ``difference`` of ``over_time`` in each period and, last, over all of them: how
-    many signals it is over (``count``, of which ``apart`` do not overlap) and half its 95%
-    interval (``error``)."""
+    many signals it is over (``count``, worth so many ``separate`` ones) and half its 95% interval
+    (``error``)."""
     differences = windows.changes[:, -1] - until["average"].to_numpy()
     drawn, period = windows.measured & enough, periods.of(windows.rows["ts"])
     rows = []
     for among in (*(drawn & (period == each) for each in range(len(periods.labels))), drawn):
-        apart, alike = _apart(windows, among, -1)
+        separate = _separate(windows, among, -1)
         values = differences[among]
         average = values.mean() if len(values) else np.nan
-        row = {"count": len(values), "apart": apart, "difference": average}
-        rows.append({**row, "error": _error(values, alike)})
+        row = {"count": len(values), "separate": separate, "difference": average}
+        rows.append({**row, "error": _error(values, separate)})
     return pd.DataFrame(rows, index=[*periods.labels, "All"])
 
 

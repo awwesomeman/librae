@@ -658,6 +658,8 @@ def test_a_run_too_long_to_hold_reads_the_same(run_id, monkeypatch) -> None:
 def test_a_long_runs_averages_say_what_they_are_taken_over(monkeypatch) -> None:
     monkeypatch.setattr(queries, "MOST_BARS", 1_000)
     monkeypatch.setattr(queries, "AVERAGE_BARS", 1_000)
+    # Its signals come in bunches: a quarter of them tells as much as 20 to 35 separate ones.
+    monkeypatch.setattr(queries, "FEW_SIGNALS", 20)
     app = _effectiveness_page(monkeypatch, "run-signal-volatility")
     text = unescape(_page_text(app))
     assert "• Worked out from one in every 7 bars" in text
@@ -851,9 +853,10 @@ def test_over_time_the_differences_are_added_up_and_listed_by_quarter(most, monk
     higher = sum(row[2].startswith("+") for row in told)
     assert told and f">Higher than the average bar in {higher} of {len(told)} quarters, " in text
     assert (
-        "that do not overlap has no bar and is not counted\n• Clearly: by more than its ±" in text
+        "with fewer than 30 separate signals has no bar and is not counted: signals close together "
+        "share bars and count as fewer\n• Clearly: by more than its ±" in text
     )
-    assert "By quarter: the shortest period of which at least half have 30 signals" in text
+    assert "By quarter: the shortest period of which at least half have 30 separate signals" in text
     # Each chart has its own head and note, and the table its heading.
     parts = [
         "Price change vs average bar, added up over time",
@@ -948,18 +951,19 @@ def _unit(app: AppTest) -> str:
 
 
 @pytest.mark.parametrize(
-    ("difference", "apart", "said"),
+    ("difference", "separate", "said"),
     [
-        (0.02, 29, "Over 1,200 signals: too few to judge"),
+        (0.02, 29.9, "Over 1,200 signals: too few to judge"),
         (0.01, 30, "Over 1,200 signals: no clear difference from the average bar"),
         (0.02, 30, "Over 1,200 signals: higher than after the average bar"),
         (-0.02, 30, "Over 1,200 signals: lower than after the average bar"),
     ],
 )
-def test_the_added_up_line_is_read_without_its_size(difference, apart, said) -> None:
+def test_the_added_up_line_is_read_without_its_size(difference, separate, said) -> None:
     from librae.console.views import signals
 
-    row = pd.Series({"count": 1_200, "apart": apart, "difference": difference, "error": 0.01})
+    row = pd.Series({"count": 1_200, "separate": separate, "difference": difference})
+    row["error"] = 0.01
     assert signals._in_all(row) == said
 
 
@@ -992,6 +996,29 @@ def test_a_signal_on_every_bar_has_no_average_bar_to_compare_with(monkeypatch) -
     assert drawn == ["with signal"]
     text = _page_text(app)
     assert not any(said in text for said in ("over all bars", "Dashed", "dashed", "All bars"))
+
+
+def test_an_average_bar_that_is_not_compared_with_adds_no_error(monkeypatch) -> None:
+    bars, _ = sample("run-signal-random")
+    _sampled(monkeypatch, bars, entry=bars["ts"])
+    # Only an average over some of the bars is off by anything.
+    monkeypatch.setattr(queries, "MOST_BARS", 1_000)
+    monkeypatch.setattr(queries, "AVERAGE_BARS", 1_000)
+    read, shades = queries.read_average_bar, []
+    for times in (1, 100):
+
+        def off_by(*args, times=times, **kwargs):
+            average, until = read(*args, **kwargs)
+            errors = {name: times * average[name] for name in ("change_error", "edge_error")}
+            assert all((error > 0).any() for error in errors.values())
+            return average.assign(**errors), until
+
+        monkeypatch.setattr(queries, "read_average_bar", off_by)
+        db.backtest_query.clear()
+        app = _effectiveness_page(monkeypatch, "run-signal-random")
+        assert "Every bar of this run has a signal" in _page_text(app)
+        shades.append([chart.proto.spec for chart in app.get("plotly_chart")[:2]])
+    assert shades[0] == shades[1]
 
 
 def test_the_distribution_is_of_every_signal_and_says_where_the_averages_are(monkeypatch) -> None:
@@ -1750,7 +1777,7 @@ def test_too_few_signals_get_no_answer_interval_or_chart(mode, monkeypatch) -> N
     count = "6 signals so far" if mode == "sim" else "6 signals"
     assert f"<strong>Too few to judge:</strong> {count}, at least 30 needed." in text
     assert "At 24 bars" not in text  # nothing is read from so few
-    assert text.count("The chart appears after 30 signals.") == 3
+    assert text.count("The chart appears after 30 separate signals.") == 3
     assert not app.get("plotly_chart") and "Shaded" not in text
     assert not [w for w in app.segmented_control if w.key == "librae_signal_view"]
     change, excursions = _figure_rows(app)
@@ -1763,7 +1790,17 @@ def test_too_few_signals_get_no_answer_interval_or_chart(mode, monkeypatch) -> N
 @pytest.mark.parametrize(
     ("fired", "why"),
     [
-        (slice(500, 540), "only 2 of 40 signals are more than 24 bars apart"),
+        (
+            slice(500, 540),
+            "many of the 40 signals are within 24 bars of one another. Together they tell as much "
+            "as 1 separate",
+        ),
+        # 31 windows that do not overlap, two of which stand for 24 signals each.
+        (
+            [*range(0, 29 * 48, 48), *range(1_500, 1_524), *range(3_000, 3_024)],
+            "many of the 77 signals are within 24 bars of one another. Together they tell as much "
+            "as 5 separate",
+        ),
         (slice(-40, None), "16 of 40 signals can be measured over 24 bars"),
     ],
 )

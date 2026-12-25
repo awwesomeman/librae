@@ -903,13 +903,13 @@ def _answer(
     average, until, usual = usual_bar
     summary = queries.signal_summary(windows, sells=bool(reading.choice.sells))
     chosen = summary.iloc[-1]
-    few = chosen["apart"] < queries.FEW_SIGNALS
+    few = chosen["separate"] < queries.FEW_SIGNALS
     # With a signal on every bar, the average bar is the signals themselves.
     alone = average["count"].iloc[-1] * _every(reading) <= chosen["count"]
     view = _BY_BARS if few or alone else _view()
     _coverage(reading, windows)
     if few:
-        ui.few_note("Too few to judge:", _too_few(reading, windows, int(chosen["apart"])))
+        ui.few_note("Too few to judge:", _too_few(reading, windows, chosen["separate"]))
     key = f"signal_{reading.key}_{reading.horizon}"
     if view == _BY_DATE:
         _over_time(reading, windows, until, key)
@@ -986,7 +986,7 @@ def _coverage(reading: _Reading, windows: queries.Windows) -> None:
     st.html(f'<p class="signal-note">{way}</p>')
 
 
-def _too_few(reading: _Reading, windows: queries.Windows, apart: int) -> str:
+def _too_few(reading: _Reading, windows: queries.Windows, separate: float) -> str:
     """Why the signals cannot be judged yet, by whichever count falls short."""
     need = f"at least {queries.FEW_SIGNALS} needed."
     total, measured = _recorded(reading, windows), int(windows.measured.sum())
@@ -996,7 +996,10 @@ def _too_few(reading: _Reading, windows: queries.Windows, apart: int) -> str:
     ahead = _count(reading.horizon)
     if measured < queries.FEW_SIGNALS:
         return f"{measured} of {total:,} signals can be measured over {ahead}, {need}"
-    return f"only {apart} of {measured:,} signals are more than {ahead} apart, {need}"
+    return (
+        f"many of the {measured:,} signals are within {ahead} of one another. Together they tell "
+        f"as much as {math.floor(separate)} separate, {need}"
+    )
 
 
 def _decimals(error: float) -> int:
@@ -1017,7 +1020,8 @@ def _edge(value: float) -> str:
     return f"{value:.2f}" if math.isfinite(value) else _NONE
 
 
-_FEW_CHART = f"The chart appears after {queries.FEW_SIGNALS} signals."
+_FEW_CHART = f"The chart appears after {queries.FEW_SIGNALS} separate signals."
+_SEPARATE = "signals close together share bars and count as fewer"
 _INTERVAL = "±: half the width of the 95% confidence interval"
 _SHADED = "Shaded: 95% confidence interval."
 _DASHED = "Dashed: the average over all bars, with a signal or without"
@@ -1072,11 +1076,12 @@ def _change(
 ) -> None:
     """The average price change bar by bar."""
     chosen, usual = summary.iloc[-1], average.iloc[-1]
-    # An average bar taken over some of the bars is off by a little too.
     lengths = queries.signal_lengths(reading.horizon)
-    usual_error = average["change_error"].reindex(lengths)
-    off = np.interp(summary.index, lengths, usual_error)
-    summary = summary.assign(change_error=np.hypot(summary["change_error"], off))
+    if not alone:
+        # An average bar taken over some of the bars is off by a little too.
+        usual_error = average["change_error"].reindex(lengths)
+        off = np.interp(summary.index, lengths, usual_error)
+        summary = summary.assign(change_error=np.hypot(summary["change_error"], off))
     error = summary["change_error"].iloc[-1]
     difference = chosen["change"] - usual["change"]
     decimals = _decimals(math.nan if few else error)
@@ -1192,7 +1197,9 @@ def _excursions(
         _no_chart(_MIXED)
         return
     chosen, usual = summary.iloc[-1], average.iloc[-1]
-    summary = summary.assign(edge_error=np.hypot(summary["edge_error"], average["edge_error"]))
+    if not alone:
+        edge_error = np.hypot(summary["edge_error"], average["edge_error"])
+        summary = summary.assign(edge_error=edge_error)
     ours, theirs, error = chosen["edge"], usual["edge"], summary["edge_error"].iloc[-1]
     at = f"At {_count(reading.horizon)}: MFE ÷ MAE {_edge(ours)}"
     if few:
@@ -1296,7 +1303,7 @@ def _in_all(row: pd.Series) -> str:
     """What the signals added up say. Not how much: a sum over windows that overlap reads as a
     profit nobody could have made."""
     count = f"Over {int(row['count']):,} signal{'' if row['count'] == 1 else 's'}"
-    if row["apart"] < queries.FEW_SIGNALS:
+    if row["separate"] < queries.FEW_SIGNALS:
         return f"{count}: too few to judge"
     if abs(row["difference"]) <= row["error"]:
         return f"{count}: no clear difference from the average bar"
@@ -1322,7 +1329,7 @@ def _over_time(reading: _Reading, windows: queries.Windows, until: pd.DataFrame,
         facts["first_bar"] if pd.isna(since) else since,
         facts["last_bar"],
         tz.NAME,
-        queries.observations(windows, windows.measured & enough),
+        functools.partial(queries.separate_by_period, windows, windows.measured & enough),
         queries.FEW_SIGNALS,
     )
     rows = queries.period_differences(windows, until, enough, periods)
@@ -1371,18 +1378,19 @@ def _each_period(
         explanation = ui.tip(
             "The same differences, averaged over each month, quarter or year",
             f"Shown once at least half of the periods with signals, and two or more, have {few} "
-            "that do not overlap",
+            f"separate ones: {_SEPARATE}",
         )
         _panel_head(title, "", explanation=explanation)
         _no_chart("Too few signals to compare one period with another.")
         return
     explanation = ui.tip(
         f"The same differences, averaged over each {unit}",
-        f"A {unit} with fewer than {few} signals that do not overlap has no bar and is not counted",
+        f"A {unit} with fewer than {few} separate signals has no bar and is not counted: "
+        f"{_SEPARATE}",
         "Clearly: by more than its ±, as about 1 in 20 is by chance",
     )
     each = rows.assign(starts=periods.edges[:-1], ends=periods.edges[1:])
-    each = each[each["apart"] >= few]
+    each = each[each["separate"] >= few]
     _panel_head(title, _by_period(each, unit), explanation=explanation)
     st.plotly_chart(
         charts.signal_periods(each, span, decimals=decimals, height=height),
@@ -1399,7 +1407,8 @@ def _period_table(
     if unit:
         chosen = ui.tip(
             f"By {unit}: the shortest period of which at least half have {queries.FEW_SIGNALS} "
-            "signals that do not overlap",
+            "separate signals",
+            f"Separate: {_SEPARATE}",
             f"Months and quarters are used up to {queries.MOST_PERIODS} rows",
         )
         ui.section_header(f"Figures by {unit}", level=3, explanation=chosen)
@@ -1426,7 +1435,7 @@ def _period_table(
                 row.Index,
                 f"{row.signals:,.0f}",
                 _difference(row.difference, row.error, decimals)
-                if row.apart >= queries.FEW_SIGNALS
+                if row.separate >= queries.FEW_SIGNALS
                 else "Too few signals"
                 if row.signals
                 else _NONE,
