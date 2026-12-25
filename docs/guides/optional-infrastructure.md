@@ -526,7 +526,7 @@ they can label a standalone analysis without a portfolio backtest.
 without a run ID are not selectable in the console.
 
 **Bars after signal** is how many bars after a signal the page follows price for. It starts at
-the median holding time of the run's closed trades, or `queries.DEFAULT_BARS_AFTER` where
+the median holding time of the run's closed trades, or `signal_effect.DEFAULT_BARS_AFTER` where
 there are none, and the note after it says which on hover, with how long the bars last. A change counts from the open of the bar after the
 signal, the earliest price a trade could get, to the open N bars later, so a market closure
 between two bars is in it. That is price's move over a trade with market orders whose

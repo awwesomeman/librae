@@ -222,6 +222,18 @@ def test_bootstrap_indexes_runs_by_strategy_version() -> None:
     ) in schema
 
 
+@pytest.mark.parametrize("table", ["signal_effects", "signal_effect_details"])
+def test_the_signal_effects_go_with_their_run(table: str) -> None:
+    schema = BOOTSTRAP.read_text(encoding="utf-8")
+
+    parent = {
+        "signal_effects": "REFERENCES backtest_runs(run_id) ON DELETE CASCADE",
+        "signal_effect_details": "REFERENCES signal_effects ON DELETE CASCADE",
+    }
+    assert parent[table] in _table_body(schema, table)
+    assert f"to_regclass(target || '.{table}') IS NULL" in _integrity_check(schema)
+
+
 def test_integrity_check_refuses_a_bootstrap_without_a_revision_16_part() -> None:
     check = _integrity_check(BOOTSTRAP.read_text(encoding="utf-8"))
 

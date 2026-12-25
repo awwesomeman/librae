@@ -31,12 +31,12 @@ CREATE TABLE IF NOT EXISTS librae_schema_revision (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 INSERT INTO librae_schema_revision (singleton, revision)
-VALUES (TRUE, 16)
+VALUES (TRUE, 17)
 ON CONFLICT (singleton) DO NOTHING;
 DO $$
 BEGIN
-    IF (SELECT revision FROM librae_schema_revision WHERE singleton = TRUE) <> 16 THEN
-        RAISE EXCEPTION 'database schema revision does not match bootstrap revision 16';
+    IF (SELECT revision FROM librae_schema_revision WHERE singleton = TRUE) <> 17 THEN
+        RAISE EXCEPTION 'database schema revision does not match bootstrap revision 17';
     END IF;
 END
 $$;
@@ -500,6 +500,84 @@ CREATE INDEX IF NOT EXISTS idx_signal_events_run_id ON signal_events(run_id, ts 
 CREATE INDEX IF NOT EXISTS idx_signal_events_lookup
     ON signal_events (strategy_name, symbol, mode, ts DESC);
 
+-- ============================================================
+-- signal_effects — what price did after a backtest's signals and after all of
+-- its bars, 1 row / signals / number of bars later (FK CASCADE)
+-- ============================================================
+-- Figures librae/core/signal_effect.py works out once a backtest is stored,
+-- from the bars and signals it stored: reading every bar again takes too long
+-- for a page. No row means they were not worked out, never that there is
+-- nothing to tell. A price move is a fraction of the start price.
+CREATE TABLE IF NOT EXISTS signal_effects (
+    run_id          TEXT NOT NULL REFERENCES backtest_runs(run_id) ON DELETE CASCADE,
+    symbol          TEXT NOT NULL,
+    signal_type     TEXT NOT NULL,
+    -- The sign of the signals a row is about, 0 for all of them.
+    side            SMALLINT NOT NULL,
+    bars_after      INTEGER NOT NULL,
+    -- The signals' windows. NULL where there are none to average.
+    count           INTEGER NOT NULL,
+    change          DOUBLE PRECISION,
+    rises           DOUBLE PRECISION,
+    mfe             DOUBLE PRECISION,
+    mae             DOUBLE PRECISION,
+    edge            DOUBLE PRECISION,
+    -- Half the 95% interval of the signals' figure less every bar's; NULL
+    -- where too few are apart from each other to say.
+    change_error    DOUBLE PRECISION,
+    edge_error      DOUBLE PRECISION,
+    effective       DOUBLE PRECISION NOT NULL,
+    -- The windows of every bar, with a signal or without.
+    all_count       INTEGER NOT NULL,
+    all_change      DOUBLE PRECISION,
+    all_rises       DOUBLE PRECISION,
+    all_mfe         DOUBLE PRECISION,
+    all_mae         DOUBLE PRECISION,
+    all_edge        DOUBLE PRECISION,
+    PRIMARY KEY (run_id, symbol, signal_type, side, bars_after),
+    CONSTRAINT chk_signal_effect_type CHECK (signal_type IN ('entry', 'exit')),
+    CONSTRAINT chk_signal_effect_side CHECK (side IN (-1, 0, 1)),
+    CONSTRAINT chk_signal_effect_bars_after CHECK (bars_after >= 1)
+);
+
+-- signal_effect_details — more of some rows of signal_effects: how the changes
+-- spread and how the signals did over time. Arrays, as each is read whole.
+CREATE TABLE IF NOT EXISTS signal_effect_details (
+    run_id          TEXT NOT NULL,
+    symbol          TEXT NOT NULL,
+    signal_type     TEXT NOT NULL,
+    side            SMALLINT NOT NULL,
+    bars_after      INTEGER NOT NULL,
+    -- The measured signals', NULL without one; and how many are not measured,
+    -- for a contract change in the window or too few bars after it.
+    first_signal_at TIMESTAMPTZ,
+    last_signal_at  TIMESTAMPTZ,
+    crosses         INTEGER NOT NULL,
+    ended           INTEGER NOT NULL,
+    median          DOUBLE PRECISION,
+    all_median      DOUBLE PRECISION,
+    middle          DOUBLE PRECISION,
+    -- An entry per range of the change: its ends, the share of the signals and
+    -- of all bars in it, and whether it also holds what lies beyond it.
+    range_low       DOUBLE PRECISION[] NOT NULL,
+    range_high      DOUBLE PRECISION[] NOT NULL,
+    range_signals   DOUBLE PRECISION[] NOT NULL,
+    range_usual     DOUBLE PRECISION[] NOT NULL,
+    range_beyond    BOOLEAN[] NOT NULL,
+    -- An entry per UTC hour with a signal: what to add up for any stretch of
+    -- time, without the early signals, that came too soon to be compared.
+    early           INTEGER NOT NULL,
+    hour_starts     TIMESTAMPTZ[] NOT NULL,
+    hour_count      INTEGER[] NOT NULL,
+    hour_total      DOUBLE PRECISION[] NOT NULL,
+    hour_squares    DOUBLE PRECISION[] NOT NULL,
+    hour_together   BIGINT[] NOT NULL,
+    PRIMARY KEY (run_id, symbol, signal_type, side, bars_after),
+    CONSTRAINT fk_signal_effect_details
+        FOREIGN KEY (run_id, symbol, signal_type, side, bars_after)
+        REFERENCES signal_effects ON DELETE CASCADE
+);
+
 DO $$
 DECLARE
     target text := quote_ident(current_schema());
@@ -510,6 +588,8 @@ BEGIN
        OR to_regclass(target || '.position_events') IS NULL
        OR to_regclass(target || '.runtime_events') IS NULL
        OR to_regclass(target || '.run_bars') IS NULL
+       OR to_regclass(target || '.signal_effects') IS NULL
+       OR to_regclass(target || '.signal_effect_details') IS NULL
        OR NOT EXISTS (
            SELECT 1
            FROM information_schema.columns
@@ -605,7 +685,7 @@ BEGIN
            WHERE indexrelid = to_regclass(target || '.idx_run_bars_unique')
              AND indnullsnotdistinct
        ) THEN
-        RAISE EXCEPTION 'bootstrap did not produce the complete Librae schema revision 16';
+        RAISE EXCEPTION 'bootstrap did not produce the complete Librae schema revision 17';
     END IF;
 END
 $$;

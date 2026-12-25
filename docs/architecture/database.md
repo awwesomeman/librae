@@ -50,6 +50,7 @@ flowchart TD
     subgraph backtest["Backtest result writes"]
         save_signal["save_signal_results()"] --> b_signal_events[("signal_events")]
         save_signal -- store_bars --> b_run_bars[("run_bars")]
+        save_signal -- "store_bars, once committed" --> b_effects[("signal_effects<br/>signal_effect_details")]
 
         save_strategy["save_strategy_results()"] --> b_backtest_runs[("backtest_runs")]
         save_strategy --> b_equity_curve[("equity_curve")]
@@ -58,6 +59,7 @@ flowchart TD
         save_strategy --> b_strategy_perf[("strategy_performance")]
         save_strategy --> b_signal_events
         save_strategy -- store_bars --> b_run_bars
+        save_strategy -- "store_bars, once committed" --> b_effects
     end
 
     subgraph live["sim/live real-time writes"]
@@ -77,7 +79,7 @@ flowchart TD
 
 | Type | Rule | Example |
 |---|---|---|
-| Discrete event/record table (each row is one independently-occurring event or record) | plural | `backtest_runs`, `position_events`, `signal_events`, `runtime_events`, `run_bars` |
+| Discrete event/record table (each row is one independently-occurring event or record) | plural | `backtest_runs`, `position_events`, `signal_events`, `runtime_events`, `run_bars`, `signal_effects` |
 | Domain term for a continuous time series as a whole (each row is one point in the series, but the table name refers to the series itself) | keep the domain's conventional singular term | `equity_curve` |
 | Singleton state table (one current snapshot per key) | singular | `execution_runtime_state` |
 
@@ -128,9 +130,10 @@ or live engine recorded.
 `signal_events` and the run's `run_bars` are the source facts for
 signal-quality analysis, so a backtest feeds the console's Signal charts only
 when saved with `store_bars=True`.
-Forward return, MFE, and MAE are derived on demand by
+Forward return, MFE, and MAE of single signals are derived on demand by
 `compute_signal_outcomes()`, one symbol at a time, for local callers and the
-console alike; no derived outcome table is maintained.
+console alike, and are not stored. What a backtest's signals add up to, beside
+all of its bars, is: see [Signal effects](#signal-effects).
 
 #### Signal inputs
 
@@ -152,6 +155,45 @@ from, for example `df["signal_inputs"] = df[["zscore", "atr"]].to_dict("records"
   stored as null; an infinite number or any other value is refused. A
   backtest save raises before writing; sim and live log a warning and store
   that signal without inputs, since an explanation must not stop trading.
+
+#### Signal effects
+
+What price did after a backtest's signals and after every one of its bars, worked out by
+[`librae/core/signal_effect.py`](../../librae/core/signal_effect.py) and read back by
+[`signal_effects.load_signal_effect()`](../../librae/db/signal_effects.py). The average over
+every bar needs every bar, which on millions of them takes a minute rather than a page's second
+or two, and a stored backtest does not change, so it is worked out once.
+
+- **When.** The backtest savers measure a run saved with its bars once its own rows are
+  committed. A failure is logged and leaves the run whole without these rows. A sim or live
+  run goes on, so nothing is stored for it. Those, and any run small enough for the console to
+  hold its bars (`queries.MOST_BARS`), can be measured on opening by the same
+  `measure_run_signals()`, which takes a second, or a few where trades are held for hundreds of
+  bars.
+- **What for.** Each symbol, signal type and, where they can be told apart, side
+  (`signal_sides()`), at the numbers of bars later that `lengths_after()` gives: up to twice the
+  run's median holding time, 24 at least. Every number up to 500 has a row in `signal_effects`;
+  a longer way has 500 evenly spaced ones, as neighbours share nearly all their bars and a chart
+  cannot show them apart. Some of them, a quarter of the holding time apart, have a row in
+  `signal_effect_details` too. Longer ones are not stored: a reader offers what there is.
+- **Missing is not zero.** `load_signal_effect()` gives None where a run has no rows: it was
+  saved without bars or before these tables were, or its signals could not be measured, or are
+  not yet. A measured run without a whole window has rows with a `count` of 0 and NULL averages.
+- **Consistency.** The rows go with the run (`ON DELETE CASCADE`). A save that writes the run
+  again clears them in the transaction that clears the bars they came from, so they are never
+  those of other bars.
+
+What the Signal page shows of a chosen number of bars, and where it is:
+
+| Figure | From |
+|---|---|
+| Averages, shares, MFE, MAE and their ratio, of the signals and of all bars, with the interval of the difference, at each number of bars | `signal_effects` |
+| Whether the signals are enough to judge | `effective` |
+| Whether every bar has a signal | `count` and `all_count` |
+| Signals measured, the first and the last, and why others are not | `count`, `first_signal_at`, `last_signal_at`, `crosses`, `ended`; those in `signal_events` that are in none of these share a bar with another, or came before the first decision |
+| Distribution and medians | `range_*`, `median`, `all_median`; `middle` tells the decimals to show |
+| Differences over time and their running total, by period in any time zone of whole hours, and over all | `hour_*`, added up by `differences_between()`; `early` ones left out |
+| Single signals: the list, the price chart | not here: `run_bars` and `signal_events` |
 
 ### Handling quantity ambiguity
 

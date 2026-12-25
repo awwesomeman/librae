@@ -5,7 +5,8 @@ Run with ``TIMESCALE_DSN`` set to a database holding the librae schema::
 
     python -m tests.console.signal_sql_check
 
-It writes its rows in one transaction and rolls it back.
+It writes its rows in one transaction and rolls it back, but for the runs it saves to see what is
+stored of their signals (``stored_effects_check``), which it deletes again.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import pandas as pd
 import psycopg2
 from librae.console import queries
 
-from tests.console import signal_reference
+from tests.console import signal_reference, stored_effects_check
 
 RUN, SYMBOL = "signal-sql-check", "CHECK"
 
@@ -273,6 +274,8 @@ def main() -> None:
             for seed, case in enumerate(CASES):
                 print(f"{case.name}: {check(cursor, case, seed)} signals agree")
             check_choices(cursor)
+            connection.rollback()
+            stored_effects_check.check(cursor)
     finally:
         connection.rollback()
         connection.close()
