@@ -146,7 +146,6 @@ _RUN_COLUMNS = _COLUMNS | {
 }
 
 
-@common.says_when_unread("Parts of this page")
 def render() -> None:
     ui.page_topline("Overview")
     ui.page_title(

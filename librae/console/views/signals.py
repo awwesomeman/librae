@@ -903,10 +903,12 @@ def _all(reading: _Reading) -> None:
             st.html(f'<p class="signal-note">Measuring {every_signal[1]:,} signals…</p>')
         _look_again(pending)
         return
-    for each, work in zip(pending, ((_listed, *every_signal), (_average_bar,)), strict=True):
-        if _failed(each):
-            _let_go(reading, *work)  # the next refresh tries again
-            each.result()
+    works = (_listed, *every_signal), (_average_bar,)
+    failed = [(each, work) for each, work in zip(pending, works, strict=True) if _failed(each)]
+    for _, work in failed:
+        _let_go(reading, *work)  # the next refresh tries again
+    if failed:
+        failed[0][0].result()  # raises why
     measured = [each.result() for each in pending]
     held.earlier.pop(reading, None)
     _answer(reading, *measured)

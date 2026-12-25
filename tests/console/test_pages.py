@@ -2183,6 +2183,30 @@ def test_a_measurement_that_failed_is_told_at_once_and_begun_again(monkeypatch) 
     assert not app.exception and not app.error and app.get("plotly_chart")
 
 
+def test_measurements_that_both_failed_are_both_begun_again(monkeypatch) -> None:
+    from psycopg2.errors import QueryCanceled
+
+    begun = _measured_by_hand(monkeypatch)
+    app = _effectiveness_page(monkeypatch, "run-signal-direction")
+    for measured, _ in begun:
+        measured.set_exception(QueryCanceled("canceling statement due to statement timeout"))
+    app.run()
+    assert not app.exception and len(app.error) == 1
+    app.run()
+    assert not app.error and len(begun) == 4 and "Measuring" in _page_text(app)
+
+
+def test_a_part_says_that_the_console_was_busy(monkeypatch) -> None:
+    def read(sql, params=()):
+        raise db.ConsoleBusy("all 3 database connections of the console stayed in use for 30 s")
+
+    monkeypatch.setattr(db, "query", read)
+    app = AppTest.from_string("from librae.console.views import runs\nruns.render()").run()
+    assert not app.exception
+    (error,) = app.error
+    assert "The runs are not shown: the console was busy with other reads." in error.value
+
+
 def test_a_list_that_could_not_be_measured_is_not_read_again_by_the_page(monkeypatch) -> None:
     import psycopg2
 

@@ -28,14 +28,18 @@ STATEMENT_TIMEOUT = "30s"
 def _connect(dsn: str) -> psycopg2.extensions.connection:
     # A connection to a server gone silent ends instead of holding its place in ``_places``.
     conn = psycopg2.connect(dsn, **_params_unset_by(dsn, {**_CONNECT_PARAMS, **_SILENCE_PARAMS}))
-    # The role should already be read-only; this makes the session refuse
-    # writes too, so a misconfigured DSN still cannot change anything.
-    conn.set_session(readonly=True, autocommit=True)
-    with conn.cursor() as cur:
-        cur.execute("SET statement_timeout = %s", (STATEMENT_TIMEOUT,))
-        # Stored times are UTC, and so are the console's buckets and days; a session zone
-        # would move any calendar step or date the server computes.
-        cur.execute("SET TIME ZONE 'UTC'")
+    try:
+        # The role should already be read-only; this makes the session refuse
+        # writes too, so a misconfigured DSN still cannot change anything.
+        conn.set_session(readonly=True, autocommit=True)
+        with conn.cursor() as cur:
+            cur.execute("SET statement_timeout = %s", (STATEMENT_TIMEOUT,))
+            # Stored times are UTC, and so are the console's buckets and days; a session zone
+            # would move any calendar step or date the server computes.
+            cur.execute("SET TIME ZONE 'UTC'")
+    except BaseException:
+        conn.close()  # nobody holds it, and its place is given to another
+        raise
     return conn
 
 

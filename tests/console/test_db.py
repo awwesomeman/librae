@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import MagicMock
 
 import pandas as pd
 import psycopg2
@@ -124,3 +125,14 @@ def test_a_read_says_so_where_no_connection_comes_free(server, monkeypatch) -> N
         server.release.set()
         assert all(len(each.result(timeout=HANGS)) == 1 for each in held)
     assert len(db.query("quick")) == 1
+
+
+@pytest.mark.parametrize("failure", [psycopg2.OperationalError, KeyboardInterrupt])
+@pytest.mark.parametrize("step", ["set_session", "cursor"])
+def test_a_connection_that_cannot_be_set_up_is_closed(step, failure, monkeypatch) -> None:
+    conn = MagicMock()
+    getattr(conn, step).side_effect = failure
+    monkeypatch.setattr(psycopg2, "connect", lambda dsn, **params: conn)
+    with pytest.raises(failure):
+        db._connect("dbname=fake")
+    conn.close.assert_called_once_with()
