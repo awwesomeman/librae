@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import queue
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
@@ -11,6 +12,8 @@ from typing import Any
 import pandas as pd
 import psycopg2
 import streamlit as st
+
+from librae.db import _CONNECT_PARAMS, _SILENCE_PARAMS, _params_unset_by
 
 DSN_ENV = "LIBRAE_CONSOLE_DSN"
 # Short enough that a refreshed status panel reads new rows, long enough that
@@ -23,7 +26,8 @@ STATEMENT_TIMEOUT = "30s"
 
 
 def _connect(dsn: str) -> psycopg2.extensions.connection:
-    conn = psycopg2.connect(dsn)
+    # A connection to a server gone silent ends instead of holding its place in ``_places``.
+    conn = psycopg2.connect(dsn, **_params_unset_by(dsn, {**_CONNECT_PARAMS, **_SILENCE_PARAMS}))
     # The role should already be read-only; this makes the session refuse
     # writes too, so a misconfigured DSN still cannot change anything.
     conn.set_session(readonly=True, autocommit=True)
@@ -35,15 +39,26 @@ def _connect(dsn: str) -> psycopg2.extensions.connection:
     return conn
 
 
-# How many open connections wait for the next query. A connection runs one query at a time, so
-# reads made at once each take their own.
-IDLE_CONNECTIONS = 4
+# The most connections the console opens, whatever the number of its readers. Two fewer than a
+# role limited to five can have, for a second console while one is replaced and a session by hand.
+MOST_CONNECTIONS = 3
+# How long, in seconds, a read waits for one of them. By then a statement that was running when it
+# began to wait has ended, by itself or at ``STATEMENT_TIMEOUT``.
+CONNECTION_WAIT = 30
+
+
+class ConsoleBusy(psycopg2.OperationalError):
+    """Every connection stayed in use for as long as a read waits for one."""
 
 
 @st.cache_resource(show_spinner=False)
-def _idle(dsn: str) -> list[psycopg2.extensions.connection]:
-    """The open connections no query is using; adding and taking one are atomic."""
-    return []
+def _places(dsn: str) -> queue.LifoQueue[psycopg2.extensions.connection | None]:
+    """A place for each connection the console may have: the open one that no query is using, or
+    None where there is none. Last in, first out, so that no more are opened than are needed."""
+    places = queue.LifoQueue()
+    for _ in range(MOST_CONNECTIONS):
+        places.put(None)
+    return places
 
 
 def _fetch(conn: psycopg2.extensions.connection, sql: str, params: tuple[Any, ...]) -> pd.DataFrame:
@@ -56,27 +71,34 @@ def _fetch(conn: psycopg2.extensions.connection, sql: str, params: tuple[Any, ..
 
 @st.cache_data(ttl=CACHE_SECONDS, show_spinner=False)
 def query(sql: str, params: tuple[Any, ...] = ()) -> pd.DataFrame:
-    """Run one SELECT and return its rows; results are cached for ``CACHE_SECONDS``."""
+    """Run one SELECT and return its rows; results are cached for ``CACHE_SECONDS``.
+
+    It waits its turn where all of ``MOST_CONNECTIONS`` are in use. A thread holds a connection
+    only while its one statement runs and never waits for another meanwhile, so none can wait
+    for each other.
+    """
     dsn = os.environ[DSN_ENV]  # the entry point stops before any page runs without it
-    idle = _idle(dsn)
-    while True:
-        try:
-            conn, waited = idle.pop(), True
-        except IndexError:
-            conn, waited = _connect(dsn), False
-        try:
-            return _fetch(conn, sql, params)
-        except psycopg2.OperationalError:
-            # Only a connection that dropped while idle is replaced; a cancelled or failing
-            # query on a live connection surfaces as is.
-            if not (waited and conn.closed):
-                raise
-        finally:
-            if not conn.closed:
-                if len(idle) < IDLE_CONNECTIONS:
-                    idle.append(conn)
-                else:
-                    conn.close()
+    places = _places(dsn)
+    try:
+        conn = places.get(timeout=CONNECTION_WAIT)
+    except queue.Empty:
+        raise ConsoleBusy(
+            f"all {MOST_CONNECTIONS} database connections of the console stayed in use "
+            f"for {CONNECTION_WAIT} s"
+        ) from None
+    try:
+        if conn is not None:
+            try:
+                return _fetch(conn, sql, params)
+            except psycopg2.OperationalError:
+                # Only a connection that dropped, as it can while idle, is replaced; a cancelled
+                # or failing query on a live connection surfaces as is.
+                if not conn.closed:
+                    raise
+        conn = _connect(dsn)
+        return _fetch(conn, sql, params)
+    finally:
+        places.put(None if conn is None or conn.closed else conn)
 
 
 _cached = query
@@ -95,7 +117,8 @@ def _workers() -> ThreadPoolExecutor:
 def at_once(*work: Callable[[], object]) -> list[object]:
     """What reads that do not wait for one another give, done at once.
 
-    A page otherwise waits for a round trip to the database per query.
+    A page otherwise waits for a round trip to the database per query. Those past
+    ``MOST_CONNECTIONS`` follow as the first ones end.
     """
     with ThreadPoolExecutor(len(work), thread_name_prefix="console-reader") as readers:
         return [done.result() for done in [readers.submit(each) for each in work]]

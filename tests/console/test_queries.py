@@ -3027,6 +3027,6 @@ def test_the_console_session_reads_in_utc(monkeypatch) -> None:
         def cursor(self):
             return Cursor()
 
-    monkeypatch.setattr(psycopg2, "connect", lambda dsn: Connection())
+    monkeypatch.setattr(psycopg2, "connect", lambda dsn, **params: Connection())
     db._connect("dbname=fake")
     assert "SET TIME ZONE 'UTC'" in executed

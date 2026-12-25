@@ -636,7 +636,9 @@ looks whether the run has gone on. The whole page is drawn again only where the 
 or to show what was measured on the other thread.
 
 Reads that do not need one another's answer go out together (`db.at_once`), as every one that
-waits its turn adds a round trip to the database.
+waits its turn adds a round trip to the database. A console opens at most
+`db.MOST_CONNECTIONS` connections for all of its readers together; a read past them waits for
+one to come free.
 
 Do not collect a run's bars into an array in the database: the planner can copy it for
 every signal, and a long run then exhausts the server's memory.
@@ -645,7 +647,9 @@ the two ways of measuring a run to each other.
 
 - `LIBRAE_CONSOLE_DSN` must name a role that can only `SELECT`: the reference
   schema's `console_reader` (password `POSTGRES_CONSOLE_PASSWORD`). The
-  console also opens its session read-only, and it never writes.
+  console also opens its session read-only, and it never writes. A `CONNECTION LIMIT` on the
+  role must leave room for `db.MOST_CONNECTIONS` per console process, and for whatever else
+  signs in as it.
 - Status panels (run status, strategy cards, sim and live results and exposure,
   open positions and runtime events) rerun every `LIBRAE_CONSOLE_REFRESH_SECONDS` (default 30) as
   Streamlit fragments. The cards and the sim or live Performance fragment read
