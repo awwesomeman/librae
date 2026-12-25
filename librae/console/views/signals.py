@@ -160,7 +160,8 @@ def _controls(run: pd.Series, recorded: pd.DataFrame) -> _Reading | None:
             ui.field("Signal", choice.label, stacked=True)
     marks = db.query(queries.LATEST_MARKS, (run_id,))
     mark = marks[marks["symbol"] == symbol]
-    if mark.empty:
+    # Before a run's first bar of a symbol, its mark is that of the run it continues.
+    if mark.empty or db.query(queries.FIRST_BAR, (run_id, symbol)).empty:
         return None
     default = queries.look_ahead(trades)
     horizon = int(

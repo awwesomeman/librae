@@ -238,6 +238,17 @@ A run without a performance row, or whose deployment goes back beyond those
 runs, has no deployment figures: its card, its
 Overview row and the group leave them blank and say why, rather than show
 another deployment's.
+
+A sim run that continues another, which its `state_recovered` event names, is the
+same account under a new run ID: it is always in that run's deployment, a
+position it took over is held on and not left open, and a trade held across the
+two counts once, with its original entry and all of its costs and financing. A
+run listed on its own, under Overview's **All** or in Settings, counts its own
+P&L and exits only. Where the run it continues is no longer stored, what it took
+over is unknown: the parts line below is left out with its reason, the other
+results count from the equity it took over, and a trade it took over lacks the
+earlier run's costs and financing.
+
 The group is a five-tile results row (Total Return, Net P&L, Max Drawdown,
 Sharpe (ann.), Sortino (ann.)) and a cumulative P&L chart sampled at each UTC day's
 last point (each run's latest 365 days). Each run's
@@ -252,8 +263,9 @@ by its last bar alone, which misses an overlap shorter than a bar.
 Equity in sim and live, on the card and in the Deployment section's caption beside
 starting capital (`capital → equity`), is the deployment's: the
 first run's starting equity plus the net P&L of every run, so Equity over
-starting capital is always one plus Total Return. A run's own equity starts over
-at each redeployment. Net P&L includes unrealized P&L and is split in three
+starting capital is always one plus Total Return. A run's own equity starts from
+the configured cash unless it continues another. Net P&L includes unrealized P&L
+and is split in three
 (`queries.split_net_pnl`), shown as one quiet line under the row with a single
 tooltip whenever more than one part is non-zero (zero parts are omitted):
 
@@ -261,16 +273,20 @@ tooltip whenever more than one part is non-zero (zero parts are omitted):
 |---|---|
 | closed | Every exit's result: price P&L, exit costs, and its quantity's share of the entry costs and of the financing accrued so far. A partial exit counts its part, and each leg of a multi-leg order counts when it closes |
 | open | The positions the newest run holds: price P&L, less the entry costs of the quantity still held, plus the financing accrued on it |
-| left open at redeploys | The same for each run that a later one replaced while it held a position: valued at that run's last price, never closed, and held by no run now |
+| left open at redeploys | The same for each run that a later one replaced, without continuing it, while it held a position: valued at that run's last price, never closed, and held by no run now |
 
 The engine's equity is cash plus positions at their last price, so the two open
-parts are what a run's closed trades leave unexplained of its equity change.
-They need no stored bar. A run that
+parts are what an account's closed trades leave unexplained of its equity change,
+an account being a run with those it continues.
+They need no stored bar. An account that
 held nothing must be explained by its closed trades to within rounding; where it
 is not (a fill that was never stored, say), or the trades cannot be read, the
 parts line is omitted and a caption says why. Fills and financing count up to
 the end of the bar of the run's last equity point (`queries.recorded_before`),
 so a fill of a bar still being processed waits for that bar's equity.
+When a sim is replaced while one symbol's bar is late, the old run's last point
+does not count that bar; the new run decides it again, and the old point stays
+in Max Drawdown.
 
 Total return
 is measured against the first run's starting equity. Max drawdown is a backtest's
@@ -398,6 +414,10 @@ ribbon along the bottom of the chart marks the bars a position was held in, in t
 stays; zooming in brings the markers back. Position Events reads the symbol's
 fills from the database one page at a time, newest first, with a choice of page
 size and the total count, so every fill of a run is reachable.
+In a run that continues another, Open Positions and Closed Trades include what it
+took over, and a symbol's latest price is the earlier run's until it stores a bar
+of that symbol. Its price chart draws its own bars, and Position Events lists its own
+fills.
 Performance shows a bankrupt account, and Runtime Events spell out each margin call.
 
 Time-series charts use TradingView Lightweight Charts, bundled in the package

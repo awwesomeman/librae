@@ -94,6 +94,7 @@ def _history(*runs: Run) -> pd.DataFrame:
         {
             "run_id": run.run_id,
             "config_hash": None,
+            "continued_from": None,
             "strategy_version": None,
             "code_revision": None,
             "timeframe": "H1",

@@ -574,6 +574,7 @@ def preview_query(sql: str, params: tuple = ()) -> pd.DataFrame:
                 "started_at": [days[0]] * 2 + [days[1]] * 3 + [end],
                 "ended_at": [days[1]] * 2 + [days[3]] * 3 + [pd.NaT],
                 "timeframe": "H1",
+                "continued_from": None,
                 "config_hash": ["c" * 32] * 2 + ["b" * 32] * 3 + ["a" * 32],
                 "strategy_version": VERSIONS["run-trend"],
                 "code_revision": [CODE_REVISIONS["run-trend-2"]] * 5
@@ -915,6 +916,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
                     "run_id": own[0],
                     "timeframe": "H1",
                     "config_hash": None,
+                    "continued_from": None,
                     "strategy_version": run["strategy_version"],
                     "code_revision": run["code_revision"],
                     "initial_cash": 100000.0,
@@ -943,6 +945,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
                         "ended_at": end if history else pd.NaT,
                         "timeframe": run.timeframe,
                         "config_hash": CONFIG_HASHES[run.run_id],
+                        "continued_from": None,
                         "initial_cash": 100000.0,
                         "strategy_version": run.strategy_version,
                         "code_revision": run.code_revision,
@@ -1140,6 +1143,10 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
         return event_page(events, sql, params)
     if sql == queries.FINANCING_CASH_FLOWS:
         return financing.iloc[::-1].reset_index(drop=True)
+    if sql == queries.CARRIED_EVENTS:
+        return events.iloc[:0]
+    if sql == queries.CARRIED_FINANCING:
+        return financing.iloc[:0]
     if sql == queries.SIGNAL_SYMBOLS:
         return pd.DataFrame(
             {

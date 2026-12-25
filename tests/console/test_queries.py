@@ -476,6 +476,7 @@ def test_excursion_params_name_a_run_and_symbol_once_and_keep_times_exact() -> N
         entry_at=at, exit_at=at + pd.Timedelta(hours=2), entry_price=1.0, opening_price=1.0
     )
     trades["contract"] = None
+    trades["held_by"] = [[run_id] for run_id in trades["run_id"]]
     timeframes = pd.DataFrame({"run_id": ["r1", "r2"], "timeframe": ["M1", "H1"]})
     params, _ = queries.excursion_params(trades, timeframes)
 
@@ -1803,11 +1804,11 @@ def test_a_margin_call_reads_as_a_sentence() -> None:
 
 def test_the_header_and_the_run_directory_read_marks_for_the_same_symbols() -> None:
     # Both step through the symbols run_bars holds, so one run cannot be judged on
-    # different symbols in its header and in the directory.
+    # different symbols in its header and in the directory. The symbols a run names only
+    # decide whether the bars of the run it continues are looked at too.
     for sql in (queries.LATEST_MARKS, queries.RECENT_MARKS):
-        assert "MIN(symbol) FROM run_bars" in sql and "symbols" not in sql.replace(
-            "run_symbols", ""
-        )
+        own = sql.replace(queries._BARS_OF, "").replace("run_symbols", "")
+        assert "MIN(symbol) FROM run_bars" in own and "symbols" not in own
 
 
 def test_marks_find_the_newest_bar_on_the_index_before_choosing_its_version() -> None:
@@ -2199,6 +2200,7 @@ def test_a_deployment_reaching_past_the_runs_read_has_no_figures(monkeypatch) ->
         {
             "run_id": list("abcd"),
             "initial_cash": [100, 100, 200, 200],
+            "continued_from": None,
             "started_at": days,
             "ended_at": pd.NaT,
             "ts": days,
@@ -2220,6 +2222,7 @@ def test_deployment_chains_cash_changes_across_resets_and_shared_timestamps() ->
     rows = pd.DataFrame(
         {
             "run_id": ["b", "b", "a", "a", "a"],
+            "continued_from": None,
             "started_at": [times[2]] * 2 + [times[0]] * 3,
             "ended_at": pd.NaT,
             "ts": [times[3], times[2], *times[:3]],
@@ -2245,6 +2248,7 @@ def test_a_restart_that_starts_from_an_older_bar_chains_at_its_predecessors_last
     rows = pd.DataFrame(
         {
             "run_id": ["a", "a", "b", "b", "b"],
+            "continued_from": None,
             "started_at": [bar[0]] * 2 + [pd.Timestamp("2026-12-16 14:37:42", tz="UTC")] * 3,
             "ended_at": [pd.Timestamp("2026-12-16 14:37:34", tz="UTC")] * 2 + [pd.NaT] * 3,
             "ts": bar,
@@ -2266,6 +2270,7 @@ def test_single_run_preserves_its_own_pnl_and_return() -> None:
     rows = pd.DataFrame(
         {
             "run_id": "a",
+            "continued_from": None,
             "started_at": NOW,
             "ended_at": pd.NaT,
             "ts": pd.date_range(NOW, periods=3),
@@ -2282,6 +2287,7 @@ def test_deployment_result_measures_every_run_against_the_first_runs_capital() -
     rows = pd.DataFrame(
         {
             "run_id": ["a", "a", "b", "b", "c"],
+            "continued_from": None,
             "started_at": [day] * 2
             + [day + pd.Timedelta(days=1)] * 2
             + [day + pd.Timedelta(days=2)],
@@ -2314,6 +2320,7 @@ def _capital_change_rows() -> pd.DataFrame:
         {
             "run_id": ["a", "a", "b", "b", "c", "c"],
             "initial_cash": [8_000_000.0] * 2 + [1_000_000.0] * 4,
+            "continued_from": None,
             "started_at": [starts[0]] * 2 + [starts[1]] * 2 + [starts[2]] * 2,
             "ended_at": [starts[1]] * 2 + [starts[2]] * 2 + [pd.NaT] * 2,
             "ts": [s + pd.Timedelta(hours=h) for s in starts for h in (0, 12)],
@@ -2358,6 +2365,7 @@ def test_a_sim_drawdown_is_a_backtests_over_every_equity_point() -> None:
     history = points.assign(
         started_at=points.groupby("run_id")["ts"].transform("min"),
         ended_at=pd.NaT,
+        continued_from=None,
         initial_cash=1_000.0,
     )
     closes = history.drop_duplicates(["run_id"], keep="last")
@@ -2424,6 +2432,7 @@ def test_deployment_daily_changes_skip_a_first_day_with_only_the_starting_point(
     rows = pd.DataFrame(
         {
             "run_id": "a",
+            "continued_from": None,
             "started_at": day,
             "ended_at": pd.NaT,
             "ts": [day, day + pd.Timedelta(days=1), day + pd.Timedelta(days=2)],
@@ -2619,6 +2628,7 @@ def test_ratios_annualize_daily_figures_by_the_trading_days_of_the_runs_calendar
     curve = pd.DataFrame({"ts": times, "equity": [100.0, 101, 99, 102, 103]})
     assert queries.backtest_result(curve, 100.0, 103.0, None)["risk_days"] == 4
     runs = curve.assign(run_id="r", started_at=times[0], ended_at=pd.NaT, initial_cash=100.0)
+    runs["continued_from"] = None
     result = queries.deployment_result(*queries.deployment_history(runs))
     assert result["risk_days"] == 4
 

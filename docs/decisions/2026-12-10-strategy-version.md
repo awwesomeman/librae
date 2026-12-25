@@ -238,7 +238,7 @@ changes no running host.
    new run. Independent review, as it changes what the engine writes.
    *Amended 2026-12-23:* that new run continues the account (above). The
    engine and what it writes come first; the console reads the link in a PR of
-   its own.
+   its own, and shows the linked runs as one account.
 3. **Console.** Version code and the settings difference, with a preview first.
 4. **`trade.sh backtest`.** The runner accepts `--start` and `--end`, so
    `DEPLOY_PROTOCOL` moves to 1 and `trade.sh backtest` alone requires it;
