@@ -1136,6 +1136,17 @@ def excursion_stats(trades: pd.DataFrame) -> dict[str, float]:
     }
 
 
+# ``interval_to_timedelta`` of a run's ``timeframe``, which is stored as a canonical label (H1,
+# MN1). In seconds, as a day of an interval would follow the session's time zone.
+_BARS = "substring(r.timeframe FROM '[0-9]+')::int"
+_BAR_LENGTH = f"""make_interval(secs => CASE rtrim(r.timeframe, '0123456789')
+          WHEN 'M' THEN {_BARS} * 60
+          WHEN 'H' THEN {_BARS} * 3600
+          WHEN 'D' THEN {_BARS} * 86400
+          WHEN 'W' THEN {_BARS} * 604800
+          WHEN 'MN' THEN round({_BARS} * 30.44) * 86400
+        END)"""
+
 # The latest equity snapshot of each recent run's accounts, its first equity
 # point, and the positions open at that snapshot. Every account takes its own latest row, so one that
 # stopped writing still shows, with its older timestamp. The accounts of a run
@@ -1143,7 +1154,8 @@ def excursion_stats(trades: pd.DataFrame) -> dict[str, float]:
 # at a time, and each first and latest row comes from the same index, so nothing scans
 # equity_curve. The first is asked for as the first of this account and those after it: with
 # the account fixed, the planner may walk the time index over every other run's older points
-# instead. Here and in OPEN_POSITIONS, event order on one timestamp is
+# instead. A snapshot has the fills up to the end of its bar (``recorded_before``), and a broker's
+# are stamped inside it. Here and in OPEN_POSITIONS, event order on one timestamp is
 # (length, text) of event_id, whose numeric suffix makes "-10" follow "-9", and a symbol's position
 # is that of the run's own last fill in it, else of the run it continues (``_LINEAGE``). The last
 # fills of the runs that others continue are read once, not again for each of those others.
@@ -1168,8 +1180,10 @@ ACCOUNT_OVERVIEW = f"""
     ),
     latest_equity AS (
       SELECT ec.run_id, ec.account_id, ec.currency, ec.ts, ec.equity,
-        ec.gross_exposure, ec.net_exposure, ec.concentration, fe.equity AS first_equity
+        ec.gross_exposure, ec.net_exposure, ec.concentration, fe.equity AS first_equity,
+        {_BAR_LENGTH} AS bar_length
       FROM run_accounts a
+      JOIN recent_runs r USING (run_id)
       JOIN LATERAL (
         SELECT * FROM equity_curve
         WHERE run_id = a.run_id AND account_id = a.account_id
@@ -1218,7 +1232,7 @@ ACCOUNT_OVERVIEW = f"""
             FROM position_events pe
             WHERE pe.run_id = le.run_id
               AND pe.account_id = le.account_id
-              AND pe.ts <= le.ts
+              AND pe.ts < le.ts + le.bar_length
             ORDER BY pe.symbol, pe.ts DESC, length(pe.event_id) DESC, pe.event_id DESC
           ) p ON true
           UNION ALL

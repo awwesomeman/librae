@@ -77,7 +77,11 @@ _COLUMNS = {
     "positions": st.column_config.NumberColumn(
         "Positions",
         format="%d",
-        help=ui.help_tip("Open positions at the latest equity point", "Blank: no equity yet"),
+        help=ui.help_tip(
+            "Open positions at the latest equity point",
+            "Fills up to the end of its bar; a newer live fill shows under Positions first",
+            "Blank: no equity yet",
+        ),
     ),
     "freshness": st.column_config.TextColumn(
         "Data",

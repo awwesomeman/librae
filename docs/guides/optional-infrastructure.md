@@ -315,7 +315,9 @@ last equity point are the line over the Exposure chart (which is left out where 
 bar closed with a position), with the bar time and that the share is of that run's
 own equity — not the deployment's — in its hover: the engine sizes positions and
 checks margin on that equity, and the weights under Positions use it too. Per-position
-unrealized P&L stays on the Positions tab. A live fill newer than that point shows under Positions first. A backtest has no Deployment group: its results
+unrealized P&L stays on the Positions tab. An equity point has the fills up to the end of its
+bar, and the Overview counts open positions at the same moment. A live fill newer than that
+shows under Positions first. A backtest has no Deployment group: its results
 row covers the whole run whatever its chart draws, under a line with the first and last
 date of its equity, the time between them, and the equity then and now. Return and net P&L compare
 the latest equity with the first equity point; max drawdown comes from the

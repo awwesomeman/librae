@@ -16,6 +16,7 @@ import os
 import pandas as pd
 import psycopg2
 from librae.console import queries
+from librae.core.utils import interval_to_timedelta
 
 from tests.trade_excursion_contract import (
     HOURS,
@@ -198,6 +199,49 @@ def check(cursor: object) -> None:
         assert {run: links[run] for run in RUNS if pd.notna(links[run])} == CONTINUES
 
 
+def check_open_positions(cursor: object) -> None:
+    """The run directory counts what a run held at its last equity point, whatever its bars: a
+    broker stamps a fill inside the bar the point is of, a sim with the bar's start."""
+    at, wanted = _hour(0), {}
+    for timeframe in ("M1", "M15", "H1", "H4", "D1", "D3", "W1", "MN1", "MN3"):
+        length = interval_to_timedelta(timeframe)
+        second = pd.Timedelta(seconds=1)
+        for mode, fills in (
+            ("live", {"A": at - second, "B": at + length / 2, "C": at + length - second}),
+            ("sim", {"A": at - length, "B": at}),
+        ):
+            run = f"continued-sql-check-{mode}-{timeframe}"
+            wanted[run] = len(fills)
+            cursor.execute(
+                "INSERT INTO backtest_runs (run_id, strategy_name, symbols, timeframe, mode,"
+                " primary_subscriptions, started_at) VALUES (%s, %s, '[\"A\"]', %s, %s, '[]', %s)",
+                (run, run, timeframe, mode, at),
+            )
+            cursor.execute(
+                "INSERT INTO equity_curve (ts, run_id, account_id, currency, equity, strategy_name)"
+                " VALUES (%s, %s, 'main', 'USD', 1000, %s)",
+                (at, run, run),
+            )
+            # The next point has the fills of the bar after it.
+            cursor.executemany(
+                "INSERT INTO position_events (event_id, run_id, strategy_name, mode, timeframe,"
+                " account_id, currency, ts, symbol, side, event_type, remaining_quantity, entry_at)"
+                " VALUES (%s, %s, 'x', %s, %s, 'main', 'USD', %s, %s, 'long', 'open', 1, %s)",
+                [
+                    (f"{run}-e{symbol}", run, mode, timeframe, filled_at, symbol, filled_at)
+                    for symbol, filled_at in (fills | {"D": at + length}).items()
+                ],
+            )
+    for sql in (queries.ACCOUNT_OVERVIEW, queries.ACCOUNT_OVERVIEW_LATEST):
+        cursor.execute(sql, (queries.RECENT_RUNS,))
+        run_id, count = (
+            [column.name for column in cursor.description].index(name)
+            for name in ("run_id", "open_positions")
+        )
+        found = {row[run_id]: row[count] for row in cursor.fetchall()}
+        assert {run: found[run] for run in wanted} == wanted, found
+
+
 def check_long_run(cursor: object) -> None:
     """A run of over a year keeps every day apart: its first 35 make 1,000 each, and the rest 100
     up and down, which one day's change of 35,000 would drown."""
@@ -310,6 +354,8 @@ def main() -> None:
             _store(cursor)
             check(cursor)
             print("the queries over continued runs agree")
+            check_open_positions(cursor)
+            print("open positions are those of the last equity point")
             check_long_run(cursor)
             print("a long run is read day by day")
             check_excursions(cursor)
