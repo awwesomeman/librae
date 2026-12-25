@@ -110,11 +110,14 @@ def measure_signal_effect(
         np.maximum(highest[:size], high[k - 1 :], out=highest[:size])
         np.minimum(lowest[:size], low[k - 1 :], out=lowest[:size])
         moved, up, down = space[:3, :size]
-        for to, move in ((close[k - 1 :], moved), (highest[:size], up), (lowest[:size], down)):
-            np.divide(to, price[:size], out=move)
-            move -= 1
+        np.divide(close[k - 1 :], price[:size], out=moved)
+        np.divide(highest[:size], price[:size], out=up)
+        np.divide(lowest[:size], price[:size], out=down)
+        moved -= 1
+        up -= 1
+        np.subtract(1, down, out=down)
+        for move in (moved, up, down):
             _clear(move, out)
-        np.negative(down, out=down)
         mfe, mae = (down, up) if sells else (up, down)
 
         at = places[places + 1 < size] + 1
@@ -126,17 +129,17 @@ def measure_signal_effect(
         observed = _effective(at, reach)
         term, sums = space[3, :size], space[4, : size + 1]
         if len(at):
+            # Each bar's influence, in units of one over the count of every bar's windows.
             np.subtract(every["change"], moved, out=term)
-            term /= every["count"]
             _clear(term, out)
-            term[at] += (moved[at] - ours["change"]) / ours["count"]
-            row["change_error"] = _half_width(term, reach, observed, sums)
+            term[at] += (moved[at] - ours["change"]) * (every["count"] / ours["count"])
+            row["change_error"] = _half_width(term, reach, observed, sums) / every["count"]
         if np.isfinite(ours["edge"]) and np.isfinite(every["edge"]):
             np.multiply(mae, every["edge"], out=term)
             term -= mfe
-            term /= every["count"] * every["mae"]
-            term[at] += (mfe[at] - ours["edge"] * mae[at]) / (ours["count"] * ours["mae"])
-            row["edge_error"] = _half_width(term, reach, observed, sums)
+            unit = every["count"] * every["mae"]
+            term[at] += (mfe[at] - ours["edge"] * mae[at]) * (unit / (ours["count"] * ours["mae"]))
+            row["edge_error"] = _half_width(term, reach, observed, sums) / unit
         rows.append({**row, **{f"all_{name}": value for name, value in every.items()}})
 
     # What the last pass, at ``horizon``, left.
