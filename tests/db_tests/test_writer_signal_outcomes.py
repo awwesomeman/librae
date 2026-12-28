@@ -1324,13 +1324,14 @@ class TestSaveSignalResults:
         assert kwargs["code_revision"] == ("image-a" if with_config else None)
 
     @patch("librae.db.timescale_writer.require_current_schema")
+    @pytest.mark.parametrize("run_id", ["run-A", None])
     @patch("librae.db.timescale_writer.psycopg2.extras.execute_values")
     @patch("librae.db.timescale_writer.get_conn")
-    def test_delete_scoped_to_own_run_id(self, mock_conn_ctx, mock_exec_values, _mock_schema):
-        """Regression test: re-running save_signal_results for the same
-        (strategy, symbol, timeframe) over an overlapping date range must
-        only clear its own run's prior signal_events rows, not silently
-        delete/overwrite a different run's rows for that same window."""
+    def test_delete_scoped_to_own_run_id(
+        self, mock_conn_ctx, mock_exec_values, _mock_schema, run_id
+    ):
+        """Saving again clears every signal of its own run, whatever its time, and no other run's.
+        Without a run it clears those of none in the same window."""
         mock_conn = MagicMock()
         mock_cur = MagicMock()
         mock_conn.__enter__ = MagicMock(return_value=mock_conn)
@@ -1358,7 +1359,7 @@ class TestSaveSignalResults:
             "H1",
             "test_strategy",
             "binance_spot",
-            run_id="run-A",
+            run_id=run_id,
             primary_subscription=_subscription(data_source="binance_spot"),
         )
 
@@ -1366,8 +1367,11 @@ class TestSaveSignalResults:
             c for c in mock_cur.execute.call_args_list if "DELETE FROM signal_events" in c.args[0]
         )
         sql, params = delete_call.args
-        assert "run_id IS NOT DISTINCT FROM" in sql
-        assert params[0] == "run-A"
+        if run_id:
+            assert sql == "DELETE FROM signal_events WHERE run_id = %s" and params == ("run-A",)
+        else:
+            assert "run_id IS NULL" in sql and "ts BETWEEN" in sql
+            assert params[:2] == ("test_strategy", "BTCUSDT")
 
     @patch("librae.db.timescale_writer.psycopg2.extras.execute_values")
     @patch("librae.db.timescale_writer.get_conn")

@@ -146,6 +146,10 @@ value, and `signal_type` says where the direction comes from:
 | `buy`, `sell` | `save_signal_results(..., signal_type=...)`: a signal on its own, with no strategy to trade it | the type | above zero; zero and NaN are no signal |
 | `value` | the same, for one that is not yet a rule to buy or to sell, such as an index or a z-score | none | every number, zero and those below it too; only NaN is none |
 
+A `run_id` holds one signal saved with `save_signal_results`: saving again under it, whatever the type
+or the bars, first deletes all of the run's signals, `signal_effects` and `signal_strength`. Without
+a `run_id` only the rows of the same strategy, symbol, timeframe and period are replaced.
+
 `signal_type` is not what a signal proved good for: a strategy's signal that sizes positions or
 filters trades is stored in `entry_signal` too. `signal_value` keeps the value as given. A strategy
 that trades both sides stores its short signals as negative values, or the console cannot measure

@@ -270,6 +270,19 @@ def check(cursor: object) -> None:
                 assert_same_effect(effect, worked_out_on_opening(read, alone, kind, 0))
                 assert_same_strength(strength, strength_on_opening(read, alone, kind, 0))
         print("a signal to buy, one to sell and a value that says neither are stored alike")
+        # Another signal takes the place of all there was, on bars it does not have too.
+        timescale_writer.save_signal_results(
+            *(bars.iloc[1_000:], SYMBOL, "H1", "stored-effects-check", "fixture"),
+            run_id=RUNS[0],
+            primary_subscription=alone.primary_subscriptions[0],
+            signal_column="open",
+            signal_type="sell",
+        )
+        cursor.execute(
+            "SELECT signal_type, COUNT(*) FROM signal_events WHERE run_id = %s GROUP BY 1",
+            (RUNS[0],),
+        )
+        assert cursor.fetchall() == [("sell", len(bars) - 1_000)] and rows(RUNS[0]) == (0, 0, 0)
         delete(RUNS[0])
         timescale_writer.save_backtest_output(run, **saved)
 

@@ -1165,6 +1165,38 @@ def test_a_ratio_has_no_range_below_zero_wherever_it_is_shown(monkeypatch) -> No
     assert f"95% range {ratio.table[24]} · " in line.more
 
 
+def _rose_hint(app: AppTest) -> str:
+    text = " ".join(e.proto.body for e in app.get("html") if 'class="figures"' in e.proto.body)
+    (about,) = [each for each in re.findall(r"<th .*?</th>", text, re.S) if ">Rose<" in each]
+    return unescape(about)
+
+
+def test_the_range_of_how_often_price_rose_stays_a_share(monkeypatch) -> None:
+    """All the signals there are, of which nearly all or nearly none rose."""
+    bars, _ = sample("run-signal-random")
+    effect = measure_signal_effect(
+        *(bars, pd.DatetimeIndex(bars["ts"]), pd.DatetimeIndex([], tz="UTC"), range(1, 25), "H1"),
+        detailed=(24,),
+    )
+    _sampled(monkeypatch, bars, entry=bars["ts"])
+    for share, said in ((0.99, "94.0% to 100.0%"), (0.01, "0.0% to 6.0%")):
+        rows = effect.by_bars.assign(rises=share, all_rises=share, rises_error=0.05)
+        _stored(monkeypatch, replace(effect, by_bars=rows))
+        app = _effectiveness_page(monkeypatch, "run-signal-random")
+        assert f"24 bars later: 95% range {said}" in _rose_hint(app)
+
+
+def test_how_often_price_rose_has_no_range_where_none_was_stored(monkeypatch) -> None:
+    effect = _measured("run-signal-direction", range(1, 25), detailed=(24,))
+    _stored(monkeypatch, effect)
+    known = _rose_hint(_effectiveness_page(monkeypatch, "run-signal-direction"))
+    assert "24 bars later: 95% range +" in known and "difference from all bars" in known
+    _stored(monkeypatch, replace(effect, by_bars=effect.by_bars.assign(rises_error=np.nan)))
+    about = _rose_hint(_effectiveness_page(monkeypatch, "run-signal-direction"))
+    assert "after which price was higher" in about
+    assert "95% range" not in about and "Bold" not in about
+
+
 def test_a_range_close_to_zero_reads_alike_wherever_it_is_shown(monkeypatch) -> None:
     effect = _measured("run-signal-direction", range(1, 25), detailed=(24,))
     rows = effect.by_bars

@@ -1794,11 +1794,11 @@ RUN_BARS_BETWEEN = """
 #
 # ``recorded`` counts the values stored, and ``positive`` and ``negative`` those of each sign, which
 # are the side of the position an entry or an exit opens or closes. ``graded``, ``positive_graded``
-# and ``negative_graded`` say whether each differ in size (``signal_strength.is_graded``); NaN,
-# which PostgreSQL holds above every number, does not count. ``rolled``: librae rolls the symbol's
-# series, as its fills then name their contract. ``median_held`` is how many bars the run's closed
-# trades were held, ``long`` and ``short`` which sides it traded. ``bars`` counts what it stored,
-# every version of a bar, up to a limit.
+# and ``negative_graded`` say whether each differ in strength (``signal_strength.is_graded``), zero
+# being none but for a ``value``; NaN, which PostgreSQL holds above every number, does not count.
+# ``rolled``: librae rolls the symbol's series, as its fills then name their contract.
+# ``median_held`` is how many bars the run's closed trades were held, ``long`` and ``short`` which
+# sides it traded. ``bars`` counts what it stored, every version of a bar, up to a limit.
 #
 # ``since`` is the first bar the run decided on. An engine values the account on every bar it
 # decides and on none it only warms up on, whatever its mode, so the first equity point is that
@@ -1815,8 +1815,8 @@ SIGNAL_SYMBOLS = """
       SELECT signal_type, symbol, COUNT(*) AS recorded,
              COUNT(*) FILTER (WHERE signal_value > 0) AS positive,
              COUNT(*) FILTER (WHERE signal_value < 0) AS negative,
-             COALESCE(MIN(signal_value) < MAX(signal_value) FILTER (WHERE signal_value <> 'NaN'),
-                      false) AS graded,
+             COALESCE(MIN(strength) < MAX(strength) FILTER (WHERE strength <> 'NaN'), false)
+               AS graded,
              COALESCE(MIN(signal_value) FILTER (WHERE signal_value > 0)
                       < MAX(signal_value) FILTER (WHERE signal_value > 0
                                                   AND signal_value <> 'NaN'), false)
@@ -1825,6 +1825,10 @@ SIGNAL_SYMBOLS = """
                       < MAX(signal_value) FILTER (WHERE signal_value < 0), false)
                AS negative_graded
       FROM signal_events
+      CROSS JOIN LATERAL (
+        SELECT CASE WHEN signal_type = 'value' THEN signal_value
+                    ELSE NULLIF(ABS(signal_value), 0) END AS strength
+      ) sized
       WHERE run_id = %s
       GROUP BY signal_type, symbol
     )

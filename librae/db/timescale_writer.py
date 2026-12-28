@@ -1762,6 +1762,9 @@ def save_signal_results(
     ``value`` is one that is not yet a rule to buy or to sell, such as an index or a z-score: every
     value but NaN counts, zero and those below it too, and they are compared from low to high.
 
+    A ``run_id`` holds one signal: saved again, with any type, symbol or bars, it replaces all the
+    signals of the run and what was measured of them.
+
     When config is provided, stores its execution identity and policies.
     ``store_bars`` also keeps the input bars in ``run_bars``, which the
     console's price charts and signal outcomes read; it needs a ``run_id``.
@@ -1873,18 +1876,19 @@ def save_signal_results(
                     cur=cur,
                 )
 
-            # run_id may be None here (ad-hoc signal-quality analysis without
-            # a full backtest run) — "IS NOT DISTINCT FROM" matches NULL = NULL
-            # too, so that case still only clears its own prior (run_id=NULL)
-            # rows, not every run_id's.
-            cur.execute(
-                """DELETE FROM signal_events
-                   WHERE run_id IS NOT DISTINCT FROM %s
-                     AND strategy_name = %s AND symbol = %s AND mode = %s
-                     AND timeframe = %s
-                     AND ts BETWEEN %s AND %s""",
-                (run_id, strategy_name, symbol, mode, tf, _to_dt(started_at), _to_dt(ended_at)),
-            )
+            if run_id is not None:
+                # All of them, whatever their type and time: a run has one signal here.
+                cur.execute("DELETE FROM signal_events WHERE run_id = %s", (run_id,))
+            else:
+                # Ad-hoc signal-quality analysis without a run only clears its own prior rows.
+                cur.execute(
+                    """DELETE FROM signal_events
+                       WHERE run_id IS NULL
+                         AND strategy_name = %s AND symbol = %s AND mode = %s
+                         AND timeframe = %s
+                         AND ts BETWEEN %s AND %s""",
+                    (strategy_name, symbol, mode, tf, _to_dt(started_at), _to_dt(ended_at)),
+                )
             if has_entry:
                 entry_rows = [
                     (

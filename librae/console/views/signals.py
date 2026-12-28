@@ -1247,9 +1247,11 @@ def _side(value: float, error: float) -> int:
     return int(value > error) - int(-value > error)
 
 
-def _ends[T: (float, pd.Series)](value: T, error: T, least: float = -math.inf) -> tuple[T, T]:
-    """The two ends of a 95% range of what is never below ``least``."""
-    return np.maximum(value - error, least), value + error
+def _ends[T: (float, pd.Series)](
+    value: T, error: T, least: float = -math.inf, most: float = math.inf
+) -> tuple[T, T]:
+    """The two ends of a 95% range of what is never below ``least`` nor above ``most``."""
+    return np.maximum(value - error, least), np.minimum(value + error, most)
 
 
 def _range(
@@ -1258,11 +1260,12 @@ def _range(
     decimals: int,
     form: Callable[[float, int], str] = _percent,
     least: float = -math.inf,
+    most: float = math.inf,
 ) -> str:
     """A 95% range, with the decimals that show a range on one side of zero to be so."""
     if not (math.isfinite(value) and math.isfinite(error)):
         return _NONE
-    ends = _ends(value, error, least)
+    ends = _ends(value, error, least, most)
     while _side(value, error) and form(0.0, decimals) in (
         shown := [form(end, decimals) for end in ends]
     ):
@@ -1278,7 +1281,7 @@ class _Average:
 
     The 95% range is of the difference of the two, or of the average itself where every bar has a
     signal and it stands ``alone``. ``name`` is its column in ``SignalEffect.by_bars``, ``form`` how
-    it reads, ``by`` how a difference does, and ``least`` what it is never below.
+    it reads, ``by`` how a difference does, and ``least`` and ``most`` what it is never beyond.
     """
 
     rows: pd.DataFrame
@@ -1288,6 +1291,7 @@ class _Average:
     form: Callable[[float, int], str] = _percent
     by: Callable[[float, int], str] = _percent
     least: float = -math.inf
+    most: float = math.inf
 
     def _at(self, bars: int) -> tuple[float, float, float]:
         """The average, the difference and how far the range goes either side."""
@@ -1309,7 +1313,7 @@ class _Average:
     def likely(self, bars: int) -> str:
         ours, difference, error = self._at(bars)
         if self.alone:
-            return _range(ours, error, self.decimals, self.form, self.least)
+            return _range(ours, error, self.decimals, self.form, self.least, self.most)
         return _range(difference, error, self.decimals, self.by)
 
     def clear(self, bars: int) -> bool:
@@ -1382,7 +1386,8 @@ def _change(reading: _Reading, rows: pd.DataFrame, alone: bool, key: str) -> Non
         key=f"{key}_change",
         theme=None,
     )
-    rose = _Average(rows, "rises", alone, 1, functools.partial(_percent, signed=False), least=0.0)
+    share = functools.partial(_percent, signed=False)
+    rose = _Average(rows, "rises", alone, 1, share, least=0.0, most=1.0)
     table = [
         [
             ui.Figure(_count(n), _lasts(reading, n)),
@@ -1395,7 +1400,11 @@ def _change(reading: _Reading, rows: pd.DataFrame, alone: bool, key: str) -> Non
         for n in signal_lengths(reading.horizon)
     ]
     n = reading.horizon
-    likely = f"{_count(n)} later: 95% range {rose.likely(n)}"
+    # A run stored before its interval was has none to tell.
+    likely = []
+    if (known := rose.likely(n)) != _NONE:
+        of = "" if alone else " of the difference from all bars"
+        likely = [f"{_count(n)} later: 95% range {known}{of}", *([] if alone else [_BOLD])]
     with ui.folded_table(f"{key}_change_table"):
         ui.figure_table(
             # No column for the difference itself: the table is as wide as its place without one.
@@ -1408,8 +1417,7 @@ def _change(reading: _Reading, rows: pd.DataFrame, alone: bool, key: str) -> Non
                 "Rose": ui.tip(
                     "Share of the signals after which price was higher",
                     *(["To sell, look for less than all bars"] if reading.choice.sells else []),
-                    likely if alone else f"{likely} of the difference from all bars",
-                    *([] if alone else [_BOLD]),
+                    *likely,
                 ),
                 "Rose, any bar": "The same share of every bar, with a signal or without",
             },

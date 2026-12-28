@@ -529,7 +529,8 @@ A signal needs no strategy. `save_signal_results(..., signal_type="buy")` or `"s
 own, and `"value"` one that does not say which way it goes, such as a volatility index: see
 [the schema](../architecture/database.md#signal-inputs). The page is the same for all of them, but
 for a `value`, where no change is favorable or adverse: MFE and MAE are left out, and its values
-are compared from the lowest to the highest.
+are compared from the lowest to the highest. A `run_id` holds one signal: saving another under it
+replaces the first, so give each signal a run of its own.
 
 **Bars after signal** is how many bars after a signal the page follows price for. It starts at
 the median holding time of the run's closed trades, or `signal_effect.DEFAULT_BARS_AFTER` where
@@ -681,9 +682,14 @@ limits of **Effectiveness**.
 
 For a `value` the three say value instead of strength: bars that go up from left to right, and a
 slope above zero, say that price rose more after higher values, and the other way about. Nothing is
-shown under `signal_strength.FEWEST_SIGNALS` separate signals, enough for three groups. The ranges
-are Newey and West's as above; `tests/engine/signal_strength_null.py` counts how often a strength
-that means nothing is called clear, and how well one that means something is found.
+shown under `signal_strength.FEWEST_SIGNALS` separate signals, enough for three groups.
+
+The ranges are Newey and West's as above, and that of the slope comes out somewhat narrow. In
+`tests/engine/signal_strength_null.py`, which counts how often a strength that means nothing is
+called clear, that is mostly 4 to 9% of runs rather than 5%, and about 10% at worst, over long
+windows with few separate signals. So a slope that is only just clear says little. The standard
+error is too small mainly where the strength lasts from bar to bar while the windows overlap;
+volatility that comes in clusters adds to it where the strength is made from past prices.
 
 A figure is shown from `signal_effect.FEW_SIGNALS` separate signals on (`effective` in `SignalEffect`),
 the common rule of thumb for an average; with fewer the page says so and gives no figure or chart,

@@ -209,7 +209,21 @@ def check_choices(cursor: object) -> None:
     ]
     none = found()
     assert (none["positive"], none["negative"]) == ((values > 0).sum(), (values < 0).sum())
-    assert none["recorded"] == len(values) and none["graded"] == is_graded(values, "value", 0)
+    assert none["recorded"] == len(values) and none["graded"] == is_graded(values, "entry", 0)
+    # A zero is a strength of its own in a value, and no signal in the others.
+    cursor.execute("SAVEPOINT kinds")
+    for stored in ([0.0, 1.0], [1.0, 1.0], [1.0, 2.0], [-1.0, 1.0], [0.0, 0.0]):
+        for kind in ("entry", "exit", "buy", "sell", "value"):
+            cursor.execute(
+                "UPDATE signal_events SET signal_type = %s, signal_value = CASE ts "
+                "WHEN (SELECT MAX(ts) FROM signal_events WHERE run_id = %s) THEN %s ELSE %s END "
+                "WHERE run_id = %s",
+                (kind, RUN, *stored, RUN),
+            )
+            # The size of an exit is told apart like any other here, and left out by the page.
+            told = is_graded(pd.Series(stored), "entry" if kind == "exit" else kind, 0)
+            assert found()["graded"] == told, (kind, stored)
+    cursor.execute("ROLLBACK TO SAVEPOINT kinds")
     # The sells here are all of one size and so are the buys, until one is not.
     names = {1: "positive_graded", -1: "negative_graded"}
     for side, name in names.items():
