@@ -687,7 +687,7 @@ How far price ranges stays alike for days, as calm and volatile times last, so i
 weighed over a twentieth of the run (`signal_strength._PART_WEIGHED`), and its 95% range is wider
 for the few such parts there are. Weighed over 1.3 times the root of the number of bars, a value
 that means nothing was called clear in 16 to 50% of simulated runs of one to three years where it
-and the volatility last for days; now it is in 1 to 8%, and in 9 to 14% of runs of three to six
+and the volatility last for days; now it is in 1 to 8%, and in 9 to 17% of runs of three to six
 months. The price is that a value has to say more of the range before it is clear.
 
 A figure is shown from `signal_effect.FEW_SIGNALS` separate signals on (`effective` in `SignalEffect`),

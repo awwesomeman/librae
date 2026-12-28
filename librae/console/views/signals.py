@@ -1576,6 +1576,10 @@ _SEPARATE = "signals close together share bars and count as fewer"
 _VERSUS, _ROSE = "vs average bar", "share that rose, "
 _ALONE = "on average: every bar has a signal, so there is no other to compare with"
 _DARK = "Dark: the 95% range is off zero, by luck in about 1 of 20. Pale: it holds zero"
+_DARK_OF_RANGES = (
+    "Dark: the 95% range is off zero, by luck in about 1 of 20, more often in a run of less than "
+    "a year. Pale: it holds zero"
+)
 _WHISKERS = "Thin lines: 95% range of the difference from the average bar"
 _RANGE = (
     "The range is wider where signals share bars (Newey-West method). With few signals it is "
@@ -1915,7 +1919,7 @@ def _by_level(reading: _Reading, found: StrengthAt, *, ranges: bool = False) -> 
             else f"The {_name_of(reading)} in {len(levels)} groups of about equal size",
             "It says how much price moved, not which way" if ranges else said,
             _WHISKERS,
-            _DARK,
+            _DARK_OF_RANGES if ranges else _DARK,
         ),
         chart=lambda: charts.strength_levels(
             rows,
