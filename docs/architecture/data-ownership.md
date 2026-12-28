@@ -33,7 +33,9 @@ before it read, as re-read. Auxiliary subscriptions are not stored, and the
 bars a batch feature reads for a symbol the event does not advance are stored
 only once a decision of that symbol reads them. A backtest
 records the exact subscriptions and range it used in `backtest_runs`; it
-copies its input bars only when saved with `store_bars=True`, for charts.
+copies its input bars only when saved with `store_bars=True`, for charts and
+for what is stored of its signals (see
+[Signal effects](database.md#signal-effects)).
 Collected market data belongs to the caller, which owns its store, its
 revisions and how it names instruments. A run's `symbol` is the engine's alias
 for the instrument within that run, which the caller maps to its own naming;

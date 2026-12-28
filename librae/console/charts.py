@@ -773,38 +773,40 @@ def _name_favorable(fig: go.Figure, way: Literal["up", "down"] | None) -> None:
     )
 
 
-def _ranges(low: pd.Series, high: pd.Series, form: str) -> list[str]:
-    ends = zip(low, high, strict=True)
-    return [f"{a:{form}} to {b:{form}}" for a, b in ends]
-
-
 def signal_path(
     signal: pd.Series,
-    error: pd.Series,
+    ends: tuple[pd.Series, pd.Series],
     average: pd.Series,
     *,
     form: str,
     times: list[str],
+    more: list[str],
     clear: bool | None = None,
     favorable: Literal["up", "down"] | None = None,
 ) -> go.Figure:
     """An average after the signals bar by bar, with its 95% range shaded, against all bars'.
 
-    The series are indexed by bars ahead, which last as long as ``times`` say; ``average`` may
-    have fewer points, or none, and is then drawn straight between those it has. ``form`` is how a
-    figure reads, such as ``.2%``. The line ends in a dot, filled where the difference there is
-    ``clear`` and hollow where it is not. ``favorable`` is the way that is good for the signals.
+    The series are indexed by bars ahead, which last as long as ``times`` say. ``ends`` are the
+    lowest and the highest of the shade, NaN where there is none. ``average``, all bars', may be
+    empty. ``more`` is what hovering over the signals' own says besides the average, and ``form``
+    how a figure reads, such as ``.2%``. The line ends in a dot, filled where the difference there
+    is ``clear`` and hollow where it is not. ``favorable`` is the way that is good for the signals.
     """
-    lasts = pd.Series(times, index=signal.index)
-    steps, signal = signal.index, signal.dropna()
-    error, average = error[signal.index].fillna(0.0), average.dropna()
-    low, high = signal - error, signal + error
-    edges = pd.concat([low, high, average])
+    lasts, more = (pd.Series(each, index=signal.index) for each in (times, more))
+    steps, signal, average = signal.index, signal.dropna(), average.dropna()
+    low, high = (each[signal.index] for each in ends)
+    edges = pd.concat([signal, low, high, average])
+    # A shape for each stretch of steps that have a range, as a gap ends one.
+    x, y, known = [], [], (low + high).notna()
+    for _, stretch in signal[known].groupby((~known).cumsum()[known]):
+        at = stretch.index
+        x += [*at, *at[::-1], None]
+        y += [*high[at], *low[at][::-1], None]
     fig = _signal_figure(edges.min(), edges.max(), f"{form[:-1]}~{form[-1]}")
     fig.add_trace(
         go.Scatter(
-            x=[*signal.index, *signal.index[::-1]],
-            y=[*high, *low[::-1]],
+            x=x[:-1],
+            y=y[:-1],
             fill="toself",
             fillcolor="rgba(8, 127, 140, 0.13)",
             line={"width": 0},
@@ -814,7 +816,7 @@ def signal_path(
     )
     form = f"+{form}" if form.endswith("%") else form
     _signal_line(fig, average, "Average bar", form, lasts, dashed=True)
-    _signal_line(fig, signal, "With signal", form, lasts, _ranges(low, high, form))
+    _signal_line(fig, signal, "With signal", form, lasts, more[signal.index].tolist())
     if clear is not None:
         fig.add_trace(
             go.Scatter(
@@ -842,12 +844,11 @@ def _signal_line(
     name: str,
     form: str,
     lasts: pd.Series,
-    ranges: list[str] | None = None,
+    more: list[str] | None = None,
     *,
     dashed: bool = False,
 ) -> None:
-    """One average by bars ahead; hovering gives its size, and its 95% range where known."""
-    likely = [f"<br>95% range: {each}" for each in ranges] if ranges else [""] * len(line)
+    """One average by bars ahead; hovering gives its size and what there is ``more`` to say."""
     after = [f"{n:,} bar{'s' if n > 1 else ''} ({lasts[n]})" for n in line.index]
     fig.add_trace(
         go.Scatter(
@@ -858,7 +859,7 @@ def _signal_line(
             line={"color": _USUAL, "width": 2, "dash": "dash"}
             if dashed
             else {"color": _ACCENT, "width": 2.5},
-            customdata=np.column_stack([after, likely]),
+            customdata=np.column_stack([after, more or [""] * len(line)]),
             hovertemplate=(
                 f"%{{customdata[0]}} after<br>{name}: %{{y:{form}}}%{{customdata[1]}}"
                 "<extra></extra>"
@@ -899,15 +900,16 @@ _MOST_POINTS = 2_000
 
 
 def signal_total(
-    ts: pd.DatetimeIndex,
-    total: pd.Series,
+    line: pd.DataFrame,
     span: Span,
     *,
     decimals: int,
     height: int,
     favorable: Literal["up", "down"] | None = None,
 ) -> go.Figure:
-    """The signals' differences from the average bar added up, one step up or down per signal."""
+    """The signals' differences from the average bar added up: the ``total`` and the ``count`` of
+    signals up to each time of the index, a step up or down at each."""
+    ts, total = line.index, line["total"]
     fig = _dated_figure(total.min(), total.max(), span, decimals=decimals, height=height)
     shown = np.unique(np.linspace(0, len(total) - 1, _MOST_POINTS).round().astype(int))
     fig.add_trace(
@@ -916,7 +918,7 @@ def signal_total(
             y=total.iloc[shown],
             mode="lines+markers" if len(total) == 1 else "lines",
             line={"color": _ACCENT, "width": 2.5, "shape": "hv"},
-            customdata=shown + 1,
+            customdata=line["count"].iloc[shown],
             hovertemplate=(
                 "%{x|%Y-%m-%d %H:%M}<br>"
                 f"%{{y:+.{decimals}%}} after %{{customdata:,}} signals<extra></extra>"
@@ -986,7 +988,7 @@ def _local(times: object) -> pd.DatetimeIndex:
 
 
 def signal_distribution(shares: pd.DataFrame, *, compared: bool) -> go.Figure:
-    """``queries.distribution`` as bars for the signals and, where they are ``compared``, an
+    """``EffectAt.shares`` as bars for the signals and, where they are ``compared``, an
     outline for all bars."""
     edges = [*shares["low"], shares["high"].iloc[-1]]
     top = shares[["signals", "usual"]].max().max()

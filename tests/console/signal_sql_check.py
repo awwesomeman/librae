@@ -5,7 +5,8 @@ Run with ``TIMESCALE_DSN`` set to a database holding the librae schema::
 
     python -m tests.console.signal_sql_check
 
-It writes its rows in one transaction and rolls it back.
+It writes its rows in one transaction and rolls it back, but for the runs it saves to see what is
+stored of their signals (``stored_effects_check``), which it deletes again.
 """
 
 from __future__ import annotations
@@ -17,8 +18,9 @@ import numpy as np
 import pandas as pd
 import psycopg2
 from librae.console import queries
+from librae.core.signal_effect import contract_changes, signal_bars
 
-from tests.console import signal_reference
+from tests.console import signal_reference, stored_effects_check
 
 RUN, SYMBOL = "signal-sql-check", "CHECK"
 
@@ -35,7 +37,6 @@ class Case:
     rolled: bool = False
     side: int = 0
     decided_at: int | None = None
-    every: int = 1
     timeframe: str = "H1"
 
 
@@ -61,8 +62,6 @@ CASES = [
     Case("a signal on every bar", _clock("2026-03-01", 200, "h"), 10, fires=1.0),
     Case("fewer bars than the window", _clock("2026-03-01", 20, "h"), 40, fires=0.5),
     Case("a daylight saving change", _clock("2026-03-05", 400, "h"), 6, calendar_id="XNYS"),
-    Case("an average over some bars", _NOVEMBER, 24, calendar_id="XTAIFEX", rolled=True, every=7),
-    Case("an average after a warm-up", _NOVEMBER, 5, decided_at=100, every=11),
 ]
 
 
@@ -124,15 +123,15 @@ def _read(cursor: object, sql: str, params: tuple) -> pd.DataFrame:
     return pd.DataFrame(cursor.fetchall(), columns=[column.name for column in cursor.description])
 
 
-def compare(found: pd.DataFrame, expected: pd.DataFrame, key: str | list[str], what: str) -> None:
+def compare(found: pd.DataFrame, expected: pd.DataFrame, what: str) -> None:
     """Fail unless both hold the same rows with the same figures."""
-    found, expected = (rows.sort_values(key, ignore_index=True) for rows in (found, expected))
+    found, expected = (rows.sort_values("ts", ignore_index=True) for rows in (found, expected))
     assert list(found.columns) == list(expected.columns), f"{what}: columns"
     for column in expected.columns:
         ours, theirs = found[column], expected[column]
         assert ours.isna().tolist() == theirs.isna().tolist(), f"{what}: {column} missing"
         known = theirs.notna()
-        if column in ("ts", "starts"):
+        if column in ("ts", "starts", "ends"):
             assert ours[known].tolist() == theirs[known].tolist(), f"{what}: {column}"
             continue
         for n, (one, other) in enumerate(zip(ours[known], theirs[known], strict=True)):
@@ -146,21 +145,21 @@ def check(cursor: object, case: Case, seed: int) -> int:
     bars, signals = _bars(case, rng), _signals(case, rng)
     _store(cursor, case, bars, signals)
     since = None if case.decided_at is None else case.ts[case.decided_at]
-    changes = queries.contract_changes(bars["ts"], case.calendar_id, rolled=case.rolled)
+    changes = contract_changes(bars["ts"], case.calendar_id, rolled=case.rolled)
     assert len(changes) or case.calendar_id != "XTAIFEX"
     how = (case.horizon, case.timeframe)
 
-    def read(sql: str, params: tuple, key: str | list[str] = "ts") -> pd.DataFrame:
+    def read(sql: str, params: tuple) -> pd.DataFrame:
         """The rows the database gives, once they are the reference's."""
         found = _read(cursor, sql, params)
         expected = signal_reference.answers(sql, params, bars, signals)
-        compare(found, expected.reset_index(drop=True), key, f"{case.name}, {sql.split()[1]}")
+        compare(found, expected.reset_index(drop=True), f"{case.name}, {sql.split()[1]}")
         return found
 
     # As the page reads a run it can hold.
     stored = len(bars) + 2 * len(bars[::5])  # with the earlier versions
     *run, symbols_most, first, last = queries.signal_symbols_params(RUN)
-    assert symbols_most == queries.MOST_BARS + 1
+    assert symbols_most == queries.MOST_MEASURED + 1
     for most in (stored - 1, stored + 1):
         found = _read(cursor, queries.SIGNAL_SYMBOLS, (*run, most, first, last)).iloc[0]
         assert found["bars"] == min(most, stored)
@@ -168,54 +167,31 @@ def check(cursor: object, case: Case, seed: int) -> int:
         assert found["calendar_id"] == case.calendar_id
     held = read(queries.RUN_BARS, (RUN, SYMBOL))
     known = read(queries.RUN_SIGNALS, (RUN, SYMBOL, "entry"))
-    fired = queries.signal_bars(held, known, case.side, since)
+    fired = signal_bars(held, known, case.side, since)
     short = queries.measure_windows(held, fired, changes, *how)
 
     # And as it reads a longer one.
     rows = read(queries.SIGNAL_BARS, (RUN, SYMBOL, "entry", case.side, case.side, since))
     assert rows["ts"].tolist() == fired.tolist()
     params = queries.signal_window_params(RUN, SYMBOL, fired, *how)
-    windows = queries.read_windows(read(queries.SIGNAL_WINDOWS, params), changes, case.horizon)
-    signal_reference.assert_same_windows(windows, short)
-    first, last = bars["ts"].iloc[0] if since is None else since, bars["ts"].iloc[-1]
-    drawn = read(queries.BARS_AT, queries.bars_at_params(RUN, SYMBOL, first, last, case.timeframe))
-    drawn = queries.measure_windows(held, pd.DatetimeIndex(drawn["ts"]), changes, *how)
-
-    params = queries.average_bar_params(
-        RUN, SYMBOL, since, changes, case.horizon, fired, case.every
-    )
-    ahead, until = queries.read_average_bar(
-        read(queries.AVERAGE_BAR, params, ["length", "before"]),
-        drawn,
-        fired,
-        case.horizon,
-        case.every,
-    )
-    ahead = ahead.loc[queries.signal_lengths(case.horizon)]
-    if case.every == 1:
-        decided = pd.DatetimeIndex(held["ts"][held["ts"] >= first])
-        every = queries.measure_windows(held, decided, changes, *how)
-        columns = ["count", "change", "rises"]
-        expected = queries.signal_summary(every, whole=True).loc[ahead.index, columns]
-        same = {"check_dtype": False, "check_names": False}
-        pd.testing.assert_frame_equal(ahead[columns], expected, **same)
-        pd.testing.assert_frame_equal(until, queries.average_until(every, fired), **same)
+    windows = queries.read_windows(read(queries.SIGNAL_WINDOWS, params), changes)
+    pd.testing.assert_frame_equal(windows, short, check_dtype=False)
     middle = case.ts[len(case.ts) // 2]
     around = read(queries.BARS_AROUND, (RUN, SYMBOL, middle, 7, RUN, SYMBOL, middle, 9))
-    compare(around, queries.around(held, middle, 7, 9), "ts", f"{case.name}, around")
+    compare(around, queries.around(held, middle, 7, 9), f"{case.name}, around")
 
     # The candles a drag reads, from the run's own bars and from longer ones.
     span = (case.ts[len(case.ts) // 4], middle)
     rows = _read(cursor, queries.RUN_BARS_BETWEEN, (RUN, SYMBOL, *span, 1_000))
     inside = held[held["ts"].between(*span)].reset_index(drop=True)
-    compare(queries.oldest_first(rows), inside, "ts", f"{case.name}, between")
+    compare(queries.oldest_first(rows), inside, f"{case.name}, between")
     for resolution in ("H4", "D1"):
         step = queries.interval_to_timedelta(resolution)
         start, end = queries.bucket_start(span[0], resolution), span[1].floor("D") + step
         bucket = (queries.bucket_seconds(resolution), queries.BUCKET_ORIGIN)
         rows = read(queries.RUN_BARS_BUCKETS, (*bucket, RUN, SYMBOL, start, end))
         inside = held[held["ts"].between(start, end)]
-        compare(rows, queries.candles(inside, resolution), "ts", f"{case.name}, {resolution}")
+        compare(rows, queries.candles(inside, resolution), f"{case.name}, {resolution}")
     return len(fired)
 
 
@@ -263,6 +239,22 @@ def check_choices(cursor: object) -> None:
     trades = found()
     assert trades["median_held"] == 7 and trades["short"] and not trades["long"]
     assert trades["rolled"] and trades["since"] == pd.Timestamp("2026-03-04 04:00", tz="UTC")
+    # A start before the first point says that bars are decided on as they are available: the bar
+    # that is so at that point, and not the one before it, is the symbol's first.
+    bars = _read(cursor, "SELECT DISTINCT ts, available_at FROM run_bars WHERE run_id = %s", (RUN,))
+    bar = bars.sort_values("ts").iloc[10]
+    cursor.execute("DELETE FROM equity_curve WHERE run_id = %s AND ts > %s", (RUN, trades["since"]))
+    cursor.execute("UPDATE equity_curve SET ts = %s WHERE run_id = %s", (bar["available_at"], RUN))
+    for mode, start, since in (
+        ("backtest", bar["ts"], bar["ts"]),
+        ("backtest", bar["available_at"], bar["available_at"]),
+        ("sim", bar["ts"], bar["available_at"]),
+    ):
+        cursor.execute(
+            "UPDATE backtest_runs SET mode = %s, started_at = %s WHERE run_id = %s",
+            (mode, start, RUN),
+        )
+        assert found()["since"] == since
 
 
 def main() -> None:
@@ -273,6 +265,8 @@ def main() -> None:
             for seed, case in enumerate(CASES):
                 print(f"{case.name}: {check(cursor, case, seed)} signals agree")
             check_choices(cursor)
+            connection.rollback()
+            stored_effects_check.check(cursor)
     finally:
         connection.rollback()
         connection.close()

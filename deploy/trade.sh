@@ -139,7 +139,7 @@ BACKTEST_MEMORY="2g"
 #   images sim and live deployments already run.
 # Tests fail when the schema revision, or the higher of the two protocols,
 # differs from the Librae beside this script.
-REQUIRED_SCHEMA_REVISION=16
+REQUIRED_SCHEMA_REVISION=17
 REQUIRED_DEPLOY_PROTOCOL=0
 REQUIRED_BACKTEST_PROTOCOL=1
 

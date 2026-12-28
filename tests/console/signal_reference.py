@@ -10,89 +10,29 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 from librae.console import queries
+from librae.db import signal_effects
 
 
 def signal_windows(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
     """``SIGNAL_WINDOWS``'s rows."""
-    times, _, _, length, parts, _, _, _, horizon = params
+    times, _, _, horizon, length, *_ = params
     places = {ts: n for n, ts in enumerate(bars["ts"])}
     rows = []
     for at in sorted(pd.Timestamp(ts) for ts in times):
         if at not in places:
             continue
-        place = places[at]
-        row = {"ts": at, "starts": pd.NaT, "start_price": None}
-        lists = ("steps", "prices", "highs", "lows", "ends")
-        row |= {"whole": None, **dict.fromkeys(lists)}
-        path = bars.iloc[place + 1 : place + horizon + 1].reset_index(drop=True)
-        if len(path):
-            start = highest = lowest = path["open"][0]
-            row |= {"starts": path["ts"][0], "start_price": start}
-            row |= {"whole": place + horizon + 1 < len(bars), **{name: [] for name in lists}}
-            for step, bar in enumerate(path.itertuples(), 1):
-                highest, lowest = max(highest, bar.high), min(lowest, bar.low)
-                if step in parts or step == len(path):
-                    after = place + step + 1
-                    price, ended = bar.close, bar.ts + length
-                    if after < len(bars):
-                        price, ended = bars["open"].iloc[after], bars["ts"].iloc[after]
-                    row["steps"].append(step)
-                    row["prices"].append(price)
-                    row["highs"].append(max(highest, price))
-                    row["lows"].append(min(lowest, price))
-                    row["ends"].append(int(ended.timestamp()))
+        ahead = [*bars.iloc[places[at] + 1 :].head(horizon + 1).itertuples()]
+        within, row = ahead[:horizon], {"ts": at, "whole": len(ahead) > horizon}
+        if ahead:
+            row |= {"starts": ahead[0].ts, "start_price": ahead[0].open}
+            row |= {"ends": ahead[-1].ts, "end_price": ahead[-1].open}
+            if not row["whole"]:
+                row |= {"ends": ahead[-1].ts + length, "end_price": ahead[-1].close}
+            row["highest"] = max(bar.high for bar in within)
+            row["lowest"] = min(bar.low for bar in within)
         rows.append(row)
-    columns = ["ts", "starts", "start_price", "whole"]
-    columns += ["steps", "prices", "highs", "lows", "ends"]
+    columns = ["ts", "starts", "ends", "start_price", "end_price", "highest", "lowest", "whole"]
     return pd.DataFrame(rows, columns=columns)
-
-
-def assert_same_windows(found: queries.Windows, expected: queries.Windows) -> None:
-    """Fail unless both measured the same bars and price did the same after each."""
-    for name in expected.rows.columns:
-        ours, theirs = found.rows[name], expected.rows[name]
-        if name == "ts":
-            assert ours.tolist() == theirs.tolist()
-        elif name in ("starts", "crosses"):
-            np.testing.assert_array_equal(ours.to_numpy(), theirs.to_numpy(), err_msg=name)
-        else:
-            np.testing.assert_allclose(ours, theirs, rtol=1e-9, atol=1e-9, err_msg=name)
-    np.testing.assert_array_equal(found.ends, expected.ends)
-    for name in ("changes", "highs", "lows"):
-        ours, theirs = getattr(found, name), getattr(expected, name)
-        np.testing.assert_allclose(ours, theirs, rtol=1e-9, atol=1e-9, err_msg=name)
-
-
-def average_bar(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
-    """``AVERAGE_BAR``'s rows."""
-    _, _, since, every, _, longest, fired, lengths, changes, _ = params
-    if since is not None:
-        bars = bars[bars["ts"] >= since].reset_index(drop=True)
-    ts, price, moves = bars["ts"].tolist(), bars["open"].to_numpy(), {}
-    # How many of the signals' bars come before each bar.
-    passed = np.searchsorted(pd.DatetimeIndex(fired, tz="UTC"), pd.DatetimeIndex(ts)).tolist()
-    for length in lengths:
-        for start in range(every - 1, len(bars) - length, every):
-            end = start + length
-            if start and not any(ts[start] < change <= ts[end] for change in changes):
-                before = passed[end] if length == longest else None
-                moves.setdefault((before, length), []).append(price[end] / price[start] - 1)
-    rows = []
-    for (before, length), found in moves.items():
-        up = sum(move > 0 for move in found)
-        deviation = np.std(found, ddof=1) if len(found) > 1 else None
-        rows.append((before, length, np.mean(found), deviation, up, len(found)))
-    columns = ["before", "length", "change", "deviation", "rises", "bars"]
-    return pd.DataFrame(rows, columns=columns)
-
-
-def bars_at(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
-    """``BARS_AT``'s rows."""
-    times, _, _, length = params
-    ts = bars["ts"]
-    at = ts.searchsorted(pd.DatetimeIndex(times), side="right") - 1
-    open_then = [n for n, time in zip(at, times, strict=True) if n >= 0 and time < ts[n] + length]
-    return bars.loc[sorted(set(open_then)), ["ts"]].reset_index(drop=True)
 
 
 def signal_bars(bars: pd.DataFrame, signals: pd.DataFrame, params: tuple) -> pd.DataFrame:
@@ -136,7 +76,7 @@ def symbol_facts(bars: pd.DataFrame, since: pd.Timestamp | None) -> dict[str, ob
         "last_bar": bars["ts"].iloc[-1],
         "calendar_id": "24/7",
         "session_mode": "regular",
-        "bars": min(len(bars), queries.MOST_BARS + 1),
+        "bars": min(len(bars), queries.MOST_MEASURED + 1),
         "since": pd.NaT if since is None else since,
     }
 
@@ -154,10 +94,6 @@ def answers(
         return signal_bars(bars, signals, params)
     if sql == queries.SIGNAL_WINDOWS:
         return signal_windows(bars, params)
-    if sql == queries.AVERAGE_BAR:
-        return average_bar(bars, params)
-    if sql == queries.BARS_AT:
-        return bars_at(bars, params)
     if sql == queries.BARS_AROUND:
         return bars_around(bars, params)
     if sql == queries.RUN_BARS_BETWEEN:
@@ -166,4 +102,6 @@ def answers(
     if sql == queries.RUN_BARS_BUCKETS:
         seconds, *_, start, end = params
         return buckets(bars[bars["ts"].between(start, end)], seconds)
+    if sql == signal_effects._SELECT:
+        return pd.DataFrame()  # nothing was stored with the run
     return None
