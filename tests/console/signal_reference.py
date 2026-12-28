@@ -47,6 +47,18 @@ def signal_bars(bars: pd.DataFrame, signals: pd.DataFrame, params: tuple) -> pd.
     return pd.DataFrame({"ts": pd.to_datetime(kept, utc=True)})
 
 
+def signal_values(signals: pd.DataFrame, params: tuple) -> pd.DataFrame:
+    """``RUN_SIGNAL_VALUES``'s rows."""
+    seconds, origin, *_, side, _, start, end = params
+    last = {}
+    for signal in signals.sort_values("ts", kind="stable").itertuples():
+        if start <= signal.ts <= end and (not side or np.sign(signal.signal_value) == side):
+            past = (signal.ts - origin).total_seconds() % seconds
+            last[signal.ts - pd.Timedelta(seconds=past)] = (signal.ts, signal.signal_value)
+    rows = [(bucket, *found) for bucket, found in last.items()]
+    return pd.DataFrame(rows, columns=["bucket", "ts", "signal_value"])
+
+
 def bars_around(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
     """``BARS_AROUND``'s rows."""
     _, _, at, before, _, _, _, after = params
@@ -93,6 +105,8 @@ def answers(
         return bars
     if sql == queries.RUN_SIGNALS:
         return signals[["ts", "signal_value"]]
+    if sql == queries.RUN_SIGNAL_VALUES:
+        return signal_values(signals, params)
     if sql == queries.SIGNAL_BARS:
         return signal_bars(bars, signals, params)
     if sql == queries.SIGNAL_WINDOWS:

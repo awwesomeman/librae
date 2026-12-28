@@ -1043,6 +1043,12 @@ def test_periods_are_the_shortest_in_which_most_have_enough_observations() -> No
     assert unit == "month" and labels == [f"2026-0{n}" for n in range(1, 7)]
     # One each weekday is some 21 a month.
     assert _periods(*half, _every("B", *half)) == ("quarter", ["2026 Q1", "2026 Q2"])
+    # A run of some weeks goes by week, each by its Monday, those of its first and last day too.
+    weeks = ("2026-03-04", "2026-03-20")
+    assert _periods(*weeks, _every("3h", *weeks)) == (
+        "week",
+        ["2026-03-02", "2026-03-09", "2026-03-16"],
+    )
     # More months than fit a table, and then more quarters.
     long = ("2025-01-01", "2026-01-31")
     assert _periods(*long, _every("8h", *long))[0] == "quarter"
@@ -1660,22 +1666,11 @@ def test_marks_find_the_newest_bar_on_the_index_before_choosing_its_version() ->
         queries.LATEST_MARKS,
         queries.RECENT_MARKS,
         queries.RECENT_MARKS_LATEST,
-        queries.RECENT_MARKS_SIGNALS,
     ):
         flat = " ".join(sql.split())
         newest = "AND ts = ( SELECT ts FROM run_bars WHERE run_id = s.run_id AND symbol = s.symbol"
         assert newest in flat and "ORDER BY ts DESC LIMIT 1 ) ORDER BY observed_at" in flat
         assert "ts DESC, observed_at" not in flat
-
-
-def test_the_signal_reads_cover_the_newest_run_with_signals_of_each_strategy() -> None:
-    for sql in (queries.ACCOUNT_OVERVIEW_SIGNALS, queries.RECENT_MARKS_SIGNALS):
-        flat = " ".join(sql.split())
-        assert (
-            "SELECT DISTINCT ON (strategy_name, mode) * FROM backtest_runs br WHERE EXISTS "
-            "(SELECT 1 FROM signal_events s WHERE s.run_id = br.run_id) "
-            "ORDER BY strategy_name, mode, run_at DESC, run_id" in flat
-        )
 
 
 def _health_of(marks, now, *, timeframe="D1", heartbeat_age=10):

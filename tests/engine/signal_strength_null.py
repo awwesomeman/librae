@@ -77,9 +77,12 @@ SIDES = {0: "all", 1: "buys", -1: "sells"}
 
 
 def priced(moves: np.ndarray) -> pd.DataFrame:
-    """Hourly bars whose opens go so far from one to the next, the first from the open of 100."""
+    """Hourly bars whose opens go so far from one to the next, the first from the open of 100, and
+    whose prices do not go beyond them."""
     ts = pd.date_range("2024-01-01", periods=len(moves), freq="h", tz="UTC")
-    return pd.DataFrame({"ts": ts, "open": 100 * np.exp(np.r_[0, np.cumsum(moves[:-1])])})
+    price = 100 * np.exp(np.r_[0, np.cumsum(moves)])
+    ends = np.stack([price[:-1], price[1:]])
+    return pd.DataFrame({"ts": ts, "open": price[:-1], "high": ends.max(0), "low": ends.min(0)})
 
 
 def one_run(kind: str, side: int, seed: int, worth: float = 0.0) -> pd.DataFrame:
@@ -103,13 +106,19 @@ def one_run(kind: str, side: int, seed: int, worth: float = 0.0) -> pd.DataFrame
     for k, at in measure_signal_strength(bars, fired, strength[known], none, LATER).items():
         true = 0.0 if not worth else worth * MOVE * at.spread if k == 1 else np.nan
         levels = at.levels
-        ends = levels["change"].iloc[-1] - levels["change"].iloc[0] if len(levels) else np.nan
+        ends, wider = (
+            levels[name].iloc[-1] - levels[name].iloc[0] if len(levels) else np.nan
+            for name in ("change", "range")
+        )
         rows[k] = {
             "slope": np.nan if np.isnan(true) else abs(at.slope - true) > at.slope_error,
             "ends": abs(ends) > at.ends_error,
+            "range": abs(wider) > at.ends_range_error,
             "R2 above": at.r2 > at.r2_error,
             "R2 below": -at.r2 > at.r2_error,
-            "none": pd.isna([at.slope_error, at.ends_error, at.r2_error]).any(),
+            "none": pd.isna(
+                [at.slope_error, at.ends_error, at.ends_range_error, at.r2_error]
+            ).any(),
             "found": at.slope / true if true else np.nan,
             "R2": at.r2,
         }

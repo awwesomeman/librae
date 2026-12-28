@@ -140,7 +140,7 @@ def worked_out_on_opening(
 ) -> SignalEffect:
     """What the page works out of a backtest's bars where nothing was stored with it."""
     with _opened(read, run, kind, side) as (page, reading):
-        return page._effect(reading)
+        return page._effect(reading, page._Shared(reading))
 
 
 def strength_on_opening(
@@ -149,7 +149,7 @@ def strength_on_opening(
     """The same of how strong its signals say they are."""
     with _opened(read, run, kind, side) as (page, reading):
         assert reading.choice.graded
-        return page._strengths(reading)
+        return page._strengths(reading, page._Shared(reading))
 
 
 def assert_same_strength(

@@ -220,8 +220,8 @@ What the Signal page shows of a chosen number of bars, and where it is:
 
 #### Signal strength
 
-What price did after a run's stronger signals and after its weaker ones, one row of
-`signal_strength` for each symbol, signal type, side and number of bars later, worked out by
+What price did after a run's stronger signals and after its weaker ones, and how far it ranged, one
+row of `signal_strength` for each symbol, signal type, side and number of bars later, worked out by
 [`librae/core/signal_strength.py`](../../librae/core/signal_strength.py) and read back by
 [`signal_strength.load_signal_strength()`](../../librae/db/signal_strength.py). It is measured,
 stored, replaced and deleted with `signal_effects`, over the same windows, and at the numbers of
@@ -241,7 +241,8 @@ bars that have a row in `signal_effect_details`.
 - **What it holds.** The slope of the change on the strength, per standard deviation (`spread`) of
   it; the out-of-sample R², and how it added up (`gained`, at up to 500 of the forecasts); and the
   averages by level of the strength (`level_*`), from the weakest up, with the average bar's
-  (`usual`). Each `*_error` is half a 95% interval.
+  (`usual`), of the change and of the range (`*_range`): the highest price in the window less the
+  lowest, over the first open. Each `*_error` is half a 95% interval.
 
 ### Handling quantity ambiguity
 

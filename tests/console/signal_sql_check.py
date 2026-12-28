@@ -132,7 +132,7 @@ def compare(found: pd.DataFrame, expected: pd.DataFrame, what: str) -> None:
         ours, theirs = found[column], expected[column]
         assert ours.isna().tolist() == theirs.isna().tolist(), f"{what}: {column} missing"
         known = theirs.notna()
-        if column in ("ts", "starts", "ends"):
+        if column in ("ts", "starts", "ends", "bucket"):
             assert ours[known].tolist() == theirs[known].tolist(), f"{what}: {column}"
             continue
         for n, (one, other) in enumerate(zip(ours[known], theirs[known], strict=True)):
@@ -186,6 +186,12 @@ def check(cursor: object, case: Case, seed: int) -> int:
     rows = _read(cursor, queries.RUN_BARS_BETWEEN, (RUN, SYMBOL, *span, 1_000))
     inside = held[held["ts"].between(*span)].reset_index(drop=True)
     compare(queries.oldest_first(rows), inside, f"{case.name}, between")
+    # What the signals in it are worth, each one's or the last of a candle's.
+    for side in (0, 1, -1):
+        for resolution in ("M1", "H4"):
+            bucket = (queries.bucket_seconds(resolution), queries.BUCKET_ORIGIN)
+            which = (RUN, SYMBOL, "entry", side, side)
+            read(queries.RUN_SIGNAL_VALUES, (*bucket, *which, *span))
     for resolution in ("H4", "D1"):
         step = queries.interval_to_timedelta(resolution)
         start, end = queries.bucket_start(span[0], resolution), span[1].floor("D") + step

@@ -20,8 +20,8 @@ from tests.engine.test_signal_effect import NO_CHANGES, effective, newey_west, w
 CHANGES = pd.DatetimeIndex(["2024-01-20 05:00", "2024-02-11 07:30"], tz="UTC")
 
 
-def half_width(terms: np.ndarray, k: int, observed: float) -> float:
-    variance = newey_west(terms, 3 * k) * observed / (observed - 1)
+def half_width(terms: np.ndarray, reach: int, observed: float) -> float:
+    variance = newey_west(terms, reach) * observed / (observed - 1)
     return signal_effect._student(observed - 1) * variance**0.5
 
 
@@ -63,7 +63,7 @@ def test_every_figure_is_that_of_a_loop_over_windows(k) -> None:
     def error(terms_at: np.ndarray, terms: np.ndarray, observed: float) -> float:
         placed = np.zeros(len(bars))
         np.add.at(placed, terms_at, terms)
-        return half_width(placed, k, observed)
+        return half_width(placed, 3 * k, observed)
 
     slope, level = np.polyfit(x, y, 1)
     left = (y - level - slope * x) * (x - x.mean()) / ((x - x.mean()) ** 2).sum()
@@ -93,6 +93,44 @@ def test_every_figure_is_that_of_a_loop_over_windows(k) -> None:
     ends -= np.where(low, (y - y[low].mean()) / low.sum(), 0)
     observed = min(effective(at[each], 3 * k) for each in (low, high))
     assert found.ends_error == pytest.approx(error(at, ends, observed))
+
+
+@pytest.mark.parametrize("k", [1, 6])
+def test_how_far_price_ranged_is_that_of_a_loop_over_windows(k) -> None:
+    """From the open after the signal up to the open the window ends at, that one included."""
+    bars, places, strength = a_market()
+    found = measured(bars, places, strength, CHANGES, (2, k) if k > 2 else (k,))[k]
+    opens, highs, lows = (bars[name].to_numpy() for name in ("open", "high", "low"))
+    ranged = np.full(len(bars), np.nan)  # by the bar before the window
+    for place in range(len(bars)):
+        if window(bars, place, k, CHANGES) is None:
+            continue
+        inside, end = slice(place + 1, place + 1 + k), opens[place + 1 + k]
+        most, least = max(highs[inside].max(), end), min(lows[inside].min(), end)
+        ranged[place] = (most - least) / opens[place + 1]
+    whole = np.isfinite(ranged[places])
+    at, x, y = places[whole], strength[whole], ranged[places[whole]]
+    assert found.usual_range == pytest.approx(np.nanmean(ranged[:-1]), rel=1e-3)
+    groups = np.searchsorted(found.levels["up_to"].to_numpy()[:-1], x)
+    means = [y[groups == n].mean() for n in range(len(found.levels))]
+    np.testing.assert_allclose(found.levels["range"], means)
+
+    own = [np.where(groups == n, (y - means[n]) / (groups == n).sum(), 0) for n in range(5)]
+    placed = np.zeros(len(bars))
+    np.add.at(placed, at, own[-1] - own[0])
+    # Over more bars than the change's: the ranges of a volatile stretch are alike.
+    reach = round(1.3 * np.isfinite(ranged[:-1]).sum() ** 0.5)
+    assert reach > 3 * k
+    observed = min(effective(at[groups == n], reach) for n in (0, 4))
+    assert found.ends_range_error == pytest.approx(half_width(placed, reach, observed), rel=1e-6)
+    # Each group's is of its difference from every window's.
+    known = np.flatnonzero(np.isfinite(ranged[:-1]))
+    terms = np.zeros(len(bars))
+    terms[known] = (ranged[known].mean() - ranged[known]) / len(known)
+    np.add.at(terms, at, own[2])
+    # As if there were any number of windows so far apart; there are some thirty.
+    least = half_width(terms, reach, 1e9)
+    assert least < found.levels["range_error"][2] < 1.1 * least
 
 
 def test_a_forecast_does_not_change_with_what_comes_later() -> None:
@@ -146,7 +184,7 @@ def test_values_too_alike_for_three_groups_are_not_split_into_two() -> None:
     turn = np.arange(len(places)) % 20
     alike = np.select([turn < 2, turn == 2], [-1.0, 2.0], 1.0)  # every fifth ends on a buy of 1
     at = measured(bars, places, alike)[1]
-    assert at.levels.empty and np.isnan(at.ends_error)
+    assert at.levels.empty and np.isnan([at.ends_error, at.ends_range_error]).all()
     assert np.isfinite([at.slope, at.r2]).all()
 
 
@@ -303,8 +341,8 @@ def test_signals_may_be_recorded_in_more_than_one_zone() -> None:
 @pytest.mark.parametrize("kind", ["lasts 1 day", "sparse, 500"])
 def test_a_strength_that_means_nothing_is_seldom_called_clear(kind, side) -> None:
     """The rate is 5% where the interval is right. ``signal_strength_null`` has the exact ones."""
-    rates = signal_strength_null.rates(kind, side, 60)
-    assert rates.loc[[1, 20], ["slope", "ends", "R2 above"]].max().max() <= 0.15
+    rates = signal_strength_null.rates(kind, side, 100)
+    assert rates.loc[[1, 20], ["slope", "ends", "range", "R2 above"]].max().max() <= 0.15
 
 
 def test_a_strength_with_an_effect_is_found_at_its_size() -> None:

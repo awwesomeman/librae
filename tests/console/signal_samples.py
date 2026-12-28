@@ -166,7 +166,8 @@ def with_signal_runs(query: Callable[..., pd.DataFrame]) -> Callable[..., pd.Dat
                     **({"short": True} if sells else {}),
                 }
             )
-        fired = signals[params[2]] if sql in (queries.RUN_SIGNALS, queries.SIGNAL_BARS) else ()
+        kind = {queries.RUN_SIGNALS: 2, queries.SIGNAL_BARS: 2, queries.RUN_SIGNAL_VALUES: 4}
+        fired = signals[params[kind[sql]]] if sql in kind else ()
         recorded = pd.DataFrame({"ts": fired, "signal_value": signal_values(run_id, fired)})
         read = signal_reference.answers(sql, params, bars, recorded)
         if read is not None:

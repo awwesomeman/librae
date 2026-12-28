@@ -590,7 +590,8 @@ CREATE TABLE IF NOT EXISTS signal_effect_details (
 
 -- ============================================================
 -- signal_strength — whether a backtest's stronger signals were followed by
--- larger price changes, 1 row / signals / number of bars later (FK CASCADE)
+-- larger price changes or a wider price range, 1 row / signals / number of
+-- bars later (FK CASCADE)
 -- ============================================================
 -- Figures librae/core/signal_strength.py works out with those of
 -- signal_effects, for signals whose stored values are not all of one size. No
@@ -619,15 +620,21 @@ CREATE TABLE IF NOT EXISTS signal_strength (
     r2_error        DOUBLE PRECISION,
     gained_at       TIMESTAMPTZ[] NOT NULL,
     gained          DOUBLE PRECISION[] NOT NULL,
-    -- The average change after every bar, with a signal or without.
+    -- The average change after every bar, with a signal or without, and how far
+    -- the highest price was above the lowest by then.
     usual           DOUBLE PRECISION,
+    usual_range     DOUBLE PRECISION,
     -- An entry per group of signals from the weakest up: the highest strength
     -- in it, but for the last, its average change, and the error of the
-    -- difference from every bar's. ends_error is of the last less the first.
-    level_up_to     DOUBLE PRECISION[] NOT NULL,
-    level_change    DOUBLE PRECISION[] NOT NULL,
-    level_error     DOUBLE PRECISION[] NOT NULL,
-    ends_error      DOUBLE PRECISION,
+    -- difference from every bar's, then the same of the range. The errors of the
+    -- ends are of the last less the first.
+    level_up_to       DOUBLE PRECISION[] NOT NULL,
+    level_change      DOUBLE PRECISION[] NOT NULL,
+    level_error       DOUBLE PRECISION[] NOT NULL,
+    level_range       DOUBLE PRECISION[] NOT NULL,
+    level_range_error DOUBLE PRECISION[] NOT NULL,
+    ends_error        DOUBLE PRECISION,
+    ends_range_error  DOUBLE PRECISION,
     PRIMARY KEY (run_id, symbol, signal_type, side, bars_after),
     CONSTRAINT chk_signal_strength_type
         CHECK (signal_type IN ('entry', 'buy', 'sell', 'value')),

@@ -19,21 +19,24 @@ if TYPE_CHECKING:
     from psycopg2.extensions import cursor as PgCursor
 
 _FIGURES = (
-    "effective", "spread", "slope", "slope_error", "r2", "r2_error", "usual", "ends_error",
+    "effective", "spread", "slope", "slope_error", "r2", "r2_error",
+    "usual", "usual_range", "ends_error", "ends_range_error",
 )  # fmt: skip
-_BY_LEVEL = ("up_to", "change", "error")
+_BY_LEVEL = ("up_to", "change", "error", "range", "range_error")
 _INSERT = """
     INSERT INTO signal_strength
         (run_id, symbol, signal_type, side, bars_after,
          count, first_signal_at, last_signal_at,
-         effective, spread, slope, slope_error, r2, r2_error, usual, ends_error,
-         gained_at, gained, level_up_to, level_change, level_error)
+         effective, spread, slope, slope_error, r2, r2_error,
+         usual, usual_range, ends_error, ends_range_error,
+         gained_at, gained, level_up_to, level_change, level_error, level_range, level_range_error)
     VALUES %s
 """
 _SELECT = """
     SELECT bars_after, count, first_signal_at, last_signal_at,
-           effective, spread, slope, slope_error, r2, r2_error, usual, ends_error,
-           gained_at, gained, level_up_to, level_change, level_error
+           effective, spread, slope, slope_error, r2, r2_error,
+           usual, usual_range, ends_error, ends_range_error,
+           gained_at, gained, level_up_to, level_change, level_error, level_range, level_range_error
     FROM signal_strength
     WHERE run_id = %s AND symbol = %s AND signal_type = %s AND side = %s
     ORDER BY bars_after

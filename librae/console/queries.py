@@ -1350,15 +1350,6 @@ _LATEST_WINDOW = """
       LIMIT %s"""
 
 
-# The same among the runs with signals, as a signal card shows: ``newest_runs`` of SIGNAL_RUNS.
-_SIGNAL_WINDOW = _LATEST_WINDOW.replace(
-    "FROM backtest_runs\n",
-    """FROM backtest_runs br
-        WHERE EXISTS (SELECT 1 FROM signal_events s WHERE s.run_id = br.run_id)
-""",
-)
-
-
 def _over(window: str, sql: str) -> str:
     """``sql`` over the runs of ``window`` instead of the recent runs."""
     if sql.count(_RECENT_WINDOW) != 1:
@@ -1369,8 +1360,6 @@ def _over(window: str, sql: str) -> str:
 ACCOUNT_OVERVIEW_LATEST = _over(_LATEST_WINDOW, ACCOUNT_OVERVIEW)
 RECENT_DRAWDOWNS_LATEST = _over(_LATEST_WINDOW, RECENT_DRAWDOWNS)
 RECENT_MARKS_LATEST = _over(_LATEST_WINDOW, RECENT_MARKS)
-ACCOUNT_OVERVIEW_SIGNALS = _over(_SIGNAL_WINDOW, ACCOUNT_OVERVIEW)
-RECENT_MARKS_SIGNALS = _over(_SIGNAL_WINDOW, RECENT_MARKS)
 
 
 # The accounts a run wrote equity for, with their currency. As in ACCOUNT_OVERVIEW, the
@@ -1908,6 +1897,17 @@ RUN_SIGNALS = """
     FROM signal_events
     WHERE run_id = %s AND symbol = %s AND signal_type = %s
     ORDER BY ts
+"""
+
+# What those of one sign were stored with between two times, and how a chart of a long run shows it:
+# by the last of each stretch of so many seconds.
+RUN_SIGNAL_VALUES = """
+    SELECT DISTINCT ON (1) time_bucket(make_interval(secs => %s), ts, %s::timestamptz) AS bucket,
+           ts, signal_value
+    FROM signal_events
+    WHERE run_id = %s AND symbol = %s AND signal_type = %s
+      AND (%s = 0 OR sign(signal_value) = %s) AND ts BETWEEN %s AND %s
+    ORDER BY 1, ts DESC
 """
 
 # The bars of a long run that its signals were known on, as ``signal_bars`` finds them among bars
@@ -2678,8 +2678,8 @@ class Periods:
         return self.edges[1:-1].searchsorted(pd.DatetimeIndex(ts), side="right")
 
 
-# Months or quarters past this many are not used. The console's own choice, not a convention: a year
-# of months or three of quarters, which a table shows without being read as a long list.
+# Weeks, months or quarters past this many are not used. The console's own choice, not a convention:
+# a year of months or three of quarters, which a table shows without being read as a long list.
 MOST_PERIODS = 12
 # How many of the periods with observations must have enough. The console's own choice too: with
 # fewer than half, most of what a table by period says is that there is too little to say.
@@ -2695,7 +2695,7 @@ def calendar_periods(
 ) -> Periods:
     """The periods to compare averages by, for observations made between ``first`` and ``last``.
 
-    The shortest of months, quarters and years, in the time zone ``zone``, in which at least
+    The shortest of weeks, months, quarters and years, in the time zone ``zone``, in which at least
     ``ENOUGH_PERIODS`` of those with any observation, and two or more, have ``fewest`` of them,
     and which are at most ``MOST_PERIODS``; there may be any number of years. Where not even years
     do, all is one stretch without a ``unit`` or ``labels``.
@@ -2703,6 +2703,7 @@ def calendar_periods(
     ``count`` tells how many observations each of some periods has.
     """
     for unit, freq, label in (
+        ("week", "W", "%Y-%m-%d"),  # by its Monday
         ("month", "M", "%Y-%m"),
         ("quarter", "Q", "%Y Q%q"),
         ("year", "Y", "%Y"),
@@ -2725,7 +2726,8 @@ def _calendar(
     edges = pd.period_range(periods[0], periods[-1] + 1).start_time
     first_of_two = np.ones(len(edges), dtype=bool)  # where summer time ends at midnight
     edges = edges.tz_localize(zone, ambiguous=first_of_two, nonexistent="shift_forward")
-    return Periods(unit, edges.tz_convert("UTC"), list(periods.strftime(label)))
+    names = (periods.start_time if unit == "week" else periods).strftime(label)
+    return Periods(unit, edges.tz_convert("UTC"), list(names))
 
 
 def measure_windows(
