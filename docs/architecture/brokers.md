@@ -43,17 +43,22 @@ Part of the [architecture](../../architecture.md).
   `kbars()` returns. `kbars()` only seeds the minutes before the
   subscription and settles minutes the stream may have missed, since
   Shioaji caps it at 270 queries a session and rules out polling it; a
-  minute that may lack trades is not served as complete. While `kbars()`
-  fails or answers without settling such a minute, its retries back off and
-  a poll for complete bars raises, so the engine reports a failing fetch
-  rather than a quiet feed. Once the SDK's calls, the poll's contract lookup
+  minute that may lack trades is not served as complete. It is asked for one
+  once the minute has settled, and once sooner, when the stream has traded in
+  a later minute, so a bar a new login's subscription began in is served
+  seconds after its close if the answer holds that later minute and no fewer
+  lots than the poll already has. While `kbars()` fails or answers without
+  settling such a minute, its retries back off and a poll for complete bars
+  raises, so the engine reports a failing fetch rather than a quiet feed.
+  Once the SDK's calls, the poll's contract lookup
   included, have raised any SDK error for two query spacings with none going
   through, or an `AuthError` at all, the next poll that fails while the
-  market is in session, or while a closed segment's last minutes still wait
-  for `kbars()`, raises
+  market is in session or about to open, or while a closed segment's last
+  minutes still wait for `kbars()`, raises
   `BrokerSessionLostError` (`librae.integrations`), which
   ends `LiveTrader.run` without a clean stop, once its state is written, so the
-  process supervisor starts it again with a new login
+  process supervisor starts it again with a new login, before an open in time
+  to subscribe by it
   ([rules](../guides/engine-usage/live-operations.md#data-readiness-and-staleness-live-and-sim)).
   A registered R1 alias reads as the venue's stored R1: the expiring month
   through its last trade, the next month from then on. From the latest last

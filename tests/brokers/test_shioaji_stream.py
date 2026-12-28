@@ -260,11 +260,25 @@ class TestSteadyPolling:
             _trade_each_minute(session, str(minute), str(minute))
             polled = _poll(adapter, clock, str(minute + pd.Timedelta(seconds=55)))
 
-        assert len(session.kbars_calls) == 2, "seed, then one refill once the stream took over"
+        assert len(session.kbars_calls) == 3, (
+            "the seed, 09:00 once 09:01 traded, then 09:01 once the stream took over"
+        )
         assert session.kbars_calls[0] == ("2026-11-04", "2026-11-05")
         assert polled.index[-1] == "09:29", "09:30 is still forming"
         expected = _exchange_minutes(adapter, clock, "2026-11-05 09:40").loc[:"09:29"]
         pd.testing.assert_frame_equal(polled, expected, check_dtype=False)
+
+    def test_a_poll_started_just_after_a_close_serves_the_bar_a_later_trade_settles(
+        self, adapter, session, clock
+    ):
+        """In the segment's last minute, which no later one will follow in time."""
+        _trade_each_minute(session, "2026-11-05 13:30", "2026-11-05 13:43")
+        session.trade("2026-11-05 13:44:01", 120, 1)
+
+        polled = _poll(adapter, clock, "2026-11-05 13:44:07")
+
+        assert polled.index[-1] == "13:43"
+        assert polled.loc["13:43", "volume"] == 3
 
     def test_a_coarser_bar_completes_from_streamed_minutes(self, adapter, session, clock):
         _poll(adapter, clock, "2026-11-05 08:44:00")
@@ -382,18 +396,148 @@ class TestGaps:
         session.trade("2026-11-05 09:05:10", 120, 4)
         session.trade("2026-11-05 09:05:30", 121, 5, delivered=False)
         session.trade("2026-11-05 09:05:50", 122, 6)
-        _trade_each_minute(session, "2026-11-05 09:06", "2026-11-05 09:06")
+        session.trade("2026-11-05 09:06:02", 123, 1)
 
-        held = _poll(adapter, clock, "2026-11-05 09:06:55")
+        held = _poll(adapter, clock, "2026-11-05 09:06:04")
         assert held.index[-1] == "09:04", "09:05 lacks a trade"
         assert len(session.kbars_calls) == 1
 
-        _trade_each_minute(session, "2026-11-05 09:07", "2026-11-05 09:08")
-        refilled = _poll(adapter, clock, "2026-11-05 09:08:55")
+        refilled = _poll(adapter, clock, "2026-11-05 09:06:12")
 
         assert len(session.kbars_calls) == 2
         assert refilled.loc["09:05"].tolist() == [120, 122, 120, 122, 15]
-        assert refilled.index[-1] == "09:07"
+        assert refilled.index[-1] == "09:05"
+
+    def test_an_early_refill_that_settles_nothing_leaves_the_refill_its_time(
+        self, adapter, session, clock
+    ):
+        self._streaming(adapter, session, clock)
+        session.trade("2026-11-05 09:05:10", 120, 4)
+        session.trade("2026-11-05 09:05:30", 121, 5, delivered=False)
+        session.trade("2026-11-05 09:05:50", 122, 6)
+        session.trade("2026-11-05 09:06:02", 123, 1)
+        session.kbars_lag = pd.Timedelta(seconds=15)
+
+        # Its answer stops inside 09:05, so nothing shows that minute is whole.
+        polled = [
+            _poll(adapter, clock, f"2026-11-05 {at}").index[-1]
+            for at in ("09:06:12", "09:06:30", "09:06:59")
+        ]
+        assert polled == ["09:04"] * 3
+        assert len(session.kbars_calls) == 2, "asked early once"
+
+        assert _poll(adapter, clock, "2026-11-05 09:07:00").index[-1] == "09:05"
+        assert len(session.kbars_calls) == 3
+
+    @pytest.mark.usefixtures("sdk")
+    def test_an_early_refill_that_fails_leaves_the_refill_its_time(self, adapter, session, clock):
+        self._streaming(adapter, session, clock)
+        session.trade("2026-11-05 09:05:10", 120, 4)
+        session.trade("2026-11-05 09:05:30", 121, 5, delivered=False)
+        session.trade("2026-11-05 09:05:50", 122, 6)
+        session.trade("2026-11-05 09:06:02", 123, 1)
+        session.session_ended = True
+        with pytest.raises(FakeConnectionError):
+            _poll(adapter, clock, "2026-11-05 09:06:12")
+        session.session_ended = False
+
+        assert _poll(adapter, clock, "2026-11-05 09:06:30").index[-1] == "09:04"
+        assert _poll(adapter, clock, "2026-11-05 09:07:00").index[-1] == "09:05"
+
+    @pytest.mark.parametrize("behind", ["ends sooner", "one minute short"])
+    def test_an_early_answer_takes_nothing_from_settled_minutes(
+        self, adapter, session, clock, monkeypatch, behind
+    ):
+        _trade_each_minute(session, "2026-11-05 08:45", "2026-11-05 09:04")
+        session.trade("2026-11-05 09:05:05", 100, 3)
+        seeded = _poll(adapter, clock, "2026-11-05 09:05:20")
+        session.trade("2026-11-05 09:05:40", 101, 5)
+        session.trade("2026-11-05 09:06:02", 102, 1)
+        whole = session.kbars
+
+        def short(**query):
+            answer = whole(**query)
+            answer["Volume"][-5] -= 1  # 09:02's
+            return answer
+
+        if behind == "ends sooner":
+            session.kbars_as_of = "2026-11-05 09:02:10"
+        else:
+            monkeypatch.setattr(session, "kbars", short)
+
+        early = _poll(adapter, clock, "2026-11-05 09:06:12")
+
+        assert len(session.kbars_calls) == 2
+        pd.testing.assert_frame_equal(early, seeded)
+
+    @pytest.mark.parametrize(("lots", "served"), [(8, "09:04"), (9, "09:05")])
+    def test_an_early_answer_needs_the_lots_the_stream_has(
+        self, adapter, session, clock, monkeypatch, lots, served
+    ):
+        """It holds 09:06, but its 09:05 may still be catching up."""
+        self._streaming(adapter, session, clock)
+        session.trade("2026-11-05 09:05:10", 120, 4)
+        session.trade("2026-11-05 09:05:30", 121, 5, delivered=False)
+        session.trade("2026-11-05 09:05:50", 122, 5)
+        session.trade("2026-11-05 09:06:02", 123, 1)
+        whole = session.kbars
+
+        def catching_up(**query):
+            answer = whole(**query)
+            answer["Volume"][-2] = lots
+            return answer
+
+        monkeypatch.setattr(session, "kbars", catching_up)
+        assert _poll(adapter, clock, "2026-11-05 09:06:12").index[-1] == served
+
+    def test_a_gap_kbars_fails_to_settle_is_not_asked_early(self, adapter, session, clock):
+        """Another break moves the gap's end on, not the time its backoff set."""
+        self._streaming(adapter, session, clock)
+        session.trade("2026-11-05 09:05:10", 120, 4)
+        session.trade("2026-11-05 09:05:30", 121, 5, delivered=False)
+        session.trade("2026-11-05 09:05:50", 122, 6)
+        session.kbars_answer_empty = True
+        with pytest.raises(RuntimeError, match="asked again from 2026-11-05T01:17:00"):
+            _poll(adapter, clock, "2026-11-05 09:07:00")
+        _trade_each_minute(session, "2026-11-05 09:06", "2026-11-05 09:15")
+        session.trade("2026-11-05 09:16:30", 121, 5, delivered=False)
+        session.trade("2026-11-05 09:16:50", 122, 6)
+        session.trade("2026-11-05 09:17:02", 122, 6)
+        session.kbars_answer_empty = False
+
+        with pytest.raises(RuntimeError, match="has not settled"):
+            _poll(adapter, clock, "2026-11-05 09:17:12")
+        assert len(session.kbars_calls) == 2, "seeded and refilled"
+
+        assert _poll(adapter, clock, "2026-11-05 09:18:00").index[-1] == "09:16"
+        assert len(session.kbars_calls) == 3
+
+    def test_an_early_refill_does_not_put_off_the_last_minute(self, adapter, session, clock):
+        _trade_each_minute(session, "2026-11-05 13:30", "2026-11-05 13:43", second=5)
+        _poll(adapter, clock, "2026-11-05 13:43:20")
+        session.trade("2026-11-05 13:43:50", 100, 1)
+        session.trade("2026-11-05 13:44:05", 100, 1)
+        assert _poll(adapter, clock, "2026-11-05 13:44:12").index[-1] == "13:43"
+        assert len(session.kbars_calls) == 2, "asked early"
+
+        assert _poll(adapter, clock, "2026-11-05 13:45:59").index[-1] == "13:43"
+        assert _poll(adapter, clock, "2026-11-05 13:46:00").index[-1] == "13:44"
+
+    def test_a_stream_that_keeps_breaking_is_refilled_twice_a_spacing_at_most(
+        self, adapter, session, clock
+    ):
+        self._streaming(adapter, session, clock)
+        for minute in pd.date_range("2026-11-05 09:05", "2026-11-05 10:04", freq="min"):
+            _trade_each_minute(session, str(minute), str(minute), second=5)
+            if minute.minute % 2:
+                session.trade(
+                    str(minute + pd.Timedelta(seconds=40)), 100, 1, total=10**6 + minute.minute
+                )
+                session.totals["TXFK6"] = 10**6 + minute.minute
+            for second in (20, 50):
+                _poll(adapter, clock, str(minute + pd.Timedelta(seconds=second)))
+
+        assert len(session.kbars_calls) - 1 <= 2 * 60 // 5
 
     def test_a_poll_keeping_incomplete_bars_sees_the_held_minutes_as_streamed(
         self, adapter, session, clock
@@ -1012,15 +1156,22 @@ class TestLostSession:
             _poll(adapter, clock, "2026-11-05 09:20:05")
         assert len(session.kbars_calls) == 1, "only a lookup went through in between"
 
-    def test_no_lost_session_ends_the_process_while_the_market_is_closed(
+    def test_a_lost_session_ends_the_process_only_shortly_before_the_market_opens(
         self, adapter, session, clock
     ):
-        closed = pd.date_range("2026-11-05 05:00:05", "2026-11-05 08:30:05", freq="15min")
-        last = pd.DatetimeIndex(["2026-11-05 08:44:59"])
+        closed = pd.date_range("2026-11-05 05:00:05", "2026-11-05 08:15:05", freq="15min")
+        last = pd.DatetimeIndex(["2026-11-05 08:24:59"])
         self._lookups_fail(adapter, session, clock, closed.append(last))
 
         with pytest.raises(BrokerSessionLostError, match="since 2026-11-04T21:00:05"):
-            _poll(adapter, clock, "2026-11-05 08:45:05")
+            _poll(adapter, clock, "2026-11-05 08:25:00")
+
+    def test_a_lost_session_waits_out_a_weekend(self, adapter, session, clock):
+        closed = pd.date_range("2026-11-07 05:05:05", "2026-11-09 08:20:05", freq="45min")
+        self._lookups_fail(adapter, session, clock, closed)
+
+        with pytest.raises(BrokerSessionLostError, match="since 2026-11-06T21:05:05"):
+            _poll(adapter, clock, "2026-11-09 08:25:05")
 
     def test_a_close_owed_by_the_contract_an_alias_left_is_not_waited_on(
         self, adapter, session, clock
@@ -1030,19 +1181,19 @@ class TestLostSession:
         TestSegments._day_close_streamed(adapter, session, clock)
         session.contract = SimpleNamespace(security_type="FUT", code="TXFR1", target_code="TXFL6")
         _poll(adapter, clock, "2026-11-05 13:46:05")
-        closed = pd.date_range("2026-11-05 13:50:05", "2026-11-05 14:50:05", freq="10min")
+        closed = pd.date_range("2026-11-05 13:50:05", "2026-11-05 14:30:05", freq="10min")
         self._lookups_fail(adapter, session, clock, closed)
 
         with pytest.raises(BrokerSessionLostError, match="since 2026-11-05T05:50:05"):
-            _poll(adapter, clock, "2026-11-05 15:00:05")
+            _poll(adapter, clock, "2026-11-05 14:40:05")
 
     def test_a_settled_close_leaves_a_lost_session_to_the_next_open(self, adapter, session, clock):
         TestSegments._night_streamed(adapter, session, clock)
-        closed = pd.date_range("2026-11-05 05:15:05", "2026-11-05 08:30:05", freq="15min")
+        closed = pd.date_range("2026-11-05 05:15:05", "2026-11-05 08:15:05", freq="15min")
         self._lookups_fail(adapter, session, clock, closed)
 
         with pytest.raises(BrokerSessionLostError, match="since 2026-11-04T21:15:05"):
-            _poll(adapter, clock, "2026-11-05 08:45:05")
+            _poll(adapter, clock, "2026-11-05 08:25:05")
 
 
 def test_a_rolled_alias_follows_its_next_contract(adapter, session, clock):

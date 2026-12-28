@@ -302,6 +302,9 @@ class TestFetchOhlcv:
             df = adapter.fetch_ohlcv(
                 "TXFR1",
                 "1m",
+                # The stream's own record of what is settled decides a dateless poll's.
+                start="2026-04-01",
+                end="2026-04-01",
                 continuous_alias=True,
                 drop_incomplete=True,
             )

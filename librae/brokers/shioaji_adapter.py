@@ -505,19 +505,21 @@ class ShioajiAdapter:
             df = df.loc[(df["ts"] >= bars_from) & (df["ts"] < bars_before)].reset_index(drop=True)
 
         if drop_incomplete:
-            if complete_through is not None:
+            if complete_through is None:
+                df = drop_incomplete_ohlcv(
+                    df,
+                    timeframe,
+                    calendar_id=resolved_calendar,
+                )
+            else:
                 # The stream left minutes from here to kbars(): a bar reaching
-                # past it may lack some even after it closed.
+                # past it may lack some even after it closed. Every bar before
+                # it is whole, though the later one that shows so is not here.
                 settled = pd.Timestamp(complete_through, tz=UTC)
                 while not df.empty and (
                     period_close(df["ts"].iloc[-1], timeframe, resolved_calendar) > settled
                 ):
                     df = df.iloc[:-1]
-            df = drop_incomplete_ohlcv(
-                df,
-                timeframe,
-                calendar_id=resolved_calendar,
-            )
         if dateless and len(df) > limit:
             df = df.tail(limit).reset_index(drop=True)
 
