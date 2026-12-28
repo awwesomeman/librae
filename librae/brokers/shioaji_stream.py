@@ -35,6 +35,7 @@ them closed. The first of them is worth asking for sooner, once the stream has
 traded in a later minute, since an answer holding a later minute settles those
 before it: a decision after a restart waits on the minute its subscription
 began in, and at a session's close the settled refill comes too late for it.
+An early answer still short of what the book holds is not taken.
 
 A ``kbars()`` query that fails, or answers without moving the settled
 point on (empty, or running behind the stream), is asked again twice as
@@ -143,10 +144,12 @@ _SESSION_LOST_AFTER_NS = 2 * _QUERY_SPACING_NS
 
 # How long before its market opens a session is due again. The new process has
 # to log in, seed and subscribe before the first minute, and should its session
-# be dead too, that shows only after _SESSION_LOST_AFTER_NS, so this leaves
-# time for one more login. No longer than that: the further from the open, the
+# be dead too, one more login has to fit. A dead session that still answers
+# lookups shows only in the seed: asked again one spacing after it fails and
+# two after that, it counts as lost at the second retry. The fourth spacing is
+# for the two logins. No longer than that: the further from the open, the
 # likelier a broker still down for maintenance refuses the login.
-_DUE_BEFORE_OPEN_NS = _SESSION_LOST_AFTER_NS + _QUERY_SPACING_NS
+_DUE_BEFORE_OPEN_NS = 4 * _QUERY_SPACING_NS
 
 # kbars() queries the streams of one session may spend in a Taipei day.
 # Shioaji allows 270 during the session for everything the account runs, a
@@ -395,12 +398,13 @@ class _MinuteBook:
         """Whether kbars() is worth asking before ``refill_due_ns``.
 
         The gap's first minute is over and the stream has traded in a later
-        one, so an answer that holds a later one too settles it
-        (``take_kbars``). One that does not leaves the gap to the refill due
-        at its time, as if never asked.
+        one, so an answer may settle it (``early_answer_settles``). It changes
+        nothing about when that refill is due, and a gap kbars() is failing to
+        settle is left to its backoff.
         """
         if (
             not self.holds_gap()
+            or self.refill_stuck()
             or self.final_before is None
             or self.last_minute is None
             or self.last_minute <= self.final_before
@@ -409,14 +413,29 @@ class _MinuteBook:
         due = self.final_before + _MINUTE_NS + _KBARS_LAG_NS
         for asked_ns in (self.last_refill_ns, self.last_early_refill_ns):
             if asked_ns is not None:
-                due = max(due, asked_ns + self.refill_spacing_ns)
+                due = max(due, asked_ns + _QUERY_SPACING_NS)
         return now_ns >= due
 
-    def took_early_refill(self, now_ns: int) -> None:
-        """Count an early refill that closed the gap as the refill it saved."""
-        if not self.holds_gap():
-            self.last_refill_ns = now_ns
-            self.refill_spacing_ns = _QUERY_SPACING_NS
+    def early_answer_settles(self, minutes: pd.DataFrame, first_day: date) -> bool:
+        """Whether an early answer from ``first_day`` is far enough along to take.
+
+        It has to hold a minute after the gap's first and, in each one before
+        its newest, no fewer lots than the book has, settled or streamed; else
+        kbars() is still catching up. Lots traded before the stream began
+        cannot be checked: for those a later minute is all that shows the one
+        before it whole, as in ``drop_incomplete_ohlcv``.
+        """
+        if minutes.empty or self.final_before is None:
+            return False
+        starts = pd.DatetimeIndex(minutes["ts"]).as_unit("ns").asi8.tolist()
+        lots = dict(zip(starts, minutes["volume"], strict=True))
+        first, newest = _first_minute_stamped(first_day), max(starts)
+        return newest > self.final_before and all(
+            lots.get(minute, 0) >= row[4]
+            for book in (self.history, self.minutes)
+            for minute, row in book.items()
+            if first <= minute < newest
+        )
 
     def took_refill(self, settled_before: int | None) -> None:
         """Space the next refill by whether this one moved the gap on."""
@@ -659,20 +678,19 @@ class ShioajiBarStream:
                     if not early:
                         book.back_off()
                     raise
-                book.take_kbars(answer, query_from, now)
+                if not early or book.early_answer_settles(answer, query_from):
+                    book.take_kbars(answer, query_from, now)
                 seeded = seed and book.first_day == query_from
                 if seeded:
                     book.seed_retry_ns = None
                     book.seeded_on = today
                 book.skip_closed_market()
-                if early:
-                    book.took_early_refill(now)
-                elif seed and not seeded:
+                if seed and not seeded:
                     book.back_off()
                 elif seed and not due and not was_stuck:
                     # A wider seed moves nothing on that the stream holds.
                     book.refill_spacing_ns = _QUERY_SPACING_NS
-                else:
+                elif not early:
                     book.took_refill(settled_before)
                 logger.info(
                     "Shioaji kbars() %s %s; %s",

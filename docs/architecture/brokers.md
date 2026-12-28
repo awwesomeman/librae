@@ -46,10 +46,11 @@ Part of the [architecture](../../architecture.md).
   minute that may lack trades is not served as complete. It is asked for one
   once the minute has settled, and once sooner, when the stream has traded in
   a later minute, so a bar a new login's subscription began in is served
-  seconds after its close if the answer holds that later minute. While `kbars()`
-  fails or answers without settling such a minute, its retries back off and
-  a poll for complete bars raises, so the engine reports a failing fetch
-  rather than a quiet feed. Once the SDK's calls, the poll's contract lookup
+  seconds after its close if the answer holds that later minute and no fewer
+  lots than the poll already has. While `kbars()` fails or answers without
+  settling such a minute, its retries back off and a poll for complete bars
+  raises, so the engine reports a failing fetch rather than a quiet feed.
+  Once the SDK's calls, the poll's contract lookup
   included, have raised any SDK error for two query spacings with none going
   through, or an `AuthError` at all, the next poll that fails while the
   market is in session or about to open, or while a closed segment's last

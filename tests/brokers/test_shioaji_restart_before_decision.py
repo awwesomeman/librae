@@ -46,19 +46,35 @@ def clock(monkeypatch):
 
 
 class DyingSession(Session):
-    """One login, every call of which raises an ``error()`` from ``dies_at`` on."""
+    """One login, every call of which raises an ``error()`` from ``dies_at`` on.
+
+    Of ``_no_kbars``, only ``kbars()``: the SDK's lookups still answered on
+    2026-12-07.
+    """
 
     dies_at: pd.Timestamp | None = None
     error: Callable[[], Exception]
 
+    def _dead(self) -> bool:
+        return self.dies_at is not None and self.clock.now >= self.dies_at
+
     def _gate(self) -> None:
-        if self.dies_at is not None and self.clock.now >= self.dies_at:
+        if self._dead() and self.error is not _no_kbars:
             raise self.error()
+
+    def kbars(self, **query):
+        if self._dead():
+            raise self.error()
+        return super().kbars(**query)
 
 
 def _no_transport() -> Exception:
     """What a session dead for an hour raised from every contract lookup."""
     return sys.modules["shioaji"].ShioajiValueError(SESSION_NOT_ESTABLISHED)
+
+
+def _no_kbars() -> Exception:
+    return sys.modules["shioaji"].ShioajiConnectionError(SESSION_NOT_ESTABLISHED)
 
 
 def _no_login() -> Exception:
@@ -276,7 +292,7 @@ def test_a_session_lost_in_the_break_is_replaced_before_the_open(clock):
     run = _overnight(clock, [("2026-11-05 07:45:17", _no_transport)], idle=BREAK)
 
     assert len(run.logins) == 2
-    assert "08:30:00" <= run.logins[1] <= "08:31:00", "not at once: the broker may be down"
+    assert "08:25:00" <= run.logins[1] <= "08:26:00", "not at once: the broker may be down"
     assert run.decided[-1][0] <= "08:45:06"
     _assert_sold_at_the_open(run, by="08:46:06")
 
@@ -306,7 +322,7 @@ def test_a_session_lost_before_the_close_decision_still_decides_it(clock, dies_a
         [(f"2026-11-04 {dies_at}", _no_login)],
         kbars_lag=kbars_lag,
         start="2026-11-04 13:30:00",
-        until="2026-11-04 13:50",
+        until="2026-11-04 13:46:20",
         idle=("2026-11-04 13:31", "2026-11-04 13:41"),
     )
 
@@ -315,6 +331,7 @@ def test_a_session_lost_before_the_close_decision_still_decides_it(clock, dies_a
     assert run.decided_volumes == [WHOLE_BAR]
     assert run.decided[0][0] <= "13:44:18", "before the market closes at 13:45"
     assert [fill[1:] for fill in run.fills] == [("open", "13:44", 20044.0)]
+    assert "13:46:00" <= run.fills[0][0] <= "13:46:06", "as the last bar settles"
 
 
 def test_logins_refused_until_after_the_open_decide_once(clock):
@@ -329,15 +346,17 @@ def test_logins_refused_until_after_the_open_decide_once(clock):
     _assert_sold_at_the_open(run)
 
 
-def test_a_new_login_that_dies_too_is_replaced_before_the_open(clock):
+@pytest.mark.parametrize("error", [_no_transport, _no_kbars])
+def test_a_new_login_that_is_dead_too_is_replaced_before_the_open(clock, error):
     run = _overnight(
         clock,
-        [("2026-11-05 07:45:17", _no_transport), ("2026-11-05 08:30:00", _no_transport)],
+        [("2026-11-05 07:45:17", _no_transport), ("2026-11-05 08:25:00", error)],
         idle=BREAK,
     )
 
     assert len(run.logins) == 3
     assert run.logins[-1] < "08:42:00"
+    assert run.decided[-1][0] <= "08:45:06"
     _assert_sold_at_the_open(run, by="08:46:06")
 
 
@@ -375,6 +394,13 @@ LIVE = {
     ],
 )
 def test_live_sends_the_open_order_once_after_the_restart(clock, dies_at, error, sent_by):
+    """Only for a loss short of halting the run before the restart.
+
+    One that leaves ``RECONCILIATION_UNAVAILABLE_HALT_ROUNDS`` reconciliations
+    in a row unanswered halts a live run first, and it then sends nothing at
+    the open. Every 300 s here, that takes half an hour, so a session lost
+    before about 07:55 is not covered; 08:10:17 is not such a loss.
+    """
     run = Supervised(clock, dies=[(f"2026-11-05 {dies_at}", error)], **LIVE).run()
 
     assert len(run.logins) == 2
@@ -392,7 +418,7 @@ def test_live_sends_the_close_order_once_before_the_market_closes(clock, dies_at
         dies=[(f"2026-11-04 {dies_at}", _no_login)],
         kbars_lag=3,
         start="2026-11-04 13:30:00",
-        until="2026-11-04 13:50",
+        until="2026-11-04 13:46:20",
         idle=("2026-11-04 13:31", "2026-11-04 13:41"),
     ).run()
 
