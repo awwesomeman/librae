@@ -19,6 +19,7 @@ import pandas as pd
 import psycopg2
 from librae.console import queries
 from librae.core.signal_effect import contract_changes, signal_bars
+from librae.core.signal_strength import is_graded
 
 from tests.console import signal_reference, stored_effects_check
 
@@ -208,6 +209,15 @@ def check_choices(cursor: object) -> None:
     ]
     none = found()
     assert (none["positive"], none["negative"]) == ((values > 0).sum(), (values < 0).sum())
+    # The sells here are all of one size and so are the buys, until one is not.
+    assert not none["graded"] and not is_graded(values)
+    for size in (3.0, 1.0):
+        cursor.execute(
+            "UPDATE signal_events SET signal_value = %s WHERE run_id = %s AND ts = "
+            "(SELECT MIN(ts) FROM signal_events WHERE run_id = %s AND signal_value > 0)",
+            (size, RUN, RUN),
+        )
+        assert found()["graded"] == (size == 3.0)
     assert pd.isna(none["median_held"]) and pd.isna(none["since"])
     assert not (none["long"] or none["short"] or none["rolled"])
     cursor.executemany(

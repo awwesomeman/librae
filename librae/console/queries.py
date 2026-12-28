@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -1793,7 +1792,8 @@ RUN_BARS_BETWEEN = """
 # of signal, all NULL or zero where the run has nothing to say.
 #
 # ``positive`` and ``negative`` count the values stored, which are the side of the position each
-# opens or closes. ``rolled``: librae rolls the symbol's series, as its fills then name their
+# opens or closes. ``graded`` says whether those of one sign differ in size, and so in strength
+# (``signal_strength.is_graded``). ``rolled``: librae rolls the symbol's series, as its fills then name their
 # contract. ``median_held`` is how many bars the run's closed trades were held, ``long`` and
 # ``short`` which sides it traded. ``bars`` counts what it stored, every version of a
 # bar, up to a limit.
@@ -1811,12 +1811,16 @@ RUN_BARS_BETWEEN = """
 SIGNAL_SYMBOLS = """
     WITH counted AS (
       SELECT signal_type, symbol, COUNT(*) FILTER (WHERE signal_value > 0) AS positive,
-             COUNT(*) FILTER (WHERE signal_value < 0) AS negative
+             COUNT(*) FILTER (WHERE signal_value < 0) AS negative,
+             COALESCE(MIN(signal_value) FILTER (WHERE signal_value > 0)
+                      < MAX(signal_value) FILTER (WHERE signal_value > 0), false)
+             OR COALESCE(MIN(signal_value) FILTER (WHERE signal_value < 0)
+                         < MAX(signal_value) FILTER (WHERE signal_value < 0), false) AS graded
       FROM signal_events
       WHERE run_id = %s
       GROUP BY signal_type, symbol
     )
-    SELECT c.signal_type, c.symbol, c.positive, c.negative, of_symbol.*,
+    SELECT c.signal_type, c.symbol, c.positive, c.negative, c.graded, of_symbol.*,
            CASE WHEN valued.off_grid THEN COALESCE((
              SELECT ts FROM run_bars
              WHERE run_id = %s AND symbol = s.symbol AND available_at >= valued.first
@@ -2618,10 +2622,6 @@ def fill_markers(events: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-# Below this many separate signals an average says little, and the page says so.
-FEW_SIGNALS = 30
-
-
 def horizon_time(bars: int, timeframe: str, calendar_id: str | None) -> str:
     """How long ``bars`` bars last: clock time where the market never closes, else trading time.
 
@@ -2650,70 +2650,6 @@ def _clock(seconds: float) -> str:
 
 def _counted(count: float, unit: str) -> str:
     return f"{round(count, 1):g} {unit}{'' if count == 1 else 's'}"
-
-
-@dataclass(frozen=True)
-class Periods:
-    """Calendar periods, oldest first: their ``labels``, and the ``edges`` between them, from when
-    the first starts to when the last ends."""
-
-    unit: str
-    edges: pd.DatetimeIndex
-    labels: list[str]
-
-    def of(self, ts: object) -> np.ndarray:
-        """Which period each time is in."""
-        return self.edges[1:-1].searchsorted(pd.DatetimeIndex(ts), side="right")
-
-
-# Months or quarters past this many are not used. The console's own choice, not a convention: a year
-# of months or three of quarters, which a table shows without being read as a long list.
-MOST_PERIODS = 12
-# How many of the periods with observations must have enough. The console's own choice too: with
-# fewer than half, most of what a table by period says is that there is too little to say.
-ENOUGH_PERIODS = 0.5
-
-
-def calendar_periods(
-    first: pd.Timestamp,
-    last: pd.Timestamp,
-    zone: str,
-    count: Callable[[Periods], np.ndarray],
-    fewest: float,
-) -> Periods:
-    """The periods to compare averages by, for observations made between ``first`` and ``last``.
-
-    The shortest of months, quarters and years, in the time zone ``zone``, in which at least
-    ``ENOUGH_PERIODS`` of those with any observation, and two or more, have ``fewest`` of them,
-    and which are at most ``MOST_PERIODS``; there may be any number of years. Where not even years
-    do, all is one stretch without a ``unit`` or ``labels``.
-
-    ``count`` tells how many observations each of some periods has.
-    """
-    for unit, freq, label in (
-        ("month", "M", "%Y-%m"),
-        ("quarter", "Q", "%Y Q%q"),
-        ("year", "Y", "%Y"),
-    ):
-        periods = _calendar(first, last, zone, unit, freq, label)
-        if unit != "year" and len(periods.labels) > MOST_PERIODS:
-            continue
-        counts = count(periods)
-        if (counts >= fewest).sum() >= max(2, ENOUGH_PERIODS * (counts > 0).sum()):
-            return periods
-    months = _calendar(first, last, zone, "month", "M", "%Y-%m")
-    return Periods("", months.edges[[0, -1]], [])
-
-
-def _calendar(
-    first: pd.Timestamp, last: pd.Timestamp, zone: str, unit: str, freq: str, label: str
-) -> Periods:
-    start, end = (ts.tz_convert(zone).tz_localize(None) for ts in (first, last))
-    periods = pd.period_range(start, end, freq=freq)
-    edges = pd.period_range(periods[0], periods[-1] + 1).start_time
-    first_of_two = np.ones(len(edges), dtype=bool)  # where summer time ends at midnight
-    edges = edges.tz_localize(zone, ambiguous=first_of_two, nonexistent="shift_forward")
-    return Periods(unit, edges.tz_convert("UTC"), list(periods.strftime(label)))
 
 
 def measure_windows(

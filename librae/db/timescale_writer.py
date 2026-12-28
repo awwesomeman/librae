@@ -56,11 +56,13 @@ from librae.core.signal_effect import (
     measure_run_signals,
     signal_sides,
 )
+from librae.core.signal_strength import StrengthAt, is_graded, measure_run_strength
 from librae.core.strategy import SIGNAL_INPUTS_COLUMN, validate_signal_inputs
 from librae.core.utils import to_canonical
 from librae.db import _bounded_statements, _storable_text, get_conn
 from librae.db.schema import require_current_schema
 from librae.db.signal_effects import Signals, write_signal_effects
+from librae.db.signal_strength import write_signal_strength
 from librae.live.execution_identity import ExecutionIdentity
 
 logger = logging.getLogger(__name__)
@@ -507,7 +509,8 @@ def save_backtest_output(
             charts, one frame per run symbol. Omitted, the run keeps no bars:
             its metadata already names the exact subscriptions and range it used.
             With them, once the run is committed, what price did after its
-            signals is measured and stored in ``signal_effects``; a failure
+            signals is measured and stored in ``signal_effects``, and in
+            ``signal_strength`` where they say how strong they are; a failure
             there is logged and loses nothing of the run.
         version_settings: The config's ``version_settings``. With it, a
             ``backtest_revision`` is the run's code revision and the run gets
@@ -615,6 +618,7 @@ def save_backtest_output(
         cur.execute("DELETE FROM strategy_performance WHERE run_id = %s", (meta.run_id,))
         cur.execute("DELETE FROM run_bars WHERE run_id = %s", (meta.run_id,))
         cur.execute("DELETE FROM signal_effects WHERE run_id = %s", (meta.run_id,))
+        cur.execute("DELETE FROM signal_strength WHERE run_id = %s", (meta.run_id,))
 
         if bars_by_symbol:
             counts["run_bars"] = sum(
@@ -887,17 +891,19 @@ def _save_signal_effects(
     figures that its reader is told are missing. Nothing is stored either once the run is no
     longer the one ``saved_as``, but deleted or saved again, which measures it anew.
     ``started_at`` and ``first_valued_at``, its first equity point, tell its first decision;
-    without them it is taken to start with its bars. Returns the number of rows stored.
+    without them it is taken to start with its bars. Returns the number of ``signal_effects``
+    rows stored.
     """
     logger.info("run_id=%s is stored; measuring what its signals were followed by", run_id)
     effects: dict[Signals, SignalEffect] = {}
+    strengths: dict[str, dict[int, StrengthAt]] = {}
     events_of = defaultdict(list)
     for event in events:
         events_of[event.symbol].append(event)
     for subscription in subscriptions:
         symbol = subscription.symbol
         try:
-            effects |= _measure_signals(
+            found, strength = _measure_signals(
                 subscription,
                 bars_by_symbol[symbol],
                 {kind: found.get(symbol) for kind, found in signals_by_type.items()},
@@ -905,6 +911,9 @@ def _save_signal_effects(
                 started_at,
                 first_valued_at,
             )
+            effects |= found
+            if strength:
+                strengths[symbol] = strength
         except Exception:
             logger.warning(
                 "run_id=%s is stored, but what its signals of %s were followed by could not be "
@@ -920,6 +929,7 @@ def _save_signal_effects(
             if _saved_as(cur, run_id) != saved_as:
                 logger.info("run_id=%s was saved again or deleted while it was measured", run_id)
                 return 0
+            write_signal_strength(cur, run_id, strengths)
             return write_signal_effects(cur, run_id, effects)
     except Exception:
         logger.warning(
@@ -937,9 +947,10 @@ def _measure_signals(
     events: Sequence[PositionEventRecord],
     started_at: datetime | None,
     first_valued_at: datetime | None,
-) -> dict[Signals, SignalEffect]:
-    """What one symbol's signals were followed by, each type and way they go apart. Without those of
-    a run that traded both ways and did not store which way they go."""
+) -> tuple[dict[Signals, SignalEffect], dict[int, StrengthAt]]:
+    """What one symbol's signals were followed by, each type and way they go apart, and the stronger
+    of its entry signals where they say how strong they are. Without those of a run that traded both
+    ways and did not store which way they go."""
     # As ``write_run_bars`` stored them: it takes only times that have a zone.
     ts = pd.DatetimeIndex(pd.to_datetime(bars.get("ts", bars.index), utc=True))
     if not ts.is_monotonic_increasing:
@@ -956,7 +967,9 @@ def _measure_signals(
         rolled=any(event.contract is not None for event in events),
     )
     long, short = (any(event.side == side for event in events) for side in ("long", "short"))
-    found = {}
+    found: dict[Signals, SignalEffect] = {}
+    strength: dict[int, StrengthAt] | None = None
+    of_run = {"since": since, "contract_changes": changes, "median_held": held.median()}
     for kind, values in signals_by_type.items():
         if values is None or values.empty:
             continue
@@ -970,12 +983,22 @@ def _measure_signals(
                 signals,
                 side,
                 sells=sells,
-                since=since,
-                contract_changes=changes,
-                median_held=held.median(),
                 timeframe=subscription.timeframe,
+                **of_run,
             )
-    return found
+            if kind == "entry" and strength is None and is_graded(values):
+                strength, unsigned = {}, side == 0 and bool(sells)
+                try:
+                    strength = measure_run_strength(bars, signals, sells=unsigned, **of_run)
+                except Exception:
+                    # The other figures do not rest on it.
+                    logger.warning(
+                        "the strength of the signals of %s could not be measured, and reads as "
+                        "missing",
+                        subscription.symbol,
+                        exc_info=True,
+                    )
+    return found, strength or {}
 
 
 def _first_decided(
@@ -1869,6 +1892,7 @@ def save_signal_results(
             if run_id is not None:
                 cur.execute("DELETE FROM run_bars WHERE run_id = %s", (run_id,))
                 cur.execute("DELETE FROM signal_effects WHERE run_id = %s", (run_id,))
+                cur.execute("DELETE FROM signal_strength WHERE run_id = %s", (run_id,))
                 if store_bars:
                     counts["run_bars"] = write_run_bars(
                         run_id, resolved_subscription, _input_bars(symbol_df), cur=cur

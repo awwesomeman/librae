@@ -715,7 +715,7 @@ def excursions(trades: pd.DataFrame) -> go.Figure:
 _USUAL = "#5a6d7b"
 # A bar whose difference from zero is not clear, beside the accent of one that is.
 _PALE = "rgba(8, 127, 140, 0.25)"
-_SIGNAL_HEIGHT = 250
+SIGNAL_HEIGHT = 250
 
 
 def _signal_figure(low: float, high: float, tickformat: str) -> go.Figure:
@@ -724,7 +724,7 @@ def _signal_figure(low: float, high: float, tickformat: str) -> go.Figure:
     One height for every one of them, so two side by side stay level.
     """
     fig = go.Figure()
-    _plain(fig, height=_SIGNAL_HEIGHT)
+    _plain(fig, height=SIGNAL_HEIGHT)
     pad = 0.08 * ((high - low) or abs(high) or 1.0)
     fig.update_layout(showlegend=False, margin={"l": 56, "r": 104, "t": 12, "b": 44})
     fig.update_xaxes(showgrid=False, zeroline=False, fixedrange=True)
@@ -876,7 +876,7 @@ def _name_lines(fig: go.Figure, lines: list[tuple[str, pd.Series, str]]) -> None
         _name_at_end(fig, name, line.iloc[-1], color)
         return
     low, high = fig.layout.yaxis.range
-    apart = (line.iloc[-1] - usual.iloc[-1]) / (high - low) * (_SIGNAL_HEIGHT - 56)
+    apart = (line.iloc[-1] - usual.iloc[-1]) / (high - low) * (SIGNAL_HEIGHT - 56)
     shift = max(0, round((16 - abs(apart)) / 2)) * (1 if apart >= 0 else -1)
     _name_at_end(fig, name, line.iloc[-1], color, shift=shift)
     _name_at_end(fig, other, usual.iloc[-1], grey, shift=-shift)
@@ -936,8 +936,10 @@ def signal_periods(
     decimals: int,
     height: int,
     favorable: Literal["up", "down"] | None = None,
+    zero: str = "Average bar",
 ) -> go.Figure:
-    """The average difference from the average bar in each of ``periods``, under ``signal_total``.
+    """The average difference in each of ``periods`` from what ``zero`` names, such as the average
+    bar under ``signal_total``.
 
     ``periods`` has a row per bar to draw, by its label: when it ``starts`` and ``ends``, its
     ``difference``, half its 95% range, ``error``, that range as text, ``likely``, whether the
@@ -945,7 +947,7 @@ def signal_periods(
     """
     difference, error = periods["difference"], periods["error"]
     low, high = (difference - error).min(), (difference + error).max()
-    fig = _dated_figure(low, high, span, decimals=decimals, height=height)
+    fig = _dated_figure(low, high, span, decimals=decimals, height=height, zero=zero)
     starts, ends = _local(periods["starts"]), _local(periods["ends"])
     fig.add_trace(
         go.Bar(
@@ -953,7 +955,7 @@ def signal_periods(
             y=difference,
             width=0.6 * (ends - starts).total_seconds() * 1000,
             marker_color=[_ACCENT if clear else _PALE for clear in periods["clear"]],
-            error_y={"array": error, "color": _USUAL, "thickness": 1.5, "width": 4},
+            error_y=_whiskers(error),
             customdata=np.column_stack([periods.index, periods["likely"], periods["count"]]),
             hovertemplate=(
                 f"%{{customdata[0]}}: %{{y:+.{decimals}%}}<br>95% range: %{{customdata[1]}}"
@@ -965,8 +967,16 @@ def signal_periods(
     return fig
 
 
-def _dated_figure(low: float, high: float, span: Span, *, decimals: int, height: int) -> go.Figure:
-    """An empty chart of differences from the average bar over ``span``.
+def _dated_figure(
+    low: float,
+    high: float,
+    span: Span,
+    *,
+    decimals: int,
+    height: int,
+    zero: str = "Average bar",
+) -> go.Figure:
+    """An empty chart over ``span`` of differences from what ``zero`` names.
 
     Charts of one span, one above the other, have each date at the same place: the width of an
     axis's own labels does not move its edges.
@@ -978,7 +988,97 @@ def _dated_figure(low: float, high: float, span: Span, *, decimals: int, height:
     )
     fig.update_yaxes(automargin=False)
     fig.add_hline(y=0.0, line={"color": _USUAL, "width": 1.5})
-    _name_at_end(fig, "Average bar", 0.0, _USUAL)
+    _name_at_end(fig, zero, 0.0, _USUAL)
+    return fig
+
+
+def _whiskers(errors: pd.Series) -> dict[str, object]:
+    """The thin lines of the 95% ranges, none where a range is not known."""
+    return {"array": errors, "color": _USUAL, "thickness": 1.5, "width": 4}
+
+
+def strength_levels(levels: pd.DataFrame, usual: float, *, decimals: int) -> go.Figure:
+    """The average ``change`` after each group of signals, by its name, against ``usual``, that of
+    every bar. ``error`` is half the 95% range, ``likely`` that range as text and ``clear`` whether
+    ``usual`` is outside it, drawn darker."""
+    change, error = levels["change"], levels["error"]
+    low, high = (change - error).min(), (change + error).max()
+    fig = _signal_figure(min(low, usual, 0.0), max(high, usual, 0.0), f".{decimals}~%")
+    fig.add_trace(
+        go.Bar(
+            x=levels.index,
+            y=change,
+            width=0.5,
+            marker_color=[_ACCENT if clear else _PALE for clear in levels["clear"]],
+            error_y=_whiskers(error),
+            customdata=levels["likely"],
+            hovertemplate=(
+                f"%{{x}}: %{{y:+.{decimals}%}}<br>95% range of the difference: %{{customdata}}"
+                "<extra></extra>"
+            ),
+        )
+    )
+    fig.add_hline(y=usual, line={"color": _USUAL, "width": 2, "dash": "dash"})
+    _name_at_end(fig, "Average bar", usual, _USUAL)
+    fig.update_layout(margin_b=36)
+    return fig
+
+
+def strength_slopes(slopes: pd.DataFrame, *, decimals: int) -> go.Figure:
+    """The ``slope`` for each number of bars later, by the axis label: a dot, filled where all of
+    its 95% range is on one side of zero, ``clear``. ``after`` and ``likely`` are for the hover."""
+    slope, error = slopes["slope"], slopes["error"]
+    low, high = (slope - error).min(), (slope + error).max()
+    fig = _signal_figure(min(low, 0.0), max(high, 0.0), f".{decimals}~%")
+    fig.add_hline(y=0.0, line={"color": _USUAL, "width": 1.5})
+    fig.add_trace(
+        go.Scatter(
+            x=slopes.index,
+            y=slope,
+            mode="markers",
+            marker={
+                "color": [_ACCENT if clear else "#ffffff" for clear in slopes["clear"]],
+                "size": 9,
+                "line": {"color": _ACCENT, "width": 2},
+            },
+            error_y=_whiskers(error),
+            customdata=slopes[["after", "likely", "shown"]],
+            hovertemplate=(
+                "%{customdata[0]} after: %{customdata[2]}<br>95% range: %{customdata[1]}"
+                "<extra></extra>"
+            ),
+        )
+    )
+    _name_at_end(fig, "No difference", 0.0, _USUAL)
+    fig.update_xaxes(
+        type="category", title_text="Bars after the signal", range=[-0.5, len(slopes) - 0.5]
+    )
+    return fig
+
+
+def strength_gained(gained: pd.Series, span: Span, *, decimals: int) -> go.Figure:
+    """Out-of-sample R² as it added up over time, against forecasts without the signal, zero."""
+    fig = _dated_figure(
+        gained.min(),
+        gained.max(),
+        span,
+        decimals=decimals,
+        height=SIGNAL_HEIGHT,
+        zero="",
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=_local(gained.index),
+            y=gained,
+            mode="lines",
+            line={"color": _ACCENT, "width": 2.5},
+            hovertemplate=f"Up to %{{x|%Y-%m-%d}}: %{{y:+.{decimals}%}}<extra></extra>",
+        )
+    )
+    _name_lines(
+        fig,
+        [("With signal", gained, _ACCENT), ("No signal", pd.Series([0.0]), _USUAL)],
+    )
     return fig
 
 

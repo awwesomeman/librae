@@ -17,6 +17,7 @@ from librae.console import queries
 from librae.core.cost_model import CostModel
 from librae.db import signal_effects, timescale_writer
 from librae.db.signal_effects import load_signal_effect, write_signal_effects
+from librae.db.signal_strength import load_signal_strength, write_signal_strength
 
 from tests.console import signal_reference
 from tests.console.stored_effects_check import (
@@ -24,13 +25,19 @@ from tests.console.stored_effects_check import (
     SYMBOL,
     a_run,
     assert_same_effect,
+    assert_same_strength,
     some_bars,
+    strength_on_opening,
     worked_out_on_opening,
 )
 from tests.engine.test_backtest_warmup import _24_7_and_xnys, _calendars_config, _FlipEach
 
 
 def measured(run, bars, signals):
+    return measured_both(run, bars, signals)[0]
+
+
+def measured_both(run, bars, signals):
     (subscription,) = run.run_metadata.primary_subscriptions
     return timescale_writer._measure_signals(
         subscription,
@@ -45,6 +52,10 @@ def measured(run, bars, signals):
 def some_signals(bars: pd.DataFrame, rng: np.random.Generator, first: int = 0) -> pd.Series:
     fires = bars.index[first:][rng.random(len(bars) - first) < 0.2]
     return pd.Series(rng.choice([-1.0, 1.0], len(fires)), index=fires)
+
+
+def graded_signals(bars: pd.DataFrame, rng: np.random.Generator, first: int = 0) -> pd.Series:
+    return some_signals(bars, rng, first).map(lambda way: way * rng.uniform(0.5, 1.5))
 
 
 @pytest.mark.parametrize(
@@ -67,8 +78,8 @@ def test_every_figure_is_the_one_the_page_works_out(ts, how) -> None:
     the same bar on, and without the same windows."""
     rng = np.random.default_rng(1)
     bars = some_bars(ts, rng)
-    run, signals = a_run(bars, **how), some_signals(bars, rng, how.get("decided_at", 0))
-    found = measured(run, bars, signals)
+    run, signals = a_run(bars, **how), graded_signals(bars, rng, how.get("decided_at", 0))
+    found, strength = measured_both(run, bars, signals)
     recorded = pd.DataFrame({"ts": signals.index, "signal_value": signals.to_numpy()})
     rows = bars.rename_axis("ts").reset_index()
 
@@ -77,6 +88,7 @@ def test_every_figure_is_the_one_the_page_works_out(ts, how) -> None:
             return signal_reference.answers(sql, params, rows, recorded)
         facts = signal_reference.symbol_facts(rows, pd.Timestamp(run.run_metadata.started_at))
         facts |= {"calendar_id": how.get("calendar_id"), "rolled": "contract" in how, "long": True}
+        facts["graded"] = True
         facts["median_held"] = np.median(how.get("held", (10, 12, 40)))
         signs = {"positive": (signals > 0).sum(), "negative": (signals < 0).sum()}
         return pd.DataFrame([{"signal_type": "entry", "symbol": SYMBOL, **signs, **facts}])
@@ -85,6 +97,10 @@ def test_every_figure_is_the_one_the_page_works_out(ts, how) -> None:
     for (_, kind, side), effect in found.items():
         assert_same_effect(effect, worked_out_on_opening(read, run.run_metadata, kind, side))
         assert bool(effect.at[max(effect.at)].crosses) == ("calendar_id" in how)
+        # The strength is of both ways together, whichever is looked at.
+        assert_same_strength(strength, strength_on_opening(read, run.run_metadata, side))
+    lengths = found[SYMBOL, "entry", 1].at
+    assert list(strength) == list(lengths) and not strength[1].levels.empty
 
 
 def test_each_symbol_is_measured_from_the_first_bar_the_engine_decided_on() -> None:
@@ -144,10 +160,10 @@ def test_bars_and_signals_may_mix_zones_as_the_stored_ones_may() -> None:
 
 @pytest.fixture
 def database(monkeypatch):
-    """The two tables as rows by column, as the writer's statements fill and its reader's read."""
-    tables = {"signal_effects": [], "signal_effect_details": []}
+    """The tables as rows by column, as the writers' statements fill and their readers' read."""
+    tables = {"signal_effects": [], "signal_effect_details": [], "signal_strength": []}
 
-    def insert(cursor, sql, rows, page_size) -> None:
+    def insert(cursor, sql, rows, page_size=100) -> None:
         table, columns = re.search(r"INSERT INTO (\w+)\s*\((.*?)\)", sql, re.DOTALL).groups()
         names = [name.strip() for name in columns.split(",")]
         for row in rows:
@@ -155,6 +171,11 @@ def database(monkeypatch):
 
     def read(sql: str, params: tuple) -> pd.DataFrame:
         names = re.search(r"SELECT (.*?)\s+FROM", sql, re.DOTALL).group(1).split(",")
+        if "FROM signal_strength" in sql:
+            stored = tables["signal_strength"]
+            rows = [row for row in stored if (row["run_id"], row["symbol"]) == params]
+            names = [name.strip() for name in names]
+            return pd.DataFrame([[row[name] for name in names] for row in rows], columns=names)
         keys = ("run_id", "symbol", "signal_type", "side", "bars_after")
         details = {tuple(row[key] for key in keys): row for row in tables["signal_effect_details"]}
         rows = [
@@ -183,8 +204,41 @@ def test_what_is_stored_is_read_back_as_it_was(database) -> None:
             assert_same_effect(load_signal_effect(RUNS[0], *which, database), effect)
 
 
+def test_the_strength_that_is_stored_is_read_back_as_it_was(database) -> None:
+    rng = np.random.default_rng(7)
+    bars = some_bars(pd.date_range("2026-01-01", periods=4_000, freq="h", tz="UTC"), rng)
+    graded = graded_signals(bars, rng)
+    last = pd.Series([1.0, 2.0], index=bars.index[-2:])
+    for name, signals in (("BOTH", graded), ("BUYS", graded[graded > 0]), ("NONE", last)):
+        _, strength = measured_both(a_run(bars), bars, signals)
+        write_signal_strength(MagicMock(), RUNS[0], {name: strength})
+        assert_same_strength(load_signal_strength(RUNS[0], name, database), strength)
+        assert strength[1].periods.empty == strength[1].levels.empty == (name != "BOTH")
+        assert strength[1].gained.empty == (name == "NONE")
+
+
+def test_only_entry_signals_of_several_sizes_have_a_strength() -> None:
+    rng = np.random.default_rng(8)
+    bars = some_bars(pd.date_range("2026-03-01", periods=900, freq="h", tz="UTC"), rng)
+    signals = graded_signals(bars, rng)
+    assert not measured_both(a_run(bars), bars, np.sign(signals))[1]
+    # Buys of one size and sells of another tell only which way they go.
+    assert not measured_both(a_run(bars), bars, signals.map(lambda x: 1.0 if x > 0 else -2.0))[1]
+    both = a_run(bars)
+    both = replace(
+        both, position_events=both.position_events + a_run(bars, side="short").position_events
+    )
+    assert measured_both(both, bars, signals)[1]
+    assert not measured_both(both, bars, signals.abs())[1]
+    # A run that only sells expects the more of a fall, the higher its unsigned values.
+    short = a_run(bars, side="short")
+    unsigned = measured_both(short, bars, signals.abs())[1]
+    assert_same_strength(unsigned, measured_both(short, bars, -signals.abs())[1])
+
+
 def test_a_run_without_stored_figures_says_so_and_does_not_read_as_zero(database) -> None:
     assert load_signal_effect(RUNS[0], SYMBOL, "entry", 0, database) is None
+    assert load_signal_strength(RUNS[0], SYMBOL, database) is None
 
 
 @pytest.fixture
@@ -222,6 +276,7 @@ def saving(monkeypatch):
 
 ASKED = "SELECT xmin::text FROM backtest_runs WHERE run_id = %s FOR UPDATE"
 CLEARED = "DELETE FROM signal_effects WHERE run_id = %s"
+CLEARED_STRENGTH = "DELETE FROM signal_strength WHERE run_id = %s"
 
 
 def test_the_signals_are_measured_once_the_run_is_committed(saving, monkeypatch) -> None:
@@ -236,8 +291,15 @@ def test_the_signals_are_measured_once_the_run_is_committed(saving, monkeypatch)
     counts = save()
     # What an earlier save of the run left goes with the bars it was worked out from.
     first = events.index("commit")
-    assert CLEARED in events[:first] and "measure" not in events[:first]
-    assert events[first + 1 :] == ["measure", "measure", ASKED, CLEARED, "commit"]
+    assert {CLEARED, CLEARED_STRENGTH} <= set(events[:first]) and "measure" not in events[:first]
+    assert events[first + 1 :] == [
+        "measure",
+        "measure",
+        ASKED,
+        CLEARED_STRENGTH,
+        CLEARED,
+        "commit",
+    ]
     assert counts["signal_effects"] == 2 * 24
 
 
@@ -270,6 +332,17 @@ def test_a_failure_to_measure_or_store_loses_nothing_of_the_run(
     assert counts["signal_effects"] == 0
     (record,) = caplog.records
     assert record.levelname == "WARNING" and RUNS[0] in record.getMessage()
+
+
+def test_a_strength_that_cannot_be_measured_leaves_the_other_figures(monkeypatch, caplog) -> None:
+    rng = np.random.default_rng(9)
+    bars = some_bars(pd.date_range("2026-03-01", periods=300, freq="h", tz="UTC"), rng)
+    failing = MagicMock(side_effect=MemoryError("too much"))
+    monkeypatch.setattr(timescale_writer, "measure_run_strength", failing)
+    found, strength = measured_both(a_run(bars), bars, graded_signals(bars, rng))
+    assert len(found) == 2 and not strength
+    (record,) = caplog.records
+    assert record.levelname == "WARNING" and SYMBOL in record.getMessage()
 
 
 def test_standalone_signals_are_measured_too(saving, monkeypatch) -> None:

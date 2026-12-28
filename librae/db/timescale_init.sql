@@ -31,12 +31,12 @@ CREATE TABLE IF NOT EXISTS librae_schema_revision (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 INSERT INTO librae_schema_revision (singleton, revision)
-VALUES (TRUE, 17)
+VALUES (TRUE, 18)
 ON CONFLICT (singleton) DO NOTHING;
 DO $$
 BEGIN
-    IF (SELECT revision FROM librae_schema_revision WHERE singleton = TRUE) <> 17 THEN
-        RAISE EXCEPTION 'database schema revision does not match bootstrap revision 17';
+    IF (SELECT revision FROM librae_schema_revision WHERE singleton = TRUE) <> 18 THEN
+        RAISE EXCEPTION 'database schema revision does not match bootstrap revision 18';
     END IF;
 END
 $$;
@@ -582,6 +582,58 @@ CREATE TABLE IF NOT EXISTS signal_effect_details (
         REFERENCES signal_effects ON DELETE CASCADE
 );
 
+-- ============================================================
+-- signal_strength — whether a backtest's stronger entry signals were followed
+-- by larger price changes, 1 row / symbol / number of bars later (FK CASCADE)
+-- ============================================================
+-- Figures librae/core/signal_strength.py works out with those of
+-- signal_effects, for signals whose stored values are not all of one size. No
+-- row means there is no strength, or that it was not worked out. An error is
+-- half a 95% interval; NULL, or NaN in an array, where a figure is not known.
+CREATE TABLE IF NOT EXISTS signal_strength (
+    run_id            TEXT NOT NULL REFERENCES backtest_runs(run_id) ON DELETE CASCADE,
+    symbol            TEXT NOT NULL,
+    bars_after        INTEGER NOT NULL,
+    -- The signals measured, buys and sells together.
+    count             INTEGER NOT NULL,
+    first_signal_at   TIMESTAMPTZ,
+    last_signal_at    TIMESTAMPTZ,
+    effective         DOUBLE PRECISION NOT NULL,
+    -- One standard deviation of the strength, and the change that goes with it.
+    spread            DOUBLE PRECISION NOT NULL,
+    slope             DOUBLE PRECISION,
+    slope_error       DOUBLE PRECISION,
+    -- Out-of-sample R², and how it added up by some of the signals' times.
+    r2                DOUBLE PRECISION,
+    r2_error          DOUBLE PRECISION,
+    gained_at         TIMESTAMPTZ[] NOT NULL,
+    gained            DOUBLE PRECISION[] NOT NULL,
+    -- How often price went the signals' way; NULL where all point one way.
+    hit               DOUBLE PRECISION,
+    chance            DOUBLE PRECISION,
+    hit_error         DOUBLE PRECISION,
+    -- The average change after every bar, with a signal or without.
+    usual             DOUBLE PRECISION,
+    -- An entry per group of signals from the weakest value up: the highest
+    -- value in it, but for the last, its average change, and the error of the
+    -- difference from every bar's. ends_error is of the last less the first.
+    level_up_to       DOUBLE PRECISION[] NOT NULL,
+    level_change      DOUBLE PRECISION[] NOT NULL,
+    level_error       DOUBLE PRECISION[] NOT NULL,
+    ends_error        DOUBLE PRECISION,
+    -- An entry per calendar period in UTC: buys less sells.
+    period_unit       TEXT NOT NULL,
+    period_starts     TIMESTAMPTZ[] NOT NULL,
+    period_count      INTEGER[] NOT NULL,
+    period_difference DOUBLE PRECISION[] NOT NULL,
+    period_error      DOUBLE PRECISION[] NOT NULL,
+    period_separate   DOUBLE PRECISION[] NOT NULL,
+    PRIMARY KEY (run_id, symbol, bars_after),
+    CONSTRAINT chk_signal_strength_bars_after CHECK (bars_after >= 1),
+    CONSTRAINT chk_signal_strength_period_unit
+        CHECK (period_unit IN ('', 'month', 'quarter', 'year'))
+);
+
 DO $$
 DECLARE
     target text := quote_ident(current_schema());
@@ -594,6 +646,7 @@ BEGIN
        OR to_regclass(target || '.run_bars') IS NULL
        OR to_regclass(target || '.signal_effects') IS NULL
        OR to_regclass(target || '.signal_effect_details') IS NULL
+       OR to_regclass(target || '.signal_strength') IS NULL
        OR NOT EXISTS (
            SELECT 1
            FROM information_schema.columns
@@ -689,7 +742,7 @@ BEGIN
            WHERE indexrelid = to_regclass(target || '.idx_run_bars_unique')
              AND indnullsnotdistinct
        ) THEN
-        RAISE EXCEPTION 'bootstrap did not produce the complete Librae schema revision 17';
+        RAISE EXCEPTION 'bootstrap did not produce the complete Librae schema revision 18';
     END IF;
 END
 $$;

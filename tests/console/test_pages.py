@@ -4935,3 +4935,187 @@ def test_the_latest_view_picks_runs_in_sql_before_the_recent_run_limit() -> None
     ):
         picked = latest.index("SELECT DISTINCT ON (strategy_name, mode) *")
         assert picked < latest.index("LIMIT %s") and latest.count("%s") == recent.count("%s")
+
+
+STRENGTH_TITLES = [
+    "Average price change by signal level",
+    "Average price change, up minus down signals, by quarter",
+    "Average price change per 1 SD of signal",
+    "Out-of-sample R², added up over time",
+]
+
+
+def _strength_page(monkeypatch, run_id: str, **changes) -> AppTest:
+    app = _signal_page(monkeypatch, run_id, "Strength", **changes)
+    assert app.radio(key="librae_signal_section").value == "Strength"
+    return app
+
+
+def _strength_of(run_id: str) -> dict:
+    """What a graded run's signals were followed by, as a backtest stores it."""
+    from librae.core.signal_strength import measure_run_strength
+
+    from tests.console.signal_samples import signal_values
+
+    bars, signals = sample(run_id)
+    fired = signals["entry"]
+    recorded = pd.DataFrame({"ts": fired, "signal_value": signal_values(run_id, fired)})
+    none = pd.DatetimeIndex([], tz="UTC")
+    return measure_run_strength(
+        bars, recorded, sells=False, since=None, contract_changes=none, median_held=None
+    )
+
+
+def _titles(app: AppTest) -> list[str]:
+    return [line.title for line in _findings(app) if line.title]
+
+
+@pytest.mark.parametrize(
+    ("run_id", "changes"),
+    [
+        ("run-signal-direction", {}),
+        # Of signals that cannot be told apart a stronger one may be a buy or a sell.
+        (
+            "run-signal-graded-buys",
+            {"SIGNAL_SYMBOLS": lambda rows: rows.assign(long=True, short=True)},
+        ),
+    ],
+)
+def test_signals_that_do_not_say_how_strong_they_are_have_no_strength_section(
+    run_id, changes, monkeypatch
+) -> None:
+    app = _signal_page(monkeypatch, run_id, **changes)
+    assert app.radio(key="librae_signal_section").options == ["Signals", "Effectiveness"]
+    app = _signal_page(monkeypatch, run_id, "Strength", **changes)
+    assert app.radio(key="librae_signal_section").value == "Signals"
+    assert not set(STRENGTH_TITLES) & set(_titles(app))
+
+
+def test_exits_have_no_strength_section(monkeypatch) -> None:
+    bars, signals = sample("run-signal-graded")
+    _sampled(monkeypatch, bars, exit=signals["entry"])
+    app = _signal_page(monkeypatch, "run-signal-graded")
+    assert app.radio(key="librae_signal_section").options == ["Signals", "Effectiveness"]
+
+
+def test_the_strength_of_signals_of_both_ways_is_shown_as_it_was_measured(monkeypatch) -> None:
+    app = _strength_page(monkeypatch, "run-signal-graded")
+    assert _titles(app)[-4:] == STRENGTH_TITLES and len(app.get("plotly_chart")) == 4
+    levels, periods, slopes, forecasts = _figure_rows(app)
+    strength = _strength_of("run-signal-graded")
+    at = strength[24]
+
+    names = [row[0].split()[0] for row in levels[:-1]]
+    assert names == ["Lowest", "Low", "Middle", "High", "Highest"]
+    assert levels[0][0] == f"Lowest up to {at.levels['up_to'].iloc[0]:.3g}"
+    assert [row[1] for row in levels[:-1]] == [f"{x:+.2%}" for x in at.levels["change"]]
+    ends = at.levels["change"].iloc[-1] - at.levels["change"].iloc[0]
+    line = _finding(app, STRENGTH_TITLES[0])
+    assert line.text == f"Highest − lowest: {ends:+.2%}" and line.more.endswith(levels[-1][-1])
+
+    assert len(periods) == len(at.periods)
+    above = (at.periods["difference"][at.periods["separate"] >= 30] > 0).sum()
+    counted = (at.periods["separate"] >= 30).sum()
+    assert _finding(app, STRENGTH_TITLES[1]).text == f"Above zero in {above} of {counted} quarters"
+
+    assert [int(row[0].split()[0]) for row in slopes] == list(strength)
+    (chosen,) = [row for row in slopes if row[0].startswith("24 bars")]
+    line = _finding(app, STRENGTH_TITLES[2])
+    assert line.text == f"24 bars later: {chosen[1]}" and line.more.endswith(chosen[2])
+    assert float(chosen[1].rstrip("%")) / 100 == pytest.approx(at.slope, abs=5e-5)
+
+    (chosen,) = [row for row in forecasts if row[0].startswith("24 bars")]
+    line = _finding(app, STRENGTH_TITLES[3])
+    assert line.text == f"24 bars later: R² {chosen[1]}" and line.more.endswith(chosen[2])
+    assert chosen[3:] == [f"{at.hit:.1%}", f"{at.chance:.1%}"]
+    drawn = json.loads(app.get("plotly_chart")[3].proto.spec)["data"][0]["y"]
+    drawn = np.frombuffer(base64.b64decode(drawn["bdata"]), drawn["dtype"])
+    assert drawn[-1] == pytest.approx(at.r2)
+
+    # Both ways are measured together, so the button for the other shows the same.
+    app.segmented_control(key="librae_signal_choice_run-signal-graded_BTCUSDT").set_value(
+        "Entry (sell)"
+    ).run()
+    assert not app.exception and _figure_rows(app) == [levels, periods, slopes, forecasts]
+
+
+def test_a_dark_mark_is_one_whose_range_leaves_out_the_line_it_is_held_to(monkeypatch) -> None:
+    app = _strength_page(monkeypatch, "run-signal-graded")
+    charts = [json.loads(chart.proto.spec)["data"][0] for chart in app.get("plotly_chart")]
+    tables = [e.proto.body for e in app.get("html") if 'class="figures"' in e.proto.body]
+    for chart, rows in zip(charts[:3], _figure_rows(app)[:3], strict=True):
+        clear = [
+            (low > 0) == (high > 0)
+            for low, high in (
+                [float(end.rstrip("%")) for end in row[-1].split(" to ")]
+                for row in rows
+                if " to " in row[-1] and not row[0].startswith("Highest −")
+            )
+        ]
+        colors = chart["marker"]["color"]
+        assert len(colors) == len(clear)
+        assert len({shade for shade, sure in zip(colors, clear, strict=True) if sure}) <= 1
+        assert not {s for s, c in zip(colors, clear, strict=True) if c} & {
+            s for s, c in zip(colors, clear, strict=True) if not c
+        }
+    assert len(tables) == 4
+
+
+def test_signals_one_way_are_only_compared_by_their_size(monkeypatch) -> None:
+    app = _strength_page(monkeypatch, "run-signal-graded-buys")
+    assert _titles(app)[-2:] == STRENGTH_TITLES[2:] and len(app.get("plotly_chart")) == 2
+    assert not set(STRENGTH_TITLES[:2]) & set(_titles(app))
+    assert "buys and sells together" not in _page_text(app)
+    slopes, forecasts = _figure_rows(app)
+    assert {len(row) for row in slopes + forecasts} == {3}
+
+
+def test_too_few_strengths_give_no_figure(monkeypatch) -> None:
+    app = _strength_page(monkeypatch, "run-signal-graded-few")
+    text = _page_text(app)
+    assert "Too few to judge:" in text and "12 signals, at least 90 needed." in text
+    assert not app.get("plotly_chart") and not _figure_rows(app)
+    assert not set(STRENGTH_TITLES) & set(_titles(app))
+
+
+def test_a_stored_strength_is_shown_without_reading_the_bars(monkeypatch) -> None:
+    from librae.console.views import signals
+
+    asked, stored = [], _strength_of("run-signal-graded-null")
+    monkeypatch.setattr(
+        signals, "load_signal_strength", lambda *which: asked.append(which[:-1]) or stored
+    )
+    unread = {name: None for name in ("RUN_BARS", "RUN_BARS_BETWEEN", "RUN_SIGNALS")}
+    shown = _figure_rows(_strength_page(monkeypatch, "run-signal-graded", **unread))
+    assert asked == [("run-signal-graded", "BTCUSDT")]
+    monkeypatch.setattr(signals, "load_signal_strength", lambda *_: None)
+    assert shown == _figure_rows(_strength_page(monkeypatch, "run-signal-graded-null"))
+    assert shown != _figure_rows(_strength_page(monkeypatch, "run-signal-graded"))
+    # A run that goes on has nothing stored to read.
+    asked.clear()
+    app = _strength_page(monkeypatch, "run-signal-graded", SIGNAL_RUNS=_a_sim)
+    assert not asked and len(_figure_rows(app)) == 4
+
+
+def test_a_run_too_long_to_measure_without_a_stored_strength_says_what_to_do(monkeypatch) -> None:
+    monkeypatch.setattr(queries, "MOST_BARS", 1_000)
+    monkeypatch.setattr(queries, "MOST_MEASURED", 7_999)
+    # Its other figures may be stored: a backtest of before strengths were has those alone.
+    effect = _measured("run-signal-graded", range(1, 25), detailed=(24,))
+    _stored(monkeypatch, effect)
+    app = _strength_page(monkeypatch, "run-signal-graded")
+    text = _page_text(app)
+    assert "Not measured:</strong> This run has more than 7,999 bars" in text
+    assert "Run the backtest again to have the figures saved with it." in text
+    assert not app.get("plotly_chart") and not app.error
+    app.radio(key="librae_signal_section").set_value("Effectiveness").run()
+    assert not app.exception and _figure_rows(app)
+
+
+def test_a_number_of_bars_without_a_strength_shows_the_nearest_and_says_so(monkeypatch) -> None:
+    app = _strength_page(monkeypatch, "run-signal-graded")
+    expected = _figure_rows(app)[0]
+    app.number_input[0].set_value(26).run()
+    assert not app.exception and _figure_rows(app)[0] == expected
+    assert _finding(app, STRENGTH_TITLES[2]).text.startswith("24 bars later")
+    assert "24" in " ".join(line.text for line in _findings(app) if line.title is None)

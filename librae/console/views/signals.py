@@ -6,9 +6,10 @@ import copy
 import functools
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import Future, wait
 from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from typing import Literal
 
 import numpy as np
@@ -19,7 +20,9 @@ import streamlit as st
 from psycopg2.errors import QueryCanceled
 
 from librae.console import charts, common, db, queries, tz, ui
+from librae.core.calendar_periods import MOST_PERIODS, Periods, calendar_periods
 from librae.core.signal_effect import (
+    FEW_SIGNALS,
     EffectAt,
     SignalEffect,
     bars_after,
@@ -31,9 +34,11 @@ from librae.core.signal_effect import (
     signal_lengths,
     signal_sides,
 )
+from librae.core.signal_strength import FEWEST_SIGNALS, StrengthAt, measure_run_strength
 from librae.core.trading_calendar import ALWAYS_OPEN_CALENDAR
 from librae.core.utils import interval_to_timedelta
 from librae.db.signal_effects import load_signal_effect
+from librae.db.signal_strength import load_signal_strength
 
 _BY_BARS, _BY_DATE = "Time after signal", "Over time"
 # The signal the reader chose to look at, with the ``_Reading.key`` it was chosen among. It is
@@ -67,7 +72,7 @@ _MOST_MEASURING = 60
 _STALE_SECONDS = common.HISTORY_REFRESH_SECONDS / 2
 # How many answers of before a live run went on are kept to show until they are measured again.
 _MOST_EARLIER = 4
-_SIGNALS, _EFFECTIVENESS = "Signals", "Effectiveness"
+_SIGNALS, _EFFECTIVENESS, _STRENGTH = "Signals", "Effectiveness", "Strength"
 # The rows of a page of the list of signals, and its height, for eight of them and the header.
 LIST_ROWS = 5_000
 _LIST_HEIGHT = 9 * 35 + 2
@@ -133,8 +138,8 @@ class _Held:
     def __init__(self, run_id: str, mode: str) -> None:
         self.run_id = run_id
         self.mode = mode
-        # An earlier hold and what was measured in it, by the ``_Reading.key`` of the signals.
-        self.earlier: dict[str, tuple[_Held, SignalEffect]] = {}
+        # An earlier hold and what was measured in it, by the key its answer has.
+        self.earlier: dict[str, tuple[_Held, object]] = {}
         self._start({})
 
     def _start(self, found: dict[object, object]) -> None:
@@ -256,6 +261,12 @@ class _Reading:
         rows = self.held.recorded()
         chosen = (rows["symbol"] == self.symbol) & (rows["signal_type"] == self.choice.signal_type)
         return rows[chosen].iloc[0]
+
+    @property
+    def graded(self) -> bool:
+        """Whether these are entry signals that say how strong they are."""
+        choice = self.choice
+        return choice.signal_type == "entry" and not choice.mixed and bool(self.facts["graded"])
 
     @property
     def read(self) -> Callable[[str, tuple], pd.DataFrame]:
@@ -423,16 +434,17 @@ def _controls(run: pd.Series, held: _Held) -> _Reading | None:
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS, key="librae_signal_results")
 @common.says_when_unread("The signal measurements")
 def _results(reading: _Reading) -> None:
-    """One of the page's two sections. It draws again alone: the rest of the page does not depend
+    """One of the page's sections. It draws again alone: the rest of the page does not depend
     on it, and has reads of its own that a change of section would wait for."""
     whole = st.session_state.pop(_WHOLE_KEY, False)
     if common.SIGNAL_VIEW_KEY in st.session_state:
         # Streamlit forgets the value of a control that is not drawn, as in the other section.
         st.session_state[common.SIGNAL_VIEW_KEY] = st.session_state[common.SIGNAL_VIEW_KEY]
-    common.keep_valid(common.SIGNAL_SECTION_KEY, [_SIGNALS, _EFFECTIVENESS])
+    sections = [_SIGNALS, _EFFECTIVENESS, *([_STRENGTH] if reading.graded else [])]
+    common.keep_valid(common.SIGNAL_SECTION_KEY, sections)
     section = st.radio(
         "Signal sections",
-        [_SIGNALS, _EFFECTIVENESS],
+        sections,
         key=common.SIGNAL_SECTION_KEY,
         horizontal=True,
         label_visibility="collapsed",
@@ -442,10 +454,12 @@ def _results(reading: _Reading) -> None:
     with st.container():
         if section == _EFFECTIVENESS:
             _all(reading)
+        elif section == _STRENGTH:
+            _strength(reading)
         elif _read_newest(reading):
             _list(reading, _price(reading))
         if changed:
-            # What the other section drew further down would stay until ``_go_on`` is done: the
+            # What another section drew further down would stay until ``_go_on`` is done: the
             # new one is drawn over the old, part by part, so that the page is never empty.
             for _ in range(_MOST_PARTS):
                 st.empty()
@@ -581,15 +595,49 @@ def _newest(reading: _Reading) -> pd.DataFrame:
 def _effect(reading: _Reading) -> SignalEffect:
     """What price did after the signals and after the average bar, at every number of bars later
     there is: as it was stored with the run, or else measured now from the run's bars."""
-    choice, facts = reading.choice, reading.facts
-    backtest = reading.mode == "backtest"
-    if backtest:
+    choice = reading.choice
+    if reading.mode == "backtest":
         # Not through ``reading.read``, which would keep an empty answer: a run's effects are
         # stored a while after the run.
         which = (reading.run_id, reading.symbol, choice.signal_type, choice.side)
         stored = load_signal_effect(*which, db.query)
         if stored is not None:
             return stored
+    return _measured_now(
+        reading,
+        lambda bars, of_run: measure_run_signals(
+            bars,
+            _signals(reading),
+            choice.side,
+            sells=choice.sells,
+            timeframe=reading.timeframe,
+            **of_run,
+        ),
+    )
+
+
+def _strengths(reading: _Reading) -> dict[int, StrengthAt]:
+    """What price did after stronger signals and after weaker ones, by numbers of bars later: as it
+    was stored with the run, or else measured now."""
+    if reading.mode == "backtest":
+        stored = load_signal_strength(reading.run_id, reading.symbol, db.query)
+        if stored is not None:
+            return stored
+    return _measured_now(
+        reading,
+        lambda bars, of_run: measure_run_strength(
+            bars, _signals(reading), sells=_unsigned_sells(reading), **of_run
+        ),
+    )
+
+
+def _unsigned_sells(reading: _Reading) -> bool:
+    """Whether the signals sell without a value below zero that says so."""
+    return reading.choice.side == 0 and bool(reading.choice.sells)
+
+
+def _measured_now[T](reading: _Reading, work: Callable[[pd.DataFrame, dict], T]) -> T:
+    """What ``work`` gives for the run's bars and what else it needs to know of the run."""
     since, changes = _spans(reading)
     bars = _every_bar(reading)
     if bars is None:
@@ -598,20 +646,12 @@ def _effect(reading: _Reading) -> SignalEffect:
             "wait",
             "Run the backtest again to have the figures saved with it. They follow a run just "
             "saved within a minute or so"
-            if backtest
+            if reading.mode == "backtest"
             else "A backtest over the same dates saves the figures with it",
         )
+    held = reading.facts["median_held"]
     try:
-        return measure_run_signals(
-            bars,
-            _signals(reading),
-            choice.side,
-            sells=choice.sells,
-            since=since,
-            contract_changes=changes,
-            median_held=facts["median_held"],
-            timeframe=reading.timeframe,
-        )
+        return work(bars, {"since": since, "contract_changes": changes, "median_held": held})
     except ValueError as error:
         raise _Unmeasured(f"The figures cannot be worked out: {error}", "") from error
 
@@ -978,12 +1018,22 @@ def _all(reading: _Reading) -> None:
             level=3,
         )
         return
-    held, key = reading.held, ("effect", reading.key)
-    pending = held.answers()[reading.key] = held.later(key, lambda: _effect(reading))
+    _show(reading, reading.key, _effect, _answer)
+
+
+def _show[T](
+    reading: _Reading,
+    name: str,
+    work: Callable[[_Reading], T],
+    draw: Callable[[_Reading, T], None],
+) -> None:
+    """Draw what ``work`` measures for a reading, held under a ``name``, once it is there."""
+    held, key = reading.held, ("effect", name)
+    pending = held.answers()[name] = held.later(key, lambda: work(reading))
     if not _done(pending):
-        if reading.key in held.earlier:
-            before, effect = held.earlier[reading.key]
-            _answer(replace(reading, held=before), effect)
+        if name in held.earlier:
+            before, found = held.earlier[name]
+            draw(replace(reading, held=before), found)
         else:
             st.html(
                 f'<p class="section-line measuring">Measuring {_recorded(reading):,} signals…'
@@ -995,22 +1045,22 @@ def _all(reading: _Reading) -> None:
     if _failed(pending):
         held.let_go(key)  # the next refresh tries again
     try:
-        effect = pending.result()
+        found = pending.result()
     except _Unmeasured as error:
         ui.few_note("Not measured:", f"{error.why}. {error.instead}".strip())
         return
-    held.earlier.pop(reading.key, None)
-    _answer(reading, effect)
+    held.earlier.pop(name, None)
+    draw(reading, found)
 
 
 def _answer(asked: _Reading, effect: SignalEffect) -> None:
     """What price did after the signals and after the average bar, at the number of bars later
     nearest to the one asked for that all there is to show is known at."""
-    nearest = min(effect.at, key=lambda bars: (abs(bars - asked.horizon), bars))
+    nearest = _nearest(asked, effect.at)
     reading, found = replace(asked, horizon=nearest), effect.at[nearest]
     rows = effect.by_bars.loc[:nearest]
     chosen = rows.iloc[-1]
-    few = chosen["effective"] < queries.FEW_SIGNALS
+    few = chosen["effective"] < FEW_SIGNALS
     # With a signal on every bar, the average bar is the signals themselves.
     own = rows["count"] == rows["all_count"]
     alone = own.iloc[-1]
@@ -1036,6 +1086,10 @@ def _answer(asked: _Reading, effect: SignalEffect) -> None:
     with excursions:
         _excursions(reading, rows, alone, key)
     _spread(reading, chosen, found, alone, key)
+
+
+def _nearest(asked: _Reading, lengths: Iterable[int]) -> int:
+    return min(lengths, key=lambda bars: (abs(bars - asked.horizon), bars))
 
 
 def _nearest_note(nearest: int, asked: int, lengths: list[int]) -> None:
@@ -1126,14 +1180,14 @@ def _coverage(reading: _Reading, measured: int, found: EffectAt, *, over_time: b
 
 def _too_few(reading: _Reading, chosen: pd.Series, found: EffectAt) -> str:
     """Why the signals cannot be judged yet, by whichever count falls short."""
-    need, ahead = f"at least {queries.FEW_SIGNALS} needed.", _count(reading.horizon)
+    need, ahead = f"at least {FEW_SIGNALS} needed.", _count(reading.horizon)
     measured, others = int(chosen["count"]), int(chosen["all_count"] - chosen["count"])
     total = _recorded(reading, measured + found.crosses + found.ended)
     alike = math.floor(chosen["effective"])
-    if total < queries.FEW_SIGNALS:
+    if total < FEW_SIGNALS:
         so_far = "" if reading.mode == "backtest" else " so far"
         return f"{total} {'signal' if total == 1 else 'signals'}{so_far}, {need}"
-    if measured < queries.FEW_SIGNALS:
+    if measured < FEW_SIGNALS:
         return f"{measured} of {total:,} signals can be measured over {ahead}, {need}"
     if 0 < others < measured:
         return (
@@ -1432,7 +1486,7 @@ def _spread(reading: _Reading, chosen: pd.Series, found: EffectAt, alone: bool, 
 def _in_all(row: pd.Series, decimals: int) -> ui.Finding:
     """The average difference. Not what the signals add up to: a sum over windows that overlap
     reads as a profit nobody could have made."""
-    if row["separate"] < queries.FEW_SIGNALS:
+    if row["separate"] < FEW_SIGNALS:
         return ui.Finding("Too few to judge", clear=False)
     return ui.Finding(
         f"Average difference: {_percent(row['difference'], decimals)}",
@@ -1459,12 +1513,12 @@ def _over_time(reading: _Reading, by_quarter: pd.DataFrame, key: str) -> None:
         return differences_between(by_quarter, edges, reading.horizon)
 
     first_bar = facts["first_bar"] if pd.isna(since) else since
-    periods = queries.calendar_periods(
+    periods = calendar_periods(
         first_bar,
         facts["last_bar"],
         tz.NAME,
         lambda each: compared(each.edges)["separate"].to_numpy(),
-        queries.FEW_SIGNALS,
+        FEW_SIGNALS,
     )
     whole = compared(periods.edges[[0, -1]]).iloc[0]
     rows = compared(periods.edges).set_axis(periods.labels or ["All"])
@@ -1511,7 +1565,7 @@ def _over_time(reading: _Reading, by_quarter: pd.DataFrame, key: str) -> None:
 
 def _each_period(
     rows: pd.DataFrame,
-    periods: queries.Periods,
+    periods: Periods,
     span: charts.Span,
     decimals: int,
     height: int,
@@ -1519,7 +1573,7 @@ def _each_period(
     key: str,
 ) -> None:
     """The average difference of each period with enough signals."""
-    few, unit = queries.FEW_SIGNALS, periods.unit
+    few, unit = FEW_SIGNALS, periods.unit
     title = f"Average price change vs average bar, by {unit or 'period'}"
     if not unit:
         ui.section_header(
@@ -1569,15 +1623,15 @@ def _period_table(rows: pd.DataFrame, unit: str, decimals: int) -> None:
         f"Average difference by {unit}",
         level=3,
         explanation=ui.tip(
-            f"By {unit}: the shortest period of which at least half have {queries.FEW_SIGNALS} "
+            f"By {unit}: the shortest period of which at least half have {FEW_SIGNALS} "
             "separate signals",
             f"Separate: {_SEPARATE}",
-            f"Months and quarters are used up to {queries.MOST_PERIODS} rows",
+            f"Months and quarters are used up to {MOST_PERIODS} rows",
         ),
     )
     table = []
     for row in rows.rename(columns={"count": "signals"}).itertuples():
-        told = row.separate >= queries.FEW_SIGNALS
+        told = row.separate >= FEW_SIGNALS
         table.append(
             [
                 row.Index,
@@ -1606,6 +1660,396 @@ def _period_table(rows: pd.DataFrame, unit: str, decimals: int) -> None:
             _LIKELY: "95% range of the difference",
         },
     )
+
+
+@common.says_when_unread("What stronger signals were followed by")
+def _strength(reading: _Reading) -> None:
+    """Whether stronger signals were followed by larger price changes, buys and sells together."""
+    _show(reading, f"{reading.run_id}_{reading.symbol}_strength", _strengths, _strength_answer)
+
+
+def _strength_answer(asked: _Reading, by_bars: dict[int, StrengthAt]) -> None:
+    nearest = _nearest(asked, by_bars)
+    reading, found = replace(asked, horizon=nearest), by_bars[nearest]
+    if nearest != asked.horizon:
+        _nearest_note(nearest, asked.horizon, list(by_bars))
+    _strength_coverage(reading, found)
+    if found.effective < FEWEST_SIGNALS:
+        ui.few_note("Too few to judge:", _too_few_to_grade(reading, found))
+        return
+    key = f"signal_strength_{reading.run_id}_{reading.symbol}_{nearest}"
+    if math.isfinite(found.hit):  # signals point both ways
+        levels, periods = st.container(key="librae_signal_levels").columns(2)
+        with levels:
+            _by_level(found, key)
+        with periods:
+            _up_minus_down(reading, found, key)
+    slopes, forecasts = st.container(key="librae_signal_slopes").columns(2)
+    with slopes:
+        _by_slope(reading, by_bars, key)
+    with forecasts:
+        _forecasts(reading, by_bars, key)
+
+
+def _all_recorded(reading: _Reading, known: int = 0) -> int:
+    """How many signals of this type the run recorded, of either sign."""
+    return max(int(reading.facts["positive"] + reading.facts["negative"]), known)
+
+
+def _strength_coverage(reading: _Reading, found: StrengthAt) -> None:
+    """How many of the signals the figures cover and from when to when, and what they compare."""
+    total = _all_recorded(reading, found.count)
+    text = f"All {total:,}" if found.count == total > 1 else f"{found.count:,} of {total:,}"
+    text = f"{text} signal{'s' if total > 1 else ''}"
+    if found.count:
+        text += ", {} to {}".format(
+            *(f"{tz.local(ts):%Y-%m-%d}" for ts in (found.first, found.last))
+        )
+    if missing := total - found.count:
+        ahead = _count(reading.horizon)
+        text = ui.hint(
+            text,
+            ui.tip(
+                f"{missing:,} left out",
+                f"The futures contract changed, or the run ended, by the open after the {ahead}",
+                "Or on the same bar as another, or before the run’s first decision",
+            ),
+        )
+    both = reading.facts["positive"] and reading.facts["negative"]
+    more = " · ".join(
+        filter(
+            None,
+            ("buys and sells together" if both else "", "price moves, not the strategy’s profit"),
+        )
+    )
+    st.html(f'<p class="section-line">{text}<span class="more">{more}</span></p>')
+
+
+def _too_few_to_grade(reading: _Reading, found: StrengthAt) -> str:
+    need, ahead = f"at least {FEWEST_SIGNALS} needed.", _count(reading.horizon)
+    total = _all_recorded(reading, found.count)
+    if total < FEWEST_SIGNALS:
+        so_far = "" if reading.mode == "backtest" else " so far"
+        return f"{total} {'signal' if total == 1 else 'signals'}{so_far}, {need}"
+    if found.count < FEWEST_SIGNALS:
+        return f"{found.count} of {total:,} signals can be measured over {ahead}, {need}"
+    return (
+        f"many of the {found.count:,} signals are within {ahead} of one another. Together they "
+        f"tell as much as {math.floor(found.effective)} separate, {need}"
+    )
+
+
+_LEVEL_NAMES = {
+    2: ("Lowest", "Highest"),
+    3: ("Lowest", "Middle", "Highest"),
+    4: ("Lowest", "Low", "High", "Highest"),
+    5: ("Lowest", "Low", "Middle", "High", "Highest"),
+}
+_WHISKERS = "Thin lines: 95% range"
+_ENDS = "Highest − lowest"
+
+
+def _value(value: float) -> str:
+    """A signal's value as the run stored it, to three digits."""
+    text = f"{value:,.0f}" if abs(value) >= 1_000 else f"{value:.3g}"
+    return "0" if float(text.replace(",", "")) == 0 else text
+
+
+def _by_level(found: StrengthAt, key: str) -> None:
+    """The average price change after weaker and after stronger signals."""
+    levels, title = found.levels, "Average price change by signal level"
+    if levels.empty:
+        ui.section_header(
+            title,
+            ui.Finding("Too few signals to compare one level with another", clear=False),
+            level=3,
+            explanation=ui.tip(
+                "The signals in groups of equal size, by their value",
+                f"Shown once three groups have {FEW_SIGNALS} separate signals each: {_SEPARATE}",
+            ),
+        )
+        return
+    names = _LEVEL_NAMES[len(levels)]
+    ends = levels["change"].iloc[-1] - levels["change"].iloc[0]
+    decimals = _decimals(found.ends_error)
+    difference = levels["change"] - found.usual
+    rows = levels.assign(
+        clear=[_side(*each) != 0 for each in zip(difference, levels["error"], strict=True)],
+        likely=[_range(*each, decimals) for each in zip(difference, levels["error"], strict=True)],
+        difference=difference,
+    ).set_axis(names)
+    ui.section_header(
+        title,
+        ui.Finding(
+            f"{_ENDS}: {_percent(ends, decimals)}",
+            f"95% range {_range(ends, found.ends_error, decimals)}",
+        ),
+        level=3,
+        explanation=ui.tip(
+            f"The run’s signals, sorted by their value into {len(levels)} groups of about equal size",
+            "Lowest: the signal expects a fall. Highest: a rise",
+            "A signal whose strength means something climbs from left to right",
+            "Dark bar: clearly off the average bar. Pale: not clear. "
+            f"{_WHISKERS} of that difference",
+        ),
+    )
+    st.plotly_chart(
+        charts.strength_levels(rows, found.usual, decimals=decimals),
+        key=f"{key}_levels",
+        theme=None,
+    )
+    cuts = [_value(each) for each in levels["up_to"].iloc[:-1]]
+    spans = [f"up to {cuts[0]}", *(f"{a} to {b}" for a, b in pairwise(cuts)), f"above {cuts[-1]}"]
+    table = [
+        [
+            ui.Figure(row.Index, span),
+            _percent(row.change, decimals),
+            ui.Figure(_percent(row.difference, decimals), clear=row.clear),
+            row.likely,
+        ]
+        for row, span in zip(rows.itertuples(), spans, strict=True)
+    ]
+    clear = _side(ends, found.ends_error) != 0
+    total = ui.Figure(_percent(ends, decimals), clear=clear)
+    table.append([_ENDS, "", total, _range(ends, found.ends_error, decimals)])
+    with ui.folded_table(f"{key}_levels_table"):
+        ui.figure_table(
+            ["Signal level", "With signal", _DIFFERENCE, _LIKELY],
+            table,
+            hints={
+                "Signal level": "With the values the run stored: above zero to buy, below zero to sell",
+                _DIFFERENCE: ui.tip(
+                    f"Average change less the average bar’s, {_percent(found.usual, decimals)}",
+                    _BOLD,
+                ),
+                _LIKELY: ui.tip("95% range of the difference", _RANGE),
+            },
+        )
+
+
+def _up_minus_down(reading: _Reading, found: StrengthAt, key: str) -> None:
+    """Whether buys were followed by more than sells all along, or only for a while."""
+    unit, rows = found.unit, found.periods
+    title = f"Average price change, up minus down signals, by {unit or 'period'}"
+    if not unit:
+        ui.section_header(
+            title,
+            ui.Finding("Too few signals to compare one period with another", clear=False),
+            level=3,
+            explanation=ui.tip(
+                "Whether the difference lasted or came from a single period",
+                f"Shown once half of the periods with signals, and two or more, have {FEW_SIGNALS} "
+                f"separate ones each way: {_SEPARATE}",
+            ),
+        )
+        return
+    facts, (since, _) = reading.facts, _spans(reading)
+    first_bar = facts["first_bar"] if pd.isna(since) else since
+    past = facts["last_bar"] + interval_to_timedelta(reading.timeframe)
+    starts = rows.index
+    ends = starts + pd.DateOffset(months={"month": 1, "quarter": 3, "year": 12}[unit])
+    form = {"month": "{0:%Y-%m}", "quarter": "{0:%Y} Q{0.quarter}", "year": "{0:%Y}"}[unit]
+    rows = rows.assign(starts=starts, ends=ends).set_axis([form.format(ts) for ts in starts])
+    rows["starts"], rows["ends"] = (
+        rows["starts"].clip(lower=first_bar),
+        rows["ends"].clip(upper=past),
+    )
+    drawn = rows[rows["separate"] >= FEW_SIGNALS]
+    decimals = _decimals(drawn["error"].median())
+    drawn = drawn.assign(
+        clear=[_side(row.difference, row.error) != 0 for row in drawn.itertuples()],
+        likely=[_range(row.difference, row.error, decimals) for row in drawn.itertuples()],
+    )
+    zone = "" if tz.NAME == "UTC" else f". Each {unit} is a UTC one"
+    ui.section_header(
+        title,
+        ui.Finding(f"Above zero in {(drawn['difference'] > 0).sum()} of {len(drawn)} {unit}s"),
+        level=3,
+        explanation=ui.tip(
+            "Whether the difference lasted or came from a single stretch",
+            "Above the zero line: price did better after signals to buy than after those to sell",
+            f"Dark bar: clear on its own, by luck in about 1 of 20. Pale: not clear. {_WHISKERS}",
+            f"No bar under {FEW_SIGNALS} separate signals either way: {_SEPARATE}{zone}",
+        ),
+    )
+    st.plotly_chart(
+        charts.signal_periods(
+            drawn,
+            (rows["starts"].iloc[0], rows["ends"].iloc[-1]),
+            decimals=decimals,
+            height=charts.SIGNAL_HEIGHT,
+            zero="No difference",
+        ),
+        key=f"{key}_periods",
+        theme=None,
+    )
+    table = []
+    for row in rows.itertuples():
+        told = row.separate >= FEW_SIGNALS
+        clear = told and _side(row.difference, row.error) != 0
+        figures = [
+            ui.Figure(_percent(row.difference, decimals), clear=clear),
+            _range(row.difference, row.error, decimals),
+        ]
+        missing = [_NONE, "Too few signals" if row.count else _NONE]
+        table.append(
+            [row.Index, f"{rows['count'][row.Index]:,.0f}", *(figures if told else missing)]
+        )
+    with ui.folded_table(f"{key}_periods_table"):
+        ui.figure_table(
+            [unit.title(), "Signals", "Up − down", _LIKELY],
+            table,
+            hints={
+                "Up − down": ui.tip(
+                    "Average change after signals to buy, less that after signals to sell", _BOLD
+                ),
+                _LIKELY: ui.tip("95% range of the difference", _RANGE),
+            },
+        )
+
+
+def _by_slope(reading: _Reading, by_bars: dict[int, StrengthAt], key: str) -> None:
+    """How much more price rose after a stronger signal, by the number of bars later."""
+    found = by_bars[reading.horizon]
+    decimals = _decimals(found.slope_error)
+    rows = pd.DataFrame(
+        [
+            {
+                "slope": at.slope,
+                "error": at.slope_error,
+                "clear": _side(at.slope, at.slope_error) != 0,
+                "after": f"{_count(bars)} ({_lasts(reading, bars)})",
+                "shown": _percent(at.slope, own),
+                "likely": _range(at.slope, at.slope_error, own),
+            }
+            for bars, at in by_bars.items()
+            if at.effective >= FEWEST_SIGNALS
+            for own in (_decimals(at.slope_error),)
+        ],
+        index=[f"{n:,}" for n, at in by_bars.items() if at.effective >= FEWEST_SIGNALS],
+    )
+    ui.section_header(
+        "Average price change per 1 SD of signal",
+        ui.Finding(
+            f"{_count(reading.horizon)} later: {_percent(found.slope, decimals)}",
+            f"95% range {_range(found.slope, found.slope_error, decimals)}",
+        ),
+        level=3,
+        explanation=ui.tip(
+            "How much more price rose when the signal was one standard deviation (SD) higher"
+            if not _unsigned_sells(reading)
+            else "How much more price fell when the signal to sell was one standard deviation (SD) "
+            "stronger",
+            f"1 SD: the signal’s typical swing, here {_value(found.spread)}",
+            "Above the zero line: stronger signals were followed by more of what they expect",
+            f"Filled dot: a clear difference. Hollow: not clear. {_WHISKERS}",
+            _RIGHT_LENGTH,
+        ),
+    )
+    st.plotly_chart(
+        charts.strength_slopes(rows, decimals=decimals), key=f"{key}_slopes", theme=None
+    )
+    table = [
+        [
+            ui.Figure(_count(n), _lasts(reading, n)),
+            ui.Figure(rows["shown"][label], clear=bool(rows["clear"][label])),
+            rows["likely"][label],
+        ]
+        for n in by_bars
+        if (label := f"{n:,}") in rows.index
+    ]
+    with ui.folded_table(f"{key}_slopes_table"):
+        ui.figure_table(
+            ["After signal", "Per 1 SD", _LIKELY],
+            table,
+            chosen=rows.index.get_loc(f"{reading.horizon:,}"),
+            hints={
+                "Per 1 SD": ui.tip(
+                    "Above zero: stronger signals were followed by more of what they expect", _BOLD
+                ),
+                _LIKELY: _RANGE,
+            },
+        )
+
+
+_RIGHT_LENGTH = (
+    "Judge by the bars you chose: the more lengths you compare, the likelier one differs by luck"
+)
+
+
+def _forecasts(reading: _Reading, by_bars: dict[int, StrengthAt], key: str) -> None:
+    """Whether the strength would have forecast price better than the average so far."""
+    found, title = by_bars[reading.horizon], "Out-of-sample R², added up over time"
+    said = [
+        "How much closer forecasts were with the signal than without it",
+        "Without it: always the average change after the signals so far, the zero line",
+        "Rising: the signal helped in that stretch. Falling: it hurt",
+        "Each forecast uses only outcomes already known then, and the first comes after a quarter "
+        "of the signals",
+    ]
+    if found.gained.empty:
+        ui.section_header(
+            title,
+            ui.Finding("Too few signals to judge forecasts", clear=False),
+            level=3,
+            explanation=ui.tip(*said),
+        )
+        return
+    decimals = _decimals(found.r2_error)
+    ui.section_header(
+        title,
+        ui.Finding(
+            f"{_count(reading.horizon)} later: R² {_percent(found.r2, decimals)}",
+            f"95% range {_range(found.r2, found.r2_error, decimals)}",
+        ),
+        level=3,
+        explanation=ui.tip(
+            *said,
+            "A little below zero is what a signal that means nothing gets",
+        ),
+    )
+    ends = (found.gained.index[0], found.gained.index[-1])
+    st.plotly_chart(
+        charts.strength_gained(found.gained, ends, decimals=decimals),
+        key=f"{key}_forecasts",
+        theme=None,
+    )
+    pointed = math.isfinite(found.hit)
+    table, chosen = [], 0
+    for n, at in by_bars.items():
+        if at.effective < FEWEST_SIGNALS:
+            continue
+        chosen = len(table) if n == reading.horizon else chosen
+        own = _decimals(at.r2_error)
+        row = [
+            ui.Figure(_count(n), _lasts(reading, n)),
+            ui.Figure(_percent(at.r2, own), clear=_side(at.r2, at.r2_error) != 0),
+            _range(at.r2, at.r2_error, own),
+        ]
+        if pointed:
+            sure = _side(at.hit - at.chance, at.hit_error) != 0
+            row += [ui.Figure(f"{at.hit:.1%}", clear=sure), f"{at.chance:.1%}"]
+        table.append(row)
+    with ui.folded_table(f"{key}_forecasts_table"):
+        ui.figure_table(
+            ["After signal", "R²", _LIKELY, *(["Right way", "By chance"] if pointed else [])],
+            table,
+            chosen=chosen,
+            hints={
+                "R²": ui.tip(
+                    "Share of the squared forecast error that the signal took away",
+                    "Even useful signals take little: prices are mostly noise",
+                    _BOLD,
+                ),
+                _LIKELY: _RANGE,
+                "Right way": ui.tip(
+                    "How often price went the way the signal pointed",
+                    "Bold: clearly more or less often than by chance",
+                ),
+                "By chance": "How often it would have, had the signals pointed as often each way "
+                "at random",
+            },
+        )
 
 
 def _choose_row(key: str, table: str, listed: pd.DatetimeIndex, marked: list[int]) -> None:

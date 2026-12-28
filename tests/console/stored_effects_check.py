@@ -7,7 +7,9 @@ lacks: there only the storing is checked, and ``test_stored_effects`` holds the 
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import fields
 from datetime import timedelta
 from importlib.util import find_spec
 from unittest.mock import patch
@@ -24,8 +26,10 @@ from librae.backtest.schema import (
 )
 from librae.core.market_data import MarketDataSubscription
 from librae.core.signal_effect import SignalEffect, differences_between
+from librae.core.signal_strength import StrengthAt
 from librae.db import timescale_writer
 from librae.db.signal_effects import load_signal_effect
+from librae.db.signal_strength import load_signal_strength
 
 RUNS = ("stored-effects-check-20260101t0000-aaaaaa", "stored-effects-check-20260101t0000-bbbbbb")
 SYMBOL = "CHECK"
@@ -109,10 +113,11 @@ def a_run(
     )
 
 
-def worked_out_on_opening(
+@contextmanager
+def _opened(
     read: Callable[[str, tuple], pd.DataFrame], run: RunMetadata, kind: str, side: int
-) -> SignalEffect:
-    """What the page works out of a backtest's bars where nothing was stored with it."""
+) -> Iterator[tuple[object, object]]:
+    """The page's module and its reading of a backtest nothing was stored with."""
     from librae.console import db
     from librae.console.views import signals as page
 
@@ -120,14 +125,49 @@ def worked_out_on_opening(
         patch.object(db, "query", read),
         patch.object(db, "backtest_query", read),
         patch.object(page, "load_signal_effect", return_value=None),
+        patch.object(page, "load_signal_strength", return_value=None),
     ):
         held = page._Held(run.run_id, "backtest")
         recorded = held.recorded()
         facts = recorded.iloc[0]
         found = page.choices(recorded, long=bool(facts["long"]), short=bool(facts["short"]))
         (choice,) = [each for each in found if (each.signal_type, each.side) == (kind, side)]
-        reading = page._Reading(held, run.run_id, held.mode, run.timeframe, SYMBOL, choice, 1)
+        yield page, page._Reading(held, run.run_id, held.mode, run.timeframe, SYMBOL, choice, 1)
+
+
+def worked_out_on_opening(
+    read: Callable[[str, tuple], pd.DataFrame], run: RunMetadata, kind: str, side: int
+) -> SignalEffect:
+    """What the page works out of a backtest's bars where nothing was stored with it."""
+    with _opened(read, run, kind, side) as (page, reading):
         return page._effect(reading)
+
+
+def strength_on_opening(
+    read: Callable[[str, tuple], pd.DataFrame], run: RunMetadata, side: int
+) -> dict[int, StrengthAt]:
+    """The same of how strong its entry signals say they are."""
+    with _opened(read, run, "entry", side) as (page, reading):
+        assert reading.graded
+        return page._strengths(reading)
+
+
+def assert_same_strength(
+    found: Mapping[int, StrengthAt], expected: Mapping[int, StrengthAt]
+) -> None:
+    same = {"check_dtype": False, "check_index_type": False, "check_freq": False}
+    assert list(found) == list(expected)
+    for one, other in zip(found.values(), expected.values(), strict=True):
+        for each in fields(StrengthAt):
+            ours, theirs = (getattr(at, each.name) for at in (one, other))
+            if isinstance(theirs, pd.DataFrame):
+                pd.testing.assert_frame_equal(ours, theirs, check_names=False, **same)
+            elif isinstance(theirs, pd.Series):
+                pd.testing.assert_series_equal(ours, theirs, check_names=False, **same)
+            elif isinstance(theirs, float):
+                np.testing.assert_allclose(ours, theirs, err_msg=each.name)
+            else:
+                assert ours == theirs, each.name
 
 
 def assert_same_effect(found: SignalEffect, expected: SignalEffect) -> None:
@@ -146,9 +186,9 @@ def assert_same_effect(found: SignalEffect, expected: SignalEffect) -> None:
 def check(cursor: object) -> None:
     rng = np.random.default_rng(0)
 
-    def rows(run_id: str) -> tuple[int, int]:
+    def rows(run_id: str) -> tuple[int, ...]:
         found = []
-        for table in ("signal_effects", "signal_effect_details"):
+        for table in ("signal_effects", "signal_effect_details", "signal_strength"):
             cursor.execute(f"SELECT COUNT(*) FROM {table} WHERE run_id = %s", (run_id,))
             found.append(cursor.fetchone()[0])
         return tuple(found)
@@ -161,7 +201,7 @@ def check(cursor: object) -> None:
 
     def delete(run_id: str) -> None:
         cursor.execute("DELETE FROM backtest_runs WHERE run_id = %s", (run_id,))
-        assert rows(run_id) == (0, 0)
+        assert rows(run_id) == (0, 0, 0)
         cursor.connection.commit()
 
     page_too = find_spec("streamlit") is not None
@@ -177,7 +217,8 @@ def check(cursor: object) -> None:
             run = a_run(bars, **how)
             fires = bars.index[rng.random(len(bars)) < 0.2]
             fires = fires[fires >= run.run_metadata.started_at]
-            signals = pd.Series(rng.choice([-1.0, 1.0, 1.0], len(fires)), index=fires)
+            sizes = rng.uniform(0.5, 1.5, len(fires))
+            signals = pd.Series(sizes * rng.choice([-1.0, 1.0, 1.0], len(fires)), index=fires)
             saved = {
                 "bars_by_symbol": {SYMBOL: bars},
                 "signal_series_by_symbol": {SYMBOL: signals},
@@ -191,6 +232,11 @@ def check(cursor: object) -> None:
                 if page_too:
                     opened = worked_out_on_opening(read, run.run_metadata, kind, side)
                     assert_same_effect(effect, opened)
+            strength = load_signal_strength(RUNS[0], SYMBOL)
+            assert strength[1].count > 100 and len(strength[1].levels) == 5
+            if page_too:
+                opened = strength_on_opening(read, run.run_metadata, 1)
+                assert_same_strength(strength, opened)
             # The signals are told apart by sign, so there is nothing for both together.
             assert load_signal_effect(RUNS[0], SYMBOL, "entry", 0) is None
             held_to = (
@@ -207,11 +253,16 @@ def check(cursor: object) -> None:
         with patch.object(timescale_writer, "measure_run_signals", side_effect=MemoryError):
             counts = timescale_writer.save_backtest_output(run, **saved)
         assert counts["signal_effects"] == 0 and counts["run_bars"] == len(minutes)
-        assert rows(RUNS[0]) == (0, 0)
+        assert rows(RUNS[0]) == (0, 0, 0)
         assert load_signal_effect(RUNS[0], SYMBOL, "entry", 1) is None
         timescale_writer.save_backtest_output(run, **saved)
         timescale_writer.save_backtest_output(run, **{**saved, "bars_by_symbol": None})
-        assert rows(RUNS[0]) == (0, 0)
+        assert rows(RUNS[0]) == (0, 0, 0)
+
+        # Signals of one size say nothing of how strong they are.
+        plain = {**saved, "signal_series_by_symbol": {SYMBOL: np.sign(signals)}}
+        timescale_writer.save_backtest_output(run, **plain)
+        assert load_signal_strength(RUNS[0], SYMBOL) is None and rows(RUNS[0])[0]
 
         # Another save of the run, even of the same output, or its deletion, while it is measured
         # drops the measurement, and the row it waits on is the one the other save leaves.
@@ -237,7 +288,7 @@ def check(cursor: object) -> None:
         assert counts["signal_effects"] == 0 and kept.equals(left)
         with patch.object(timescale_writer, "_save_signal_effects", after(lambda: delete(RUNS[0]))):
             assert timescale_writer.save_backtest_output(run, **saved)["signal_effects"] == 0
-        assert rows(RUNS[0]) == (0, 0)
+        assert rows(RUNS[0]) == (0, 0, 0)
         print("a run saved again or deleted while it is measured keeps no figures of before")
 
         # Signals of which none has a whole window: a count of zero, no averages, empty arrays.
@@ -245,6 +296,7 @@ def check(cursor: object) -> None:
         few = {"bars_by_symbol": saved["bars_by_symbol"], "signal_series_by_symbol": {SYMBOL: last}}
         timescale_writer.save_backtest_output(run, **few)
         effect = load_signal_effect(RUNS[0], SYMBOL, "entry", 0)
+        assert load_signal_strength(RUNS[0], SYMBOL) is None
         assert (effect.by_bars["count"] == 0).all() and effect.by_bars["change"].isna().all()
         for found in effect.at.values():
             assert (found.first, found.last, found.ended, found.early) == (None, None, 1, 0)
@@ -252,6 +304,12 @@ def check(cursor: object) -> None:
             assert np.isfinite(found.shares["usual"]).all() and np.isnan(found.median)
             edges = pd.DatetimeIndex(["2026-11-01", "2026-12-01"], tz="UTC")
             assert differences_between(found.over_time, edges, 1)["count"].tolist() == [0]
+        last = pd.Series([1.0, 2.0], index=minutes[-2:])
+        few["signal_series_by_symbol"] = {SYMBOL: last}
+        timescale_writer.save_backtest_output(run, **few)
+        at = load_signal_strength(RUNS[0], SYMBOL)[1]
+        assert (at.count, at.first, at.effective) == (0, None, 0) and np.isnan(at.slope)
+        assert at.levels.empty and at.periods.empty and at.gained.empty
         print("signals without a whole window are stored and read as a count of zero")
 
         # A run that replaces another, or is deleted, leaves none of its rows behind.
@@ -260,7 +318,7 @@ def check(cursor: object) -> None:
         assert all(rows(RUNS[0]))
         other = a_run(saved["bars_by_symbol"][SYMBOL], run_id=RUNS[1], timeframe="M1")
         timescale_writer.save_backtest_output(other, **saved, **key, replace_existing=True)
-        assert rows(RUNS[0]) == (0, 0) and all(rows(RUNS[1]))
+        assert rows(RUNS[0]) == (0, 0, 0) and all(rows(RUNS[1]))
         delete(RUNS[1])
         print("rewritten, replaced and deleted runs keep no figures of before")
     finally:

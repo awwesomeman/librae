@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 from librae.console import queries
-from librae.db import signal_effects
+from librae.db import signal_effects, signal_strength
 
 
 def signal_windows(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
@@ -68,6 +68,7 @@ def buckets(bars: pd.DataFrame, seconds: int) -> pd.DataFrame:
 def symbol_facts(bars: pd.DataFrame, since: pd.Timestamp | None) -> dict[str, object]:
     """What ``SIGNAL_SYMBOLS`` tells of a symbol whose run closed no trades, by column."""
     return {
+        "graded": False,
         "rolled": False,
         "median_held": None,
         "long": False,
@@ -102,6 +103,6 @@ def answers(
     if sql == queries.RUN_BARS_BUCKETS:
         seconds, *_, start, end = params
         return buckets(bars[bars["ts"].between(start, end)], seconds)
-    if sql == signal_effects._SELECT:
+    if sql in (signal_effects._SELECT, signal_strength._SELECT):
         return pd.DataFrame()  # nothing was stored with the run
     return None

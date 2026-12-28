@@ -12,6 +12,7 @@ from collections.abc import Callable
 import numpy as np
 import pandas as pd
 from librae.console import queries
+from librae.core.signal_strength import is_graded
 
 from tests.console import signal_reference
 
@@ -25,7 +26,14 @@ RUNS = {
     "run-signal-random": "Random Signal",
     "run-signal-rare": "Rare Signal",
     "run-signal-both": "Two Signals",
+    "run-signal-graded": "Graded Signal",
+    "run-signal-graded-null": "Graded, Means Nothing",
+    "run-signal-graded-buys": "Graded, Buys Only",
+    "run-signal-graded-few": "Graded, Too Few",
 }
+# How much of its strength a graded signal keeps from bar to bar, and what a strength of one, a
+# standard deviation, does to the bar after it.
+STAYS, WORTH = 0.98, 0.00008
 # What a real signal does to the bars after it.
 LASTS, DRIFT, SHOCK = 12, 0.0008, 1.8
 
@@ -49,6 +57,9 @@ def sample(run_id: str) -> tuple[pd.DataFrame, dict[str, pd.DatetimeIndex]]:
     drift = DRIFT * after * (run_id in ("run-signal-direction", "run-signal-both"))
     # Between signals price gives the drift back, so the run ends about where it began.
     drift = drift - drift.mean()
+    if "graded" in run_id:
+        strength = np.nan_to_num(_strengths(run_id))
+        drift[1:] += WORTH * strength[:-1] * ("null" not in run_id)
     shock = np.where(after & (run_id == "run-signal-volatility"), SHOCK, 1.0)
     clock = 1 + 0.5 * np.cos(2 * np.pi * (ts.hour.to_numpy() - 14) / 24)
     size = 0.0009 * np.exp(level) * clock * shock
@@ -66,14 +77,33 @@ def sample(run_id: str) -> tuple[pd.DataFrame, dict[str, pd.DatetimeIndex]]:
         }
     )
     signals = {"entry": ts[fires]}
+    if "graded" in run_id:
+        signals = {"entry": ts[~np.isnan(_strengths(run_id))]}
     if run_id == "run-signal-both":
         signals["exit"] = ts[fires + LASTS]
     return bars, signals
 
 
-def signal_values(fired: pd.DatetimeIndex) -> float | np.ndarray:
+@functools.cache
+def _strengths(run_id: str) -> np.ndarray:
+    """The strength of a graded run's signal on each bar, NaN on those without one."""
+    rng = np.random.default_rng([7, list(RUNS).index(run_id)])
+    strength = rng.normal(0, np.sqrt(1 - STAYS**2), BARS)
+    for i in range(1, BARS):
+        strength[i] += STAYS * strength[i - 1]
+    if "buys" in run_id:
+        return np.where(strength > 0, strength, np.nan)
+    if "few" in run_id:
+        return np.where(np.arange(BARS) % 700 == 0, strength, np.nan)
+    return strength
+
+
+def signal_values(run_id: str, fired: pd.DatetimeIndex) -> float | np.ndarray:
     """What the run stored as the value of each of its signals."""
-    return 1.0
+    if "graded" not in run_id:
+        return 1.0
+    bars, _ = sample(run_id)
+    return _strengths(run_id)[pd.DatetimeIndex(bars["ts"]).get_indexer(fired)]
 
 
 def with_signal_runs(query: Callable[..., pd.DataFrame]) -> Callable[..., pd.DataFrame]:
@@ -91,17 +121,22 @@ def with_signal_runs(query: Callable[..., pd.DataFrame]) -> Callable[..., pd.Dat
             return query(sql, params)
         bars, signals = sample(run_id)
         if sql == queries.SIGNAL_SYMBOLS:
+            values = [
+                pd.Series(signal_values(run_id, signals[name]), signals[name])
+                for name in sorted(signals)
+            ]
             return pd.DataFrame(
                 {
                     "signal_type": sorted(signals),
                     "symbol": SYMBOL,
-                    "positive": [len(signals[name]) for name in sorted(signals)],
-                    "negative": 0,
+                    "positive": [(each > 0).sum() for each in values],
+                    "negative": [(each < 0).sum() for each in values],
                     **signal_reference.symbol_facts(bars, bars["ts"].iloc[0]),
+                    "graded": [is_graded(each) for each in values],
                 }
             )
         fired = signals[params[2]] if sql in (queries.RUN_SIGNALS, queries.SIGNAL_BARS) else ()
-        recorded = pd.DataFrame({"ts": fired, "signal_value": signal_values(fired)})
+        recorded = pd.DataFrame({"ts": fired, "signal_value": signal_values(run_id, fired)})
         read = signal_reference.answers(sql, params, bars, recorded)
         if read is not None:
             return read

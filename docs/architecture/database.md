@@ -50,7 +50,7 @@ flowchart TD
     subgraph backtest["Backtest result writes"]
         save_signal["save_signal_results()"] --> b_signal_events[("signal_events")]
         save_signal -- store_bars --> b_run_bars[("run_bars")]
-        save_signal -- "store_bars, once committed" --> b_effects[("signal_effects<br/>signal_effect_details")]
+        save_signal -- "store_bars, once committed" --> b_effects[("signal_effects<br/>signal_effect_details<br/>signal_strength")]
 
         save_strategy["save_strategy_results()"] --> b_backtest_runs[("backtest_runs")]
         save_strategy --> b_equity_curve[("equity_curve")]
@@ -143,8 +143,10 @@ from, not what it proved good for: a signal that sizes positions or filters
 trades is stored in `entry_signal` too. `signal_value` keeps the value as given, and
 its sign is the side of the position the signal opens or closes: positive for long,
 negative for short. A strategy that trades both sides stores its short signals as
-negative values, or the console cannot measure the two apart. To record why, a
-strategy sets the same bar's `signal_inputs` feature column to a dict of the values the signal was decided
+negative values, or the console cannot measure the two apart. Its size is how strong the signal
+is, in any unit: a strategy that stores what it decided on instead of 1 and -1, for example
+`df["entry_signal"] = df["zscore"].where(df["zscore"].abs() > 1, 0)`, is also told whether its
+stronger signals did better, see [Signal strength](#signal-strength). To record why, a strategy sets the same bar's `signal_inputs` feature column to a dict of the values the signal was decided
 from, for example `df["signal_inputs"] = df[["zscore", "atr"]].to_dict("records")`.
 
 - It is stored as given in `signal_events.inputs` (JSONB); a bar with no dict
@@ -202,6 +204,29 @@ What the Signal page shows of a chosen number of bars, and where it is:
 | Distribution and medians | `range_*`, `median`, `all_median`; `middle` tells the decimals to show |
 | Differences over time and their running total, by period and over all | `quarter_*`, added up by `differences_between()`; `early` ones left out. By quarter of an hour, as every time zone in use is whole quarters from UTC; an edge within one is refused |
 | Single signals: the list, the price chart | not here: `run_bars` and `signal_events` |
+
+#### Signal strength
+
+What price did after a run's stronger entry signals and after its weaker ones, one row of
+`signal_strength` for each symbol and number of bars later, worked out by
+[`librae/core/signal_strength.py`](../../librae/core/signal_strength.py) and read back by
+[`signal_strength.load_signal_strength()`](../../librae/db/signal_strength.py). It is measured,
+stored, replaced and deleted with `signal_effects`, over the same windows, and at the numbers of
+bars that have a row in `signal_effect_details`.
+
+- **What for.** Entry signals of which those of one sign differ in size (`is_graded()`), buys and
+  sells together: a value above zero expects a rise and one below it a fall, the further the
+  surer. A run whose signals are all of one size has no rows. Nor has one that traded both ways
+  without storing which way each signal goes. Exits have none: their size is no forecast of price.
+- **Missing is not zero.** `load_signal_strength()` gives None where a run has no rows. The console
+  then tells by the signals whether they have a strength, and measures it on opening with the same
+  `measure_run_strength()`, up to `queries.MOST_MEASURED` bars.
+- **What it holds.** The slope of the change on the strength, per standard deviation (`spread`) of
+  it; the out-of-sample R², and how it added up (`gained`, at up to 500 of the forecasts); how often price
+  went the way the signals pointed (`hit`) and would have by chance; the averages by level of the
+  strength (`level_*`) and the average bar's (`usual`); and the difference between buys and sells by
+  calendar period in UTC (`period_*`). Each `*_error` is half a 95% interval. The parts that compare
+  the two ways are empty or NULL for signals that all go one way.
 
 ### Handling quantity ambiguity
 

@@ -44,6 +44,8 @@ _FEWEST = 4
 # How many windows' worth of bars must have ended before a signal for the average bar to be known
 # at its time. The usual number of observations for an average to be about normal.
 WINDOWS_BEFORE = 30
+# Below this many separate signals an average says little: the usual rule of thumb for a mean.
+FEW_SIGNALS = 30
 # How many bars after a signal are the usual ones where no closed trade says how long a run holds.
 DEFAULT_BARS_AFTER = 24
 # How many times as long as the run usually holds price is followed for: long enough to see whether
