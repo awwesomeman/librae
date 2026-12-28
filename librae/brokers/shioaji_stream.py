@@ -30,6 +30,13 @@ way: stop emitting, recover once from a snapshot, resume
 A trade missed after a thin contract's last tick shows only at its next
 tick, so its minute can be released short and is then revised.
 
+``kbars()`` is asked for such minutes ``SEGMENT_END_SETTLE`` after the last of
+them closed. The first of them is worth asking for sooner, once the stream has
+traded in a later minute, since an answer holding a later minute settles those
+before it: a decision after a restart waits on the minute its subscription
+began in, and at a session's close the settled refill comes too late for it.
+An early answer still short of what the book holds is not taken.
+
 A ``kbars()`` query that fails, or answers without moving the settled
 point on (empty, or running behind the stream), is asked again twice as
 long after, up to an hour: Shioaji answers empty once a query limit is
@@ -57,14 +64,16 @@ sooner than ``_SESSION_LOST_AFTER_NS`` after the login, which keeps a
 restart loop as slow as that constant's comment says. The adapter's reads
 and order preparation apply the same rule, at any hour.
 
-The session is due while the contract's market is in session, and while a
-poll still owes one of its minutes: the last minutes of a closed segment,
-until ``kbars()`` settles them. A decision at a segment's close waits on
-those, so a dead session cannot be kept through the break after it.
-Otherwise nothing is lost by waiting outside the sessions, and a broker
-down for maintenance there would only fail the new login. A lookup that
-goes through clears only failed lookups: on 2026-12-07 the SDK answered
-them with no session, since ``kbars()`` is asked only after one.
+The session is due while the contract's market is in session, from
+``_DUE_BEFORE_OPEN_NS`` before it opens, and while a poll still owes one of
+its minutes: the last minutes of a closed segment, until ``kbars()`` settles
+them. A decision at a segment's close waits on those, so a dead session
+cannot be kept through the break after it; one at the open needs the new
+login's subscription in place by then. Otherwise nothing is lost by waiting
+outside the sessions, and a broker down for maintenance there would only
+fail the new login. A lookup that goes through clears only failed lookups:
+on 2026-12-07 the SDK answered them with no session, since ``kbars()`` is
+asked only after one.
 
 A new process logs in afresh; logging in again within this one would race
 the contract lookups and dated queries that share the session, and whether
@@ -106,8 +115,16 @@ _MICROSECOND = timedelta(microseconds=1)
 # any streamed one is served anyway.
 _SUBSCRIBE_MARGIN_NS = 2 * 1_000_000_000
 
+# How long after a minute closes kbars() is first asked for it, once the stream
+# has traded in a later one (``_MinuteBook.early_refill_due``). A margin of our
+# own: how soon kbars() carries a new minute is unmeasured beyond half a second
+# being too soon (``drop_incomplete_ohlcv``). Asked too soon it settles
+# nothing, and the minute waits for the refill due once it has settled.
+_KBARS_LAG_NS = 10 * 1_000_000_000
+
 # kbars() refills, and retries of a failed seed, of one contract come at most
-# this often, so a stream that keeps breaking costs a few queries an hour.
+# this often, and early refills (``_MinuteBook.early_refill_due``) too, so a
+# stream that keeps breaking costs a few queries an hour.
 _QUERY_SPACING_NS = 5 * _MINUTE_NS
 
 # The longest a refill that left its gap open waits before the next: the
@@ -124,6 +141,15 @@ _MAX_QUERY_SPACING_NS = 60 * _MINUTE_NS
 # (https://sinotrade.github.io/zh/tutor/limit/); a login that itself fails is
 # retried as fast as the supervisor restarts the process.
 _SESSION_LOST_AFTER_NS = 2 * _QUERY_SPACING_NS
+
+# How long before its market opens a session is due again. The new process has
+# to log in, seed and subscribe before the first minute, and should its session
+# be dead too, one more login has to fit. A dead session that still answers
+# lookups shows only in the seed: asked again one spacing after it fails and
+# two after that, it counts as lost at the second retry. The fourth spacing is
+# for the two logins. No longer than that: the further from the open, the
+# likelier a broker still down for maintenance refuses the login.
+_DUE_BEFORE_OPEN_NS = 4 * _QUERY_SPACING_NS
 
 # kbars() queries the streams of one session may spend in a Taipei day.
 # Shioaji allows 270 during the session for everything the account runs, a
@@ -201,6 +227,7 @@ class _MinuteBook:
         self.history: dict[int, tuple[float, ...]] = {}
         self.final_before: int | None = None
         self.last_refill_ns: int | None = None
+        self.last_early_refill_ns: int | None = None
         # Doubled by each query that leaves the gap where it was, reset by
         # one that moves it on; above _QUERY_SPACING_NS the gap is stuck.
         self.refill_spacing_ns = _QUERY_SPACING_NS
@@ -340,7 +367,7 @@ class _MinuteBook:
         )
 
     def skip_closed_market(self) -> None:
-        """Close a gap that no session minute falls in: nothing traded there."""
+        """Take the gap's minutes outside the sessions as settled: nothing traded there."""
         if not self.holds_gap() or self.final_before is None or self.covered_from is None:
             return
         start = pd.Timestamp(self.final_before, tz=UTC)
@@ -349,8 +376,9 @@ class _MinuteBook:
             return
         except ValueError:
             pass
-        if next_segment_open_after(start, self.calendar_id).value >= self.covered_from:
-            self.final_before = self.covered_from
+        opens = next_segment_open_after(start, self.calendar_id).value
+        self.final_before = min(opens, self.covered_from)
+        if not self.holds_gap():
             self.refill_spacing_ns = _QUERY_SPACING_NS
 
     def refill_stuck(self) -> bool:
@@ -365,6 +393,49 @@ class _MinuteBook:
         if self.last_refill_ns is not None:
             due = max(due, self.last_refill_ns + self.refill_spacing_ns)
         return due
+
+    def early_refill_due(self, now_ns: int) -> bool:
+        """Whether kbars() is worth asking before ``refill_due_ns``.
+
+        The gap's first minute is over and the stream has traded in a later
+        one, so an answer may settle it (``early_answer_settles``). It changes
+        nothing about when that refill is due, and a gap kbars() is failing to
+        settle is left to its backoff.
+        """
+        if (
+            not self.holds_gap()
+            or self.refill_stuck()
+            or self.final_before is None
+            or self.last_minute is None
+            or self.last_minute <= self.final_before
+        ):
+            return False
+        due = self.final_before + _MINUTE_NS + _KBARS_LAG_NS
+        for asked_ns in (self.last_refill_ns, self.last_early_refill_ns):
+            if asked_ns is not None:
+                due = max(due, asked_ns + _QUERY_SPACING_NS)
+        return now_ns >= due
+
+    def early_answer_settles(self, minutes: pd.DataFrame, first_day: date) -> bool:
+        """Whether an early answer from ``first_day`` is far enough along to take.
+
+        It has to hold a minute after the gap's first and, in each one before
+        its newest, no fewer lots than the book has, settled or streamed; else
+        kbars() is still catching up. Lots traded before the stream began
+        cannot be checked: for those a later minute is all that shows the one
+        before it whole, as in ``drop_incomplete_ohlcv``.
+        """
+        if minutes.empty or self.final_before is None:
+            return False
+        starts = pd.DatetimeIndex(minutes["ts"]).as_unit("ns").asi8.tolist()
+        lots = dict(zip(starts, minutes["volume"], strict=True))
+        first, newest = _first_minute_stamped(first_day), max(starts)
+        return newest > self.final_before and all(
+            lots.get(minute, 0) >= row[4]
+            for book in (self.history, self.minutes)
+            for minute, row in book.items()
+            if first <= minute < newest
+        )
 
     def took_refill(self, settled_before: int | None) -> None:
         """Space the next refill by whether this one moved the gap on."""
@@ -583,7 +654,8 @@ class ShioajiBarStream:
                 book.skip_closed_market()
             due_ns = book.refill_due_ns()
             due = due_ns is not None and now >= due_ns
-            if seed or due:
+            early = not seed and not due and book.early_refill_due(now)
+            if seed or due or early:
                 # Not book.first_day: an earlier day's seed still reaches
                 # back further until frame() trims it below.
                 query_from = first_day
@@ -594,6 +666,8 @@ class ShioajiBarStream:
                     book.seed_retry_ns = now + book.refill_spacing_ns
                 if due:
                     book.last_refill_ns = now
+                if early:
+                    book.last_early_refill_ns = now
                 try:
                     answer = self._ask_kbars(
                         stream_code, contract, query_from, last_day, calendar_id, earlier
@@ -601,9 +675,11 @@ class ShioajiBarStream:
                 except Exception:
                     # A failed query settles nothing either, and still
                     # spends the budget.
-                    book.back_off()
+                    if not early:
+                        book.back_off()
                     raise
-                book.take_kbars(answer, query_from, now)
+                if not early or book.early_answer_settles(answer, query_from):
+                    book.take_kbars(answer, query_from, now)
                 seeded = seed and book.first_day == query_from
                 if seeded:
                     book.seed_retry_ns = None
@@ -614,7 +690,7 @@ class ShioajiBarStream:
                 elif seed and not due and not was_stuck:
                     # A wider seed moves nothing on that the stream holds.
                     book.refill_spacing_ns = _QUERY_SPACING_NS
-                else:
+                elif not early:
                     book.took_refill(settled_before)
                 logger.info(
                     "Shioaji kbars() %s %s; %s",
@@ -731,9 +807,10 @@ class ShioajiBarStream:
             raise
 
     def _session_due(self, calendar_id: str) -> bool:
-        """Whether ``calendar_id``'s market is in session, or a poll still owes
-        one of its session minutes (see the module docstring)."""
-        return _in_session(_now_ns(), calendar_id) or any(
+        """Whether ``calendar_id``'s market is in session or about to open, or a
+        poll still owes one of its session minutes (see the module docstring)."""
+        now = _now_ns()
+        return any(_in_session(at, calendar_id) for at in (now, now + _DUE_BEFORE_OPEN_NS)) or any(
             book.calendar_id == calendar_id
             and book.holds_gap()
             and book.final_before is not None
