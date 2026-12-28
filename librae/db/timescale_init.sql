@@ -483,12 +483,16 @@ CREATE TABLE IF NOT EXISTS signal_events (
     timeframe       TEXT NOT NULL,
     signal_value    DOUBLE PRECISION NOT NULL,
     price           DOUBLE PRECISION,
+    -- entry and exit: a strategy's, and the sign of the value is the side of the
+    -- position. buy, sell and value: a signal saved on its own; a value says
+    -- neither whether to buy nor to sell, and can be zero or below.
     signal_type     TEXT NOT NULL DEFAULT 'entry',
     -- The values the strategy decided this signal from, as it gave them: a
     -- handful of scalars, not windows. NULL when it gave none.
     inputs          JSONB,
     CONSTRAINT chk_signal_mode CHECK (mode IN ('backtest', 'sim', 'live')),
-    CONSTRAINT chk_signal_type CHECK (signal_type IN ('entry', 'exit'))
+    CONSTRAINT chk_signal_type
+        CHECK (signal_type IN ('entry', 'exit', 'buy', 'sell', 'value'))
 );
 SELECT create_hypertable('signal_events', 'ts', chunk_time_interval => INTERVAL '365 days', if_not_exists => TRUE);
 -- run_id is part of the dedup key so re-writing one run's signals (e.g. a
@@ -526,6 +530,7 @@ CREATE TABLE IF NOT EXISTS signal_effects (
     -- figure itself where every bar has a signal; NULL where too few are apart
     -- from each other to say.
     change_error    DOUBLE PRECISION,
+    rises_error     DOUBLE PRECISION,
     edge_error      DOUBLE PRECISION,
     effective       DOUBLE PRECISION NOT NULL,
     -- The windows of every bar, with a signal or without.
@@ -536,7 +541,8 @@ CREATE TABLE IF NOT EXISTS signal_effects (
     all_mae         DOUBLE PRECISION,
     all_edge        DOUBLE PRECISION,
     PRIMARY KEY (run_id, symbol, signal_type, side, bars_after),
-    CONSTRAINT chk_signal_effect_type CHECK (signal_type IN ('entry', 'exit')),
+    CONSTRAINT chk_signal_effect_type
+        CHECK (signal_type IN ('entry', 'exit', 'buy', 'sell', 'value')),
     CONSTRAINT chk_signal_effect_side CHECK (side IN (-1, 0, 1)),
     CONSTRAINT chk_signal_effect_bars_after CHECK (bars_after >= 1)
 );
@@ -583,55 +589,50 @@ CREATE TABLE IF NOT EXISTS signal_effect_details (
 );
 
 -- ============================================================
--- signal_strength — whether a backtest's stronger entry signals were followed
--- by larger price changes, 1 row / symbol / number of bars later (FK CASCADE)
+-- signal_strength — whether a backtest's stronger signals were followed by
+-- larger price changes, 1 row / signals / number of bars later (FK CASCADE)
 -- ============================================================
 -- Figures librae/core/signal_strength.py works out with those of
 -- signal_effects, for signals whose stored values are not all of one size. No
--- row means there is no strength, or that it was not worked out. An error is
--- half a 95% interval; NULL, or NaN in an array, where a figure is not known.
+-- row means there is no strength, or that it was not worked out. The strength
+-- is the size of the stored value without its sign, but for the type value,
+-- which is taken as it is. An error is half a 95% interval; NULL, or NaN in an
+-- array, where a figure is not known.
 CREATE TABLE IF NOT EXISTS signal_strength (
-    run_id            TEXT NOT NULL REFERENCES backtest_runs(run_id) ON DELETE CASCADE,
-    symbol            TEXT NOT NULL,
-    bars_after        INTEGER NOT NULL,
-    -- The signals measured, buys and sells together.
-    count             INTEGER NOT NULL,
-    first_signal_at   TIMESTAMPTZ,
-    last_signal_at    TIMESTAMPTZ,
-    effective         DOUBLE PRECISION NOT NULL,
+    run_id          TEXT NOT NULL REFERENCES backtest_runs(run_id) ON DELETE CASCADE,
+    symbol          TEXT NOT NULL,
+    signal_type     TEXT NOT NULL,
+    -- As in signal_effects.
+    side            SMALLINT NOT NULL,
+    bars_after      INTEGER NOT NULL,
+    -- The signals measured.
+    count           INTEGER NOT NULL,
+    first_signal_at TIMESTAMPTZ,
+    last_signal_at  TIMESTAMPTZ,
+    effective       DOUBLE PRECISION NOT NULL,
     -- One standard deviation of the strength, and the change that goes with it.
-    spread            DOUBLE PRECISION,
-    slope             DOUBLE PRECISION,
-    slope_error       DOUBLE PRECISION,
+    spread          DOUBLE PRECISION,
+    slope           DOUBLE PRECISION,
+    slope_error     DOUBLE PRECISION,
     -- Out-of-sample R², and how it added up by some of the signals' times.
-    r2                DOUBLE PRECISION,
-    r2_error          DOUBLE PRECISION,
-    gained_at         TIMESTAMPTZ[] NOT NULL,
-    gained            DOUBLE PRECISION[] NOT NULL,
-    -- How often price went the signals' way; NULL where all point one way.
-    hit               DOUBLE PRECISION,
-    chance            DOUBLE PRECISION,
-    hit_error         DOUBLE PRECISION,
+    r2              DOUBLE PRECISION,
+    r2_error        DOUBLE PRECISION,
+    gained_at       TIMESTAMPTZ[] NOT NULL,
+    gained          DOUBLE PRECISION[] NOT NULL,
     -- The average change after every bar, with a signal or without.
-    usual             DOUBLE PRECISION,
-    -- An entry per group of signals from the weakest value up: the highest
-    -- value in it, but for the last, its average change, and the error of the
+    usual           DOUBLE PRECISION,
+    -- An entry per group of signals from the weakest up: the highest strength
+    -- in it, but for the last, its average change, and the error of the
     -- difference from every bar's. ends_error is of the last less the first.
-    level_up_to       DOUBLE PRECISION[] NOT NULL,
-    level_change      DOUBLE PRECISION[] NOT NULL,
-    level_error       DOUBLE PRECISION[] NOT NULL,
-    ends_error        DOUBLE PRECISION,
-    -- An entry per calendar period in UTC: buys less sells.
-    period_unit       TEXT NOT NULL,
-    period_starts     TIMESTAMPTZ[] NOT NULL,
-    period_count      INTEGER[] NOT NULL,
-    period_difference DOUBLE PRECISION[] NOT NULL,
-    period_error      DOUBLE PRECISION[] NOT NULL,
-    period_separate   DOUBLE PRECISION[] NOT NULL,
-    PRIMARY KEY (run_id, symbol, bars_after),
-    CONSTRAINT chk_signal_strength_bars_after CHECK (bars_after >= 1),
-    CONSTRAINT chk_signal_strength_period_unit
-        CHECK (period_unit IN ('', 'month', 'quarter', 'year'))
+    level_up_to     DOUBLE PRECISION[] NOT NULL,
+    level_change    DOUBLE PRECISION[] NOT NULL,
+    level_error     DOUBLE PRECISION[] NOT NULL,
+    ends_error      DOUBLE PRECISION,
+    PRIMARY KEY (run_id, symbol, signal_type, side, bars_after),
+    CONSTRAINT chk_signal_strength_type
+        CHECK (signal_type IN ('entry', 'buy', 'sell', 'value')),
+    CONSTRAINT chk_signal_strength_side CHECK (side IN (-1, 0, 1)),
+    CONSTRAINT chk_signal_strength_bars_after CHECK (bars_after >= 1)
 );
 
 DO $$

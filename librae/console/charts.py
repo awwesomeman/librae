@@ -715,7 +715,7 @@ def excursions(trades: pd.DataFrame) -> go.Figure:
 _USUAL = "#5a6d7b"
 # A bar whose difference from zero is not clear, beside the accent of one that is.
 _PALE = "rgba(8, 127, 140, 0.25)"
-SIGNAL_HEIGHT = 250
+_SIGNAL_HEIGHT = 250
 
 
 def _signal_figure(low: float, high: float, tickformat: str) -> go.Figure:
@@ -724,7 +724,7 @@ def _signal_figure(low: float, high: float, tickformat: str) -> go.Figure:
     One height for every one of them, so two side by side stay level.
     """
     fig = go.Figure()
-    _plain(fig, height=SIGNAL_HEIGHT)
+    _plain(fig, height=_SIGNAL_HEIGHT)
     pad = 0.08 * ((high - low) or abs(high) or 1.0)
     fig.update_layout(showlegend=False, margin={"l": 56, "r": 104, "t": 12, "b": 44})
     fig.update_xaxes(showgrid=False, zeroline=False, fixedrange=True)
@@ -876,7 +876,7 @@ def _name_lines(fig: go.Figure, lines: list[tuple[str, pd.Series, str]]) -> None
         _name_at_end(fig, name, line.iloc[-1], color)
         return
     low, high = fig.layout.yaxis.range
-    apart = (line.iloc[-1] - usual.iloc[-1]) / (high - low) * (SIGNAL_HEIGHT - 56)
+    apart = (line.iloc[-1] - usual.iloc[-1]) / (high - low) * (_SIGNAL_HEIGHT - 56)
     shift = max(0, round((16 - abs(apart)) / 2)) * (1 if apart >= 0 else -1)
     _name_at_end(fig, name, line.iloc[-1], color, shift=shift)
     _name_at_end(fig, other, usual.iloc[-1], grey, shift=-shift)
@@ -936,10 +936,8 @@ def signal_periods(
     decimals: int,
     height: int,
     favorable: Literal["up", "down"] | None = None,
-    zero: str = "Average bar",
 ) -> go.Figure:
-    """The average difference in each of ``periods`` from what ``zero`` names, such as the average
-    bar under ``signal_total``.
+    """The average difference from the average bar in each of ``periods``, under ``signal_total``.
 
     ``periods`` has a row per bar to draw, by its label: when it ``starts`` and ``ends``, its
     ``difference``, half its 95% range, ``error``, that range as text, ``likely``, whether the
@@ -947,7 +945,7 @@ def signal_periods(
     """
     difference, error = periods["difference"], periods["error"]
     low, high = (difference - error).min(), (difference + error).max()
-    fig = _dated_figure(low, high, span, decimals=decimals, height=height, zero=zero)
+    fig = _dated_figure(low, high, span, decimals=decimals, height=height)
     starts, ends = _local(periods["starts"]), _local(periods["ends"])
     fig.add_trace(
         go.Bar(
@@ -997,7 +995,13 @@ def _whiskers(errors: pd.Series) -> dict[str, object]:
     return {"array": errors, "color": _USUAL, "thickness": 1.5, "width": 4}
 
 
-def strength_levels(levels: pd.DataFrame, usual: float, *, decimals: int) -> go.Figure:
+def strength_levels(
+    levels: pd.DataFrame,
+    usual: float,
+    *,
+    decimals: int,
+    favorable: Literal["up", "down"] | None = None,
+) -> go.Figure:
     """The average ``change`` after each group of signals, by its name, against ``usual``, that of
     every bar. ``error`` is half the 95% range, ``likely`` that range as text and ``clear`` whether
     ``usual`` is outside it, drawn darker."""
@@ -1021,10 +1025,16 @@ def strength_levels(levels: pd.DataFrame, usual: float, *, decimals: int) -> go.
     fig.add_hline(y=usual, line={"color": _USUAL, "width": 2, "dash": "dash"})
     _name_at_end(fig, "Average bar", usual, _USUAL)
     fig.update_layout(margin_b=36)
+    _name_favorable(fig, favorable)
     return fig
 
 
-def strength_slopes(slopes: pd.DataFrame, *, decimals: int) -> go.Figure:
+def strength_slopes(
+    slopes: pd.DataFrame,
+    *,
+    decimals: int,
+    favorable: Literal["up", "down"] | None = None,
+) -> go.Figure:
     """The ``slope`` for each number of bars later, by the axis label: a dot, filled where all of
     its 95% range is on one side of zero, ``clear``. ``after`` and ``likely`` are for the hover."""
     slope, error = slopes["slope"], slopes["error"]
@@ -1053,6 +1063,7 @@ def strength_slopes(slopes: pd.DataFrame, *, decimals: int) -> go.Figure:
     fig.update_xaxes(
         type="category", title_text="Bars after the signal", range=[-0.5, len(slopes) - 0.5]
     )
+    _name_favorable(fig, favorable)
     return fig
 
 
@@ -1063,7 +1074,7 @@ def strength_gained(gained: pd.Series, span: Span, *, decimals: int) -> go.Figur
         gained.max(),
         span,
         decimals=decimals,
-        height=SIGNAL_HEIGHT,
+        height=_SIGNAL_HEIGHT,
         zero="",  # named below, clear of the other line's name
     )
     fig.add_trace(

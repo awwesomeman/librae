@@ -107,8 +107,9 @@ def one_run(kind: str, seed: int) -> pd.DataFrame:
     return pd.DataFrame(
         {
             "change": ~((found["change"] - found["all_change"]).abs() <= found["change_error"]),
+            "rises": ~((found["rises"] - found["all_rises"]).abs() <= found["rises_error"]),
             "edge": ~((found["edge"] - found["all_edge"]).abs() <= found["edge_error"]),
-            "none": found[["change_error", "edge_error"]].isna().any(axis=1),
+            "none": found[["change_error", "rises_error", "edge_error"]].isna().any(axis=1),
             "effective": found["effective"],
         }
     )
@@ -126,7 +127,7 @@ def main() -> int:
     runs = parser.parse_args().runs
     with ProcessPoolExecutor(4) as pool:
         table = pd.concat({kind: rates(kind, runs, pool) for kind in KINDS})
-    shares = dict.fromkeys(("change", "edge", "none"), "{:.1%}".format)
+    shares = dict.fromkeys(("change", "rises", "edge", "none"), "{:.1%}".format)
     print(table.to_string(formatters={**shares, "effective": "{:,.1f}".format}))
     return 0
 

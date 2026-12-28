@@ -144,11 +144,11 @@ def worked_out_on_opening(
 
 
 def strength_on_opening(
-    read: Callable[[str, tuple], pd.DataFrame], run: RunMetadata, side: int
+    read: Callable[[str, tuple], pd.DataFrame], run: RunMetadata, kind: str, side: int
 ) -> dict[int, StrengthAt]:
-    """The same of how strong its entry signals say they are."""
-    with _opened(read, run, "entry", side) as (page, reading):
-        assert reading.graded
+    """The same of how strong its signals say they are."""
+    with _opened(read, run, kind, side) as (page, reading):
+        assert reading.choice.graded
         return page._strengths(reading)
 
 
@@ -200,7 +200,9 @@ def check(cursor: object) -> None:
         return found
 
     def delete(run_id: str) -> None:
-        cursor.execute("DELETE FROM backtest_runs WHERE run_id = %s", (run_id,))
+        # Its signals and trades have no foreign key to go with it.
+        for table in ("signal_events", "position_events", "backtest_runs"):
+            cursor.execute(f"DELETE FROM {table} WHERE run_id = %s", (run_id,))
         assert rows(run_id) == (0, 0, 0)
         cursor.connection.commit()
 
@@ -232,17 +234,44 @@ def check(cursor: object) -> None:
                 if page_too:
                     opened = worked_out_on_opening(read, run.run_metadata, kind, side)
                     assert_same_effect(effect, opened)
-            strength = load_signal_strength(RUNS[0], SYMBOL)
-            assert strength[1].count > 100 and len(strength[1].levels) == 5
-            if page_too:
-                opened = strength_on_opening(read, run.run_metadata, 1)
-                assert_same_strength(strength, opened)
+            for side in (1, -1):
+                strength = load_signal_strength(RUNS[0], SYMBOL, "entry", side)
+                assert strength[1].count > 100 and len(strength[1].levels) == 5
+                if page_too:
+                    opened = strength_on_opening(read, run.run_metadata, "entry", side)
+                    assert_same_strength(strength, opened)
             # The signals are told apart by sign, so there is nothing for both together.
             assert load_signal_effect(RUNS[0], SYMBOL, "entry", 0) is None
+            assert load_signal_strength(RUNS[0], SYMBOL, "entry", 0) is None
             held_to = (
                 "are the page's" if page_too else "are read back (no streamlit for the page's)"
             )
             print(f"{timeframe}: the stored figures of {len(signals):,} signals {held_to}")
+
+        # A signal saved on its own, with no strategy, is measured, stored and read the same way.
+        bars = some_bars(hours, rng)
+        alone = a_run(bars).run_metadata
+        values = rng.normal(0, 1, len(bars)).round(1)
+        for kind, stored in (("buy", values.clip(0)), ("sell", values.clip(0)), ("value", values)):
+            delete(RUNS[0])
+            counts = timescale_writer.save_signal_results(
+                *(bars.assign(strength=stored), SYMBOL, "H1", "stored-effects-check", "fixture"),
+                run_id=RUNS[0],
+                primary_subscription=alone.primary_subscriptions[0],
+                signal_column="strength",
+                store_bars=True,
+                signal_type=kind,
+            )
+            assert counts["signal_events"] == (len(bars) if kind == "value" else (stored > 0).sum())
+            effect = load_signal_effect(RUNS[0], SYMBOL, kind, 0)
+            strength = load_signal_strength(RUNS[0], SYMBOL, kind, 0)
+            assert strength[1].count > 1_000 and len(strength[1].levels) == 5
+            if page_too:
+                assert_same_effect(effect, worked_out_on_opening(read, alone, kind, 0))
+                assert_same_strength(strength, strength_on_opening(read, alone, kind, 0))
+        print("a signal to buy, one to sell and a value that says neither are stored alike")
+        delete(RUNS[0])
+        timescale_writer.save_backtest_output(run, **saved)
 
         # Saved again they are those of the run as it is now, and with nothing to measure none.
         before = load_signal_effect(RUNS[0], SYMBOL, "entry", 1).by_bars
@@ -259,10 +288,11 @@ def check(cursor: object) -> None:
         timescale_writer.save_backtest_output(run, **{**saved, "bars_by_symbol": None})
         assert rows(RUNS[0]) == (0, 0, 0)
 
-        # Signals of one size say nothing of how strong they are.
-        plain = {**saved, "signal_series_by_symbol": {SYMBOL: np.sign(signals)}}
+        # Sells of one size say nothing of how strong they are, whatever the buys do.
+        plain = {**saved, "signal_series_by_symbol": {SYMBOL: signals.clip(lower=-0.1)}}
         timescale_writer.save_backtest_output(run, **plain)
-        assert load_signal_strength(RUNS[0], SYMBOL) is None and rows(RUNS[0])[0]
+        assert load_signal_strength(RUNS[0], SYMBOL, "entry", -1) is None
+        assert load_signal_strength(RUNS[0], SYMBOL, "entry", 1)
 
         # Another save of the run, even of the same output, or its deletion, while it is measured
         # drops the measurement, and the row it waits on is the one the other save leaves.
@@ -296,7 +326,7 @@ def check(cursor: object) -> None:
         few = {"bars_by_symbol": saved["bars_by_symbol"], "signal_series_by_symbol": {SYMBOL: last}}
         timescale_writer.save_backtest_output(run, **few)
         effect = load_signal_effect(RUNS[0], SYMBOL, "entry", 0)
-        assert load_signal_strength(RUNS[0], SYMBOL) is None
+        assert load_signal_strength(RUNS[0], SYMBOL, "entry", 0) is None
         assert (effect.by_bars["count"] == 0).all() and effect.by_bars["change"].isna().all()
         for found in effect.at.values():
             assert (found.first, found.last, found.ended, found.early) == (None, None, 1, 0)
@@ -307,15 +337,15 @@ def check(cursor: object) -> None:
         last = pd.Series([1.0, 2.0], index=minutes[-2:])
         few["signal_series_by_symbol"] = {SYMBOL: last}
         timescale_writer.save_backtest_output(run, **few)
-        at = load_signal_strength(RUNS[0], SYMBOL)[1]
+        at = load_signal_strength(RUNS[0], SYMBOL, "entry", 0)[1]
         assert (at.count, at.first, at.effective) == (0, None, 0) and np.isnan(at.slope)
-        assert at.levels.empty and at.periods.empty and at.gained.empty
+        assert at.levels.empty and at.gained.empty
         # All before the first decision: there is nothing to know the spread of either.
         warming = a_run(few["bars_by_symbol"][SYMBOL], timeframe="M1", decided_at=100)
         early = pd.Series([1.0, 2.0], index=minutes[:2])
         few["signal_series_by_symbol"] = {SYMBOL: early}
         assert timescale_writer.save_backtest_output(warming, **few)["signal_effects"] > 0
-        at = load_signal_strength(RUNS[0], SYMBOL)[1]
+        at = load_signal_strength(RUNS[0], SYMBOL, "entry", 0)[1]
         assert at.count == 0 and np.isnan(at.spread)
         print("signals without a whole window are stored and read as a count of zero")
 

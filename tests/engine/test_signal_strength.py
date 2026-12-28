@@ -71,12 +71,6 @@ def test_every_figure_is_that_of_a_loop_over_windows(k) -> None:
     spread = error(at, left, effective(at, 3 * k)) * x.std()
     assert found.slope_error == pytest.approx(spread)
 
-    told = y != 0
-    up, rises = x[told] > 0, y[told] > 0
-    assert found.hit == pytest.approx((up == rises).mean())
-    by_chance = up.mean() * rises.mean() + (~up).mean() * (~rises).mean()
-    assert found.chance == pytest.approx(by_chance)
-
     # Each forecast is of a regression on the windows that had ended by the open of the signal's
     # own bar, and its error is compared with that of their average.
     less, without = [], []
@@ -99,13 +93,6 @@ def test_every_figure_is_that_of_a_loop_over_windows(k) -> None:
     ends -= np.where(low, (y - y[low].mean()) / low.sum(), 0)
     observed = min(effective(at[each], 3 * k) for each in (low, high))
     assert found.ends_error == pytest.approx(error(at, ends, observed))
-
-    for start, row in found.periods.iterrows():
-        month = bars["ts"][at].dt.tz_localize(None).dt.to_period("M").dt.start_time
-        among = (month.dt.tz_localize("UTC") == start).to_numpy()
-        assert found.unit == "month" and row["count"] == among.sum()
-        apart = y[among & (x > 0)].mean() - y[among & (x < 0)].mean()
-        assert row["difference"] == pytest.approx(apart)
 
 
 def test_a_forecast_does_not_change_with_what_comes_later() -> None:
@@ -136,12 +123,14 @@ def test_a_window_starts_at_the_open_after_the_signal() -> None:
     assert at.slope == pytest.approx(known_too_late[1:].std(), rel=1e-6)
 
 
-def test_signals_one_way_are_compared_by_their_size_alone() -> None:
+def test_only_the_order_and_the_distance_of_strengths_count() -> None:
+    """Not their sign: the same values above zero, as of buys alone, tell the same as across it."""
     bars, places, strength = a_market()
-    at = measured(bars, places, np.abs(strength) + 0.1)[1]
-    assert np.isfinite([at.slope, at.slope_error, at.r2, at.r2_error]).all()
-    assert np.isnan([at.hit, at.chance, at.hit_error, at.ends_error]).all()
-    assert at.levels.empty and at.periods.empty and not at.unit
+    across, above = (measured(bars, places, strength + up)[1] for up in (0, 10))
+    np.testing.assert_allclose(across.levels["change"], above.levels["change"])
+    np.testing.assert_allclose(across.gained, above.gained)
+    for name in ("slope", "slope_error", "r2", "r2_error", "ends_error"):
+        assert getattr(across, name) == pytest.approx(getattr(above, name)), name
 
 
 def test_equal_strengths_are_in_one_group() -> None:
@@ -158,7 +147,7 @@ def test_values_too_alike_for_three_groups_are_not_split_into_two() -> None:
     alike = np.select([turn < 2, turn == 2], [-1.0, 2.0], 1.0)  # every fifth ends on a buy of 1
     at = measured(bars, places, alike)[1]
     assert at.levels.empty and np.isnan(at.ends_error)
-    assert np.isfinite([at.slope, at.hit]).all() and len(at.periods)
+    assert np.isfinite([at.slope, at.r2]).all()
 
 
 @pytest.mark.parametrize(("fires", "groups"), [(0.2, 5), (0.066, 4), (0.05, 3), (0.03, 0)])
@@ -174,12 +163,12 @@ def test_a_run_too_short_for_any_window_has_no_figures() -> None:
     at = measured(bars, np.array([8, 9]), np.array([1.0, 2.0]), lengths=(5,))[5]
     assert (at.count, at.first, at.last, at.effective) == (0, None, None, 0)
     assert np.isnan([at.slope, at.slope_error, at.r2]).all()
-    assert at.gained.empty and at.levels.empty and at.periods.empty
+    assert at.gained.empty and at.levels.empty
 
 
 def test_a_signal_without_a_strength_is_refused() -> None:
     bars, places, strength = a_market()
-    for wrong in (strength[:-1], *(np.r_[strength[:-1], each] for each in (np.nan, np.inf, 0.0))):
+    for wrong in (strength[:-1], *(np.r_[strength[:-1], each] for each in (np.nan, np.inf))):
         with pytest.raises(ValueError, match="strength"):
             measured(bars, places, wrong)
 
@@ -218,19 +207,24 @@ def test_signals_that_are_all_as_strong_in_the_windows_there_are_tell_nothing() 
 
 
 @pytest.mark.parametrize(
-    ("values", "graded"),
+    ("values", "sides"),
     [
-        ([1, 1, 1], False),
-        ([1, -1, 1], False),
-        ([1, -2, 1], False),
-        ([1, 2], True),
-        ([1, -1, -2], True),
-        ([], False),
-        ([1, float("nan"), 1, 0], False),
+        ([1, 1, 1], []),
+        ([1, -2, 1], []),
+        ([1, 2], [0, 1]),
+        ([1, 2, -5], [0, 1]),
+        ([1, -1, -2], [0, -1]),
+        ([], []),
+        ([1, float("nan"), 1, 0], []),
     ],
 )
-def test_signals_are_graded_where_those_of_one_way_differ(values, graded) -> None:
-    assert is_graded(pd.Series(values, dtype=float)) is graded
+def test_signals_are_graded_where_those_of_one_way_differ(values, sides) -> None:
+    values = pd.Series(values, dtype=float)
+    # All of them together, 0, are asked for only where none is below zero.
+    asked = (1, -1) if (values < 0).any() else (0, 1, -1)
+    assert [side for side in asked if is_graded(values, "entry", side)] == [
+        s for s in sides if s in asked
+    ]
 
 
 def test_a_run_is_measured_on_the_bars_its_signals_were_known_on() -> None:
@@ -243,61 +237,78 @@ def test_a_run_is_measured_on_the_bars_its_signals_were_known_on() -> None:
     signals.loc[signals.index[-1], "ts"] += pd.Timedelta(seconds=7)
     signals = pd.concat([signals, twice]).sample(frac=1, random_state=0)
     of_run = {"since": since, "contract_changes": NO_CHANGES, "median_held": 12}
-    found = measure_run_strength(bars, signals, sells=False, **of_run)
-    ours = places >= 500
     _, lengths = signal_effect.lengths_after(12, len(bars) - 500)
     decided = bars.iloc[500:].reset_index(drop=True)
-    expected = measured(decided, places[ours] - 500, strength[ours], lengths=lengths)
-    assert list(found) == list(expected)
-    for k, at in found.items():
-        assert (at.count, at.first) == (expected[k].count, expected[k].first)
-        assert at.slope == pytest.approx(expected[k].slope)
-
-    other = measure_run_strength(bars, signals, sells=True, **of_run)
-    assert other[1].slope == pytest.approx(-found[1].slope)
+    for side in (1, -1):
+        found = measure_run_strength(bars, signals, "entry", side, **of_run)
+        ours = (places >= 500) & (strength * side > 0)
+        expected = measured(decided, places[ours] - 500, np.abs(strength[ours]), lengths=lengths)
+        assert list(found) == list(expected)
+        for k, at in found.items():
+            assert (at.count, at.first) == (expected[k].count, expected[k].first)
+            assert at.slope == pytest.approx(expected[k].slope)
 
 
 def test_a_value_that_is_no_signal_has_no_strength() -> None:
     """Neither zero nor NaN buys or sells, nor takes the place of another on its bar."""
     bars, places, strength = a_market()
-    signals = pd.DataFrame({"ts": bars["ts"].iloc[places], "signal_value": strength})
+    signals = pd.DataFrame({"ts": bars["ts"].iloc[places], "signal_value": np.abs(strength)})
     rest = np.setdiff1d(np.arange(len(bars)), places)
     none = pd.DataFrame({"ts": bars["ts"].iloc[rest], "signal_value": 0.0})
     none.loc[none.index[::2], "signal_value"] = np.nan
     late = signals.assign(ts=signals["ts"] + pd.Timedelta(seconds=7), signal_value=np.nan)
-    of_run = {"since": None, "contract_changes": NO_CHANGES, "median_held": None, "sells": False}
-    found = measure_run_strength(bars, pd.concat([signals, none, late]), **of_run)
-    expected = measure_run_strength(bars, signals, **of_run)
-    for k, at in found.items():
-        assert (at.count, at.hit, at.slope) == (
-            expected[k].count,
-            expected[k].hit,
-            expected[k].slope,
+    of_run = {"since": None, "contract_changes": NO_CHANGES, "median_held": None}
+    for side in (0, 1):
+        found = measure_run_strength(
+            bars, pd.concat([signals, none, late]), "entry", side, **of_run
         )
+        expected = measure_run_strength(bars, signals, "entry", side, **of_run)
+        for k, at in found.items():
+            assert (at.count, at.slope) == (expected[k].count, expected[k].slope)
+
+
+def test_a_value_without_a_way_is_taken_as_it_is() -> None:
+    """Zero and what is below it are values like any other, and only NaN is none."""
+    bars, places, strength = a_market()
+    strength[::7], strength[1::7] = 0.0, np.nan
+    signals = pd.DataFrame({"ts": bars["ts"].iloc[places], "signal_value": strength})
+    of_run = {"since": None, "contract_changes": NO_CHANGES, "median_held": None}
+    known = ~np.isnan(strength)
+    found = measure_run_strength(bars, signals, "value", 0, **of_run)[1]
+    expected = measured(bars, places[known], strength[known])[1]
+    assert (found.count, found.slope) == (expected.count, expected.slope)
+    assert found.levels["up_to"].iloc[0] < 0 < found.levels["up_to"].iloc[-2]
+    values = signals["signal_value"]
+    assert is_graded(values, "value", 0) and not is_graded(values, "exit", 0)
+    assert is_graded(pd.Series([0.0, 1.0]), "value", 0)
+    assert not is_graded(pd.Series([0.0, 1.0]), "buy", 0)
 
 
 def test_signals_may_be_recorded_in_more_than_one_zone() -> None:
     bars, places, strength = a_market()
     ts = bars["ts"].iloc[places]
-    of_run = {"since": None, "contract_changes": NO_CHANGES, "median_held": None, "sells": False}
+    of_run = {"since": None, "contract_changes": NO_CHANGES, "median_held": None}
     zones = ("UTC", "Asia/Taipei", "America/New_York")
     mixed = [each.tz_convert(zones[n % 3]) for n, each in enumerate(ts)]
     found, expected = (
-        measure_run_strength(bars, pd.DataFrame({"ts": at, "signal_value": strength}), **of_run)
+        measure_run_strength(
+            bars, pd.DataFrame({"ts": at, "signal_value": strength}), "entry", 1, **of_run
+        )
         for at in (pd.Series(mixed, dtype=object), ts.to_numpy())
     )
     assert found[1].slope == expected[1].slope
 
 
+@pytest.mark.parametrize("side", [0, 1, -1])
 @pytest.mark.parametrize("kind", ["lasts 1 day", "sparse, 500"])
-def test_a_strength_that_means_nothing_is_seldom_called_clear(kind) -> None:
+def test_a_strength_that_means_nothing_is_seldom_called_clear(kind, side) -> None:
     """The rate is 5% where the interval is right. ``signal_strength_null`` has the exact ones."""
-    rates = signal_strength_null.rates(kind, 60)
-    assert rates.loc[[1, 20], ["slope", "ends", "direction", "R2 above"]].max().max() <= 0.15
+    rates = signal_strength_null.rates(kind, side, 60)
+    assert rates.loc[[1, 20], ["slope", "ends", "R2 above"]].max().max() <= 0.15
 
 
 def test_a_strength_with_an_effect_is_found_at_its_size() -> None:
-    found = signal_strength_null.rates("lasts 1 day", 40, worth=0.05).loc[1]
+    found = signal_strength_null.rates("lasts 1 day", 0, 40, worth=0.05).loc[1]
     assert found["found"] == pytest.approx(1, abs=0.1)
     assert found["slope"] <= 0.15 and found["ends"] > 0.9
     assert found["R2"] > 0

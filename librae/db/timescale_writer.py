@@ -20,7 +20,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import psycopg2
 import psycopg2.extras
@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
     from librae.core.run_config import RunConfig
 
+import numpy as np
 import pandas as pd
 
 from librae.backtest.cache import build_backtest_cache_key, normalize_backtest_revision
@@ -51,6 +52,7 @@ from librae.core.run_config import (
     version_from_settings,
 )
 from librae.core.signal_effect import (
+    STANDALONE_SIGNALS,
     SignalEffect,
     contract_changes,
     measure_run_signals,
@@ -219,8 +221,11 @@ def _extract_signals(
     df: pd.DataFrame,
     symbol: str,
     signal_column: str = "entry_signal",
+    *,
+    zeros: bool = False,
 ) -> tuple[pd.DataFrame, pd.Series]:
-    """Extract symbol slice and non-zero signal values from a DataFrame.
+    """Extract symbol slice and non-zero signal values, or with ``zeros`` those too, from a
+    DataFrame.
 
     Returns (symbol_df, signal_series). Handles both MultiIndex and
     single-level DatetimeIndex inputs.
@@ -228,7 +233,8 @@ def _extract_signals(
     symbol_df = df.xs(symbol, level="symbol") if isinstance(df.index, pd.MultiIndex) else df
     raw = symbol_df[signal_column].astype(float)
     signal_series = raw.dropna()
-    signal_series = signal_series[signal_series != 0]
+    if not zeros:
+        signal_series = signal_series[signal_series != 0]
     return symbol_df, signal_series
 
 
@@ -896,7 +902,7 @@ def _save_signal_effects(
     """
     logger.info("run_id=%s is stored; measuring what its signals were followed by", run_id)
     effects: dict[Signals, SignalEffect] = {}
-    strengths: dict[str, dict[int, StrengthAt]] = {}
+    strengths: dict[Signals, dict[int, StrengthAt]] = {}
     events_of = defaultdict(list)
     for event in events:
         events_of[event.symbol].append(event)
@@ -912,8 +918,7 @@ def _save_signal_effects(
                 first_valued_at,
             )
             effects |= found
-            if strength:
-                strengths[symbol] = strength
+            strengths |= strength
         except Exception:
             logger.warning(
                 "run_id=%s is stored, but what its signals of %s were followed by could not be "
@@ -932,7 +937,7 @@ def _save_signal_effects(
             cur.execute("SAVEPOINT signal_strength")
             try:
                 write_signal_strength(cur, run_id, strengths)
-            except psycopg2.Error:
+            except Exception:
                 # The other figures do not rest on it.
                 cur.execute("ROLLBACK TO SAVEPOINT signal_strength")
                 logger.warning(
@@ -957,10 +962,10 @@ def _measure_signals(
     events: Sequence[PositionEventRecord],
     started_at: datetime | None,
     first_valued_at: datetime | None,
-) -> tuple[dict[Signals, SignalEffect], dict[int, StrengthAt]]:
+) -> tuple[dict[Signals, SignalEffect], dict[Signals, dict[int, StrengthAt]]]:
     """What one symbol's signals were followed by, each type and way they go apart, and the stronger
-    of its entry signals where they say how strong they are. Without those of a run that traded both
-    ways and did not store which way they go."""
+    of those that say how strong they are. Without those of a run that traded both ways and did not
+    store which way they go."""
     # As ``write_run_bars`` stored them: it takes only times that have a zone.
     ts = pd.DatetimeIndex(pd.to_datetime(bars.get("ts", bars.index), utc=True))
     if not ts.is_monotonic_increasing:
@@ -978,7 +983,7 @@ def _measure_signals(
     )
     long, short = (any(event.side == side for event in events) for side in ("long", "short"))
     found: dict[Signals, SignalEffect] = {}
-    strength: dict[int, StrengthAt] | None = None
+    strengths: dict[Signals, dict[int, StrengthAt]] = {}
     of_run = {"since": since, "contract_changes": changes, "median_held": held.median()}
     for kind, values in signals_by_type.items():
         if values is None or values.empty:
@@ -996,10 +1001,11 @@ def _measure_signals(
                 timeframe=subscription.timeframe,
                 **of_run,
             )
-            if kind == "entry" and strength is None and is_graded(values):
-                strength, unsigned = {}, side == 0 and bool(sells)
+            if is_graded(values, kind, side):
                 try:
-                    strength = measure_run_strength(bars, signals, sells=unsigned, **of_run)
+                    strengths[subscription.symbol, kind, side] = measure_run_strength(
+                        bars, signals, kind, side, **of_run
+                    )
                 except Exception:
                     # The other figures do not rest on it.
                     logger.warning(
@@ -1008,7 +1014,7 @@ def _measure_signals(
                         subscription.symbol,
                         exc_info=True,
                     )
-    return found, strength or {}
+    return found, strengths
 
 
 def _first_decided(
@@ -1744,10 +1750,18 @@ def save_signal_results(
     replace_existing: bool = False,
     backtest_revision: str | None = None,
     store_bars: bool = False,
+    signal_type: Literal["entry", "buy", "sell", "value"] = "entry",
 ) -> dict:
     """Write signal history to DB. Independent of backtest engine.
 
     Use this for signal quality analysis without running a full backtest.
+
+    ``signal_type`` says what the values of ``signal_column`` are. ``entry`` is a strategy's, by the
+    sign of the position each opens, and stores ``exit_signal`` with it. ``buy`` and ``sell`` are a
+    signal on its own: a value above zero is one, the larger the stronger, and zero or NaN none.
+    ``value`` is one that is not yet a rule to buy or to sell, such as an index or a z-score: every
+    value but NaN counts, zero and those below it too, and they are compared from low to high.
+
     When config is provided, stores its execution identity and policies.
     ``store_bars`` also keeps the input bars in ``run_bars``, which the
     console's price charts and signal outcomes read; it needs a ``run_id``.
@@ -1759,8 +1773,18 @@ def save_signal_results(
             f"save_signal_results stores backtest runs; a run_id with mode={mode!r} would "
             "clear rows an engine recorded"
         )
-    symbol_df, signal_series = _extract_signals(df, symbol, signal_column)
-    exit_signal_series = _extract_exit_signals(df, symbol)
+    if signal_type != "entry" and signal_type not in STANDALONE_SIGNALS:
+        raise ValueError(f"signal_type must be entry, buy, sell or value, not {signal_type!r}")
+    symbol_df, signal_series = _extract_signals(
+        df, symbol, signal_column, zeros=signal_type == "value"
+    )
+    exit_signal_series = pd.Series(dtype=float)
+    if signal_type == "entry":
+        exit_signal_series = _extract_exit_signals(df, symbol)
+    elif not np.isfinite(signal_series).all():
+        raise ValueError("a signal's values must be finite")
+    elif signal_type != "value" and (signal_series < 0).any():
+        raise ValueError(f"the values of a {signal_type} signal must not be below zero")
     inputs = _stored_signal_inputs(
         symbol, _extract_signal_inputs(symbol_df), signal_series, exit_signal_series
     )
@@ -1872,7 +1896,7 @@ def save_signal_results(
                         tf,
                         float(val),
                         None,
-                        "entry",
+                        signal_type,
                         inputs.get(ts),
                     )
                     for ts, val in signal_series.items()
@@ -1916,7 +1940,7 @@ def save_signal_results(
                 saved_as,
                 (resolved_subscription,),
                 {symbol: _input_bars(symbol_df)},
-                {"entry": {symbol: signal_series}, "exit": {symbol: exit_signal_series}},
+                {signal_type: {symbol: signal_series}, "exit": {symbol: exit_signal_series}},
             )
     return counts
 

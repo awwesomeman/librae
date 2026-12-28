@@ -226,11 +226,11 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .st-key-librae_signal_chart { min-height: 340px; }
 /* Two answers side by side share their rows, so a finding of any length, a chart and a table stay
    level with the ones beside them. Each column holds the same three parts. */
-:is(.st-key-librae_signal_answers, .st-key-librae_signal_levels, .st-key-librae_signal_slopes) [data-testid="stHorizontalBlock"] { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: var(--space-3) var(--space-6); }
+:is(.st-key-librae_signal_answers, .st-key-librae_signal_strengths) [data-testid="stHorizontalBlock"] { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: var(--space-3) var(--space-6); }
 /* Their tables are wider. */
-:is(.st-key-librae_signal_levels, .st-key-librae_signal_slopes) [data-testid="stHorizontalBlock"] { grid-template-columns: repeat(auto-fit, minmax(min(100%, 510px), 1fr)); }
-:is(.st-key-librae_signal_answers, .st-key-librae_signal_levels, .st-key-librae_signal_slopes) [data-testid="stColumn"] { display: grid; grid-row: span 3; grid-template-rows: subgrid; width: auto; min-width: 0; }
-:is(.st-key-librae_signal_answers, .st-key-librae_signal_levels, .st-key-librae_signal_slopes) [data-testid="stColumn"] > [data-testid="stVerticalBlock"] { display: grid; grid-row: 1 / -1; grid-template: subgrid / minmax(0, 1fr); min-width: 0; }
+.st-key-librae_signal_strengths [data-testid="stHorizontalBlock"] { grid-template-columns: repeat(auto-fit, minmax(min(100%, 510px), 1fr)); }
+:is(.st-key-librae_signal_answers, .st-key-librae_signal_strengths) [data-testid="stColumn"] { display: grid; grid-row: span 3; grid-template-rows: subgrid; width: auto; min-width: 0; }
+:is(.st-key-librae_signal_answers, .st-key-librae_signal_strengths) [data-testid="stColumn"] > [data-testid="stVerticalBlock"] { display: grid; grid-row: 1 / -1; grid-template: subgrid / minmax(0, 1fr); min-width: 0; }
 /* Two charts over time, one above the other, beside or above the table of their figures. */
 .st-key-librae_signal_over_time [data-testid="stHorizontalBlock"] { flex-wrap: wrap; gap: var(--space-3) var(--space-6); }
 .st-key-librae_signal_over_time [data-testid="stColumn"] { flex: 3 1 440px; width: auto; min-width: 0; }

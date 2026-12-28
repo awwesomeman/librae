@@ -209,15 +209,22 @@ def check_choices(cursor: object) -> None:
     ]
     none = found()
     assert (none["positive"], none["negative"]) == ((values > 0).sum(), (values < 0).sum())
+    assert none["recorded"] == len(values) and none["graded"] == is_graded(values, "value", 0)
     # The sells here are all of one size and so are the buys, until one is not.
-    assert not none["graded"] and not is_graded(values)
-    for size in (3.0, float("nan"), 1.0):
-        cursor.execute(
-            "UPDATE signal_events SET signal_value = %s WHERE run_id = %s AND ts = "
-            "(SELECT MAX(ts) FROM signal_events WHERE run_id = %s AND signal_value > 0)",
-            (size, RUN, RUN),
-        )
-        assert found()["graded"] == (size == 3.0)
+    names = {1: "positive_graded", -1: "negative_graded"}
+    for side, name in names.items():
+        assert not none[name] and not is_graded(values, "entry", side)
+        # NaN is above zero to PostgreSQL, so of the sells it only leaves one less to count.
+        usual = float(values[values * side > 0].iloc[0])
+        for size in (2 * usual, float("nan"), usual):
+            cursor.execute(
+                "UPDATE signal_events SET signal_value = %s WHERE run_id = %s AND ts = "
+                "(SELECT MAX(ts) FROM signal_events WHERE run_id = %s "
+                "AND (sign(signal_value) = %s OR signal_value = 'NaN'))",
+                (size, RUN, RUN, side),
+            )
+            row = found()
+            assert row[name] == (size == 2 * usual) and not row[names[-side]]
     assert pd.isna(none["median_held"]) and pd.isna(none["since"])
     assert not (none["long"] or none["short"] or none["rolled"])
     cursor.executemany(

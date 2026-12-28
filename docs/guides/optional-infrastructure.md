@@ -525,6 +525,12 @@ they can label a standalone analysis without a portfolio backtest.
 `store_bars=True` for charts and forward outcomes. Ad-hoc signals saved
 without a run ID are not selectable in the console.
 
+A signal needs no strategy. `save_signal_results(..., signal_type="buy")` or `"sell"` saves one on its
+own, and `"value"` one that does not say which way it goes, such as a volatility index: see
+[the schema](../architecture/database.md#signal-inputs). The page is the same for all of them, but
+for a `value`, where no change is favorable or adverse: MFE and MAE are left out, and its values
+are compared from the lowest to the highest.
+
 **Bars after signal** is how many bars after a signal the page follows price for. It starts at
 the median holding time of the run's closed trades, or `signal_effect.DEFAULT_BARS_AFTER` where
 there are none, and the note after it says which on hover, with how long the bars last. A change counts from the open of the bar after the
@@ -537,8 +543,8 @@ has the next price available as the buy price and the one N periods after it as 
 and [Qlib](https://github.com/microsoft/qlib/blob/main/docs/component/data.rst) labels a day by
 the change from the next day's close to that of the day after. The highest and lowest price on
 the way are those of the N bars and of the open it ends at. The rest of the page is
-in sections, chosen as the Strategy page's are: **Signals**, **Effectiveness** and, for entry signals
-that say how strong they are, **Strength**.
+in sections, chosen as the Strategy page's are: **Signals**, **Effectiveness** and, for signals other
+than exits that say how strong they are, **Strength**.
 
 **Signals** is for checking that signals appear where the strategy means them to. One example
 says nothing about whether they work.
@@ -585,7 +591,8 @@ nearest and names it. The **Signals** section follows each signal for the number
 - **Average price change after a signal**, against the average bar: every bar of the run
   since its first decision, with a signal or without. The line under the title has the average at
   the last bar followed, the average bar's, and the difference of the two with its 95% range: price can rise after a signal and
-  still be lower than after the average bar. The shorter lengths only show the way there, as the more of them are looked at,
+  still be lower than after the average bar. The table also has how often price rose after a signal and after all bars, for a sell too, where less
+  often is what it wants; the range of the difference is on hover. The shorter lengths only show the way there, as the more of them are looked at,
   the likelier one differs by chance. The 95% range widens with the length because price moves
   more over more bars.
 - **Average MFE ÷ average MAE after a signal**: how far price went at most the signals' way (maximum favorable
@@ -620,9 +627,9 @@ that goes up and down names the favorable way. **Over time** is for whether the 
   and pale where it is not. The line under the title counts the periods above zero. A period with too few signals has no bar, is not
   counted, and only says how many it has.
 - The period is the shortest of the three in which at least half of those with any signals, and two
-  or more, have `signal_effect.FEW_SIGNALS` separate ones (`calendar_periods()`), so more
+  or more, have `signal_effect.FEW_SIGNALS` separate ones (`queries.calendar_periods`), so more
   bars after a signal can make it longer. Months and quarters are used up to
-  `calendar_periods.MOST_PERIODS`. The half and that limit are the console's own choices, not conventions.
+  `queries.MOST_PERIODS`. The half and that limit are the console's own choices, not conventions.
   Where not even years qualify, there is no chart and no table by period.
 
 Every range on the page, the shade and the bars' whiskers are a 95% confidence interval of the
@@ -641,39 +648,41 @@ the signals are few for the bars followed; `tests/engine/signal_effect_null.py` 
 signal that means nothing is then called clear. **Over time** divides by the separate signals of
 each period instead: as many as would tell as much if no two shared a bar and all counted alike.
 
-**Strength** is for whether stronger signals were followed by larger price changes. A strategy says
-how strong a signal is with the size of `entry_signal`
-([one line](../architecture/database.md#signal-inputs)); where all buys have one size and all sells
-one, the section is not there. Buys and sells are measured together, from the most negative value to the most positive.
-This is one market followed through time, so its own signals are compared with one
-another. Rank correlations and long-short portfolios across many assets (information
-coefficients, factor deciles) answer another question and are not used. The figures come from
-`librae/core/signal_strength.py`, [stored with a backtest](../architecture/database.md#signal-strength)
-or measured on opening, by the rules and limits of **Effectiveness**.
+**Strength** is for whether stronger signals were followed by larger price changes. How strong a
+signal is, is the size of its value ([one line](../architecture/database.md#signal-inputs)); where
+the chosen signals all have one size, the section is not there. It follows the button for buys or
+sells as the rest of the page does: each may come from a rule of its own, on a scale of its own, so
+a buy is never compared with a sell. Price is not turned around either, so a sell signal that means
+something is followed by a larger fall the stronger it is. This is one market followed through time,
+so its own signals are compared with one another. Rank correlations and long-short portfolios across
+many assets (information coefficients, factor deciles) answer another question and are not used. The
+figures come from `librae/core/signal_strength.py`, [stored with a
+backtest](../architecture/database.md#signal-strength) or measured on opening, by the rules and
+limits of **Effectiveness**.
 
-- **Average price change by signal level**: the signals sorted by value into fifths, or into four or
-  three groups where a fifth has fewer than `signal_effect.FEW_SIGNALS` separate ones. Equal values
-  stay in one group, and values too alike for three groups are not compared. The line under the title compares the highest group with the lowest, and a
-  bar is dark where its difference from the average bar is clear.
-- **Average price change, up minus down signals**, by calendar month, quarter or year: whether the
-  difference between buys and sells lasted. The period is chosen by `calendar_periods()` as in
-  **Over time**, with enough signals each way, but in UTC, as the figures are stored.
-- **Average price change per 1 SD of signal**: the slope of a predictive regression of the change on
-  the strength, for a strength one standard deviation higher, at each number of bars there is a figure for.
-- **Out-of-sample R², added up over time**: at each signal the regression on the windows that had ended by the open of its own
-  bar forecasts the change, and so does their plain average. R² is the share of the average's
-  squared error that the strength takes away, and the line adds it up through time. The first forecast comes
-  after a quarter of the signals and `signal_effect.FEW_SIGNALS` separate windows, the console's own choice.
-  A strength that means nothing is expected to end a little below zero, as estimating a slope that is not there adds
-  noise ([Clark and West](https://www.kansascityfed.org/documents/5368/pdf-RWP05-05.pdf), 2005 working paper, section 2).
-  So only a range above zero is marked. Their adjusted statistic, a one-sided test for this, is not
-  computed: whether the strength tells anything is for the range of the slope.
-  The table also has how often price went the way the signals pointed, against how often it would have
-  by chance, without the times it ended level.
+- **Average price change by signal strength**: the signals sorted into fifths, or into four or three
+  groups where a fifth has fewer than `signal_effect.FEW_SIGNALS` separate ones. Equal ones stay in
+  one group, and those too alike for three groups are not compared. The line under the title
+  compares the strongest group with the weakest, and a bar is dark where its difference from the
+  average bar is clear.
+- **Average price change per 1 SD of strength**: the slope of a predictive regression of the change
+  on the strength, for one a standard deviation higher, at each number of bars there is a figure
+  for.
+- **Out-of-sample R², added up over time**: at each signal the regression on the windows that had
+  ended by the open of its own bar forecasts the change, and so does their plain average. R² is the
+  share of the average's squared error that the strength takes away, and the line adds it up through
+  time, so it also shows whether the strength helped all along or only for a while. The first
+  forecast comes after a quarter of the signals and `signal_effect.FEW_SIGNALS` separate windows,
+  the console's own choice. A strength that means nothing is expected to end a little below zero, as
+  estimating a slope that is not there adds noise ([Clark and
+  West](https://www.kansascityfed.org/documents/5368/pdf-RWP05-05.pdf), 2005 working paper, section
+  2). So only a range above zero is marked. Their adjusted statistic, a one-sided test for this, is
+  not computed: whether the strength tells anything is for the range of the slope.
 
-Signals that all go one way have only the last two: there is no other way to compare with. Nothing is
-shown under `signal_strength.FEWEST_SIGNALS` separate signals, enough for three groups. The ranges are
-Newey and West's as above; `tests/engine/signal_strength_null.py` counts how often a strength
+For a `value` the three say value instead of strength: bars that go up from left to right, and a
+slope above zero, say that price rose more after higher values, and the other way about. Nothing is
+shown under `signal_strength.FEWEST_SIGNALS` separate signals, enough for three groups. The ranges
+are Newey and West's as above; `tests/engine/signal_strength_null.py` counts how often a strength
 that means nothing is called clear, and how well one that means something is found.
 
 A figure is shown from `signal_effect.FEW_SIGNALS` separate signals on (`effective` in `SignalEffect`),

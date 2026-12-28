@@ -12,7 +12,6 @@ import pandas as pd
 import pytest
 from librae import compute_signal_outcomes
 from librae.console import queries
-from librae.core.calendar_periods import Periods, calendar_periods
 from librae.core.metrics import compute_trade_lifecycle_outcomes
 from librae.core.signal_effect import (
     bars_after,
@@ -1018,13 +1017,13 @@ def test_a_horizon_in_time_is_trading_time_where_the_market_closes(
     assert queries.horizon_time(bars, timeframe, calendar_id) == text
 
 
-def _counted(observed: object) -> Callable[[Periods], np.ndarray]:
+def _counted(observed: object) -> Callable[[queries.Periods], np.ndarray]:
     """How many of the times ``observed`` each of some periods has."""
     return lambda periods: np.bincount(periods.of(observed), minlength=len(periods.labels))
 
 
 def _periods(first: str, last: str, *observed: pd.DatetimeIndex) -> tuple[str, list[str]]:
-    found = calendar_periods(
+    found = queries.calendar_periods(
         *(pd.Timestamp(ts, tz="UTC") for ts in (first, last)),
         "UTC",
         _counted(pd.DatetimeIndex(np.concatenate(observed), tz="UTC")),
@@ -1070,7 +1069,7 @@ def test_a_period_starts_at_midnight_where_the_reader_is(zone) -> None:
     """Havana sets its clocks back at midnight, onto the hour that ends the day before."""
     first, last = (pd.Timestamp(ts, tz="UTC") for ts in ("2026-06-10", "2026-12-20"))
     days = pd.date_range(first, last, freq="h")
-    periods = calendar_periods(first, last, zone, _counted(days), 30)
+    periods = queries.calendar_periods(first, last, zone, _counted(days), 30)
     local = periods.edges.tz_convert(zone)
     assert local.strftime("%Y-%m").tolist() == [*periods.labels, "2027-01"]
     assert set(local.hour) == {0}

@@ -69,6 +69,8 @@ def symbol_facts(bars: pd.DataFrame, since: pd.Timestamp | None) -> dict[str, ob
     """What ``SIGNAL_SYMBOLS`` tells of a symbol whose run closed no trades, by column."""
     return {
         "graded": False,
+        "positive_graded": False,
+        "negative_graded": False,
         "rolled": False,
         "median_held": None,
         "long": False,

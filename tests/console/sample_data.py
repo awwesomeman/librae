@@ -1211,6 +1211,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
             {
                 "signal_type": ["entry"],
                 "symbol": ["BTCUSDT"],
+                "recorded": [len(times[10::3])],
                 "positive": [len(times[10::3])],
                 "negative": [0],
                 **signal_reference.symbol_facts(

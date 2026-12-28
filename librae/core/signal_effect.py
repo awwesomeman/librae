@@ -46,6 +46,9 @@ _FEWEST = 4
 WINDOWS_BEFORE = 30
 # Below this many separate signals an average says little: the usual rule of thumb for a mean.
 FEW_SIGNALS = 30
+# The types of a signal that is saved on its own, with no strategy to trade it, and whether each
+# sells: a ``value`` is not yet a rule to buy or to sell, so it says neither.
+STANDALONE_SIGNALS = {"buy": False, "sell": True, "value": None}
 # How many bars after a signal are the usual ones where no closed trade says how long a run holds.
 DEFAULT_BARS_AFTER = 24
 # How many times as long as the run usually holds price is followed for: long enough to see whether
@@ -103,11 +106,11 @@ class SignalEffect:
     signal's. For the signals, and with ``all_`` before the name for every bar with a signal or
     without: the ``count`` of windows, the average ``change``, the share that ``rises``, the average
     maximum favorable and adverse excursion ``mfe`` and ``mae``, and ``edge``, the one over the
-    other. ``change_error`` and ``edge_error`` are half the 95% interval of the signals' ``change``
-    and ``edge`` less every bar's. ``effective`` is how many windows that share no bar the averages
-    are as sure as, of those with a signal or of those without, whichever are fewer
-    (``_effective``): with few, neither interval is to be relied on. Where every bar has a signal
-    there is no difference, and both are of the signals' own averages.
+    other. ``change_error``, ``rises_error`` and ``edge_error`` are half the 95% interval of the
+    signals' ``change``, ``rises`` and ``edge`` less every bar's. ``effective`` is how many windows
+    that share no bar the averages are as sure as, of those with a signal or of those without,
+    whichever are fewer (``_effective``): with few, no interval is to be relied on. Where every bar
+    has a signal there is no difference, and they are of the signals' own averages.
 
     ``at`` has what else there is to know at some of those numbers of bars.
     """
@@ -175,7 +178,7 @@ def measure_signal_effect(
 ) -> SignalEffect:
     """Measure the signals ``fired`` on some of one symbol's ``bars``, some ``lengths`` of bars later.
 
-    Beside the bars it needs about 50 bytes for each of them, and 55 more for each signal.
+    Beside the bars it needs about 60 bytes for each of them, and 55 more for each signal.
 
     Args:
         bars: ``ts``, the start of each bar, ``open``, ``high`` and ``low``, oldest first.
@@ -210,7 +213,7 @@ def measure_signal_effect(
     others[starts[starts < count]] = False
     # The highest and the lowest price so far of the window that starts at each bar.
     windows = _Windows(price, high.copy(), low.copy(), kept, sells=sells)
-    space = np.empty((2, count + 1))
+    space = np.empty((3, count + 1))
     rows, found = [], {}
     for before, k in zip([1, *lengths], lengths, strict=False):
         windows.reach(before, k)
@@ -225,16 +228,17 @@ def measure_signal_effect(
         ours, every = windows.averages(at)
         reach = _WINDOWS_WEIGHED * k
         effective, observed = _effective_of_both(at, others[:size], (k, reach))
-        errors = (np.nan, np.nan)
+        errors = (np.nan, np.nan, np.nan)
         if observed >= _FEWEST:
             sums = space[:, : size + 1]
             windows.add_influences(at, ours, every, sums)
             errors = (_half_width(each, reach, observed) for each in sums)
-        change_error, edge_error = errors
+        change_error, rises_error, edge_error = errors
         rows.append(
             {
                 **ours,
                 "change_error": change_error,
+                "rises_error": rises_error,
                 "edge_error": edge_error,
                 "effective": effective,
                 **{f"all_{name}": value for name, value in every.items()},
@@ -331,7 +335,7 @@ class _Windows:
         self, at: np.ndarray, ours: dict[str, float], every: dict[str, float], sums: np.ndarray
     ) -> None:
         """Add up each bar's influence on what the averages ``at`` some bars differ by from every
-        bar's, in ``change`` and in ``edge``: the two rows of ``sums`` have it up to each bar.
+        bar's, in ``change``, ``rises`` and ``edge``: the rows of ``sums`` have it up to each bar.
         Where they are every bar's themselves it is the influence on those averages."""
         sums[:, 0] = 0
         weights = [
@@ -347,18 +351,19 @@ class _Windows:
             out = ~self.kept[block]
             to = slice(block.start + 1, block.stop + 1)
             terms = term[: len(moved)]
-            np.subtract(every["change"], moved, out=terms)
-            terms *= one_change
-            terms[out] = 0
-            terms[here] += (moved[here] - ours["change"]) * our_change
-            terms[0] += sums[0, block.start]
-            np.cumsum(terms, out=sums[0, to])
+            for total, name, value in ((sums[0], "change", moved), (sums[1], "rises", moved > 0)):
+                np.subtract(every[name], value, out=terms)
+                terms *= one_change
+                terms[out] = 0
+                terms[here] += (value[here] - ours[name]) * our_change
+                terms[0] += total[block.start]
+                np.cumsum(terms, out=total[to])
             np.multiply(mae, edge, out=terms)
             terms -= mfe
             terms *= one_ratio
             terms[here] += (mfe[here] - our_edge * mae[here]) * our_ratio
-            terms[0] += sums[1, block.start]
-            np.cumsum(terms, out=sums[1, to])
+            terms[0] += sums[2, block.start]
+            np.cumsum(terms, out=sums[2, to])
 
 
 def _averages(sums: np.ndarray, count: int) -> dict[str, float]:
@@ -646,7 +651,10 @@ def signal_sides(
     A signal's sign is the side of the position it opens or closes. A type without a negative
     value may not use the sign, so the sides the run traded, ``long`` and ``short``, say which way
     it goes. With both traded its signals cannot be told apart, and with none it is not known.
+    One of ``STANDALONE_SIGNALS`` says so itself, whatever its values.
     """
+    if signal_type in STANDALONE_SIGNALS:
+        return [(0, STANDALONE_SIGNALS[signal_type])]
     opens = signal_type == "entry"
     if negative:
         found = [side for side, count in ((1, positive), (-1, negative)) if count]

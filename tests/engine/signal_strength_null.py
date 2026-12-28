@@ -1,8 +1,8 @@
 """How often the signal strength's 95% intervals call a strength that means nothing a clear one, and
 how well they find one that does.
 
-``uv run python -m tests.engine.signal_strength_null`` prints, for each kind of strength and number
-of bars later, the share of runs in which each interval leaves out zero, 5% where it is right, and
+``uv run python -m tests.engine.signal_strength_null`` prints, for each kind of strength, side and
+number of bars later, the share of runs in which each interval leaves out zero, 5% where it is right, and
 the share without one, ``none``. ``--worth`` gives the strength that much of a bar's typical move:
 ``slope`` is then how often the interval of one bar later leaves out the true slope, and ``found``
 the average estimate over the true one. That of more bars depends on how long the strength lasts.
@@ -13,7 +13,7 @@ from __future__ import annotations
 import argparse
 import sys
 from concurrent.futures import ProcessPoolExecutor
-from itertools import repeat
+from itertools import product, repeat
 
 import numpy as np
 import pandas as pd
@@ -73,6 +73,8 @@ KINDS = {
     "few, 120": _few,
 }
 
+SIDES = {0: "all", 1: "buys", -1: "sells"}
+
 
 def priced(moves: np.ndarray) -> pd.DataFrame:
     """Hourly bars whose opens go so far from one to the next, the first from the open of 100."""
@@ -80,13 +82,19 @@ def priced(moves: np.ndarray) -> pd.DataFrame:
     return pd.DataFrame({"ts": ts, "open": 100 * np.exp(np.r_[0, np.cumsum(moves[:-1])])})
 
 
-def one_run(kind: str, seed: int, worth: float = 0.0) -> pd.DataFrame:
-    """Whether each interval leaves out zero, or for ``slope`` the true one."""
+def one_run(kind: str, side: int, seed: int, worth: float = 0.0) -> pd.DataFrame:
+    """Whether each interval leaves out zero, or for ``slope`` the true one.
+
+    Of a ``side``, the strength is how far above zero the values are, or how far below: as the buys
+    of a run are compared, or its sells. 0 takes them all as they are, of either sign.
+    """
     rng = np.random.default_rng([list(KINDS).index(kind), seed])
     volatile = np.exp(persistent(rng, 0.95) / 2.5)
     # From each bar's open to the next one's.
     moves = rng.normal(0, 1, BARS) * MOVE * volatile
     strength = KINDS[kind](rng, moves)
+    if side:
+        strength = np.where(strength * side > 0, np.abs(strength), np.nan)
     # Known when its bar closes, so it can only show in the bars after.
     moves[1:] += worth * MOVE * np.nan_to_num(strength[:-1])
     bars, known = priced(moves), np.flatnonzero(~np.isnan(strength))
@@ -94,17 +102,14 @@ def one_run(kind: str, seed: int, worth: float = 0.0) -> pd.DataFrame:
     rows = {}
     for k, at in measure_signal_strength(bars, fired, strength[known], none, LATER).items():
         true = 0.0 if not worth else worth * MOVE * at.spread if k == 1 else np.nan
-        levels, periods = at.levels, at.periods
+        levels = at.levels
         ends = levels["change"].iloc[-1] - levels["change"].iloc[0] if len(levels) else np.nan
-        enough = periods[periods["separate"] >= 30]
         rows[k] = {
             "slope": np.nan if np.isnan(true) else abs(at.slope - true) > at.slope_error,
             "ends": abs(ends) > at.ends_error,
-            "direction": abs(at.hit - at.chance) > at.hit_error,
             "R2 above": at.r2 > at.r2_error,
             "R2 below": -at.r2 > at.r2_error,
-            "a period": (enough["difference"].abs() > enough["error"]).mean(),
-            "none": pd.isna([at.slope_error, at.ends_error, at.hit_error, at.r2_error]).any(),
+            "none": pd.isna([at.slope_error, at.ends_error, at.r2_error]).any(),
             "found": at.slope / true if true else np.nan,
             "R2": at.r2,
         }
@@ -112,10 +117,16 @@ def one_run(kind: str, seed: int, worth: float = 0.0) -> pd.DataFrame:
 
 
 def rates(
-    kind: str, runs: int, worth: float = 0.0, pool: ProcessPoolExecutor | None = None
+    kind: str,
+    side: int,
+    runs: int,
+    worth: float = 0.0,
+    pool: ProcessPoolExecutor | None = None,
 ) -> pd.DataFrame:
     """The averages of so many ``runs``, by the number of bars later."""
-    each = (pool.map if pool else map)(one_run, repeat(kind), range(runs), repeat(worth))
+    each = (pool.map if pool else map)(
+        one_run, repeat(kind), repeat(side), range(runs), repeat(worth)
+    )
     return pd.concat(each).groupby(level=0).mean()
 
 
@@ -125,7 +136,12 @@ def main() -> int:
     parser.add_argument("--worth", type=float, default=0.0)
     asked = parser.parse_args()
     with ProcessPoolExecutor(2) as pool:
-        table = pd.concat({kind: rates(kind, asked.runs, asked.worth, pool) for kind in KINDS})
+        table = pd.concat(
+            {
+                (kind, name): rates(kind, side, asked.runs, asked.worth, pool)
+                for kind, (side, name) in product(KINDS, SIDES.items())
+            }
+        )
     plain = {"found": "{:.2f}".format, "R2": "{:+.3%}".format}
     shares = dict.fromkeys(table.columns.difference([*plain]), "{:.1%}".format)
     print(table.to_string(formatters={**shares, **plain}))
