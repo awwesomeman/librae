@@ -36,9 +36,9 @@ def a_market(
     return bars, places, np.where(strength == 0, 0.001, strength)
 
 
-def measured(bars, places, strength, changes=NO_CHANGES, lengths=(1,)):
+def measured(bars, places, strength, changes=NO_CHANGES, lengths=(1,), **how):
     fired = pd.DatetimeIndex(bars["ts"].iloc[places])
-    return measure_signal_strength(bars, fired, strength, changes, lengths)
+    return measure_signal_strength(bars, fired, strength, changes, lengths, **how)
 
 
 @pytest.mark.parametrize("k", [1, 6])
@@ -95,11 +95,12 @@ def test_every_figure_is_that_of_a_loop_over_windows(k) -> None:
     assert found.ends_error == pytest.approx(error(at, ends, observed))
 
 
-@pytest.mark.parametrize("k", [1, 6])
-def test_how_far_price_ranged_is_that_of_a_loop_over_windows(k) -> None:
+@pytest.mark.parametrize(("k", "count", "reach"), [(1, 2_000, 100), (6, 2_000, 99), (1, 600, 32)])
+def test_how_far_price_ranged_is_that_of_a_loop_over_windows(k, count, reach) -> None:
     """From the open after the signal up to the open the window ends at, that one included."""
-    bars, places, strength = a_market()
-    found = measured(bars, places, strength, CHANGES, (2, k) if k > 2 else (k,))[k]
+    bars, places, strength = a_market(count)
+    lengths = (2, k) if k > 2 else (k,)
+    found = measured(bars, places, strength, CHANGES, lengths, ranges=True)[k]
     opens, highs, lows = (bars[name].to_numpy() for name in ("open", "high", "low"))
     ranged = np.full(len(bars), np.nan)  # by the bar before the window
     for place in range(len(bars)):
@@ -115,12 +116,14 @@ def test_how_far_price_ranged_is_that_of_a_loop_over_windows(k) -> None:
     means = [y[groups == n].mean() for n in range(len(found.levels))]
     np.testing.assert_allclose(found.levels["range"], means)
 
+    assert len(means) == 5
     own = [np.where(groups == n, (y - means[n]) / (groups == n).sum(), 0) for n in range(5)]
     placed = np.zeros(len(bars))
     np.add.at(placed, at, own[-1] - own[0])
-    # Over more bars than the change's: the ranges of a volatile stretch are alike.
-    reach = round(1.3 * np.isfinite(ranged[:-1]).sum() ** 0.5)
-    assert reach > 3 * k
+    # Over more bars than the change's: the ranges of volatile times are alike. It is a twentieth
+    # of the windows, or in a short run 1.3 times their root.
+    kept = np.isfinite(ranged[:-1]).sum()
+    assert reach == round(max(kept / 20, 1.3 * kept**0.5)) > 3 * k
     observed = min(effective(at[groups == n], reach) for n in (0, 4))
     assert found.ends_range_error == pytest.approx(half_width(placed, reach, observed), rel=1e-6)
     # Each group's is of its difference from every window's.
@@ -128,9 +131,30 @@ def test_how_far_price_ranged_is_that_of_a_loop_over_windows(k) -> None:
     terms = np.zeros(len(bars))
     terms[known] = (ranged[known].mean() - ranged[known]) / len(known)
     np.add.at(terms, at, own[2])
-    # As if there were any number of windows so far apart; there are some thirty.
+    # Wider than if there were any number of windows so far apart: there are some twenty.
     least = half_width(terms, reach, 1e9)
-    assert least < found.levels["range_error"][2] < 1.1 * least
+    assert 1.05 * least < found.levels["range_error"][2] < 1.2 * least
+
+
+def test_how_far_price_ranged_is_measured_only_where_it_is_asked_for() -> None:
+    """Of a value that says no way, and not of signals to buy or to sell. The rest is the same."""
+    bars, places, strength = a_market()
+    signals = pd.DataFrame({"ts": bars["ts"].iloc[places], "signal_value": np.abs(strength)})
+    of_run = {"since": None, "contract_changes": NO_CHANGES, "median_held": None}
+    value, *others = (
+        measure_run_strength(bars, signals, kind, 0, **of_run)[24]
+        for kind in ("value", "buy", "sell", "entry")
+    )
+    ranges = ["range", "range_error"]
+    assert np.isfinite([value.usual_range, value.ends_range_error]).all()
+    assert value.levels[ranges].notna().all(axis=None)
+    for at in others:
+        assert np.isnan([at.usual_range, at.ends_range_error]).all()
+        assert at.levels[ranges].isna().all(axis=None) and len(at.levels) == 5
+        pd.testing.assert_frame_equal(
+            at.levels.drop(columns=ranges), value.levels.drop(columns=ranges)
+        )
+        assert (at.slope, at.ends_error, at.r2) == (value.slope, value.ends_error, value.r2)
 
 
 def test_a_forecast_does_not_change_with_what_comes_later() -> None:
@@ -343,6 +367,15 @@ def test_a_strength_that_means_nothing_is_seldom_called_clear(kind, side) -> Non
     """The rate is 5% where the interval is right. ``signal_strength_null`` has the exact ones."""
     rates = signal_strength_null.rates(kind, side, 100)
     assert rates.loc[[1, 20], ["slope", "ends", "range", "R2 above"]].max().max() <= 0.15
+
+
+def test_calm_and_volatile_times_that_last_for_days_do_not_make_a_value_look_worth_anything() -> (
+    None
+):
+    """Weighed over no more bars than their root, the range is called clear in one run of six."""
+    rates = signal_strength_null.rates("lasts for days, as volatility", 0, 200)
+    assert rates.loc[[1, 20, 60], "range"].max() <= 0.12
+    assert rates["none"].max() == 0
 
 
 def test_a_strength_with_an_effect_is_found_at_its_size() -> None:

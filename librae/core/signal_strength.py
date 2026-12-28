@@ -45,10 +45,16 @@ _LEARNED_FROM = 0.25
 _MOST_POINTS = 500
 # The bars the Bartlett weights reach over, in windows, as in ``signal_effect``.
 _WINDOWS_WEIGHED = 3
-# Those of how far price ranged reach over this many times the root of the number of bars where
-# that is more. A price change tells nothing of the next, but a volatile stretch lasts far beyond a
-# window, so the ranges in it are alike. The rule and its 1.3 are Lazarus, Lewis, Stock and
-# Watson's (2018, "HAR Inference: Recommendations for Practice").
+# Those of how far price ranged reach further where the run is long, as a price change tells nothing
+# of the next, but volatile times last for days however short a bar is, and the ranges in them are
+# alike. They reach over this part of all bars, which is our own choice and holds the intervals near
+# 95% where ``signal_strength_null`` has volatility and the strength last for days. A fixed part
+# leaves few stretches to tell the spread by, so the interval has to be wider for it (Kiefer and
+# Vogelsang, 2005): it is, by the Student's t of as many observations as there are stretches.
+_PART_WEIGHED = 1 / 20
+# In a short run they reach over this many times the root of the number of bars, which is then
+# more. The rule and its 1.3 are Lazarus, Lewis, Stock and Watson's (2018, "HAR Inference:
+# Recommendations for Practice").
 _ROOT_WEIGHED = 1.3
 
 
@@ -70,8 +76,8 @@ class StrengthAt:
     strength it goes ``up_to``, the average ``change`` and the ``error`` of its difference from
     ``usual``, every bar's. ``ends_error`` is that of the difference between its last row and its
     first. ``range`` is how far the highest price in the window was above the lowest, on average,
-    with a ``range_error``, ``usual_range`` and ``ends_range_error`` as the change has. ``levels``
-    is empty where a group would have too few signals.
+    with a ``range_error``, ``usual_range`` and ``ends_range_error`` as the change has, all NaN
+    where it was not asked for. ``levels`` is empty where a group would have too few signals.
     """
 
     count: int
@@ -128,7 +134,8 @@ def measure_run_strength(
 
     Buys are compared with buys and sells with sells, as each may come from a rule of its own, on
     a scale of its own. A stronger sell is one of a larger value, so what it is worth shows in a
-    price that falls more.
+    price that falls more. How far price ranged is measured of a ``value`` alone, which may say how
+    much price will move and not which way.
     """
     strength = _strength_of(signals["signal_value"], signal_type, side)
     signals, strength = signals[strength.notna()], strength[strength.notna()]
@@ -142,7 +149,8 @@ def measure_run_strength(
     if since is not None and not pd.isna(since):
         bars = bars.iloc[pd.DatetimeIndex(bars["ts"]).searchsorted(since) :]
     _, lengths = lengths_after(median_held, len(bars))
-    return measure_signal_strength(bars, fired, strength, contract_changes, lengths)
+    ranges = signal_type == "value"
+    return measure_signal_strength(bars, fired, strength, contract_changes, lengths, ranges=ranges)
 
 
 def measure_signal_strength(
@@ -151,26 +159,31 @@ def measure_signal_strength(
     strength: np.ndarray,
     contract_changes: pd.DatetimeIndex,
     lengths: Sequence[int],
+    *,
+    ranges: bool = False,
 ) -> dict[int, StrengthAt]:
-    """Measure the signals ``fired`` on some of one symbol's ``bars``, each of a ``strength``.
+    """Measure the signals ``fired`` on some of one symbol's ``bars``, each of a ``strength``, and
+    with ``ranges`` how far price ranged after them too.
 
     ``bars``, ``fired`` and ``contract_changes`` are as for ``measure_signal_effect``. A strength
     can be any number, below zero too, as of a factor that is not yet a rule to buy or to sell:
     the figures say how the change goes with it, whichever way that is. Raises ``ValueError`` for
     what that refuses, and for a strength that is not finite.
     """
-    starts, (price, high, low) = _window_starts(bars, fired, ("open", "high", "low"))
+    columns = ("open", "high", "low") if ranges else ("open",)
+    starts, (price, *extremes) = _window_starts(bars, fired, columns)
     ts = pd.DatetimeIndex(bars["ts"])
     if len(strength) != len(fired) or not np.isfinite(strength).all():
         raise ValueError("every signal must have a strength")
     rolls = ts.searchsorted(contract_changes)
     space = np.empty(len(ts) + 1)
-    # The highest and the lowest price so far of the window that starts at each bar.
-    every = np.ones(len(ts), dtype=bool)
-    prices = signal_effect._Windows(price, high.copy(), low.copy(), every, sells=False)
+    if ranges:
+        # The highest and the lowest price so far of the window that starts at each bar.
+        every = np.ones(len(ts), dtype=bool)
+        high, low = (each.copy() for each in extremes)
+        prices = signal_effect._Windows(price, high, low, every, sells=False)
     found = {}
     for before, k in zip([1, *lengths], lengths, strict=False):
-        prices.reach(before, k)
         size = max(len(ts) - k, 0)
         kept = np.ones(size, dtype=bool)
         kept[:1] = False  # no signal is known before the first bar
@@ -179,10 +192,13 @@ def measure_signal_strength(
         moved = np.zeros(size)
         np.divide(price[k:], price[:size], out=moved, where=kept)
         moved[kept] -= 1
-        # With the open the window ends at, as the change is of.
-        ranged = np.maximum(prices.highest[:size], price[k:])
-        ranged -= np.minimum(prices.lowest[:size], price[k:])
-        ranged /= price[:size]
+        ranged = None
+        if ranges:
+            prices.reach(before, k)
+            # With the open the window ends at, as the change is of.
+            ranged = np.maximum(prices.highest[:size], price[k:])
+            ranged -= np.minimum(prices.lowest[:size], price[k:])
+            ranged /= price[:size]
         whole = starts < size
         whole[whole] = kept[starts[whole]]
         at, ours = starts[whole], strength[whole]
@@ -193,12 +209,12 @@ def measure_signal_strength(
 @dataclass(frozen=True)
 class _Windows:
     """The windows of ``k`` bars of a run: by the bar each starts at, how far price ``moved`` in it,
-    how far it ``ranged`` and whether it is ``kept``, and those after the signals, ``at`` some of
-    them."""
+    how far it ``ranged``, where that was asked for, and whether it is ``kept``, and those after the
+    signals, ``at`` some of them."""
 
     ts: pd.DatetimeIndex
     moved: np.ndarray
-    ranged: np.ndarray
+    ranged: np.ndarray | None
     kept: np.ndarray
     at: np.ndarray
     strength: np.ndarray
@@ -213,7 +229,7 @@ class _Windows:
         r2, r2_error, gained = self._out_of_sample(x, y)
         levels, ends_error, ends_range_error = self._levels(x) if some else _NO_LEVELS
         usual, usual_range = (
-            float(each[self.kept].mean()) if self.kept.any() else np.nan
+            float(each[self.kept].mean()) if each is not None and self.kept.any() else np.nan
             for each in (self.moved, self.ranged)
         )
         return StrengthAt(
@@ -274,19 +290,14 @@ class _Windows:
                 break
         else:
             return _NO_LEVELS
-        lasts = round(_ROOT_WEIGHED * math.sqrt(np.count_nonzero(self.kept)))
-        reaches = (self._reach, max(self._reach, lasts))
-        observed = []
-        for part in parts:
-            others = self.kept.copy()
-            others[self.at[part]] = False
-            observed.append(_effective_of_both(self.at[part], others, reaches))
-        (change, error, ends_error), (ranged, range_error, ends_range_error) = (
-            self._by_group(values, parts, reach, worth)
-            for values, reach, worth in zip(
-                (self.moved, self.ranged), reaches, zip(*observed, strict=True), strict=True
+        change, error, ends_error = self._by_group(self.moved, parts, self._reach)
+        ranged = range_error = ends_range_error = np.nan
+        if self.ranged is not None:
+            kept = np.count_nonzero(self.kept)
+            lasts = round(max(_ROOT_WEIGHED * math.sqrt(kept), _PART_WEIGHED * kept))
+            ranged, range_error, ends_range_error = self._by_group(
+                self.ranged, parts, max(self._reach, lasts)
             )
-        )
         levels = {
             "up_to": [*cuts, np.nan],
             "change": change,
@@ -297,27 +308,27 @@ class _Windows:
         return pd.DataFrame(levels), ends_error, ends_range_error
 
     def _by_group(
-        self,
-        values: np.ndarray,
-        parts: list[np.ndarray],
-        reach: int,
-        observed: tuple[float, ...],
+        self, values: np.ndarray, parts: list[np.ndarray], reach: int
     ) -> tuple[list[float], list[float], float]:
-        """The average of the windows' ``values`` in each of the ``parts`` of the signals, which
-        are worth so many ``observed`` ones ``reach`` bars apart; the error of its difference from
-        the average of every window; and that of the last part less the first."""
+        """The average of the windows' ``values`` in each of the ``parts`` of the signals; the
+        error of its difference from the average of every window; and that of the last part less
+        the first. The errors are weighed over ``reach`` bars, and of as many observations as there
+        are windows so far apart."""
         every = np.flatnonzero(self.kept)
         terms = np.zeros(len(self.kept))
         terms[every] = (values[every].mean() - values[every]) / len(every)
-        averages, errors, own = [], [], []
-        for part, worth in zip(parts, observed, strict=True):
+        averages, errors, own, observed = [], [], [], []
+        for part in parts:
             at = self.at[part]
+            others = self.kept.copy()
+            others[at] = False
+            observed += _effective_of_both(at, others, (reach,))
             average = values[at].mean()
             own.append((values[at] - average) / len(part))
             influence = terms.copy()
             influence[at] += own[-1]
             averages.append(average)
-            errors.append(self._error(every, influence[every], reach, worth))
+            errors.append(self._error(every, influence[every], reach, observed[-1]))
         ends = np.r_[parts[0], parts[-1]]
         order = ends.argsort()
         ends_error = self._error(

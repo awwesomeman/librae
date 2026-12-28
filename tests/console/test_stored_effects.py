@@ -17,6 +17,7 @@ import pytest
 from librae.backtest.engine import Backtest
 from librae.console import queries
 from librae.core.cost_model import CostModel
+from librae.core.signal_strength import measure_run_strength
 from librae.db import signal_effects, timescale_writer
 from librae.db.signal_effects import load_signal_effect, write_signal_effects
 from librae.db.signal_strength import load_signal_strength, write_signal_strength
@@ -221,6 +222,31 @@ def test_the_strength_that_is_stored_is_read_back_as_it_was(database) -> None:
         for which, by_bars in strength.items():
             assert_same_strength(load_signal_strength(RUNS[0], *which, database), by_bars)
             assert by_bars[1].gained.empty == by_bars[1].levels.empty == (signals is last)
+
+
+def test_how_far_price_ranged_is_stored_of_a_value_and_missing_of_the_others(database) -> None:
+    rng = np.random.default_rng(8)
+    bars = some_bars(pd.date_range("2026-01-01", periods=2_000, freq="h", tz="UTC"), rng)
+    signals = pd.DataFrame({"ts": bars.index, "signal_value": rng.uniform(1, 2, len(bars))})
+    bars = bars.rename_axis("ts").reset_index()
+    how = {"since": None, "contract_changes": bars["ts"].dt.tz_convert("UTC")[:0]}
+    columns = ("usual_range", "ends_range_error", "level_range", "level_range_error")
+    for kind in ("value", "buy"):
+        strength = measure_run_strength(bars, signals, kind, 0, **how, median_held=None)
+        if kind == "value":
+            # One group's range is not known, and no group's.
+            for k, unknown in ((1, slice(1)), (6, slice(None))):
+                levels = strength[k].levels.copy()
+                levels.loc[levels.index[unknown], "range_error"] = np.nan
+                strength[k] = replace(strength[k], levels=levels)
+        write_signal_strength(MagicMock(), kind, {(SYMBOL, kind, 0): strength})
+        assert_same_strength(load_signal_strength(kind, SYMBOL, kind, 0, database), strength)
+        rows = [row for row in database.tables["signal_strength"] if row["run_id"] == kind]
+        assert rows and rows[0]["level_change"]
+        for row in rows:
+            missing = {name for name in columns if row[name] is None}
+            some = {"level_range_error"} if row["bars_after"] == 6 else set()
+            assert missing == (set(columns) if kind == "buy" else some)
 
 
 def test_signals_that_only_fired_as_the_run_warmed_up_can_be_stored(database) -> None:

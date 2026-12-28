@@ -681,10 +681,14 @@ The range of the slope comes out somewhat narrow. In
 called clear, that is mostly 4 to 9% of runs rather than 5%, and about 10% at worst, over long
 windows with few separate signals. So a slope that is only just clear says little. The standard
 error is too small mainly where the strength lasts from bar to bar while the windows overlap;
-volatility that comes in clusters adds to it where the strength is made from past prices. How far
-price ranges lasts longer than any window, as volatile days follow one another, so its errors are
-weighed over more bars (`signal_strength._ROOT_WEIGHED`): with the change's own weights a value that
-means nothing was called clear in up to a third of runs, and with these in 2 to 9%.
+volatility that comes in clusters adds to it where the strength is made from past prices.
+
+How far price ranges stays alike for days, as calm and volatile times last, so its errors are
+weighed over a twentieth of the run (`signal_strength._PART_WEIGHED`), and its 95% range is wider
+for the few such parts there are. Weighed over 1.3 times the root of the number of bars, a value
+that means nothing was called clear in 16 to 50% of simulated runs of one to three years where it
+and the volatility last for days; now it is in 1 to 8%, and in 9 to 14% of runs of three to six
+months. The price is that a value has to say more of the range before it is clear.
 
 A figure is shown from `signal_effect.FEW_SIGNALS` separate signals on (`effective` in `SignalEffect`),
 the common rule of thumb for an average; with fewer the page says so and gives no figure or chart,

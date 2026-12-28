@@ -5144,7 +5144,7 @@ def test_the_strength_shown_is_that_of_the_chosen_side_alone(label, side, monkey
     assert f"{way} after stronger signals" in per_sd.about
 
     (chosen,) = [row for row in r2.rows if row[0].startswith("24 bars")]
-    assert (r2.value, r2.of, r2.facts) == (chosen[1], "vs no signal", {"95% range": chosen[2]})
+    assert (r2.value, r2.of, r2.facts) == (chosen[1], "vs average so far", {"95% range": chosen[2]})
     assert _values(gained["data"][0]["y"])[-1] == pytest.approx(at.r2)
     marked = [
         any(note["text"] == "↓ Lower is favorable" for note in chart["layout"]["annotations"])
@@ -5216,6 +5216,8 @@ def test_values_without_a_way_are_compared_from_low_to_high(monkeypatch) -> None
     # How far price ranged has no sign, and says so.
     assert not any(row[2].startswith("+") for row in spread.rows[:-1])
     assert "how much price moved, not which way" in spread.about
+    lasts = "calm and volatile times last for days"
+    assert lasts in spread.table and lasts not in levels.table
     shown = [_page_text(app)]
     for label in ("1 SD", "R²"):
         _show(app, "by", label)

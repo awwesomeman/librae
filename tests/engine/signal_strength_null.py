@@ -46,6 +46,11 @@ def _very_lasting(rng: np.random.Generator, moves: np.ndarray) -> np.ndarray:
     return persistent(rng, 0.997)
 
 
+def _of_days(rng: np.random.Generator, moves: np.ndarray) -> np.ndarray:
+    """Half of it is left after five days."""
+    return persistent(rng, 0.5 ** (1 / 120))
+
+
 def _wild(rng: np.random.Generator, moves: np.ndarray) -> np.ndarray:
     return persistent(rng, 0.9) * np.exp(persistent(rng, 0.97) / 2)
 
@@ -71,7 +76,11 @@ KINDS = {
     "the last day's change": _past,
     "sparse, 500": _sparse,
     "few, 120": _few,
+    "lasts for days, as volatility": _of_days,
 }
+# How much of itself the volatility keeps from one bar to the next: usually half after 14 bars, and
+# here after ten days, as a market's calm and volatile times last.
+KEEPS = {"lasts for days, as volatility": 0.5 ** (1 / 240)}
 
 SIDES = {0: "all", 1: "buys", -1: "sells"}
 
@@ -92,7 +101,7 @@ def one_run(kind: str, side: int, seed: int, worth: float = 0.0) -> pd.DataFrame
     of a run are compared, or its sells. 0 takes them all as they are, of either sign.
     """
     rng = np.random.default_rng([list(KINDS).index(kind), seed])
-    volatile = np.exp(persistent(rng, 0.95) / 2.5)
+    volatile = np.exp(persistent(rng, KEEPS.get(kind, 0.95)) / 2.5)
     # From each bar's open to the next one's.
     moves = rng.normal(0, 1, BARS) * MOVE * volatile
     strength = KINDS[kind](rng, moves)
@@ -103,7 +112,8 @@ def one_run(kind: str, side: int, seed: int, worth: float = 0.0) -> pd.DataFrame
     bars, known = priced(moves), np.flatnonzero(~np.isnan(strength))
     fired, none = pd.DatetimeIndex(bars["ts"].iloc[known]), pd.DatetimeIndex([], tz="UTC")
     rows = {}
-    for k, at in measure_signal_strength(bars, fired, strength[known], none, LATER).items():
+    found = measure_signal_strength(bars, fired, strength[known], none, LATER, ranges=True)
+    for k, at in found.items():
         true = 0.0 if not worth else worth * MOVE * at.spread if k == 1 else np.nan
         levels = at.levels
         ends, wider = (

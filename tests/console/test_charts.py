@@ -908,6 +908,11 @@ def test_groups_of_a_size_start_at_zero_and_have_no_plus() -> None:
     )
     sizes = charts.strength_levels(levels, 0.02, decimals=2, signed=False)
     assert sizes.layout.yaxis.range[0] == 0 and "%{y:.2%}" in sizes.data[0].hovertemplate
+    # A bar whose range is not known is still drawn to its height, up or down.
+    unknown = levels.assign(average=[0.09, 0.03], error=[np.nan, 0.002])
+    assert charts.strength_levels(unknown, 0.02, decimals=2).layout.yaxis.range[1] > 0.09
+    unknown["average"] *= -1
+    assert charts.strength_levels(unknown, 0.02, decimals=2).layout.yaxis.range[0] < -0.09
     changes = charts.strength_levels(levels.assign(average=[-0.02, 0.03]), 0.02, decimals=2)
     assert changes.layout.yaxis.range[0] < -0.021
     assert "%{y:+.2%}" in changes.data[0].hovertemplate

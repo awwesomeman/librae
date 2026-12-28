@@ -242,7 +242,8 @@ bars that have a row in `signal_effect_details`.
   it; the out-of-sample R², and how it added up (`gained`, at up to 500 of the forecasts); and the
   averages by level of the strength (`level_*`), from the weakest up, with the average bar's
   (`usual`), of the change and of the range (`*_range`): the highest price in the window less the
-  lowest, over the first open. Each `*_error` is half a 95% interval.
+  lowest, over the first open. The range is measured of a `value` alone, and its columns are NULL
+  for the others. Each `*_error` is half a 95% interval.
 
 ### Handling quantity ambiguity
 

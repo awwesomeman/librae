@@ -1056,7 +1056,8 @@ def strength_levels(
     bar. ``error`` is half the 95% range, ``likely`` that range as text and ``clear`` whether
     ``usual`` is outside it, drawn darker. What cannot be below zero is not ``signed``."""
     average, error = levels["average"], levels["error"]
-    low, high = (average - error).min(), (average + error).max()
+    reach = error.fillna(0.0)  # a bar without a range still has its height
+    low, high = (average - reach).min(), (average + reach).max()
     fig = _signal_figure(min(low, usual, 0.0), max(high, usual, 0.0), f".{decimals}~%")
     if low >= 0:
         fig.update_yaxes(range=[0.0, fig.layout.yaxis.range[1]])

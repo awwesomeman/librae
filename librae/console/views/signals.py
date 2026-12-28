@@ -61,7 +61,6 @@ _PAGE_KEY = "librae_signal_page"
 # How long, in seconds, a page waits for a measurement before it draws without it, and how often
 # it then looks for it.
 PATIENCE = 0.3
-_A_MOMENT = 0.1
 _LOOKS_EVERY = 0.5
 # How long, in seconds, the windows of one measurement may take to read, all parts together.
 _MOST_MEASURING = 60
@@ -448,7 +447,7 @@ def _results(reading: _Reading) -> None:
         common.keep_views()
     if _read_newest(reading):
         # What was stored with the run is there in a moment.
-        wait(asked := _measure(reading).values(), timeout=_A_MOMENT)
+        wait(asked := _measure(reading).values(), timeout=PATIENCE)
         waits = not all(each.done() for each in asked)
         stats = st.empty()
         stats.html(ui.stats_html(_stats(reading, _figures(*_known(reading)))))
@@ -1582,6 +1581,10 @@ _RANGE = (
     "The range is wider where signals share bars (Newey-West method). With few signals it is "
     "still a little too narrow"
 )
+_RANGE_OF_RANGES = (
+    "The range is wide, as calm and volatile times last for days (Newey-West method). In a run "
+    "of less than a year it is still too narrow"
+)
 _AVERAGE_BAR = "Every bar of the run on average, with a signal or without"
 _BOLD = "Bold: zero is outside the 95% range"
 _AFTER, _WITH, _USUAL_NAME = "Bars after", "With signal", "Average bar"
@@ -1928,7 +1931,9 @@ def _by_level(reading: _Reading, found: StrengthAt, *, ranges: bool = False) -> 
             _DIFFERENCE: ui.tip(
                 f"Less the average bar’s, {_percent(usual, decimals, signed=not ranges)}", _BOLD
             ),
-            _RANGE_NAME: ui.tip("95% range of the difference", _RANGE),
+            _RANGE_NAME: ui.tip(
+                "95% range of the difference", _RANGE_OF_RANGES if ranges else _RANGE
+            ),
         },
     )
 
@@ -2050,7 +2055,7 @@ def _forecasts(reading: _Reading, by_bars: dict[int, StrengthAt]) -> _Figure:
         title,
         ui.Headline(
             _percent(found.r2, decimals),
-            "vs no signal",
+            "vs average so far",
             ((_RANGE_NAME, _range(found.r2, found.r2_error, decimals)),),
             clear=_side(found.r2, found.r2_error) != 0,
         ),

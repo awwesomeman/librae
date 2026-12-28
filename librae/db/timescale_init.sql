@@ -621,7 +621,8 @@ CREATE TABLE IF NOT EXISTS signal_strength (
     gained_at       TIMESTAMPTZ[] NOT NULL,
     gained          DOUBLE PRECISION[] NOT NULL,
     -- The average change after every bar, with a signal or without, and how far
-    -- the highest price was above the lowest by then.
+    -- the highest price was above the lowest by then. Every column of the range
+    -- is NULL but for the type value.
     usual           DOUBLE PRECISION,
     usual_range     DOUBLE PRECISION,
     -- An entry per group of signals from the weakest up: the highest strength
@@ -631,8 +632,8 @@ CREATE TABLE IF NOT EXISTS signal_strength (
     level_up_to       DOUBLE PRECISION[] NOT NULL,
     level_change      DOUBLE PRECISION[] NOT NULL,
     level_error       DOUBLE PRECISION[] NOT NULL,
-    level_range       DOUBLE PRECISION[] NOT NULL,
-    level_range_error DOUBLE PRECISION[] NOT NULL,
+    level_range       DOUBLE PRECISION[],
+    level_range_error DOUBLE PRECISION[],
     ends_error        DOUBLE PRECISION,
     ends_range_error  DOUBLE PRECISION,
     PRIMARY KEY (run_id, symbol, signal_type, side, bars_after),

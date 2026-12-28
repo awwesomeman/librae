@@ -22,7 +22,8 @@ _FIGURES = (
     "effective", "spread", "slope", "slope_error", "r2", "r2_error",
     "usual", "usual_range", "ends_error", "ends_range_error",
 )  # fmt: skip
-_BY_LEVEL = ("up_to", "change", "error", "range", "range_error")
+_RANGES = ("range", "range_error")
+_BY_LEVEL = ("change", "error", *_RANGES)
 _INSERT = """
     INSERT INTO signal_strength
         (run_id, symbol, signal_type, side, bars_after,
@@ -78,6 +79,8 @@ def load_signal_strength(
 
 def _row(found: StrengthAt) -> tuple:
     levels = found.levels
+    # How far price ranged is left out where it was not measured.
+    ranges = (None if (each := levels[name]).isna().all() else each.tolist() for name in _RANGES)
     return (
         found.count,
         *(None if ts is None else ts.to_pydatetime() for ts in (found.first, found.last)),
@@ -85,7 +88,8 @@ def _row(found: StrengthAt) -> tuple:
         list(found.gained.index.to_pydatetime()),
         found.gained.tolist(),
         levels["up_to"].tolist()[:-1],  # the last group has no end
-        *(levels[name].tolist() for name in _BY_LEVEL[1:]),
+        *(levels[name].tolist() for name in ("change", "error")),
+        *ranges,
     )
 
 
@@ -96,7 +100,7 @@ def _strength_at(row: Mapping[str, Any]) -> StrengthAt:
     ends = (row["first_signal_at"], row["last_signal_at"])
     first, last = (None if pd.isna(ts) else times([ts])[0] for ts in ends)
     up_to = row["level_up_to"]
-    levels = {name: row[f"level_{name}"] for name in _BY_LEVEL[1:]}
+    levels = {name: row[f"level_{name}"] for name in _BY_LEVEL}
     if levels["change"]:
         up_to = [*up_to, float("nan")]
     return StrengthAt(
