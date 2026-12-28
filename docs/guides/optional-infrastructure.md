@@ -653,7 +653,7 @@ or measured on opening, by the rules and limits of **Effectiveness**.
 
 - **Average price change by signal level**: the signals sorted by value into fifths, or into four or
   three groups where a fifth has fewer than `signal_effect.FEW_SIGNALS` separate ones. Equal values
-  stay in one group. The line under the title compares the highest group with the lowest, and a
+  stay in one group, and values too alike for three groups are not compared. The line under the title compares the highest group with the lowest, and a
   bar is dark where its difference from the average bar is clear.
 - **Average price change, up minus down signals**, by calendar month, quarter or year: whether the
   difference between buys and sells lasted. The period is chosen by `calendar_periods()` as in
@@ -664,9 +664,12 @@ or measured on opening, by the rules and limits of **Effectiveness**.
   bar forecasts the change, and so does their plain average. R² is the share of the average's
   squared error that the strength takes away, and the line adds it up through time. The first forecast comes
   after a quarter of the signals and `signal_effect.FEW_SIGNALS` separate windows, the console's own choice.
-  A strength that means nothing ends a little below zero, the cost of estimating a slope that is not there.
+  A strength that means nothing is expected to end a little below zero, as estimating a slope that is not there adds
+  noise ([Clark and West](https://www.kansascityfed.org/documents/5368/pdf-RWP05-05.pdf), 2005 working paper, section 2).
+  So only a range above zero is marked. Their adjusted statistic, a one-sided test for this, is not
+  computed: whether the strength tells anything is for the range of the slope.
   The table also has how often price went the way the signals pointed, against how often it would have
-  by chance.
+  by chance, without the times it ended level.
 
 Signals that all go one way have only the last two: there is no other way to compare with. Nothing is
 shown under `signal_strength.FEWEST_SIGNALS` separate signals, enough for three groups. The ranges are

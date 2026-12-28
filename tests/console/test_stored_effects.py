@@ -6,10 +6,12 @@ from __future__ import annotations
 import re
 from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
+import psycopg2
 import psycopg2.extras
 import pytest
 from librae.backtest.engine import Backtest
@@ -190,6 +192,7 @@ def database(monkeypatch):
         )
 
     monkeypatch.setattr(psycopg2.extras, "execute_values", insert)
+    read.tables = tables
     return read
 
 
@@ -215,6 +218,21 @@ def test_the_strength_that_is_stored_is_read_back_as_it_was(database) -> None:
         assert_same_strength(load_signal_strength(RUNS[0], name, database), strength)
         assert strength[1].periods.empty == strength[1].levels.empty == (name != "BOTH")
         assert strength[1].gained.empty == (name == "NONE")
+
+
+def test_signals_that_only_fired_as_the_run_warmed_up_can_be_stored(database) -> None:
+    rng = np.random.default_rng(11)
+    bars = some_bars(pd.date_range("2026-03-01", periods=900, freq="h", tz="UTC"), rng)
+    signals = graded_signals(bars.iloc[:100], rng)
+    _, strength = measured_both(a_run(bars, decided_at=200), bars, signals)
+    write_signal_strength(MagicMock(), RUNS[0], {SYMBOL: strength})
+    assert_same_strength(load_signal_strength(RUNS[0], SYMBOL, database), strength)
+    schema = Path(timescale_writer.__file__).with_name("timescale_init.sql").read_text()
+    (table,) = re.findall(r"CREATE TABLE IF NOT EXISTS signal_strength \((.*?)\n\);", schema, re.S)
+    required = re.findall(r"^    (\w+) .*NOT NULL", table, re.M)
+    rows = database.tables["signal_strength"]
+    assert rows and len(required) > 5
+    assert not [name for row in rows for name in required if row[name] is None]
 
 
 def test_only_entry_signals_of_several_sizes_have_a_strength() -> None:
@@ -296,6 +314,7 @@ def test_the_signals_are_measured_once_the_run_is_committed(saving, monkeypatch)
         "measure",
         "measure",
         ASKED,
+        "SAVEPOINT signal_strength",
         CLEARED_STRENGTH,
         CLEARED,
         "commit",
@@ -330,6 +349,19 @@ def test_a_failure_to_measure_or_store_loses_nothing_of_the_run(
     counts = save()
     assert "commit" in events and counts["strategy_performance"] == 1
     assert counts["signal_effects"] == 0
+    (record,) = caplog.records
+    assert record.levelname == "WARNING" and RUNS[0] in record.getMessage()
+
+
+def test_a_strength_that_cannot_be_stored_leaves_the_other_figures(
+    saving, monkeypatch, caplog
+) -> None:
+    save, events, _ = saving
+    failing = MagicMock(side_effect=psycopg2.IntegrityError("refused"))
+    monkeypatch.setattr(timescale_writer, "write_signal_strength", failing)
+    counts = save()
+    assert counts["signal_effects"] > 0 and events[-1] == "commit"
+    assert events[-3:-1] == ["ROLLBACK TO SAVEPOINT signal_strength", CLEARED]
     (record,) = caplog.records
     assert record.levelname == "WARNING" and RUNS[0] in record.getMessage()
 

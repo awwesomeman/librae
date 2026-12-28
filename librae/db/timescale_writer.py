@@ -929,7 +929,17 @@ def _save_signal_effects(
             if _saved_as(cur, run_id) != saved_as:
                 logger.info("run_id=%s was saved again or deleted while it was measured", run_id)
                 return 0
-            write_signal_strength(cur, run_id, strengths)
+            cur.execute("SAVEPOINT signal_strength")
+            try:
+                write_signal_strength(cur, run_id, strengths)
+            except psycopg2.Error:
+                # The other figures do not rest on it.
+                cur.execute("ROLLBACK TO SAVEPOINT signal_strength")
+                logger.warning(
+                    "run_id=%s: the strength of its signals is not stored, and reads as missing",
+                    run_id,
+                    exc_info=True,
+                )
             return write_signal_effects(cur, run_id, effects)
     except Exception:
         logger.warning(

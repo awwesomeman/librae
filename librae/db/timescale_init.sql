@@ -600,7 +600,7 @@ CREATE TABLE IF NOT EXISTS signal_strength (
     last_signal_at    TIMESTAMPTZ,
     effective         DOUBLE PRECISION NOT NULL,
     -- One standard deviation of the strength, and the change that goes with it.
-    spread            DOUBLE PRECISION NOT NULL,
+    spread            DOUBLE PRECISION,
     slope             DOUBLE PRECISION,
     slope_error       DOUBLE PRECISION,
     -- Out-of-sample R², and how it added up by some of the signals' times.

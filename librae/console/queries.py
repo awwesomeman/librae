@@ -1793,7 +1793,7 @@ RUN_BARS_BETWEEN = """
 #
 # ``positive`` and ``negative`` count the values stored, which are the side of the position each
 # opens or closes. ``graded`` says whether those of one sign differ in size, and so in strength
-# (``signal_strength.is_graded``). ``rolled``: librae rolls the symbol's series, as its fills then name their
+# (``signal_strength.is_graded``); NaN, which PostgreSQL holds above every number, does not count. ``rolled``: librae rolls the symbol's series, as its fills then name their
 # contract. ``median_held`` is how many bars the run's closed trades were held, ``long`` and
 # ``short`` which sides it traded. ``bars`` counts what it stored, every version of a
 # bar, up to a limit.
@@ -1813,7 +1813,8 @@ SIGNAL_SYMBOLS = """
       SELECT signal_type, symbol, COUNT(*) FILTER (WHERE signal_value > 0) AS positive,
              COUNT(*) FILTER (WHERE signal_value < 0) AS negative,
              COALESCE(MIN(signal_value) FILTER (WHERE signal_value > 0)
-                      < MAX(signal_value) FILTER (WHERE signal_value > 0), false)
+                      < MAX(signal_value) FILTER (WHERE signal_value > 0
+                                                  AND signal_value <> 'NaN'), false)
              OR COALESCE(MIN(signal_value) FILTER (WHERE signal_value < 0)
                          < MAX(signal_value) FILTER (WHERE signal_value < 0), false) AS graded
       FROM signal_events

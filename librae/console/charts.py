@@ -1064,7 +1064,7 @@ def strength_gained(gained: pd.Series, span: Span, *, decimals: int) -> go.Figur
         span,
         decimals=decimals,
         height=SIGNAL_HEIGHT,
-        zero="",
+        zero="",  # named below, clear of the other line's name
     )
     fig.add_trace(
         go.Scatter(

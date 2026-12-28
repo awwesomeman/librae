@@ -211,10 +211,10 @@ def check_choices(cursor: object) -> None:
     assert (none["positive"], none["negative"]) == ((values > 0).sum(), (values < 0).sum())
     # The sells here are all of one size and so are the buys, until one is not.
     assert not none["graded"] and not is_graded(values)
-    for size in (3.0, 1.0):
+    for size in (3.0, float("nan"), 1.0):
         cursor.execute(
             "UPDATE signal_events SET signal_value = %s WHERE run_id = %s AND ts = "
-            "(SELECT MIN(ts) FROM signal_events WHERE run_id = %s AND signal_value > 0)",
+            "(SELECT MAX(ts) FROM signal_events WHERE run_id = %s AND signal_value > 0)",
             (size, RUN, RUN),
         )
         assert found()["graded"] == (size == 3.0)

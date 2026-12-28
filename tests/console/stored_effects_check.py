@@ -310,6 +310,13 @@ def check(cursor: object) -> None:
         at = load_signal_strength(RUNS[0], SYMBOL)[1]
         assert (at.count, at.first, at.effective) == (0, None, 0) and np.isnan(at.slope)
         assert at.levels.empty and at.periods.empty and at.gained.empty
+        # All before the first decision: there is nothing to know the spread of either.
+        warming = a_run(few["bars_by_symbol"][SYMBOL], timeframe="M1", decided_at=100)
+        early = pd.Series([1.0, 2.0], index=minutes[:2])
+        few["signal_series_by_symbol"] = {SYMBOL: early}
+        assert timescale_writer.save_backtest_output(warming, **few)["signal_effects"] > 0
+        at = load_signal_strength(RUNS[0], SYMBOL)[1]
+        assert at.count == 0 and np.isnan(at.spread)
         print("signals without a whole window are stored and read as a count of zero")
 
         # A run that replaces another, or is deleted, leaves none of its rows behind.

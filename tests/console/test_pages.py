@@ -5119,3 +5119,53 @@ def test_a_number_of_bars_without_a_strength_shows_the_nearest_and_says_so(monke
     assert not app.exception and _figure_rows(app)[0] == expected
     assert _finding(app, STRENGTH_TITLES[2]).text.startswith("24 bars later")
     assert "24" in " ".join(line.text for line in _findings(app) if line.title is None)
+
+
+def _with_strength(monkeypatch, change) -> AppTest:
+    """The Strength section of a run of both ways with every ``StrengthAt`` changed."""
+    from librae.console.views import signals
+
+    stored = {n: change(at) for n, at in _strength_of("run-signal-graded").items()}
+    monkeypatch.setattr(signals, "load_signal_strength", lambda *_: stored)
+    return _strength_page(monkeypatch, "run-signal-graded")
+
+
+def test_a_market_that_ended_level_keeps_the_levels_and_periods(monkeypatch) -> None:
+    none = {"hit": np.nan, "chance": np.nan, "hit_error": np.nan}
+    app = _with_strength(monkeypatch, lambda at: replace(at, **none))
+    assert _titles(app)[-4:] == STRENGTH_TITLES and len(app.get("plotly_chart")) == 4
+    assert {tuple(row[3:]) for row in _figure_rows(app)[3]} == {("–", "–")}
+
+
+def test_forecasts_that_did_worse_are_not_marked_as_a_finding(monkeypatch) -> None:
+    """A strength that means nothing is expected to: only a range above zero is told apart."""
+
+    def bold(r2: float) -> int:
+        app = _with_strength(monkeypatch, lambda at: replace(at, r2=r2, r2_error=0.001))
+        *_, table = [e.proto.body for e in app.get("html") if 'class="figures"' in e.proto.body]
+        return len(re.findall(r"<td class=clear>[+-]\d", table))
+
+    assert bold(-0.02) == 0 and bold(0.02) == len(_strength_of("run-signal-graded"))
+
+
+def test_signals_that_turn_out_as_strong_as_one_another_have_no_slope_of_zero(monkeypatch) -> None:
+    none = dict.fromkeys(("slope", "slope_error", "r2", "r2_error"), np.nan)
+
+    def alike(at):
+        return replace(at, **none, spread=0.0, gained=at.gained.iloc[:0])
+
+    app = _with_strength(monkeypatch, alike)
+    for title in STRENGTH_TITLES[2:]:
+        assert _finding(app, title).text == "The signals that can be measured are all as strong"
+    assert len(app.get("plotly_chart")) == 2
+
+
+def test_strengths_of_a_run_that_does_not_say_which_way_they_go_are_read_as_buys(
+    monkeypatch,
+) -> None:
+    app = _strength_page(
+        monkeypatch,
+        "run-signal-graded-buys",
+        SIGNAL_SYMBOLS=lambda rows: rows.assign(long=False, short=False),
+    )
+    assert "read as buys, as the run does not say which way they go" in _page_text(app)

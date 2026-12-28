@@ -198,16 +198,7 @@ def measure_signal_effect(
         raise ValueError("lengths must be in order, each once and at least 1")
     if not set(detailed) <= set(lengths):
         raise ValueError("detailed must be among the lengths")
-    for name, times in (("bars", ts), ("fired", fired)):
-        if not (times.is_monotonic_increasing and times.is_unique):
-            raise ValueError(f"the times of {name} must be in order, each once")
-    starts = ts.searchsorted(fired)
-    if len(fired) and (starts[-1] == len(ts) or (ts[starts] != fired).any()):
-        raise ValueError("every signal must be on one of the bars")
-    starts += 1  # a window starts at the bar after the signal's
-    price, high, low = (bars[column].to_numpy(float) for column in ("open", "high", "low"))
-    if not all((each > 0).all() and np.isfinite(each).all() for each in (price, high, low)):
-        raise ValueError("prices must be positive")
+    starts, (price, high, low) = _window_starts(bars, fired, ("open", "high", "low"))
 
     count = len(bars)
     # The first bar to open on each next contract, the one after the last where the run stops just
@@ -255,6 +246,25 @@ def measure_signal_effect(
             moved -= 1
             found[k] = _effect_at(ts, starts, at, moved, kept[:size], crosses, space[1])
     return SignalEffect(pd.DataFrame(rows, index=pd.Index(lengths)), found)
+
+
+def _window_starts(
+    bars: pd.DataFrame, fired: pd.DatetimeIndex, columns: Sequence[str]
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """The bar the window after each signal starts at, which may be past the last one, and the
+    prices in some ``columns``. Raises where they cannot be measured, as
+    ``measure_signal_effect`` says."""
+    ts = pd.DatetimeIndex(bars["ts"])
+    for name, times in (("bars", ts), ("fired", fired)):
+        if not (times.is_monotonic_increasing and times.is_unique):
+            raise ValueError(f"the times of {name} must be in order, each once")
+    at = ts.searchsorted(fired)
+    if len(fired) and (at[-1] == len(ts) or (ts[at] != fired).any()):
+        raise ValueError("every signal must be on one of the bars")
+    prices = [bars[column].to_numpy(float) for column in columns]
+    if not all((each > 0).all() and np.isfinite(each).all() for each in prices):
+        raise ValueError("prices must be positive")
+    return at + 1, prices
 
 
 @dataclass

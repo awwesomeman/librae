@@ -1172,10 +1172,13 @@ def _coverage(reading: _Reading, measured: int, found: EffectAt, *, over_time: b
     way = {
         True: "sell signals, so a fall is favorable",
         False: "",
-        None: "read as buys, as the run does not say which way they go",
+        None: _READ_AS_BUYS,
     }[reading.choice.sells]
     more = " · ".join(filter(None, (way, "price moves, not the strategy’s profit")))
     st.html(f'<p class="section-line">{text}<span class="more">{more}</span></p>')
+
+
+_READ_AS_BUYS = "read as buys, as the run does not say which way they go"
 
 
 def _too_few(reading: _Reading, chosen: pd.Series, found: EffectAt) -> str:
@@ -1678,7 +1681,7 @@ def _strength_answer(asked: _Reading, by_bars: dict[int, StrengthAt]) -> None:
         ui.few_note("Too few to judge:", _too_few_to_grade(reading, found))
         return
     key = f"signal_strength_{reading.run_id}_{reading.symbol}_{nearest}"
-    if math.isfinite(found.hit):  # signals point both ways
+    if _both_ways(reading):
         levels, periods = st.container(key="librae_signal_levels").columns(2)
         with levels:
             _by_level(found, key)
@@ -1689,6 +1692,10 @@ def _strength_answer(asked: _Reading, by_bars: dict[int, StrengthAt]) -> None:
         _by_slope(reading, by_bars, key)
     with forecasts:
         _forecasts(reading, by_bars, key)
+
+
+def _both_ways(reading: _Reading) -> bool:
+    return bool(reading.facts["positive"] and reading.facts["negative"])
 
 
 def _all_recorded(reading: _Reading, known: int = 0) -> int:
@@ -1715,11 +1722,13 @@ def _strength_coverage(reading: _Reading, found: StrengthAt) -> None:
                 "Or on the same bar as another, or before the run’s first decision",
             ),
         )
-    both = reading.facts["positive"] and reading.facts["negative"]
+    way = "buys and sells together" if _both_ways(reading) else ""
+    if reading.choice.sells is None:
+        way = _READ_AS_BUYS
     more = " · ".join(
         filter(
             None,
-            ("buys and sells together" if both else "", "price moves, not the strategy’s profit"),
+            (way, "price moves, not the strategy’s profit"),
         )
     )
     st.html(f'<p class="section-line">{text}<span class="more">{more}</span></p>')
@@ -1740,7 +1749,6 @@ def _too_few_to_grade(reading: _Reading, found: StrengthAt) -> str:
 
 
 _LEVEL_NAMES = {
-    2: ("Lowest", "Highest"),
     3: ("Lowest", "Middle", "Highest"),
     4: ("Lowest", "Low", "High", "Highest"),
     5: ("Lowest", "Low", "Middle", "High", "Highest"),
@@ -1764,8 +1772,9 @@ def _by_level(found: StrengthAt, key: str) -> None:
             ui.Finding("Too few signals to compare one level with another", clear=False),
             level=3,
             explanation=ui.tip(
-                "The signals in groups of equal size, by their value",
+                "The signals in groups of about equal size, by their value",
                 f"Shown once three groups have {FEW_SIGNALS} separate signals each: {_SEPARATE}",
+                "Signals of one value stay in one group",
             ),
         )
         return
@@ -1910,7 +1919,15 @@ def _up_minus_down(reading: _Reading, found: StrengthAt, key: str) -> None:
 
 def _by_slope(reading: _Reading, by_bars: dict[int, StrengthAt], key: str) -> None:
     """How much more price rose after a stronger signal, by the number of bars later."""
-    found = by_bars[reading.horizon]
+    found, title = by_bars[reading.horizon], "Average price change per 1 SD of signal"
+    if not math.isfinite(found.slope):
+        ui.section_header(title, ui.Finding(_ALIKE, clear=False), level=3)
+        return
+    shown = {
+        n: at
+        for n, at in by_bars.items()
+        if at.effective >= FEWEST_SIGNALS and math.isfinite(at.slope)
+    }
     decimals = _decimals(found.slope_error)
     rows = pd.DataFrame(
         [
@@ -1922,14 +1939,13 @@ def _by_slope(reading: _Reading, by_bars: dict[int, StrengthAt], key: str) -> No
                 "shown": _percent(at.slope, own),
                 "likely": _range(at.slope, at.slope_error, own),
             }
-            for bars, at in by_bars.items()
-            if at.effective >= FEWEST_SIGNALS
+            for bars, at in shown.items()
             for own in (_decimals(at.slope_error),)
         ],
-        index=[f"{n:,}" for n, at in by_bars.items() if at.effective >= FEWEST_SIGNALS],
+        index=[f"{n:,}" for n in shown],
     )
     ui.section_header(
-        "Average price change per 1 SD of signal",
+        title,
         ui.Finding(
             f"{_count(reading.horizon)} later: {_percent(found.slope, decimals)}",
             f"95% range {_range(found.slope, found.slope_error, decimals)}",
@@ -1972,6 +1988,7 @@ def _by_slope(reading: _Reading, by_bars: dict[int, StrengthAt], key: str) -> No
         )
 
 
+_ALIKE = "The signals that can be measured are all as strong"
 _RIGHT_LENGTH = (
     "Judge by the bars you chose: the more lengths you compare, the likelier one differs by luck"
 )
@@ -1984,13 +2001,15 @@ def _forecasts(reading: _Reading, by_bars: dict[int, StrengthAt], key: str) -> N
         "How much closer forecasts were with the signal than without it",
         "Without it: always the average change after the signals so far, the zero line",
         "Rising: the signal helped in that stretch. Falling: it hurt",
-        "Each forecast uses only outcomes already known then, and the first comes after a quarter "
-        "of the signals",
+        "Each forecast uses only outcomes already known then. The first comes after a quarter of "
+        f"the signals, and {FEW_SIGNALS} separate ones at least",
     ]
     if found.gained.empty:
         ui.section_header(
             title,
-            ui.Finding("Too few signals to judge forecasts", clear=False),
+            ui.Finding(
+                "Too few signals to judge forecasts" if found.spread else _ALIKE, clear=False
+            ),
             level=3,
             explanation=ui.tip(*said),
         )
@@ -2005,7 +2024,7 @@ def _forecasts(reading: _Reading, by_bars: dict[int, StrengthAt], key: str) -> N
         level=3,
         explanation=ui.tip(
             *said,
-            "A little below zero is what a signal that means nothing gets",
+            "A signal that means nothing ends a little below zero: estimating its worth adds error",
         ),
     )
     ends = (found.gained.index[0], found.gained.index[-1])
@@ -2014,7 +2033,7 @@ def _forecasts(reading: _Reading, by_bars: dict[int, StrengthAt], key: str) -> N
         key=f"{key}_forecasts",
         theme=None,
     )
-    pointed = math.isfinite(found.hit)
+    pointed = _both_ways(reading)
     table, chosen = [], 0
     for n, at in by_bars.items():
         if at.effective < FEWEST_SIGNALS:
@@ -2023,12 +2042,13 @@ def _forecasts(reading: _Reading, by_bars: dict[int, StrengthAt], key: str) -> N
         own = _decimals(at.r2_error)
         row = [
             ui.Figure(_count(n), _lasts(reading, n)),
-            ui.Figure(_percent(at.r2, own), clear=_side(at.r2, at.r2_error) != 0),
+            ui.Figure(_percent(at.r2, own), clear=_side(at.r2, at.r2_error) > 0),
             _range(at.r2, at.r2_error, own),
         ]
         if pointed:
             sure = _side(at.hit - at.chance, at.hit_error) != 0
-            row += [ui.Figure(f"{at.hit:.1%}", clear=sure), f"{at.chance:.1%}"]
+            hit, chance = (_percent(each, 1, signed=False) for each in (at.hit, at.chance))
+            row += [ui.Figure(hit, clear=sure), chance]
         table.append(row)
     with ui.folded_table(f"{key}_forecasts_table"):
         ui.figure_table(
@@ -2039,11 +2059,11 @@ def _forecasts(reading: _Reading, by_bars: dict[int, StrengthAt], key: str) -> N
                 "R²": ui.tip(
                     "Share of the squared forecast error that the signal took away",
                     "Even useful signals take little: prices are mostly noise",
-                    _BOLD,
+                    "Bold: all of the 95% range is above zero",
                 ),
                 _LIKELY: _RANGE,
                 "Right way": ui.tip(
-                    "How often price went the way the signal pointed",
+                    "How often price went the way the signal pointed, where it moved",
                     "Bold: clearly more or less often than by chance",
                 ),
                 "By chance": "How often it would have, had the signals pointed as often each way "

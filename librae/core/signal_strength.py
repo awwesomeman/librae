@@ -28,6 +28,7 @@ from librae.core.signal_effect import (
     _effective_of_both,
     _half_width,
     _stretches,
+    _window_starts,
     lengths_after,
     signal_bars,
 )
@@ -54,8 +55,8 @@ class StrengthAt:
     where it is not known.
 
     ``count`` signals are measured, the ``first`` to the ``last``. They are worth ``effective``
-    ones whose windows share no bar. ``spread`` is one standard deviation of the strength of all
-    signals, and ``slope`` how much more price changes for a signal so much stronger.
+    ones whose windows share no bar. ``spread`` is one standard deviation of their strength, and
+    ``slope`` how much more price changes for a signal so much stronger.
 
     ``r2`` is the out-of-sample R²: the part of the squared error of the average change so far
     that the strength took away. ``gained`` adds it up over time, and ends at ``r2``.
@@ -116,8 +117,10 @@ def measure_run_strength(
 
     ``sells`` is for a run whose signals all sell without a sign that says so.
     """
-    values = pd.Series(signals["signal_value"].to_numpy(float), pd.to_datetime(signals["ts"]))
+    signals = signals[signals["signal_value"].abs() > 0]  # neither zero nor NaN is a signal
     fired = signal_bars(bars, signals, 0, since)
+    recorded = pd.DatetimeIndex(pd.to_datetime(signals["ts"], utc=True))
+    values = pd.Series(signals["signal_value"].to_numpy(float), recorded)
     # The last signal known on a bar, where several are.
     values = values.sort_index()
     known = pd.DatetimeIndex(bars["ts"]).searchsorted(values.index, side="right") - 1
@@ -142,11 +145,11 @@ def measure_signal_strength(
 
     ``bars``, ``fired`` and ``contract_changes`` are as for ``measure_signal_effect``. A strength
     is above zero where a rise is expected and below it where a fall is, the further the surer.
-    Beside the bars it needs about 50 bytes for each of them.
+    Raises ``ValueError`` for what that refuses, and for a strength that is zero or not finite.
     """
-    ts, price = pd.DatetimeIndex(bars["ts"]), bars["open"].to_numpy(float)
-    starts = ts.searchsorted(fired) + 1  # a window starts at the bar after the signal's
-    if len(strength) != len(fired) or not np.isfinite(strength).all():
+    starts, (price,) = _window_starts(bars, fired, ("open",))
+    ts = pd.DatetimeIndex(bars["ts"])
+    if len(strength) != len(fired) or not (np.isfinite(strength) & (strength != 0)).all():
         raise ValueError("every signal must have a strength")
     rolls = ts.searchsorted(contract_changes)
     space = np.empty(len(ts) + 1)
@@ -163,7 +166,7 @@ def measure_signal_strength(
         whole = starts < size
         whole[whole] = kept[starts[whole]]
         at, ours = starts[whole], strength[whole]
-        found[k] = _Windows(ts, moved, kept, at, ours, k, space).measure(float(np.std(strength)))
+        found[k] = _Windows(ts, moved, kept, at, ours, k, space).measure()
     return found
 
 
@@ -180,9 +183,10 @@ class _Windows:
     k: int
     space: np.ndarray  # room for a sum up to each bar, written over
 
-    def measure(self, spread: float) -> StrengthAt:
+    def measure(self) -> StrengthAt:
         at, x, y = self.at, self.strength, self.moved[self.at]
         effective, some = _effective(at, self.k), len(at) > 0
+        spread = np.nan if not some else 0.0 if _alike(x) else float(np.std(x))
         rises = x > 0
         both = some and bool(rises.any() and not rises.all())
         slope, slope_error = self._slope(x, y)
@@ -229,9 +233,10 @@ class _Windows:
         return _WINDOWS_WEIGHED * self.k
 
     def _slope(self, x: np.ndarray, y: np.ndarray) -> tuple[float, float]:
-        if not len(x) or not (squares := float(((x - x.mean()) ** 2).sum())):
+        if not len(x) or _alike(x):
             return np.nan, np.nan
         apart = x - x.mean()
+        squares = float(apart @ apart)
         slope = float(apart @ y) / squares
         left = y - y.mean() - slope * apart
         return slope, self._error(self.at, apart * left / squares, _effective(self.at, self._reach))
@@ -257,7 +262,7 @@ class _Windows:
             cuts = cuts[cuts < x.max()]
             group = cuts.searchsorted(x)
             parts = [np.flatnonzero(group == each) for each in range(len(cuts) + 1)]
-            if len(parts) > 1 and all(
+            if len(parts) >= LEVELS[-1] and all(
                 _effective(self.at[part], self.k) >= FEW_SIGNALS for part in parts
             ):
                 break
@@ -336,9 +341,10 @@ class _Windows:
         judged = _effective(at[first:], self.k)
         if judged < FEW_SIGNALS:
             return none
-        # Around their averages only for the sums to lose no digits: no forecast depends on them.
-        x, y = x - x.mean(), y - y.mean()
         n = known[first:]
+        # Around the averages at the first forecast only for the sums to lose no digits: no
+        # forecast depends on what they are, nor may on anything later.
+        x, y = x - x[: n[0]].mean(), y - y[: n[0]].mean()
         sums = (np.cumsum(each)[n - 1] for each in (x, y, x * x, x * y))
         sx, sy, sxx, sxy = sums
         spread, usual = sxx - sx * sx / n, sy / n
@@ -348,8 +354,8 @@ class _Windows:
         without = (y[first:] - usual) ** 2
         less = without - (y[first:] - usual - slope * (x[first:] - sx / n)) ** 2
         total = without.sum()
-        if not total > 0:
-            return none
+        if not total > 0 or not less.any():
+            return none  # the strength never differed, so it had nothing to tell
         r2, line = less.sum() / total, np.cumsum(less) / total
         error = self._error(
             at[first:], (less - r2 * without) / total, _effective(at[first:], self._reach)
@@ -357,6 +363,10 @@ class _Windows:
         shown = np.unique(np.linspace(0, len(line) - 1, _MOST_POINTS).round().astype(int))
         gained = pd.Series(line[shown], index=self.ts[at[first:][shown] - 1].rename(None))
         return float(r2), error, gained
+
+
+def _alike(strength: np.ndarray) -> bool:
+    return bool(strength.min() == strength.max())
 
 
 _NO_LEVELS = (
