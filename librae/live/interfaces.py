@@ -34,10 +34,12 @@ class BrokerSessionLostError(Exception):
     and only where a new process logs in afresh. A stateless source does
     not: a venue outage, a rate limit or a spent quota is a plain fetch
     error, since a restart would not clear it and would start up against a
-    venue that is still down. The engine records it as a failed fetch and,
-    for a required symbol, ends the run between poll cycles once its state
-    is written (``LiveTrader._exit_on_session_lost``): its supervisor starts
-    a new process, which reconnects and recovers its state.
+    venue that is still down. While its market is closed it may wait to raise
+    it, but not past the time a new process needs to be ready by the open. The
+    engine records it as a failed fetch and, for a required symbol, ends the
+    run between poll cycles once its state is written
+    (``LiveTrader._exit_on_session_lost``): its supervisor starts a new
+    process, which reconnects and recovers its state.
 
     An order adapter's read or ``prepare_order`` may raise it too, for a
     session it knows only a new login restores (``OrderAdapter``). The cycle fails, and the run ends
