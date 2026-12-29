@@ -312,7 +312,7 @@ _LINK = {
 }
 
 
-def _continue(cursor: _Cursor) -> list[tuple[str, tuple]]:
+def _continue(cursor: _Cursor, link: dict = _LINK) -> list[tuple[str, tuple]]:
     connection = MagicMock()
     connection.__enter__.return_value = connection
     connection.cursor.return_value = cursor
@@ -320,7 +320,7 @@ def _continue(cursor: _Cursor) -> list[tuple[str, tuple]]:
         save_run_continuation(
             "run-2",
             datetime(2026, 1, 1, 5, tzinfo=UTC),
-            _LINK,
+            link,
             account_id="alpha",
             currency="USDT",
             strategy_name="pair",
@@ -371,6 +371,19 @@ def test_the_link_ends_the_earlier_run_in_its_own_transaction(
     assert (run_id, event_type) == ("run-2", "state_recovered")
     removed = {"position_events": 1, "financing_cash_flows": 2, "equity_curve": 1}
     assert json.loads(detail) == _LINK | {"removed": removed}
+
+
+@pytest.mark.parametrize("last_point", [_LINK["last_point"], None])
+def test_the_runs_baseline_is_the_equity_it_took_over(last_point) -> None:
+    """Not the configured cash it was registered with, until its KPIs are first computed."""
+    executed = _continue(_Cursor(mode="sim"), _LINK | {"last_point": last_point})
+
+    [(sql, params)] = [entry for entry in executed if "strategy_performance" in entry[0]]
+    assert sql == (
+        "UPDATE strategy_performance SET final_equity = %s WHERE run_id = %s AND account_id = %s"
+        " AND net_pnl = 0"
+    )
+    assert params == (100_250.5, "run-2", "alpha")
 
 
 @pytest.mark.parametrize("mode", ["live", "backtest", None])
