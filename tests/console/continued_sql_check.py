@@ -1,5 +1,6 @@
 """Hold the console's queries that walk from a run to those it continues, that read a long run
-day by day and that measure a trade's excursions to a real TimescaleDB.
+day by day, that seek the points of runs that ended and that measure a trade's excursions to a
+real TimescaleDB.
 
 Run with ``TIMESCALE_DSN`` set to a database holding the librae schema::
 
@@ -311,6 +312,40 @@ def check_long_run(cursor: object) -> None:
     assert 0.28 < result["period_sharpe"] < 0.32
 
 
+def check_ended_runs(cursor: object) -> None:
+    """Runs that ended before a chunk that another run fills do not read that run's points. The
+    years are those of no other check, so that the chunk holds that one run."""
+    ended = [f"continued-sql-check-ended-{number}" for number in range(5)]
+    for number, run in enumerate(ended):
+        points = pd.date_range("2022-01-01", periods=3, freq="D", tz="UTC")
+        _store_run(cursor, run, "D1", {}, ["A"], list(points + pd.Timedelta(days=number)))
+        cursor.execute(
+            "UPDATE strategy_performance SET account_id = 'ended' WHERE run_id = %s", (run,)
+        )
+        cursor.execute("UPDATE equity_curve SET account_id = 'ended' WHERE run_id = %s", (run,))
+    filling, minutes = "continued-sql-check-filling", 5_000
+    _store_run(cursor, filling, "M1", {}, ["A"], [pd.Timestamp("2029-06-01", tz="UTC")])
+    cursor.execute(
+        "INSERT INTO equity_curve (ts, run_id, account_id, currency, equity, strategy_name)"
+        " SELECT TIMESTAMPTZ '2029-06-01 00:00Z' + n * interval '1 minute', %s, 'main', 'USD',"
+        " 1000, 'x' FROM generate_series(1, %s) AS n",
+        (filling, minutes),
+    )
+    # The planner knows that one run fills the chunk only from its statistics.
+    cursor.execute("ANALYZE equity_curve")
+    cursor.execute(
+        f"EXPLAIN (ANALYZE, FORMAT JSON) {queries.DEPLOYMENT_HISTORY}",
+        ("ended", "sim", queries.DEPLOYMENT_RUNS),
+    )
+    [[[explained]]] = cursor.fetchall()
+
+    def passed_over(node: dict) -> int:
+        own = node.get("Rows Removed by Filter", 0) * node["Actual Loops"]
+        return own + sum(passed_over(child) for child in node.get("Plans", []))
+
+    assert passed_over(explained["Plan"]) < minutes
+
+
 def _store_run(
     cursor: object,
     run: str,
@@ -482,6 +517,8 @@ def main() -> None:
             print("a long run is read day by day")
             check_excursions(cursor)
             print("a trade's excursions go by the bars stored and the quantity held")
+            check_ended_runs(cursor)
+            print("a run that ended does not read the points of one that goes on")
     finally:
         connection.rollback()
         connection.close()
