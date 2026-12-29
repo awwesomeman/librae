@@ -1297,7 +1297,7 @@ def test_signals_that_cannot_be_told_apart_are_said_to_be_mixed(monkeypatch) -> 
         ]
         assert not mixed.get("plotly_chart")
         assert "95% range" not in text and "vs average bar" not in text
-        assert _signal_chart(mixed)["markers"][0]["shape"] == "circle"
+        assert _direction(mixed) == "Buys and sells mixed"
     assert "mixed" not in _page_text(_signal_page(monkeypatch, "run-signal-direction"))
 
 
@@ -1324,9 +1324,16 @@ def test_a_short_run_reads_as_selling_and_its_prices_are_not_turned_over(monkeyp
     # Which way is favorable is said on every chart that goes up and down, where it can mislead.
     assert _favorable(sells) == ["↓ Lower is favorable", "↑ Higher is favorable", None]
     assert _favorable(known) == _favorable(unknown) == [None] * 3
-    # Its marks point the other way.
-    shapes = [_signal_chart(app)["markers"][0]["shape"] for app in (sells, unknown)]
-    assert shapes == ["arrowDown", "arrowUp"]
+    # Words say which way they go; the marks are the same whichever it is.
+    assert [_direction(app) for app in (sells, known, unknown)] == ["Sell", "Buy", "Not stated"]
+    marks = [_signal_chart(app)["markers"] for app in (sells, known, unknown)]
+    looks = {(m["shape"], m["color"], m["placement"]) for each in marks for m in each[:1]}
+    assert len(looks) == 1
+
+
+def _direction(app: AppTest) -> str:
+    """Which way the chart of prices says the signals go."""
+    return _charts(app)["Price around the signal"].facts["Direction"]
 
 
 def _favorable(app: AppTest) -> list[str | None]:
@@ -1417,13 +1424,13 @@ def test_the_price_chart_opens_on_the_latest_signal_it_can_measure(monkeypatch) 
     chart = _signal_chart(app)
     assert chart["window"]["label"] == "24 bars after the signal"
     hour = 3600
-    assert chart["window"]["from"] - _named(chart)["time"] == hour
+    assert chart["window"]["from"] - _chosen_mark(chart)["time"] == hour
     # From the start of the first of the 24 bars to the start of the last.
     assert chart["window"]["to"] - chart["window"]["from"] == 23 * hour
     # It opens on the bars around the signal, with more either side to drag to.
     first, last = chart["lazy"]["opens"]
     assert last - first < sum(queries.bars_around(24)) * hour
-    assert chart["series"][0]["data"][0][0] < first < _named(chart)["time"] < last
+    assert chart["series"][0]["data"][0][0] < first < _chosen_mark(chart)["time"] < last
 
     app.button(key="librae_signal_previous").click().run()
     assert _shown(app)[1] == 68
@@ -1434,9 +1441,9 @@ def test_the_price_chart_opens_on_the_latest_signal_it_can_measure(monkeypatch) 
     assert re.fullmatch(r"\d of 24 bars after the signal", _signal_chart(app)["window"]["label"])
 
 
-def _named(chart: dict) -> dict:
-    """The mark of the chosen signal, the one with its name beside it."""
-    (mark,) = [mark for mark in chart["markers"] if "text" in mark]
+def _chosen_mark(chart: dict) -> dict:
+    """The mark of the chosen signal."""
+    (mark,) = [mark for mark in chart["markers"] if "chosen" in mark]
     return mark
 
 
@@ -1465,7 +1472,7 @@ def _shown(app: AppTest) -> tuple[date, int]:
         f"{tz.local(at):%Y-%m-%d %H:%M}"
     )
     for mark in _signal_chart(app)["markers"]:
-        assert "text" not in mark or mark["pick"] == at.timestamp()
+        assert "chosen" not in mark or mark["pick"] == at.timestamp()
     return app.date_input(key="librae_signal_date").value, int(_listed(app)["number"].iloc[row])
 
 
@@ -1483,7 +1490,7 @@ def test_a_date_jumps_to_its_first_signal_or_the_next_one_after_it(monkeypatch) 
         app.date_input(key="librae_signal_date").set_value(day.date()).run()
         assert not app.exception
         assert _shown(app) == (fired[place].date(), place + 1)
-        assert _named(_signal_chart(app))["time"] == fired[place].timestamp()
+        assert _chosen_mark(_signal_chart(app))["time"] == fired[place].timestamp()
     # The buttons go on from there, and the date with them.
     app.button(key="librae_signal_previous").click().run()
     assert _shown(app) == (days[gap].date(), gap + 1)
@@ -1557,7 +1564,7 @@ def test_clicking_a_mark_chooses_its_signal_without_moving_the_chart(monkeypatch
     at = fired[-3]
     chosen = (at.date(), 198)
     assert _shown(app) == chosen
-    assert _named(chart)["time"] == at.timestamp()
+    assert _chosen_mark(chart)["time"] == at.timestamp()
     assert chart["window"]["from"] == at.timestamp() + 3600
     assert chart["series"] == dragged["series"] and chart["lazy"] == dragged["lazy"] | {
         "request": chart["lazy"]["request"]
@@ -1568,7 +1575,7 @@ def test_clicking_a_mark_chooses_its_signal_without_moving_the_chart(monkeypatch
     assert _shown(app) == chosen
     app.button(key="librae_signal_next").click().run()
     chart = _signal_chart(app)
-    assert _named(chart)["time"] == fired[-2].timestamp() and chart["lazy"]["request"] is None
+    assert _chosen_mark(chart)["time"] == fired[-2].timestamp() and chart["lazy"]["request"] is None
     assert json.loads(app.get("component_instance")[0].proto.json_args)["key"] != key
 
 
@@ -1578,7 +1585,7 @@ def test_another_number_of_bars_after_opens_the_chart_on_its_signal_again(monkey
     _after(app, 48)
     chart = _signal_chart(app)
     assert chart["lazy"]["request"] is None and chart["window"]["label"].startswith("48 bars")
-    assert chart["lazy"]["opens"][0] < _named(chart)["time"] < chart["lazy"]["opens"][1]
+    assert chart["lazy"]["opens"][0] < _chosen_mark(chart)["time"] < chart["lazy"]["opens"][1]
 
 
 def test_a_new_signal_does_not_take_the_chart_away_from_the_reader(monkeypatch) -> None:

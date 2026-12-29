@@ -618,9 +618,7 @@ def test_the_fills_chart_sends_only_the_span_in_view() -> None:
 
 def _signals_spec(bars: pd.DataFrame, request: dict | None = None) -> dict:
     fired = pd.DatetimeIndex(bars["ts"].iloc[[-30, -20]])
-    spec = charts.price_and_signals(
-        bars, fired, fired[-1], "Entry signal", points="up", window=None, breaks=[]
-    )
+    spec = charts.price_and_signals(bars, fired, fired[-1], window=None, breaks=[])
     opens = (bars["ts"].iloc[-40], bars["ts"].iloc[-1])
     length = pd.Timedelta(days=1000)
     return charts.zoomable(
@@ -739,7 +737,7 @@ def test_the_lines_on_the_deployment_chart_are_in_its_legend_once() -> None:
 def test_a_click_on_a_signals_mark_sends_its_time_and_the_span_last_asked_for() -> None:
     opened = _signals_spec(_hours("2026-03-02", 100))
     other, chosen = (mark["pick"] for mark in opened["markers"])
-    assert "text" in opened["markers"][1] and "text" not in opened["markers"][0]
+    assert "chosen" in opened["markers"][1] and "chosen" not in opened["markers"][0]
 
     sent, ranges = _played(("render", opened), ("click", None), ("click", str(other)))
     assert sent == [{"pick": other}] and ranges[0] == ranges[-1]
@@ -763,8 +761,7 @@ def _values_spec(goes_on: bool) -> tuple[dict, pd.DataFrame]:
     bars["value"] = worth.reindex(bars["ts"]).to_numpy()
     bars["value_at"] = pd.Series(fired, fired).reindex(bars["ts"]).to_numpy()
     spec = charts.price_and_signals(
-        *(bars, fired, fired[4], "Value signal"),
-        points=None,
+        *(bars, fired, fired[4]),
         window=None,
         breaks=[],
         values=("Value", goes_on),
@@ -783,7 +780,7 @@ def test_values_have_a_pane_below_the_price_and_only_the_chosen_signal_a_mark(
     assert [row[1] for row in values["data"]] == [n + 0.5 for n in range(10)]
     (mark,) = spec["markers"]
     chosen = int(bars["ts"].iloc[40].timestamp())
-    assert (mark["time"], mark["pick"]) == (chosen, chosen) and "text" not in mark
+    assert (mark["time"], mark["pick"]) == (chosen, chosen) and mark["chosen"]
     assert spec["joined"]["time"] == chosen
     # The price keeps most of a height that does not change with the pane.
     assert spec["height"] == charts.PRICE_HEIGHT and spec["pane_heights"][1] * 3 < spec["height"]
@@ -802,17 +799,10 @@ def test_a_click_anywhere_picks_the_signal_nearest_to_it_where_values_have_a_pan
 def test_a_candle_with_several_signals_gets_one_mark() -> None:
     bars = queries.candles(_hours("2026-03-02", 100), "H4")
     fired = pd.date_range("2026-03-03 00:00", periods=3, freq="h", tz="UTC")
-    for points, shape, place in (
-        ("up", "arrowUp", "atPriceBottom"),
-        ("down", "arrowDown", "atPriceTop"),
-        (None, "circle", "atPriceBottom"),
-    ):
-        spec = charts.price_and_signals(
-            bars, fired, fired[1], "Entry signal", points=points, window=None, breaks=[]
-        )
-        (mark,) = spec["markers"]
-        assert (mark["shape"], mark["placement"]) == (shape, place)
-        assert mark["time"] == _second("2026-03-03") and mark["pick"] == fired[1].timestamp()
+    spec = charts.price_and_signals(bars, fired, fired[1], window=None, breaks=[])
+    (mark,) = spec["markers"]
+    assert (mark["shape"], mark["placement"]) == ("arrowUp", "belowBar")
+    assert mark["time"] == _second("2026-03-03") and mark["pick"] == fired[1].timestamp()
 
 
 def test_an_average_is_drawn_in_the_form_asked_for_without_the_steps_that_have_none() -> None:

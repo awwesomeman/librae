@@ -111,6 +111,15 @@ class Choice:
         return self.signal_type == "value"
 
     @property
+    def direction(self) -> str:
+        """Which way they say to trade, in a word."""
+        if self.mixed:
+            return "Buys and sells mixed"
+        if self.neutral or self.sells is None:
+            return "Not stated"
+        return "Sell" if self.sells else "Buy"
+
+    @property
     def measure(self) -> str:
         """What they are compared by, in a word."""
         return "value" if self.neutral else "strength"
@@ -803,8 +812,6 @@ def _price(reading: _Reading) -> None:
         candles,
         times[slice(*times.searchsorted(drawn))],
         signal,
-        f"{choice.signal_type.title()} signal",
-        points=None if choice.mixed or choice.neutral else "down" if choice.sells else "up",
         window=_window(reading, signal, drawn),
         breaks=_breaks(reading, candles["ts"], resolution),
         values=values,
@@ -833,7 +840,7 @@ def _price(reading: _Reading) -> None:
                         "candle has several"
                     ]
                     if values
-                    else ["Dark mark: the signal chosen. Pale: others"]
+                    else ["Large arrow: the signal chosen. Small: others"]
                 ),
                 "Dashed line: the market opened again, or the futures contract changed",
             ),
@@ -858,7 +865,10 @@ def _outcome(reading: _Reading, signal: pd.Timestamp, resolution: str) -> ui.Hea
         reading.timeframe,
     )
     (row,) = window.itertuples()
-    facts = [("Signal", f"{tz.local(signal):%Y-%m-%d %H:%M}")]
+    facts = [
+        ("Signal", f"{tz.local(signal):%Y-%m-%d %H:%M}"),
+        ("Direction", reading.choice.direction),
+    ]
     value = _value_of(reading, signal)
     if (reading.choice.graded or reading.choice.neutral) and value is not None:
         facts.append((reading.choice.measure.title(), _value(value) + _group_of(reading, value)))

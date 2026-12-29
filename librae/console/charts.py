@@ -588,24 +588,22 @@ def price_and_signals(
     candles: pd.DataFrame,
     signals: pd.DatetimeIndex,
     chosen: pd.Timestamp,
-    label: str,
     *,
-    points: Literal["up", "down"] | None,
     window: tuple[pd.Timestamp, pd.Timestamp, str] | None,
     breaks: list[tuple[pd.Timestamp, str, bool]],
     values: tuple[str, bool] | None = None,
 ) -> dict:
     """Candles, with one mark on each that holds any of the ``signals``.
 
-    The ``chosen`` signal's is larger and named, and stands clear of the candles around it; a
-    click on another sends its time back (``picked_signal``). A mark points ``up`` from below
-    its candle, ``down`` from above it, and is a dot where buys and sells are mixed.
+    Every mark is the same arrow below its candle: it says where a signal is, and the page says in
+    words which way the signal goes. The ``chosen`` signal's is larger; a click on another
+    sends its time back (``picked_signal``).
 
     ``values`` puts what the candles have in ``value``, and since when in ``value_at``, in a pane of
     its own below them: what it is
     called, and whether it goes on from one candle to the next, as a line, or is a bar for each
-    signal. The chosen signal is then the only one marked on its candle, without a name, and a
-    line joins it to its value; a click on any candle sends the signal nearest to it.
+    signal. The chosen signal is then the only one marked on its candle, and a dot is on
+    its value; a click on any candle sends the signal nearest to it.
 
     ``window`` is the first and last bar of the stretch measured after the chosen signal, and its
     label: a shaded band. Each of ``breaks`` is a candle that follows a closure or a contract
@@ -623,8 +621,6 @@ def price_and_signals(
         """The chart time of the candle that holds ``ts``."""
         return int(candles["time"].iloc[place(ts)])
 
-    shape = {"up": "arrowUp", "down": "arrowDown", None: "circle"}[points]
-    above = points == "down"
     markers = []
     places, firsts = np.unique(place(signals), return_index=True)
     held = place(chosen) if chosen in signals else -1
@@ -635,25 +631,13 @@ def price_and_signals(
     for at, first in zip(places, firsts, strict=True):
         mark = {
             "time": int(candles["time"].iloc[at]),
-            "shape": shape,
-            "color": _SIGNAL,
-            "placement": "aboveBar" if above else "belowBar",
-            "label": label,
+            "shape": "arrowUp",
+            "color": _ACCENT,
+            "placement": "belowBar",
             "pick": int(signals[first].timestamp()),
         }
-        if at == held and values is not None:
-            mark |= {"color": _ACCENT, "pick": int(chosen.timestamp())}
-        elif at == held:
-            # The name is about a tenth of a view's width, centred on its candle.
-            beside = -(-min(len(candles), queries.SIGNAL_CANDLES) // 20)
-            around = candles.iloc[max(0, at - beside) : at + beside + 1]
-            mark |= {
-                "color": _ACCENT,
-                "placement": "atPriceTop" if above else "atPriceBottom",
-                "price": float(around["high"].max() if above else around["low"].min()),
-                "text": label,
-                "pick": int(chosen.timestamp()),
-            }
+        if at == held:
+            mark |= {"chosen": True, "pick": int(chosen.timestamp())}
         markers.append(mark)
     series, panes = [_candlesticks(candles)], []
     if values is not None:
@@ -680,14 +664,9 @@ def price_and_signals(
         panes = [None, _VALUE_PANE]
     spec = _spec(series, height=PRICE_HEIGHT, fit_all=False, markers=markers, pane_heights=panes)
     spec["bare"] = True
-    # Where the line from the chosen signal to its value is, and how far below the candle it
-    # starts, in pixels: past the mark, if that is there.
+    # The chosen signal's value, which gets a dot.
     spec["joined"] = (
-        {
-            "time": int(candles["time"].iloc[held]),
-            "color": _ACCENT,
-            "below": 4 if above else 24,
-        }
+        {"time": int(candles["time"].iloc[held]), "color": _ACCENT}
         if values is not None and held >= 0
         else None
     )

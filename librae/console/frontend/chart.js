@@ -360,7 +360,7 @@
         shape: marker.shape,
         color: marker.color,
         size: marker.quantity !== undefined ? 0.5 : 1,
-        ...(marker.pick !== undefined && { id: String(marker.pick), size: marker.text ? 1.2 : 0.7 }),
+        ...(marker.pick !== undefined && { id: String(marker.pick), size: marker.chosen ? 1.2 : 0.7 }),
       },
       text: marker.text ?? "",
     }));
@@ -593,12 +593,11 @@
               context.fillText(label, start, mediaSize.height - 8);
               taken = start + width + 12;
             }
-            if (shown.joined) joinTo(context, mediaSize);
           });
         },
       }),
     };
-    // The pane's name, clear of what is drawn under it.
+    // The pane's name and the chosen signal's dot, clear of what is drawn under them.
     const name = {
       zOrder: () => "top",
       renderer: () => ({
@@ -609,26 +608,21 @@
             context.fillRect(0, 0, context.measureText(pane).width + 6, LINE + 5);
             context.fillStyle = "#47606d";
             context.fillText(pane, 0, LINE);
+            if (shown.joined) dotOnValue(context);
           });
         },
       }),
     };
-    // The line from the mark on the chosen signal's candle down to its value, where it ends in a dot
-    // on a line of values. A bar is its own mark.
-    function joinTo(context, mediaSize) {
-      const { time, color, below } = shown.joined;
-      const x = chart.timeScale().timeToCoordinate(time);
-      const row = series.data.find((each) => each.time === time);
-      const y = row && series.api.priceToCoordinate(pane ? row.value : row.low);
+    // A dot on the chosen signal's value, straight below the mark on its candle. It shows where the
+    // value is even when the bar for it is too short to see.
+    function dotOnValue(context) {
+      const x = chart.timeScale().timeToCoordinate(shown.joined.time);
+      const row = series.data.find((each) => each.time === shown.joined.time);
+      const y = row && series.api.priceToCoordinate(row.value);
       if (x === null || y === null || y === undefined) return;
-      context.strokeStyle = context.fillStyle = color;
-      context.beginPath();
-      context.moveTo(x, pane ? 0 : y + below);
-      context.lineTo(x, pane ? y : mediaSize.height);
-      context.stroke();
-      if (!pane || series.api.seriesType() !== "Line") return;
       context.beginPath();
       context.arc(x, y, 5, 0, 2 * Math.PI);
+      context.fillStyle = shown.joined.color;
       context.fill();
       context.strokeStyle = "#ffffff";
       context.lineWidth = 2;

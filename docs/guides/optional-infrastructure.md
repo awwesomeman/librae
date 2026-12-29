@@ -556,14 +556,14 @@ is shown for the nearest one, and the page says so.
 **Price around the signal** is for checking that signals appear where the strategy means them to. One
 example says nothing about whether they work.
 
-- The run's bars with a mark on every candle that has a signal: an arrow up for a buy and down
-  for a sell, or a dot where the two are mixed. One signal is chosen: its mark is larger and
+- The run's bars with the same arrow under every candle that has a signal, whichever way it goes:
+  **Direction** under the title says that. One signal is chosen: its arrow is larger and
   the bars after it shaded, and the figure beside the title says what became of it. Dashed lines
   mark where the market opened again and contract changes, and only the longer closures where they
   would crowd.
 - Signals that say how strong they are have that in a pane below the price instead: a line for a
-  `value`, a bar per signal for a buy or a sell. Only the chosen one is marked on its candle, joined
-  to its value, and a click anywhere chooses the nearest signal. A candle that holds several has the
+  `value`, a bar per signal for a buy or a sell. Only the chosen one is marked, with an arrow on its
+  candle and a dot on its value, and a click anywhere chooses the nearest signal. A candle that holds several has the
   last one's (`queries.RUN_SIGNAL_VALUES`). With the chosen value stands the group it is in.
 - It opens on the latest signal with that many bars after it. A click on a mark chooses that signal
   where it is; Previous and Next, or a date's first signal, move the chart to it.
