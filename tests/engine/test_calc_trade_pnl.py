@@ -119,7 +119,7 @@ class TestCalcTradePnl:
             entry_at=None,
             periods_held=5,
             entry_commission=cm.calc_commission(100.0, 10.0),
-            entry_slippage=cm.calc_slippage(10.0),
+            entry_slippage=cm.calc_slippage(100.0, 10.0),
             entry_tax=cm.calc_tax(100.0, 10.0),
             total_entry_cost=100.0 * 10.0,
         )

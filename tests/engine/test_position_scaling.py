@@ -73,7 +73,7 @@ def _make_pos(
         entry_at=datetime(2026, 1, 1, tzinfo=UTC),
         periods_held=periods_held,
         entry_commission=cm.calc_commission(entry_price, quantity),
-        entry_slippage=cm.calc_slippage(quantity),
+        entry_slippage=cm.calc_slippage(entry_price, quantity),
         entry_tax=cm.calc_tax(entry_price, quantity),
         total_entry_cost=entry_price * quantity * cm.multiplier,
     )
@@ -93,7 +93,7 @@ def _make_fill(
         price=price,
         quantity=quantity,
         commission=cm.calc_commission(price, quantity),
-        slippage=cm.calc_slippage(quantity),
+        slippage=cm.calc_slippage(price, quantity),
         tax=cm.calc_tax(price, quantity),
     )
 

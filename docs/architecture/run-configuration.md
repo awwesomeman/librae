@@ -6,6 +6,7 @@ Part of the [architecture](../../architecture.md).
 
 - [Engine configuration and repository options](#engine-configuration-and-repository-options)
 - [MarketConfig (market costs)](#marketconfig-market-costs)
+- [Default slippage](#default-slippage)
 - [Per-symbol overrides (`RunConfig.symbol_cost_overrides`)](#per-symbol-overrides-runconfigsymbol_cost_overrides)
 - [TelegramAdapter (notifications)](#telegramadapter-notifications)
 - [LiveTrader callback signatures (writing your own db sink or notifier)](#livetrader-callback-signatures-writing-your-own-db-sink-or-notifier)
@@ -43,6 +44,57 @@ my_markets = {"my_market": MarketConfig(name="my_market", commission_rate=0.001,
 market = get_market("my_market", markets=my_markets)
 cost_model = CostModel.from_config(config, markets=my_markets)
 ```
+
+## Default slippage
+
+Slippage per side is `slippage_rate` × notional plus `slippage_ticks` ×
+`tick_size` × quantity × multiplier, plus `volume_impact_ticks` × `tick_size` ×
+the fill's share of the bar volume × quantity × multiplier. The futures and
+equity markets default to ticks and crypto to a rate, all without volume
+impact; the values are in `librae/config/market_config.py`.
+
+Setting `slippage_rate` or `slippage_ticks` in `cost_overrides` or
+`symbol_cost_overrides` replaces the market's whole default of the two, so
+`slippage_ticks: 2` with `tick_size: 0.1` charges exactly two ticks of 0.1.
+Between the two overrides each field is resolved on its own: a run-wide
+`slippage_ticks: 2` and a symbol's `slippage_rate: 0.0003` both apply and add,
+and that symbol sets `slippage_ticks: 0` to pay the rate alone.
+`volume_impact_ticks` never replaces the default; it adds to it.
+
+Crypto's basis:
+
+- **Unit: mainstream practice.** A tick is a different share of the price in
+  every pair, so one number of ticks cannot fit the market. LEAN's
+  [`ConstantSlippageModel`](https://github.com/QuantConnect/Lean/blob/master/Common/Orders/Slippage/ConstantSlippageModel.cs),
+  backtrader's
+  [`slip_perc`](https://github.com/mementum/backtrader/blob/master/backtrader/brokers/bbroker.py),
+  vectorbt's
+  [`slippage`](https://github.com/polakowo/vectorbt/blob/master/vectorbt/portfolio/nb.py)
+  and zipline's
+  [`FixedBasisPointsSlippage`](https://github.com/stefan-jansen/zipline-reloaded/blob/main/src/zipline/finance/slippage.py)
+  take a share of the price. NautilusTrader's
+  [fill models](https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/concepts/backtesting/fill-models.md)
+  slip by ticks, using each instrument's own.
+- **Value: Librae's choice.** There is no mainstream crypto figure: LEAN,
+  backtrader, vectorbt, NautilusTrader and
+  [freqtrade](https://github.com/freqtrade/freqtrade/blob/develop/docs/backtesting.md)
+  charge none unless configured. The value is the one default among them that
+  is not zero, zipline's for equities. One snapshot of Binance's spot and
+  perpetual order books on 2026-12-29 put a 10,000 USDT market <!-- date-ok -->
+  order, against the mid price, at under 0.1 bps for BTC and ETH, 1 to 2 bps
+  for SOL and DOGE, and 12 to 75 bps for ten of the eleven pairs sampled
+  outside the 50 largest by volume.
+- **Limits.** The default therefore overcharges the largest pairs and
+  undercharges thin ones, and does not grow with order size. Set
+  `slippage_rate` per symbol from the pair's own book when a result depends on
+  it.
+
+A backtest and a sim resolve this default through `CostModel.from_config`.
+Live fills carry no slippage cost; there the estimate sizes real orders and
+checks their funding, and crypto keeps a reserve in ticks. That reserve is what
+`get_market("crypto")` holds, so a `CostModel.from_market` built from it charges
+ticks too: for a direct `Backtest`, set `slippage_rate` on the model it is
+given.
 
 ## Per-symbol overrides (`RunConfig.symbol_cost_overrides`)
 

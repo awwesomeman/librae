@@ -46,6 +46,8 @@ class CostModel:
             (per contract for futures). See calc_commission for how the three
             commission fields combine.
         slippage_ticks: Number of ticks slippage per side.
+        slippage_rate: Per-side slippage as a rate on notional (e.g. 0.0005 =
+            5 bps), added to the slippage_ticks part.
         tick_size: Minimum price increment.
         tax_rate: Per-side tax rate (e.g. 0.00002 for TW futures). Applied symmetrically on both buy and sell.
         volume_impact_ticks: Extra slippage_ticks-equivalent at 100% participation
@@ -62,6 +64,7 @@ class CostModel:
     tax_rate: float
     volume_impact_ticks: float = 0.0
     commission_per_contract: float = 0.0
+    slippage_rate: float = 0.0
 
     def __post_init__(self) -> None:
         if not all(isfinite(value) for value in asdict(self).values()):
@@ -75,6 +78,7 @@ class CostModel:
             "min_commission",
             "commission_per_contract",
             "slippage_ticks",
+            "slippage_rate",
             "tax_rate",
             "volume_impact_ticks",
         ):
@@ -93,6 +97,7 @@ class CostModel:
             tax_rate=0.0,
             volume_impact_ticks=0.0,
             commission_per_contract=0.0,
+            slippage_rate=0.0,
         )
 
     @classmethod
@@ -111,6 +116,10 @@ class CostModel:
         the symbol's product when it names one (default_commission_per_contract)
         > market-level defaults for everything else (see
         librae/config/symbols.py's module docstring).
+
+        An override of slippage_ticks or slippage_rate replaces the market's
+        whole default slippage, whichever of the two the market uses. The
+        built-in crypto default differs by config.mode (simulated_market).
 
         symbol: which symbol to resolve for — defaults to config.symbol
             (symbols[0]). Pass explicitly to resolve a different symbol in
@@ -159,6 +168,7 @@ class CostModel:
             tax_rate=market.tax_rate,
             volume_impact_ticks=market.volume_impact_ticks,
             commission_per_contract=commission_per_contract,
+            slippage_rate=market.slippage_rate,
         )
 
     def calc_pnl(self, entry_price: float, exit_price: float, quantity: float) -> float:
@@ -185,18 +195,23 @@ class CostModel:
             self.min_commission,
         )
 
-    def calc_slippage(self, quantity: float, *, bar_volume: float | None = None) -> float:
+    def calc_slippage(
+        self, price: float, quantity: float, *, bar_volume: float | None = None
+    ) -> float:
         """Single-side slippage cost in quote currency.
+
+        |notional| * slippage_rate + |quantity| * multiplier * slippage_ticks * tick_size
 
         bar_volume (optional): when given together with volume_impact_ticks > 0,
         adds a market-impact component that scales linearly with how much
         of the bar's volume this fill consumes. Omit it when no observed bar
-        volume is available; that preserves the flat slippage_ticks-only cost.
+        volume is available; that preserves the flat cost.
         """
         ticks = self.slippage_ticks
         if bar_volume and bar_volume > 0 and self.volume_impact_ticks > 0:
             ticks += self.volume_impact_ticks * (abs(quantity) / bar_volume)
-        return ticks * self.tick_size * abs(quantity) * self.multiplier
+        per_unit = abs(price) * self.slippage_rate + ticks * self.tick_size
+        return per_unit * abs(quantity) * self.multiplier
 
     def calc_tax(self, price: float, quantity: float) -> float:
         """Per-side transaction tax. Applied symmetrically on both buy and sell."""
@@ -215,7 +230,7 @@ class CostModel:
         """Total single-side cost: commission + slippage + tax."""
         return (
             self.calc_commission(price, quantity)
-            + self.calc_slippage(quantity, bar_volume=bar_volume)
+            + self.calc_slippage(price, quantity, bar_volume=bar_volume)
             + self.calc_tax(price, quantity)
         )
 
@@ -244,7 +259,7 @@ def _resolve_cost_fields(
 ) -> tuple[dict[str, object], frozenset[str]]:
     """CostModel fields for one symbol in from_config's priority, and the
     names among them whose value is the market-level default."""
-    from librae.config.market_config import get_market
+    from librae.config.market_config import get_market, simulated_market
     from librae.config.symbols import (
         declared_specs,
         default_commission_per_contract,
@@ -261,6 +276,8 @@ def _resolve_cost_fields(
         symbol_market = config.market
     symbol_market = route.get("market", symbol_market)
     mc = get_market(symbol_market, markets=markets)
+    if config.mode != "live":
+        mc = simulated_market(mc)
 
     # symbol_cost_overrides[symbol] wins over the run-wide cost_overrides
     # fallback for anything both specify.
@@ -290,5 +307,11 @@ def _resolve_cost_fields(
         )
         if product is not None:
             defaulted.discard("commission_per_contract")
+    slippage = {"slippage_ticks", "slippage_rate"}
+    if slippage & overrides.keys():
+        # The caller's slippage is all of it: the market's default may be in
+        # the other unit, and the two add.
+        fields.update(dict.fromkeys(slippage, 0.0))
+        defaulted -= slippage
     fields.update(overrides)
     return fields, frozenset(defaulted)
