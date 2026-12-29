@@ -5,11 +5,11 @@ us_equity), each holding cost parameters shared across every instrument
 traded in that market — commission rate and floor, tax, slippage, and the
 short-sale margin terms a regulator sets for its spot (the per-contract
 commission is per product, in symbols.py), plus
-tick_size as a low-stakes approximate default (it only feeds a backtest
-slippage-cost estimate, not PnL or margin, so a market-wide value is an
-acceptable default for large, homogeneous universes like equities/crypto
-spot pairs — override per-symbol in librae/config/symbols.py when precision
-matters).
+tick_size as a low-stakes approximate default (it only feeds a slippage-cost
+estimate, not PnL or margin, so a market-wide value is an acceptable default
+where one tick is a similar share of the price across the market — override
+per-symbol in librae/config/symbols.py when precision matters). Where it is
+not, as across crypto pairs, a simulated fill pays slippage_rate instead.
 
 This registry is a plain Python dict rather than a bundled markets.yaml:
 the built wheel includes only .py files without extra packaging config, so
@@ -38,7 +38,7 @@ Per-instrument details (symbol, min_qty, exchange) belong to the broker layer.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from librae.core.margin import START_OF_TIME, MarginSpec, MarginTerms
 
@@ -54,6 +54,9 @@ class MarketConfig:
 
     ``short_sale_margin`` is the rate-basis margin of a spot short, a
     regulation and so market-wide; None means spot cannot be sold short there.
+
+    ``slippage_ticks`` and ``slippage_rate`` are per side and add
+    (``CostModel.calc_slippage``).
     """
 
     name: str
@@ -64,6 +67,7 @@ class MarketConfig:
     tick_size: float
     volume_impact_ticks: float = 0.0
     short_sale_margin: MarginSpec | None = None
+    slippage_rate: float = 0.0
 
     def __post_init__(self) -> None:
         if self.short_sale_margin is not None and self.short_sale_margin.basis != "rate":
@@ -78,6 +82,7 @@ _BUILTIN_MARKETS: dict[str, MarketConfig] = {
         commission_rate=0.001,
         min_commission=0.0,
         tax_rate=0.0,
+        # A live order's reserve; simulated fills pay _SIMULATED_CRYPTO's.
         slippage_ticks=2,
         tick_size=0.01,
         # Crypto spot sells owned inventory with no borrow (CryptoAdapter
@@ -121,6 +126,21 @@ _BUILTIN_MARKETS: dict[str, MarketConfig] = {
         ),
     ),
 }
+
+# A rate, not ticks: a tick is a different share of the price in every pair.
+# 5 bps is a conservative estimate for liquid pairs and too low for thin ones.
+_SIMULATED_CRYPTO = replace(_BUILTIN_MARKETS["crypto"], slippage_ticks=0, slippage_rate=0.0005)
+
+
+def simulated_market(market: MarketConfig) -> MarketConfig:
+    """``market`` as a backtest or sim charges it.
+
+    Only the built-in crypto entry differs. Live fills carry no slippage cost,
+    but the estimate sizes real orders and checks that they can be funded, so
+    the entry itself keeps what those use. A market the caller built is
+    charged as it says.
+    """
+    return _SIMULATED_CRYPTO if market is _BUILTIN_MARKETS["crypto"] else market
 
 
 def load_market_configs() -> dict[str, MarketConfig]:
