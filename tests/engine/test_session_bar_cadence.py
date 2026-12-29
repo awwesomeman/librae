@@ -13,11 +13,19 @@ session modes. Bar phase is deliberately not judged: only the close is.
 
 from __future__ import annotations
 
+from datetime import date
+
 import numpy as np
 import pandas as pd
 import pytest
 from librae.backtest.engine import _resolve_data_timeframe
-from librae.core.market_data import validate_bar_cadence
+from librae.core import trading_calendar
+from librae.core.market_data import (
+    MarketDataSubscription,
+    completion_floor,
+    normalize_bar_times,
+    validate_bar_cadence,
+)
 from librae.core.trading_calendar import (
     _session_segments,
     period_start,
@@ -293,3 +301,158 @@ def test_overlapping_bar_is_rejected(calendar_id: str, session_mode: str) -> Non
         validate_bar_cadence(overlapping, "H1", calendar_id, session_mode=session_mode)
     with pytest.raises(ValueError, match="overlap timeframe=H1"):
         _load(overlapping, "H1", calendar_id, session_mode)
+
+
+def _subscription(calendar_id: str, timeframe: str, session_mode: str) -> MarketDataSubscription:
+    return MarketDataSubscription(SYMBOL, timeframe, calendar_id, session_mode, "feed", "spot")
+
+
+def _bars(calendar_id: str, timeframe: str, session_mode: str) -> pd.DatetimeIndex:
+    """Intraday bar starts of a week with an early close (XNYS, July 3) and a weekend."""
+    labels = trading_calendar.sessions_in_range(date(2024, 7, 1), date(2024, 7, 8), calendar_id)
+    interval = interval_to_timedelta(timeframe)
+    return pd.DatetimeIndex(
+        [
+            bar
+            for label in labels
+            for opened, closed in _session_segments(calendar_id, label, session_mode)
+            for bar in pd.date_range(opened, closed, freq=interval, inclusive="left")
+        ]
+    )
+
+
+def _bar_by_bar(
+    index: pd.DatetimeIndex, subscription: MarketDataSubscription
+) -> pd.DatetimeIndex | str:
+    """What each bar alone completes at, or why the first one refused is."""
+    try:
+        return pd.DatetimeIndex(
+            [
+                completion_floor(bar, subscription, allow_extended_calendar_inference=False)
+                for bar in index
+            ]
+        )
+    except ValueError as refused:
+        return str(refused)
+
+
+@pytest.mark.parametrize("unit", ("s", "ms", "us", "ns"))
+@pytest.mark.parametrize("timeframe", [each for each in TIMEFRAMES if each != "D1"])
+@pytest.mark.parametrize(
+    ("calendar_id", "session_mode"),
+    [(calendar_id, "regular") for calendar_id in CALENDARS]
+    + [(calendar_id, "extended") for calendar_id in ("XTAIFEX", "XTAIFEX_1725", "24/7")]
+    + [(calendar_id, "overnight") for calendar_id in ("XTAIFEX", "XTAIFEX_1725")],
+)
+def test_a_series_completes_where_each_of_its_bars_does(
+    calendar_id: str, session_mode: str, timeframe: str, unit: str
+) -> None:
+    """A series is clocked whole, a bar alone: both say the same, resolution included.
+
+    ``merge_asof`` refuses keys of two resolutions, so one symbol's completion times
+    must not come in another than they did.
+    """
+    index = _bars(calendar_id, timeframe, session_mode).as_unit(unit)
+    subscription = _subscription(calendar_id, timeframe, session_mode)
+
+    timestamps, available_at = normalize_bar_times(index, None, subscription)
+
+    expected = _bar_by_bar(index, subscription)
+    pd.testing.assert_index_equal(timestamps, index)
+    pd.testing.assert_index_equal(available_at, expected)
+    assert (timestamps.dtype, available_at.dtype) == (index.dtype, expected.dtype)
+
+
+@pytest.mark.parametrize("unit", ("s", "ms", "us", "ns"))
+def test_a_series_without_known_geometry_completes_after_its_interval(unit: str) -> None:
+    """Bars off any one grid, as an after-hours feed has them across a clock change."""
+    index = pd.DatetimeIndex(["2024-06-03T08:00Z", "2024-06-03T12:30Z", "2024-06-03T17:15Z"])
+    index = index.as_unit(unit)
+    subscription = _subscription("XNYS", "H4", "extended")
+
+    _, available_at = normalize_bar_times(index, None, subscription)
+
+    expected = _bar_by_bar(index, subscription)
+    pd.testing.assert_index_equal(available_at, expected)
+    assert available_at.dtype == expected.dtype
+
+
+@pytest.mark.parametrize(
+    ("calendar_id", "stray"),
+    [
+        ("24/7", "2024-07-03T03:02:00Z"),
+        ("24/7", "2024-07-03T03:00:00.250Z"),
+        ("XNYS", "2024-07-03T03:00:00Z"),
+        ("XTAIFEX", "2024-07-03T03:02:00Z"),
+    ],
+)
+@pytest.mark.parametrize("another_at_the_end", (False, True))
+def test_a_series_names_its_first_misplaced_bar(
+    calendar_id: str, stray: str, another_at_the_end: bool
+) -> None:
+    """Also where it is the only one, between bars that are in place."""
+    bar = pd.Timestamp(stray)
+    index = _bars(calendar_id, "M5", "regular")
+    clear = index[abs(index - bar) >= pd.Timedelta(minutes=5)]  # so that no two bars overlap
+    strays = [bar, index[-1] + pd.Timedelta(minutes=7)][: 1 + another_at_the_end]
+    series = clear.append(pd.DatetimeIndex(strays)).sort_values()
+    subscription = _subscription(calendar_id, "M5", "regular")
+
+    with pytest.raises(ValueError) as refused:
+        normalize_bar_times(series, None, subscription)
+
+    assert str(refused.value) == _bar_by_bar(series, subscription)
+    assert bar.isoformat() in str(refused.value)
+
+
+@pytest.mark.parametrize("session_mode", ("extended", "overnight"))
+def test_a_night_the_calendar_ends_in_is_refused_from_midnight(
+    session_mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A TAIFEX night is on two local dates, and the second one's session can be past the
+    calendar's last: the bars before midnight do not vouch for those after it."""
+    midnight = pd.Timestamp("2024-07-03", tz="Asia/Taipei").tz_convert("UTC")
+    known = trading_calendar.session_label
+
+    def ending(value: object, calendar_id: str) -> date:
+        if pd.Timestamp(value) >= midnight:
+            raise ValueError("past the calendar's last session")
+        return known(value, calendar_id)
+
+    monkeypatch.setattr(trading_calendar, "session_label", ending)
+    index = _bars("XTAIFEX", "H1", session_mode)
+    subscription = _subscription("XTAIFEX", "H1", session_mode)
+
+    before = index[index < midnight]
+    pd.testing.assert_index_equal(
+        normalize_bar_times(before, None, subscription)[1], _bar_by_bar(before, subscription)
+    )
+    for hours in (0, 2):
+        through = index[index <= midnight + pd.Timedelta(hours=hours)]
+        with pytest.raises(ValueError) as refused:
+            normalize_bar_times(through, None, subscription)
+        assert str(refused.value) == _bar_by_bar(through, subscription)
+        assert midnight.isoformat() in str(refused.value)
+
+
+def test_clocking_a_window_asks_the_calendar_per_segment_not_per_bar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sim clocks its whole cached window on every poll, new bar or not, so a
+    lookup per bar is what an idle sim spends its processor time on."""
+    days, lookups = 30, 0
+    window = pd.date_range("2024-06-03", periods=days * 288, freq="5min", tz="UTC")
+    containing = trading_calendar._segment_containing
+
+    def counted(*args: object) -> object:
+        nonlocal lookups
+        lookups += 1
+        return containing(*args)
+
+    monkeypatch.setattr(trading_calendar, "_segment_containing", counted)
+
+    normalize_bar_times(window, None, _subscription("24/7", "M5", "extended"))
+
+    # A day is one segment: its overlap check, its close, and the start and the close of
+    # its first and last bar.
+    assert 0 < lookups <= 6 * days
