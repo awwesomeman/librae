@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 from librae.console import queries
-from librae.db import signal_effects
+from librae.db import signal_effects, signal_strength
 
 
 def signal_windows(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
@@ -47,6 +47,18 @@ def signal_bars(bars: pd.DataFrame, signals: pd.DataFrame, params: tuple) -> pd.
     return pd.DataFrame({"ts": pd.to_datetime(kept, utc=True)})
 
 
+def signal_values(signals: pd.DataFrame, params: tuple) -> pd.DataFrame:
+    """``RUN_SIGNAL_VALUES``'s rows."""
+    seconds, origin, *_, side, _, start, end = params
+    last = {}
+    for signal in signals.sort_values("ts", kind="stable").itertuples():
+        if start <= signal.ts <= end and (not side or np.sign(signal.signal_value) == side):
+            past = (signal.ts - origin).total_seconds() % seconds
+            last[signal.ts - pd.Timedelta(seconds=past)] = (signal.ts, signal.signal_value)
+    rows = [(bucket, *found) for bucket, found in last.items()]
+    return pd.DataFrame(rows, columns=["bucket", "ts", "signal_value"])
+
+
 def bars_around(bars: pd.DataFrame, params: tuple) -> pd.DataFrame:
     """``BARS_AROUND``'s rows."""
     _, _, at, before, _, _, _, after = params
@@ -68,6 +80,9 @@ def buckets(bars: pd.DataFrame, seconds: int) -> pd.DataFrame:
 def symbol_facts(bars: pd.DataFrame, since: pd.Timestamp | None) -> dict[str, object]:
     """What ``SIGNAL_SYMBOLS`` tells of a symbol whose run closed no trades, by column."""
     return {
+        "graded": False,
+        "positive_graded": False,
+        "negative_graded": False,
         "rolled": False,
         "median_held": None,
         "long": False,
@@ -90,6 +105,8 @@ def answers(
         return bars
     if sql == queries.RUN_SIGNALS:
         return signals[["ts", "signal_value"]]
+    if sql == queries.RUN_SIGNAL_VALUES:
+        return signal_values(signals, params)
     if sql == queries.SIGNAL_BARS:
         return signal_bars(bars, signals, params)
     if sql == queries.SIGNAL_WINDOWS:
@@ -102,6 +119,6 @@ def answers(
     if sql == queries.RUN_BARS_BUCKETS:
         seconds, *_, start, end = params
         return buckets(bars[bars["ts"].between(start, end)], seconds)
-    if sql == signal_effects._SELECT:
+    if sql in (signal_effects._SELECT, signal_strength._SELECT):
         return pd.DataFrame()  # nothing was stored with the run
     return None

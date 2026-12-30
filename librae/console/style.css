@@ -2,7 +2,7 @@
   --font: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
   /* Colour: three greys for text, one accent for what can be clicked, and green, amber and
      red only for the sign of a profit or loss and for a run's state. */
-  --text-on-accent: #ffffff; --text-primary: #172b35; --text-secondary: #47606d; --text-muted: #66798a;
+  --text-on-accent: #ffffff; --text-primary: #172b35; --text-secondary: #47606d; --text-muted: #5b6d7d;
   --accent: #087f8c; --accent-wash: #eff8f9;
   /* Streamlit's help icon: its text colour (--text-primary) at 60%. */
   --help-icon: rgb(23 43 53 / 60%);
@@ -30,8 +30,8 @@
      weight and line height wherever it appears, plus the body text of values and the larger
      key figures, whose size also titles the parts of a page split in two. Every font-size in this file is one of these. */
   --fs-title: 24px; --fw-title: 600; --lh-title: 1.25; --ls-title: -.01em;
-  --fs-section: 15px; --fw-section: 600; --lh-section: 1.35;
-  --fs-label: 12.5px; --fw-label: 500; --lh-label: 1.45;
+  --fs-section: 16px; --fw-section: 600; --lh-section: 1.25;
+  --fs-label: 13px; --fw-label: 500; --lh-label: 1.45;
   --fs-body: 14px; --fw-body: 400; --lh-body: 1.55;
   --fs-figure: 20px; --fw-figure: 600; --lh-figure: 1.2;
   /* Spacing scale: within a section 8, between sections 24. */
@@ -209,48 +209,85 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .figures tbody tr.chosen th { color: var(--text-primary); font-weight: var(--fw-figure); }
 .few-note { margin: 0; padding: 12px 14px; border-radius: var(--radius-card); background: var(--warn-bg); color: var(--warn-text); font-size: var(--fs-body); line-height: var(--lh-body); }
 .few-note strong { font-weight: var(--fw-figure); }
-/* The Signal page. A note after a control, and the page's sections. */
-.st-key-librae_signal_controls { gap: var(--space-3) var(--space-6); }
-.st-key-librae_signal_controls .field-note { display: inline-flex; align-items: center; min-height: var(--control-height); }
-/* The time that a number of bars takes stays beside it. */
-.st-key-librae_signal_after { flex-wrap: nowrap; }
-/* The labels stand at one height above controls of one height, be they fields, buttons or inputs. */
-.st-key-librae_signal_controls [data-testid="stWidgetLabel"] { min-height: 0; margin-bottom: var(--space-1); }
-.st-key-librae_signal_controls .field-label .detail-hint > button { padding-block: 0; }
-.st-key-librae_signal_controls :is([data-testid="stNumberInputContainer"], [data-testid="stButtonGroup"] [role="radiogroup"] button, [data-baseweb="select"] > div) { box-sizing: border-box; height: var(--control-height); min-height: var(--control-height); }
-/* The rows above the price chart, above a list of several pages and in Effectiveness. */
-:is(.st-key-librae_signal_pick, .st-key-librae_signal_pages, .st-key-librae_signal_all_head) { gap: var(--space-2) var(--space-3); }
-.st-key-librae_signal_pages > *:first-child { margin-right: auto; }
-:is(.st-key-librae_signal_pick, .st-key-librae_signal_all_head) button { min-height: var(--control-height); padding: 0 var(--control-pad); }
-.st-key-librae_signal_date :is([data-baseweb="input"], [data-baseweb="base-input"], input) { box-sizing: border-box; height: var(--control-height); padding-block: 0; }
-.st-key-librae_signal_chart { min-height: 340px; }
-/* Two answers side by side share their rows, so a finding of any length, a chart and a table stay
-   level with the ones beside them. Each column holds the same three parts. */
-.st-key-librae_signal_answers [data-testid="stHorizontalBlock"] { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: var(--space-3) var(--space-6); }
-.st-key-librae_signal_answers [data-testid="stColumn"] { display: grid; grid-row: span 3; grid-template-rows: subgrid; width: auto; min-width: 0; }
-.st-key-librae_signal_answers [data-testid="stColumn"] > [data-testid="stVerticalBlock"] { display: grid; grid-row: 1 / -1; grid-template: subgrid / minmax(0, 1fr); min-width: 0; }
-/* Two charts over time, one above the other, beside or above the table of their figures. */
-.st-key-librae_signal_over_time [data-testid="stHorizontalBlock"] { flex-wrap: wrap; gap: var(--space-3) var(--space-6); }
-.st-key-librae_signal_over_time [data-testid="stColumn"] { flex: 3 1 440px; width: auto; min-width: 0; }
-.st-key-librae_signal_over_time [data-testid="stColumn"]:last-child { flex: 2 1 300px; }
-.st-key-librae_signal_over_time [data-testid="stVerticalBlock"] { gap: var(--space-3); }
-/* Every chart has the frame that a card does; the ones over time draw their own. */
+/* The head of a chart, the same on every one of the Signal page and of a report: its title and main
+   figure, then what the figure is of. Each distance is at least twice the one inside it. */
+:root { --head-line: 28px; --head-gap: 4px; --head-chart: 16px; --chart-table: 8px; --chart-next: 48px; }
+.chart-title { display: flex; flex-wrap: wrap; align-items: center; gap: 0 16px; }
+.chart-title .titled { display: flex; align-items: center; gap: 2px; min-width: 0; min-height: var(--head-line); }
+.chart-title h2 { min-width: 0; margin: 0; letter-spacing: -.01em !important; }
+.chart-title .hint-icon { display: inline-grid; place-items: center; width: 24px; height: 24px; margin: 0; font-size: var(--fs-body); }
+.chart-title .value { color: var(--text-primary); font-size: var(--fs-section); font-weight: var(--fw-body); line-height: 20px; letter-spacing: -.01em; white-space: nowrap; }
+.chart-of { display: flex; flex-wrap: wrap; gap: 0 20px; min-height: 20px; margin-top: var(--head-gap); color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-body); line-height: 20px; }
+.chart-of > span { white-space: nowrap; }
+.chart-of .name { margin-right: 6px; }
+.chart-of :is(.of, .name), .chart-title .value.unsure { color: var(--text-muted); }
+/* A title too long for its figure beside it has the figure below it, never under the controls. */
+.chart-line { display: flex; justify-content: space-between; gap: var(--space-4); }
+[class*="st-key-librae_chart_line_"] { flex-wrap: nowrap; gap: var(--space-4); }
+[class*="st-key-librae_chart_line_"] > [data-testid="stElementContainer"]:first-child { flex: 1 1 0; width: auto; min-width: 0; }
+[class*="st-key-librae_chart_line_"] :is([data-testid="stButton"] button, [role="radio"], [data-testid="stDateInputField"], [data-testid="stDateInputField"] [role="group"]) { box-sizing: border-box; height: 26px; min-height: 26px; padding-block: 0; }
+[class*="st-key-librae_chart_line_"] :is([data-testid="stButton"] button, [role="radio"]) { padding-inline: 9px; }
+[class*="st-key-librae_chart_line_"] [data-testid="stDateInputField"] { padding-right: 0; }
+[class*="st-key-librae_chart_line_"] [data-testid="stDateInputField"] [role="group"] { padding-inline: 6px 0; }
+[class*="st-key-librae_chart_line_"] :is(button p, [data-testid="stDateInputField"] span) { font-size: var(--fs-label); font-weight: var(--fw-body); }
+/* A chart with its head and its table, and one below another. */
+[class*="st-key-librae_chart_of_"] { gap: 0; min-width: 0; }
+[class*="st-key-librae_chart_of_"] > :has([data-testid="stPlotlyChart"], .few-note, iframe) { margin-top: var(--head-chart); }
+[class*="st-key-librae_chart_of_"] > :has([data-testid="stExpander"]) { margin-top: var(--chart-table); }
+[class*="st-key-librae_chart_of_"] [data-testid="stPlotlyChart"]::after { content: none; }
+[class*="st-key-librae_chart_of_"] iframe { display: block; }
+.st-key-librae_signal_charts { gap: var(--chart-next); }
+/* Two in a row, as long as a title has room beside its switch. */
+.st-key-librae_signal_pair [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]) { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)); gap: var(--chart-next) 40px; }
+.st-key-librae_signal_pair [data-testid="stColumn"] { width: auto; min-width: 0; }
+/* The main figures of a page in one low row. */
+.stats { display: flex; gap: var(--space-4); margin: 12px 0 24px; font-size: var(--fs-label); font-weight: var(--fw-body); line-height: 20px; font-variant-numeric: tabular-nums; }
+.stats > div { flex: 1 1 0; min-width: 0; }
+.stats > div:last-child { flex: none; }
+.stats .name { display: flex; align-items: center; height: 20px; color: var(--text-secondary); }
+.stats .value { display: block; color: var(--text-primary); font-size: var(--fs-figure); line-height: 26px; letter-spacing: -.01em; white-space: nowrap; }
+.stats :is(.of, .value.unsure) { color: var(--text-muted); }
+.stats .of { white-space: nowrap; }
+@media (max-width: 1240px) { .stats.many { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+/* The Signal page's one row for everything that says what is looked at. */
+.st-key-librae_signal_head { gap: var(--space-2); padding-bottom: var(--space-4); border-bottom: 1px solid var(--border); }
+/* The choices within the run wrap one by one with the rest of the row. */
+:is(.st-key-librae_signal_controls, :has(> .st-key-librae_signal_controls)) { display: contents; }
+.st-key-librae_signal_run { gap: var(--space-2); }
+:has(> .st-key-librae_signal_run) { margin-left: auto; }
+.st-key-librae_signal_head [data-testid="stSelectbox"] [role="group"] { box-sizing: border-box; height: var(--control-height); min-height: var(--control-height); }
+.st-key-librae_signal_head [data-testid="stSelectbox"] input { font-size: var(--fs-label); }
+.st-key-librae_signal_head [data-testid="stButton"] button { min-height: var(--control-height); padding: 0 var(--space-2); }
+.plain-field { display: inline-flex; align-items: center; gap: 6px; min-height: var(--control-height); padding: 0 6px; color: var(--text-primary); font-size: var(--fs-label); line-height: 20px; white-space: nowrap; }
+/* The strategy is the page's title: as large as one, and a field only under the pointer. */
+.st-key-librae_signal_strategy { margin-left: calc(-1 * var(--space-3)); }
+.st-key-librae_signal_strategy [data-testid="stSelectbox"] input { font-size: var(--fs-section); font-weight: var(--fw-section); }
+.st-key-librae_signal_strategy [role="group"]:not(:hover, :focus-within) { border-color: transparent; }
+/* A choice in the row says what it is of within its own field. */
+[class*="st-key-librae_pick_"] [role="group"]::before { align-self: center; padding-left: var(--space-3); color: var(--text-muted); font-size: var(--fs-label); white-space: nowrap; }
+.st-key-librae_pick_signal [role="group"]::before { content: "Signal"; }
+.st-key-librae_pick_after [role="group"]::before { content: "After"; }
+.st-key-librae_pick_run [role="group"]::before { content: "Run"; }
+.st-key-librae_signal_pages { gap: var(--space-2) var(--space-3); }
+/* As tall while a jump puts another chart in place. */
+.st-key-librae_signal_chart { min-height: 440px; }
+/* A chart has the frame that a card does, but on the Signal page; the ones over time draw their own. */
 [data-testid="stPlotlyChart"] { position: relative; }
 [data-testid="stPlotlyChart"]::after { content: ""; position: absolute; inset: 0; border: 1px solid var(--border); border-radius: var(--radius-card); pointer-events: none; }
 /* The table under a chart, folded: a quiet toggle in line with the chart's edge. */
 [data-testid="stExpander"] summary, [data-testid="stExpander"] summary p { color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 [data-testid="stExpander"] summary { opacity: 1; }
 [data-testid="stExpander"] summary:hover p { color: var(--accent); }
-:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) { width: 100%; margin-top: var(--space-3); }
-:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] { gap: 0 24px; border-bottom: 1px solid var(--border); }
-:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] label { margin: 0; padding: 10px 0 12px; border-bottom: 2px solid transparent; }
-:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [data-baseweb="radio"] > div:first-child { display: none; }
-:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [data-baseweb="radio"] > div:last-child { padding-left: 0; }
-:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [data-testid="stRadioOption"] > div > div:first-child { display: none; }
-:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] p { color: var(--text-secondary); font-size: var(--fs-section); font-weight: var(--fw-section); line-height: var(--lh-section); }
-:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) label:has(input:checked) { border-bottom-color: var(--accent); }
-:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) label:has(input:checked) p { color: var(--text-primary); }
-:is(.st-key-librae_strategy_section, .st-key-librae_signal_section) label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+.st-key-librae_strategy_section { width: 100%; margin-top: var(--space-3); }
+.st-key-librae_strategy_section [role="radiogroup"] { gap: 0 24px; border-bottom: 1px solid var(--border); }
+.st-key-librae_strategy_section [role="radiogroup"] label { margin: 0; padding: 10px 0 12px; border-bottom: 2px solid transparent; }
+.st-key-librae_strategy_section [data-baseweb="radio"] > div:first-child { display: none; }
+.st-key-librae_strategy_section [data-baseweb="radio"] > div:last-child { padding-left: 0; }
+.st-key-librae_strategy_section [data-testid="stRadioOption"] > div > div:first-child { display: none; }
+.st-key-librae_strategy_section [role="radiogroup"] p { color: var(--text-secondary); font-size: var(--fs-section); font-weight: var(--fw-section); line-height: var(--lh-section); }
+.st-key-librae_strategy_section label:has(input:checked) { border-bottom-color: var(--accent); }
+.st-key-librae_strategy_section label:has(input:checked) p { color: var(--text-primary); }
+.st-key-librae_strategy_section label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
 [data-testid="stSidebar"] [data-testid="stCaptionContainer"], [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p { color: var(--side-muted); }
 [data-testid="stMetric"] { box-sizing: border-box; height: 100%; padding: var(--tile-pad); border-radius: var(--radius-card); background: var(--fill); }
 [data-testid="stMetricLabel"], [data-testid="stMetricLabel"] p { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
@@ -312,13 +349,13 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
   [data-testid="stMainBlockContainer"] { padding-left: 1.7rem; padding-right: 1.7rem; }
     }
 @media (max-width: 640px) {
-  :is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] { flex-wrap: nowrap; gap: 0 18px; overflow-x: auto; }
-  :is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] > * { flex: 0 0 auto; }
+  .st-key-librae_strategy_section [role="radiogroup"] { flex-wrap: nowrap; gap: 0 18px; overflow-x: auto; }
+  .st-key-librae_strategy_section [role="radiogroup"] > * { flex: 0 0 auto; }
   [data-testid="stMainBlockContainer"] { padding: 2.5rem 1rem 2rem; }
   .strategy-head-meta .sep { display: none; }
   .strategy-head-meta { gap: 0 var(--space-3); }
   .st-key-librae_detail { padding: var(--space-4) var(--space-4) var(--space-6); }
-  :is(.st-key-librae_strategy_section, .st-key-librae_signal_section) [role="radiogroup"] p { font-size: var(--fs-body); }
+  .st-key-librae_strategy_section [role="radiogroup"] p { font-size: var(--fs-body); }
   [data-testid="stMetric"] > div { grid-template-columns: minmax(0, 1fr); }
   .figures th, .figures td { padding-left: var(--space-1); padding-right: var(--space-1); }
   .settings-grid { grid-template-columns: 1fr; }

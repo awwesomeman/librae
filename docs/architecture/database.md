@@ -50,7 +50,7 @@ flowchart TD
     subgraph backtest["Backtest result writes"]
         save_signal["save_signal_results()"] --> b_signal_events[("signal_events")]
         save_signal -- store_bars --> b_run_bars[("run_bars")]
-        save_signal -- "store_bars, once committed" --> b_effects[("signal_effects<br/>signal_effect_details")]
+        save_signal -- "store_bars, once committed" --> b_effects[("signal_effects<br/>signal_effect_details<br/>signal_strength")]
 
         save_strategy["save_strategy_results()"] --> b_backtest_runs[("backtest_runs")]
         save_strategy --> b_equity_curve[("equity_curve")]
@@ -137,15 +137,30 @@ all of its bars, is: see [Signal effects](#signal-effects).
 
 #### Signal inputs
 
-A row is a nonzero `entry_signal` or `exit_signal` feature value, in a backtest
-save and in sim/live alike. `signal_type` says which of the two columns it came
-from, not what it proved good for: a signal that sizes positions or filters
-trades is stored in `entry_signal` too. `signal_value` keeps the value as given, and
-its sign is the side of the position the signal opens or closes: positive for long,
-negative for short. A strategy that trades both sides stores its short signals as
-negative values, or the console cannot measure the two apart. To record why, a
-strategy sets the same bar's `signal_inputs` feature column to a dict of the values the signal was decided
-from, for example `df["signal_inputs"] = df[["zscore", "atr"]].to_dict("records")`.
+A signal is a name, a direction and a value on some or all bars. `signal_events` holds one row per
+value, and `signal_type` says where the direction comes from:
+
+| `signal_type` | From | Direction | Values |
+|---|---|---|---|
+| `entry`, `exit` | a strategy's `entry_signal` and `exit_signal` columns, in a backtest save and in sim/live alike | the sign: the side of the position it opens or closes, positive for long, negative for short | nonzero |
+| `buy`, `sell` | `save_signal_results(..., signal_type=...)`: a signal on its own, with no strategy to trade it | the type | above zero; zero and NaN are no signal |
+| `value` | the same, for one that is not yet a rule to buy or to sell, such as an index or a z-score | none | every number, zero and those below it too; only NaN is none |
+
+A `run_id` holds one signal saved with `save_signal_results`: saving again under it, whatever the type
+or the bars, first deletes all of the run's signals, `signal_effects` and `signal_strength`. Without
+a `run_id` only the rows of the same strategy, symbol, timeframe and period are replaced.
+
+`signal_type` is not what a signal proved good for: a strategy's signal that sizes positions or
+filters trades is stored in `entry_signal` too. `signal_value` keeps the value as given. A strategy
+that trades both sides stores its short signals as negative values, or the console cannot measure
+the two apart. The size of a value is how strong the signal is, in any unit: a strategy that stores
+what it decided on instead of 1 and -1, for example `df["entry_signal"] =
+df["zscore"].where(df["zscore"].abs() > 1, 0)`, is also told whether its stronger signals did
+better, see [Signal strength](#signal-strength).
+
+To record why, a strategy sets the same bar's `signal_inputs` feature column to a dict of the values
+the signal was decided from, for example `df["signal_inputs"] = df[["zscore",
+"atr"]].to_dict("records")`.
 
 - It is stored as given in `signal_events.inputs` (JSONB); a bar with no dict
   stores NULL, and `timescale_reader.load_signal_events()` reads it back.
@@ -195,13 +210,40 @@ What the Signal page shows of a chosen number of bars, and where it is:
 
 | Figure | From |
 |---|---|
-| Averages, shares, MFE, MAE and their ratio, of the signals and of all bars, with the interval of the difference, or of the signals' own where every bar has one, at each number of bars | `signal_effects` |
+| Averages, the share that rose, MFE, MAE and their ratio, of the signals and of all bars, with the interval of the difference of the average, that share and the ratio, or of the signals' own where every bar has one, at each number of bars | `signal_effects` |
 | Whether the signals are enough to judge | `effective` |
 | Whether every bar has a signal | `count` and `all_count` |
 | Signals measured, the first and the last, and why others are not | `count`, `first_signal_at`, `last_signal_at`, `crosses`, `ended`; those in `signal_events` that are in none of these share a bar with another, or came before the first decision |
 | Distribution and medians | `range_*`, `median`, `all_median`; `middle` tells the decimals to show |
 | Differences over time and their running total, by period and over all | `quarter_*`, added up by `differences_between()`; `early` ones left out. By quarter of an hour, as every time zone in use is whole quarters from UTC; an edge within one is refused |
 | Single signals: the list, the price chart | not here: `run_bars` and `signal_events` |
+
+#### Signal strength
+
+What price did after a run's stronger signals and after its weaker ones, and how far it ranged, one
+row of `signal_strength` for each symbol, signal type, side and number of bars later, worked out by
+[`librae/core/signal_strength.py`](../../librae/core/signal_strength.py) and read back by
+[`signal_strength.load_signal_strength()`](../../librae/db/signal_strength.py). It is measured,
+stored, replaced and deleted with `signal_effects`, over the same windows, and at the numbers of
+bars that have a row in `signal_effect_details`.
+
+- **What for.** The signals of one type and side, as in `signal_effects`, that differ in size
+  (`is_graded()`). Buys are compared with buys and sells with sells: each may come from a rule of
+  its own, on a scale of its own, so one side can have rows and the other none. A run that traded
+  both ways without storing which way each signal goes has none. Nor have exits: their size is no
+  forecast of price.
+- **Strength.** The size of the value, so a sell of -3 is stronger than one of -1. The price changes
+  keep their sign, so a sell that is worth something is followed by a larger fall the stronger it
+  is. A `value` is taken as it is, from the lowest to the highest.
+- **Missing is not zero.** `load_signal_strength()` gives None where a run has no rows. The console
+  then tells by the signals whether they have a strength, and measures it on opening with the same
+  `measure_run_strength()`, up to `queries.MOST_MEASURED` bars.
+- **What it holds.** The slope of the change on the strength, per standard deviation (`spread`) of
+  it; the out-of-sample R², and how it added up (`gained`, at up to 500 of the forecasts); and the
+  averages by level of the strength (`level_*`), from the weakest up, with the average bar's
+  (`usual`), of the change and of the range (`*_range`): the highest price in the window less the
+  lowest, over the first open. The range is measured of a `value` alone, and its columns are NULL
+  for the others. Each `*_error` is half a 95% interval.
 
 ### Handling quantity ambiguity
 

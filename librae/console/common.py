@@ -41,15 +41,12 @@ ACCOUNT_KEY = "librae_account_id"
 STRATEGY_KEY = "librae_strategy_name"
 SECTION_KEY = "librae_strategy_section"
 SIGNAL_NAME_KEY = "librae_signal_analysis"
-SIGNAL_SECTION_KEY = "librae_signal_section"
-SIGNAL_VIEW_KEY = "librae_signal_view"
-# The chosen mode is shared by the strategy and signal pages, and by each page's list
+_SIGNAL_STRATEGY_KEY = "librae_signal_strategy_pick"
+# The chosen mode is shared by the strategy and signal pages, and by the strategy page's list
 # filter and run header; every control has its own key, as the modes each can offer differ.
 MODE_KEY = "librae_mode"
 STRATEGY_FILTER_KEY = "librae_mode_strategy"
-SIGNAL_FILTER_KEY = "librae_mode_signal"
 STRATEGY_HEAD_MODE_KEY = "librae_head_mode_strategy"
-SIGNAL_HEAD_MODE_KEY = "librae_head_mode_signal"
 SIGNAL_RUN_KEY = "librae_signal_run_id"
 _PENDING_SIGNAL_KEY = "librae_pending_signal_run_id"
 _CARD_PICKED_KEY = "librae_card_picked"
@@ -58,6 +55,8 @@ _CARD_PICKED_KEY = "librae_card_picked"
 _STRATEGY_DRAWN_KEY = "librae_strategy_drawn"
 _SIGNAL_DRAWN_KEY = "librae_signal_drawn"
 SIGNAL_HELD_KEY = "librae_signal_held"
+# What the keys of the switches between the charts of one place on the signal page start with.
+SIGNAL_VIEW_KEY = "librae_signal_view_"
 
 
 @dataclass(frozen=True)
@@ -73,8 +72,17 @@ def keep_valid(key: str, options: list[str]) -> None:
         st.session_state[key] = options[0] if options else None
 
 
+def keep_views() -> None:
+    """Keep which tables are open and which of the charts of one place shows, while those are not
+    drawn: on another page, for a signal without them, or until it is measured."""
+    for key in list(st.session_state):
+        if str(key).startswith((ui.TABLE_KEY, SIGNAL_VIEW_KEY)):
+            st.session_state[key] = st.session_state[key]
+
+
 def sidebar() -> None:
     """Keep the run context across pages and footnote the sidebar."""
+    keep_views()
     # Detach context from widget cleanup when a page that does not show it runs.
     for key in (
         STRATEGY_KEY,
@@ -82,13 +90,9 @@ def sidebar() -> None:
         ACCOUNT_KEY,
         SECTION_KEY,
         SIGNAL_NAME_KEY,
-        SIGNAL_SECTION_KEY,
-        SIGNAL_VIEW_KEY,
         MODE_KEY,
         STRATEGY_FILTER_KEY,
-        SIGNAL_FILTER_KEY,
         STRATEGY_HEAD_MODE_KEY,
-        SIGNAL_HEAD_MODE_KEY,
         SIGNAL_RUN_KEY,
     ):
         if key in st.session_state:
@@ -145,9 +149,9 @@ def _remember(name: str | None = None, mode: str | None = None) -> None:
         st.session_state[MODE_KEY] = mode
 
 
-def _choose_strategy(name: str, run_id: str, run_key: str) -> None:
+def _choose_strategy(name: str, run_id: str) -> None:
     _remember(name)
-    st.session_state[run_key] = run_id
+    st.session_state[RUN_KEY] = run_id
     st.session_state[_CARD_PICKED_KEY] = True
 
 
@@ -155,36 +159,23 @@ def _choose_mode(widget_key: str) -> None:
     _remember(mode=st.session_state[widget_key])
 
 
-def _cards(mode: str, *, signal: bool) -> pd.DataFrame:
-    """The cards of one mode, a sim or live one with its deployment's figures.
-
-    The signal page's cards show no figures, so it does not read the deployments.
-    """
-    # A strategy card shows the strategy's newest run of the mode, which the _LATEST reads
-    # cover. A signal card shows its newest run with signals, which can be older: _SIGNALS.
-    runs_sql, overview, marks = (
-        (queries.SIGNAL_RUNS, queries.ACCOUNT_OVERVIEW_SIGNALS, queries.RECENT_MARKS_SIGNALS)
-        if signal
-        else (queries.RUNS, queries.ACCOUNT_OVERVIEW_LATEST, queries.RECENT_MARKS_LATEST)
-    )
-    if signal:
-        _read_signal_page(None)
-    states = db.query(overview, (queries.RECENT_RUNS,))
+def _cards(mode: str) -> pd.DataFrame:
+    """The cards of one mode, a sim or live one with its deployment's figures."""
+    # A card shows the strategy's newest run of the mode, which the _LATEST reads cover.
+    states = db.query(queries.ACCOUNT_OVERVIEW_LATEST, (queries.RECENT_RUNS,))
     cards = queries.strategy_cards(
-        db.query(runs_sql, (queries.RECENT_RUNS,)),
+        db.query(queries.RUNS, (queries.RECENT_RUNS,)),
         states,
-        db.query(marks, (queries.RECENT_RUNS,)),
+        db.query(queries.RECENT_MARKS_LATEST, (queries.RECENT_RUNS,)),
         read_at(states),
         mode,
     )
-    if signal:
-        return cards
     return queries.with_deployment_returns(cards, deployment_histories(cards))
 
 
 @st.fragment(run_every=REFRESH_SECONDS)
 @says_when_unread("The strategy cards")
-def _strategy_cards(mode: str, name_key: str, run_key: str, *, signal: bool) -> None:
+def _strategy_cards(mode: str) -> None:
     """The strategies of the chosen mode as one card each in a sideways-scrolling row.
 
     A card opens the run it describes. It refreshes with the Performance section's figures,
@@ -192,23 +183,19 @@ def _strategy_cards(mode: str, name_key: str, run_key: str, *, signal: bool) -> 
     """
     if st.session_state.pop(_CARD_PICKED_KEY, False):
         st.rerun()  # a click reruns only this fragment; the page below shows the choice too
-    cards = _cards(mode, signal=signal)
-    chosen = st.session_state.get(name_key)
+    cards = _cards(mode)
+    chosen = st.session_state.get(STRATEGY_KEY)
     with st.container(horizontal=True, gap="small", key="librae_strategy_cards"):
         for index, card in cards.iterrows():
             with st.container(key=f"librae_cardbox_{card['mode']}_{index}", width="content"):
-                st.html(
-                    ui.strategy_card(
-                        card, selected=card["strategy_name"] == chosen, figures=not signal
-                    )
-                )
+                st.html(ui.strategy_card(card, selected=card["strategy_name"] == chosen))
                 st.button(
                     str(card["strategy_name"]),
                     key=f"librae_cardpick_{card['mode']}_{index}",
                     on_click=_choose_strategy,
-                    args=(card["strategy_name"], card["run_id"], run_key),
+                    args=(card["strategy_name"], card["run_id"]),
                     # The button covers the card, so a name the card may cut is its hover text.
-                    help=ui.card_help(card, figures=not signal),
+                    help=ui.card_help(card),
                 )
     for index in cards.index[cards["strategy_name"] == chosen]:
         ui.show_chosen_card(f"{mode}_{index}")
@@ -236,17 +223,11 @@ _RUN_COUNT = ui.tip(
     "Its deployment can count fewer: only the runs its results chain together",
     "Not chained: runs before a change in starting capital, or without equity",
 )
-_SIGNAL_RUN_COUNT = ui.tip("The recent runs of this strategy in this mode that have signals")
 
 
 def _read_signal_page(run_id: str | None) -> None:
     """Read at once what the signal page starts with, instead of one after another."""
-    recent = (queries.RECENT_RUNS,)
-    asked = [
-        (queries.SIGNAL_RUNS, recent),
-        (queries.ACCOUNT_OVERVIEW_SIGNALS, recent),
-        (queries.RECENT_MARKS_SIGNALS, recent),
-    ]
+    asked = [(queries.SIGNAL_RUNS, (queries.RECENT_RUNS,))]
     held = st.session_state.get(SIGNAL_HELD_KEY)
     if run_id is not None and (held is None or held.run_id != run_id or held.mode != "backtest"):
         asked.append((queries.SIGNAL_SYMBOLS, queries.signal_symbols_params(run_id)))
@@ -256,45 +237,173 @@ def _read_signal_page(run_id: str | None) -> None:
     db.read_ahead(*(functools.partial(db.query, *each) for each in asked))
 
 
-def run_selectors(*, signal: bool = False) -> Header | None:
+def _run_labels(shown: pd.DataFrame) -> dict[str, str]:
+    """What a list of one strategy's runs calls each, by its id."""
+    with_timeframe = shown["timeframe"].nunique() > 1
+    labels = {
+        row["run_id"]: run_when(row)
+        + (f" \u00b7 {row['timeframe']}" if with_timeframe else "")
+        + f" \u00b7 {version_text(row['strategy_version'])}"
+        for _, row in shown.iterrows()
+    }
+    duplicate_labels = pd.Series(labels, dtype=str).duplicated(keep=False)
+    for run_id in duplicate_labels[duplicate_labels].index:
+        labels[run_id] += f" \u00b7 {run_id}"
+    return labels
+
+
+def _runs_of(runs: pd.DataFrame, strategy: str, mode: str) -> pd.DataFrame:
+    """A strategy's runs of one mode, the newest start first: a run's own start, not its run time,
+    which each restart updates."""
+    shown = runs[(runs["strategy_name"] == strategy) & (runs["mode"] == mode)]
+    shown = shown.assign(start=queries.started(shown))
+    return shown.sort_values("start", ascending=False, kind="stable")
+
+
+def _pending_run(runs: pd.DataFrame, pending_key: str, run_key: str) -> bool:
+    """Go to the run another page asked for, if it did: its strategy, its mode and itself."""
+    pending = st.session_state.pop(pending_key, None)
+    if pending is None:
+        return False
+    match = runs[runs["run_id"] == pending]
+    if not match.empty:
+        _remember(match.iloc[0]["strategy_name"], match.iloc[0]["mode"])
+    else:
+        st.info("The selected run is no longer in the recent run list. Showing the latest run.")
+    st.session_state[run_key] = pending
+    return True
+
+
+def _choose_signal_strategy() -> None:
+    _remember(*st.session_state[_SIGNAL_STRATEGY_KEY])
+
+
+# About how wide a character and the rest of a field of the signal page's head are, in pixels: a
+# select box cannot take the width of its value.
+_CHARACTER, _FIELD_REST = 6.6, 54
+
+
+def head_width(*texts: str, scale: float = 1.0) -> int:
+    """How wide a field of the signal page's head is for the longest of these ``texts``."""
+    return min(440, round(max(map(len, texts)) * _CHARACTER * scale) + _FIELD_REST)
+
+
+def signal_head() -> tuple[Selection, DeltaGenerator, DeltaGenerator] | None:
+    """The signal page's one row of choices: the run to show, where the page adds the choices
+    within it, and where it draws the rest. None when no run has signals.
+
+    The strategies of every mode are one list, newest runs first. A strategy with runs of two
+    modes is in it twice, and once there is more than one mode each says its own.
+    """
+    asked = st.session_state.get(_PENDING_SIGNAL_KEY) or st.session_state.get(SIGNAL_RUN_KEY)
+    drawn = st.session_state.pop(_SIGNAL_DRAWN_KEY, None)
+    head = st.container(horizontal=True, vertical_alignment="center", key="librae_signal_head")
+    body = None
+    if drawn is not None and drawn != (st.session_state.get(MODE_KEY), asked):
+        # Streamlit leaves the last run's figures in place until this one's are drawn.
+        body = st.empty()
+        body.html(ui.loading("Reading the run…"))
+    _read_signal_page(asked)
+    runs = db.query(queries.SIGNAL_RUNS, (queries.RECENT_RUNS,))
+    _pending_run(runs, _PENDING_SIGNAL_KEY, SIGNAL_RUN_KEY)
+    modes = list(queries.mode_counts(runs))
+    if not modes:
+        st.info("No saved signal runs yet. Save signals with a Run ID to inspect them here.")
+        return None
+    newest = {
+        (row.strategy_name, mode): row.run_id
+        for mode in modes
+        for row in queries.newest_runs(runs, mode).itertuples()
+    }
+    kept = (st.session_state.get(SIGNAL_NAME_KEY), st.session_state.get(MODE_KEY))
+    # Another page can have left a mode in which this strategy has no signals, or a strategy
+    # without any.
+    chosen = next(
+        (each for each in newest if each == kept),
+        next(
+            (each for each in newest if each[0] == kept[0]),
+            next((each for each in newest if each[1] == kept[1]), next(iter(newest))),
+        ),
+    )
+
+    def named(each: tuple[str, str]) -> str:
+        return each[0] + (f" \u00b7 {each[1].title()}" if len(modes) > 1 else "")
+
+    st.session_state[_SIGNAL_STRATEGY_KEY] = chosen
+    st.session_state[SIGNAL_NAME_KEY] = chosen[0]
+    shown = _runs_of(runs, *chosen)
+    run_ids = shown["run_id"].tolist()
+    if st.session_state.get(SIGNAL_RUN_KEY) not in run_ids:
+        st.session_state[SIGNAL_RUN_KEY] = newest[chosen]
+    run_id = st.session_state[SIGNAL_RUN_KEY]
+    st.session_state[_SIGNAL_DRAWN_KEY] = (st.session_state.get(MODE_KEY), run_id)
+    if run_id != asked:  # as another mode's, or on the first visit
+        _read_signal_page(run_id)
+    run = shown[shown["run_id"] == run_id].iloc[0]
+    with head:
+        with st.container(width="content", key="librae_signal_strategy"):
+            st.selectbox(
+                "Strategy",
+                list(newest),
+                key=_SIGNAL_STRATEGY_KEY,
+                format_func=named,
+                on_change=_choose_signal_strategy,
+                label_visibility="collapsed",
+                width=head_width(named(chosen), scale=1.25),
+            )
+        controls = st.container(
+            horizontal=True, vertical_alignment="center", key="librae_signal_controls"
+        )
+        with st.container(
+            horizontal=True,
+            vertical_alignment="center",
+            width="content",
+            key="librae_signal_run",
+        ):
+            signal_status(run_id, run["mode"])
+            # The field says what they are, so not that it "ran" then.
+            labels = {each: text.partition(" ")[2] for each, text in _run_labels(shown).items()}
+            if len(run_ids) == 1:
+                ui.plain_field(labels[run_id], "Run")
+            else:
+                with st.container(width="content", key="librae_pick_run"):
+                    st.selectbox(
+                        "Run",
+                        run_ids,
+                        key=SIGNAL_RUN_KEY,
+                        format_func=labels.get,
+                        label_visibility="collapsed",
+                        width=head_width(f"Run {labels[run_id]}"),
+                    )
+            refresh_button("signal")
+    return Selection(run, None, None), controls, body.container() if body else st.container()
+
+
+def run_selectors() -> Header | None:
     """The strategies of one mode as a list of cards, then the chosen strategy's surface.
 
-    The strategy page and the signal page (whose runs are those with signals) share
-    this. The list is a heading with the mode filter (one mode is a read-only value) above
+    The list is a heading with the mode filter (one mode is a read-only value) above
     one card per strategy, the chosen one marked. Below it the chosen strategy's ``Header``
     opens a card of its own, where its mode (a strategy with runs of several modes can
     switch) and its run are chosen; both change the one shared mode.
     Returns None when there is no run to choose.
     """
-    name_key, run_key = (SIGNAL_NAME_KEY, SIGNAL_RUN_KEY) if signal else (STRATEGY_KEY, RUN_KEY)
     strategies = cleared = None
-    pending_key = _PENDING_SIGNAL_KEY if signal else _PENDING_RUN_KEY
-    drawn_key = _SIGNAL_DRAWN_KEY if signal else _STRATEGY_DRAWN_KEY
-    asked = st.session_state.get(pending_key) or st.session_state.get(run_key)
-    drawn = st.session_state.pop(drawn_key, None)
+    asked = st.session_state.get(_PENDING_RUN_KEY) or st.session_state.get(RUN_KEY)
+    drawn = st.session_state.pop(_STRATEGY_DRAWN_KEY, None)
     if drawn is not None and drawn != (st.session_state.get(MODE_KEY), asked):
         # Streamlit leaves the last run's header in place until this one's is drawn.
         strategies, cleared = st.container(key="librae_strategies"), st.empty()
         cleared.html(ui.loading("Reading the run…"))
-    if signal:
-        _read_signal_page(asked)
-    runs = db.query(queries.SIGNAL_RUNS if signal else queries.RUNS, (queries.RECENT_RUNS,))
-    pending = st.session_state.pop(pending_key, None)
-    if pending is not None:
-        match = runs[runs["run_id"] == pending]
-        if not match.empty:
-            _remember(match.iloc[0]["strategy_name"], match.iloc[0]["mode"])
-        else:
-            st.info("The selected run is no longer in the recent run list. Showing the latest run.")
-        st.session_state[run_key] = pending
-        if not signal:
-            st.session_state[SECTION_KEY] = None
-            st.session_state[ACCOUNT_KEY] = st.session_state.pop(_PENDING_ACCOUNT_KEY, None)
+    runs = db.query(queries.RUNS, (queries.RECENT_RUNS,))
+    if _pending_run(runs, _PENDING_RUN_KEY, RUN_KEY):
+        st.session_state[SECTION_KEY] = None
+        st.session_state[ACCOUNT_KEY] = st.session_state.pop(_PENDING_ACCOUNT_KEY, None)
     counts = queries.mode_counts(runs)
     if not counts:
         return None
     modes = list(counts)
-    widget = SIGNAL_FILTER_KEY if signal else STRATEGY_FILTER_KEY
+    widget = STRATEGY_FILTER_KEY
     # The shared choice applies where this page offers it; otherwise the page shows its
     # first mode and leaves the choice for the page that does.
     chosen_mode = st.session_state.get(MODE_KEY)
@@ -322,36 +431,20 @@ def run_selectors(*, signal: bool = False) -> Header | None:
         with heading:
             ui.list_heading("Strategies", counts[mode])
         newest = queries.newest_runs(runs, mode).set_index("strategy_name")["run_id"]
-        keep_valid(name_key, newest.index.tolist())
-        strategy = st.session_state[name_key]
-        _strategy_cards(mode, name_key, run_key, signal=signal)
+        keep_valid(STRATEGY_KEY, newest.index.tolist())
+        strategy = st.session_state[STRATEGY_KEY]
+        _strategy_cards(mode)
     preferred = newest.get(strategy)
-    shown = runs[(runs["strategy_name"] == strategy) & (runs["mode"] == mode)]
-    # A run's own start, not its run time, which each restart updates.
-    shown = shown.assign(start=queries.started(shown)).sort_values(
-        "start", ascending=False, kind="stable"
-    )
-    run_ids = shown["run_id"].tolist()
-    with_timeframe = shown["timeframe"].nunique() > 1
-    labels = {
-        row["run_id"]: run_when(row)
-        + (f" \u00b7 {row['timeframe']}" if with_timeframe else "")
-        + f" \u00b7 {version_text(row['strategy_version'])}"
-        for _, row in shown.iterrows()
-    }
-    duplicate_labels = pd.Series(labels, dtype=str).duplicated(keep=False)
-    for run_id in duplicate_labels[duplicate_labels].index:
-        labels[run_id] += f" \u00b7 {run_id}"
-    if st.session_state.get(run_key) not in run_ids:
-        st.session_state[run_key] = preferred if preferred in run_ids else next(iter(run_ids), None)
+    shown = _runs_of(runs, strategy, mode)
+    run_ids, labels = shown["run_id"].tolist(), _run_labels(shown)
+    if st.session_state.get(RUN_KEY) not in run_ids:
+        st.session_state[RUN_KEY] = preferred if preferred in run_ids else next(iter(run_ids), None)
     strategy_modes = [
         m for m in modes if m in set(runs.loc[runs["strategy_name"] == strategy, "mode"])
     ]
-    head_widget = SIGNAL_HEAD_MODE_KEY if signal else STRATEGY_HEAD_MODE_KEY
-    chosen = st.session_state[run_key]
-    st.session_state[drawn_key] = (st.session_state.get(MODE_KEY), chosen)
-    if signal and chosen != asked:  # as another mode's, or on the first visit
-        _read_signal_page(chosen)
+    head_widget = STRATEGY_HEAD_MODE_KEY
+    chosen = st.session_state[RUN_KEY]
+    st.session_state[_STRATEGY_DRAWN_KEY] = (st.session_state.get(MODE_KEY), chosen)
     panel = (cleared or st).container(key="librae_detail")
     with panel:
         title = st.container(key="librae_strategy_head")
@@ -386,7 +479,7 @@ def run_selectors(*, signal: bool = False) -> Header | None:
                     st.selectbox(
                         "Run",
                         run_ids,
-                        key=run_key,
+                        key=RUN_KEY,
                         format_func=labels.get,
                         placeholder="No runs recorded",
                         label_visibility="collapsed",
@@ -394,11 +487,7 @@ def run_selectors(*, signal: bool = False) -> Header | None:
                     )
                     ui.control_note(
                         f"{len(run_ids)} to choose from",
-                        _SIGNAL_RUN_COUNT
-                        if signal
-                        else _RUN_COUNT
-                        if mode in ("sim", "live")
-                        else None,
+                        _RUN_COUNT if mode in ("sim", "live") else None,
                     )
     return Header(panel, title, controls, facts)
 
@@ -488,15 +577,6 @@ def request_signal(run_id: str) -> None:
 
 def signal_requested() -> bool:
     return _PENDING_SIGNAL_KEY in st.session_state
-
-
-def signal_selection() -> Selection | None:
-    runs = db.query(queries.SIGNAL_RUNS, (queries.RECENT_RUNS,))
-    match = runs[runs["run_id"] == st.session_state.get(SIGNAL_RUN_KEY)]
-    if match.empty:
-        st.info("No saved signal runs yet. Save signals with a Run ID to inspect them here.")
-        return None
-    return Selection(match.iloc[0], None, None)
 
 
 def selection() -> Selection | None:
@@ -708,25 +788,37 @@ def title_line(
         strategy_version, code_revision
     )
     title = f'<h1 class="strategy-title">{ui.plain_hint(name, f"Run ID: {run_id}")}</h1>'
-    state = None if mode == "backtest" else db.query(queries.RUN_STATE, (run_id,))
-    chip = ""
-    if state is not None and not state.empty:
-        row = state.iloc[0]
-        marks = db.query(queries.LATEST_MARKS, (run_id,))
-        current = read_at(state)
-        health = queries.run_health(row, marks, current)
-        halted = pd.notna(row["halted"]) and bool(row["halted"])
-        halt = (
-            db.query(queries.LATEST_HALT, (run_id,))
-            if halted and health.state in ("halted", "stopped")
-            else None
-        )
-        chip = ui.status_chip(
-            health.state, _health_label(health), _health_detail(health, row, marks, current, halt)
-        )
+    chip = _status_chip(run_id, mode)
     st.html(
         f'<div class="strategy-head"><div class="strategy-head-main">{title}{chip}{tags}</div></div>'
     )
+
+
+def _status_chip(run_id: str, mode: str) -> str:
+    """A run's state as a chip whose hover text says why; empty for a backtest, which has none."""
+    state = None if mode == "backtest" else db.query(queries.RUN_STATE, (run_id,))
+    if state is None or state.empty:
+        return ""
+    row = state.iloc[0]
+    marks = db.query(queries.LATEST_MARKS, (run_id,))
+    current = read_at(state)
+    health = queries.run_health(row, marks, current)
+    halted = pd.notna(row["halted"]) and bool(row["halted"])
+    halt = (
+        db.query(queries.LATEST_HALT, (run_id,))
+        if halted and health.state in ("halted", "stopped")
+        else None
+    )
+    detail = _health_detail(health, row, marks, current, halt)
+    return ui.status_chip(health.state, _health_label(health), detail)
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+@says_when_unread("The status")
+def signal_status(run_id: str, mode: str) -> None:
+    """The state of the run whose signals are shown, in the row of the signal page's choices."""
+    if chip := _status_chip(run_id, mode):
+        st.html(chip, width="content")
 
 
 @st.fragment(run_every=REFRESH_SECONDS)

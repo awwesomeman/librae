@@ -514,20 +514,34 @@ Titles, tiles and columns are named in sentence case. A chart or table has a bol
 at most one line under it (`ui.Finding`): its main figure, with what adds to it muted. The line
 gives figures and leaves the verdict to the reader; where there is none to give it says why, muted.
 Nothing is written below a chart. A table that only repeats the chart above it folds
-behind **Table** (`ui.folded_table`); one choice opens or closes all of them, and it stays through
-another signal, strategy or run. Text sizes are the five of `style.css`, in charts too.
+behind **Table** (`ui.folded_table`), which stays as the reader left it through
+another signal, strategy or run, each on its own. Text sizes are the five of `style.css`, in charts too.
 
-**Signal** uses the same list and header over runs with recorded signals,
-without the account control or the cards' return and equity, and shares the chosen strategy and mode with Strategy. **View signals** in Strategy opens
-the same run in Signal. Analysis names come from the saved `strategy_name`;
-they can label a standalone analysis without a portfolio backtest.
+**Signal** shows one run with recorded signals on one page. Its choices are in one row at the top:
+the strategy, the signal, how many bars after it to look at, the symbol where there are several, and
+the run. It shares the chosen strategy and mode with Strategy, and has neither its cards nor an
+account. **View signals** in Strategy opens the same run in Signal. Analysis names come from the
+saved `strategy_name`; they can label a standalone analysis without a portfolio backtest.
 `save_signal_results()` needs a `run_id` to appear in the console and
 `store_bars=True` for charts and forward outcomes. Ad-hoc signals saved
 without a run ID are not selectable in the console.
 
-**Bars after signal** is how many bars after a signal the page follows price for. It starts at
-the median holding time of the run's closed trades, or `signal_effect.DEFAULT_BARS_AFTER` where
-there are none, and the note after it says which on hover, with how long the bars last. A change counts from the open of the bar after the
+A signal needs no strategy. `save_signal_results(..., signal_type="buy")` or `"sell"` saves one on its
+own, and `"value"` one that does not say which way it goes, such as a volatility index: see
+[the schema](../architecture/database.md#signal-inputs). A `run_id` holds one signal: saving another
+under it replaces the first, so give each signal a run of its own.
+
+From the top, the page has a row of the main figures, the price around one signal, and the averages
+over all signals. The heads of its charts are all drawn by `ui.chart_head`: the title with its
+hover and the main figure beside it, any switch at the right end, and under them what the figure is
+of and its 95% range. The row at the top (`ui.stats_html`) has the same figures in the same words. A figure
+is dark where its range is off zero and muted where it is not. Their sizes and distances are
+the `--head-*` variables and one group of rules in `style.css`. A page outside Streamlit that includes this
+stylesheet gets the same head from `ui.chart_head_html`.
+
+**After** lists the numbers of bars there is all to know about, from `signal_effect.lengths_after()`.
+It starts at the median holding time of the run's closed trades, or `signal_effect.DEFAULT_BARS_AFTER`
+where there are none. A change counts from the open of the bar after the
 signal, the earliest price a trade could get, to the open N bars later, so a market closure
 between two bars is in it. That is price's move over a trade with market orders whose
 `periods_held` is N, and windows one after another leave no time out. Forward returns are
@@ -536,20 +550,23 @@ usually taken this way, from one price to the same kind of price N bars on:
 has the next price available as the buy price and the one N periods after it as the sell price,
 and [Qlib](https://github.com/microsoft/qlib/blob/main/docs/component/data.rst) labels a day by
 the change from the next day's close to that of the day after. The highest and lowest price on
-the way are those of the N bars and of the open it ends at. The rest of the page is
-in two sections, chosen as the Strategy page's are.
+the way are those of the N bars and of the open it ends at. A figure stored for other numbers of bars
+is shown for the nearest one, and the page says so.
 
-**Signals** is for checking that signals appear where the strategy means them to. One example
-says nothing about whether they work.
+**Price around the signal** is for checking that signals appear where the strategy means them to. One
+example says nothing about whether they work.
 
-- The run's bars with a mark on every candle that has a signal: an arrow up for a buy and down
-  for a sell, or a dot where the two are mixed. One signal is chosen: its mark is larger and
-  the bars after it shaded, and the line under the title says what became of it. Dashed lines mark
-  where the market opened again and contract changes, and only the longer closures where they
+- The run's bars with the same arrow under every candle that has a signal, whichever way it goes:
+  **Direction** under the title says that. One signal is chosen: its arrow is larger and
+  the bars after it shaded, and the figure beside the title says what became of it. Dashed lines
+  mark where the market opened again and contract changes, and only the longer closures where they
   would crowd.
-- It opens on the latest signal with that many bars after it, and says so where newer ones exist.
-  A click on a mark chooses that signal where it is; Previous and Next, or a date's first
-  signal, move the chart to it.
+- Signals that say how strong they are have that in a pane below the price instead: a line for a
+  `value`, a bar per signal for a buy or a sell. Only the chosen one is marked, with an arrow on its
+  candle and a dot on its value, and a click anywhere chooses the nearest signal. A candle that holds several has the
+  last one's (`queries.RUN_SIGNAL_VALUES`). With the chosen value stands the group it is in.
+- It opens on the latest signal with that many bars after it. A click on a mark chooses that signal
+  where it is; Previous and Next, or a date's first signal, move the chart to it.
   **Reset view** goes back to where the chart opened, and **Zoom out** shows all bars loaded.
 - Dragging and zooming load bars and signals as in Price and fills, but a view is measured in
   bars, as `countBack` does in TradingView's `getBars`, so a drag across a weekend is filled.
@@ -559,95 +576,128 @@ says nothing about whether they work.
   A view holds up to `queries.VIEW_CANDLES` candles, of a length to match, and at most
   `queries.MAX_SOURCE_BARS` of the run's bars. The signals are those the page has already
   read, one mark per candle.
-- Under the chart, the list has every signal, newest first, with what became of it. It sorts
+- Its **Table** lists every signal, newest first, with what became of it. It sorts
   by any column, and a click on a row takes the chart to that signal; the one in the chart is
   marked. A signal whose window is not whole says why: the run ended before the open it ends at,
   or a futures contract changed. In a sim or live run it shows the last close so far, and the
   window is whole once the run has stored the bar after it. A page holds `signals.LIST_ROWS`.
   A long run's list starts with what became of the newest, and the rest follows.
 
-**Effectiveness** is for whether the signals work: what price did after them, against all bars.
-It covers every signal of the chosen kind, and says how many of
-them have a whole window and over which dates; why the others are left out is on hover, with a count for each
+The averages are for whether the signals work: what price did after them, against the average bar,
+which is every bar of the run since its first decision, with a signal or without. They cover every
+signal of the chosen kind; the hover of **Signals** in the row at the top counts those left out, by
 reason. Long and short signals that cannot be told apart are not measured: a rise is good for one
 and bad for the other, so any figure of both would hide what they do.
 
-Every figure comes from `librae/core/signal_effect.py`, over every bar of the run. A backtest has
-them [stored with it](../architecture/database.md#signal-effects), and they are read as they are.
-For a run without them, a sim, a live run or an older backtest, the page reads the run's bars and
-works them out with the same `measure_run_signals()`, up to `queries.MOST_MEASURED` bars; past
-that it says so, and what to do instead. The limit is the console's own choice, for a wait of some
-seconds. Figures are there for the numbers of bars that `signal_effect.lengths_after()` gives:
-**+** and **-** go from one to the next, and for any other number entered the page shows the
-nearest and names it. The **Signals** section follows each signal for the number entered.
+Every figure comes from `librae/core/signal_effect.py` and `librae/core/signal_strength.py`, over
+every bar of the run. A backtest has them [stored with it](../architecture/database.md#signal-effects),
+and they are read as they are. For a run without them, a sim, a live run or an older backtest, the
+page reads the run's bars once and works them out with the same functions, up to
+`queries.MOST_MEASURED` bars; past that it says so, and what to do instead. The limit is the
+console's own choice, for a wait of some seconds.
 
-- **Average price change after a signal**, against the average bar: every bar of the run
-  since its first decision, with a signal or without. The line under the title has the average at
-  the last bar followed, the average bar's, and the difference of the two with its 95% range: price can rise after a signal and
-  still be lower than after the average bar. The shorter lengths only show the way there, as the more of them are looked at,
-  the likelier one differs by chance. The 95% range widens with the length because price moves
-  more over more bars.
-- **Average MFE ÷ average MAE after a signal**: how far price went at most the signals' way (maximum favorable
+- **Average price change**: price can rise after a signal and still be lower than after the average
+  bar, so the figure is the difference of the two. The chart has a point for every number of bars
+  there is a figure for, for whether a difference builds up or fades, and ends in a dot, filled where
+  the difference there is clear. The shorter lengths only show the way there, as the more of them are
+  looked at, the likelier one differs by chance. The 95% range widens with the length because price
+  moves more over more bars.
+- **Average MFE ÷ average MAE**: how far price went at most the signals' way (maximum favorable
   excursion) over how far it went against it (maximum adverse excursion), from the
   next bar's open. For a sell signal a fall is favorable. The definitions are those of the
   Strategy page's MAE / MFE, over a fixed number of bars here and over the time a trade was held
-  there. The chart compares the ratio with the average bar's and leaves the sizes to the table:
+  there. The chart compares the ratio with the average bar's and leaves the sizes to the hover:
   busy hours move more both ways, which changes the sizes but not the ratio.
-- **Distribution of price changes after a signal**: the share of signals in each range of change at
-  the last bar followed, against the share of all bars, as Lo, Mamaysky and Wang (2000,
-  *Foundations of Technical Analysis*) compare the two. An average far from the
+- **Distribution of price changes**: the share of signals in each range of change, against the
+  share of all bars, as Lo, Mamaysky and Wang (2000,
+  *Foundations of Technical Analysis*) compare the two. The figure is how often price rose, less how
+  often it did after all bars. An average far from the
   median says that a few large moves pull it. The outermost ranges hold all that lies beyond them, and are marked
   where any does.
+- **Average price change by strength**, **per 1 SD** and **Out-of-sample R²**, in one place, for
+  signals that say how strong they are: see below.
+- **Average price change by year**, for whether the change was there all along or only for a while:
+  each signal's change, less the average bar's until then, averaged over each year, or quarter,
+  month or week of a shorter run, in the console's time zone. Until then means the windows that had
+  ended by the open of the signal's own bar, so nothing that came later counts. A signal is left out
+  until as much of the run has passed as `signal_effect.FEW_SIGNALS` windows that do not overlap. The period is the shortest in
+  which at least half of those with any signals, and two or more, have
+  `signal_effect.FEW_SIGNALS` separate ones (`queries.calendar_periods`), so more bars after a signal
+  can make it longer. One with too few says so in place of a bar. Those shorter than a year are used
+  up to `queries.MOST_PERIODS`. The half and that limit are the console's own choices, not
+  conventions.
 
-The dashed lines are the average over all bars, those with a signal among them. The two charts
-have a point for every number of bars there is a figure for (**Time after signal**), for whether a difference builds up or
-fades, and end in a dot, filled where the difference there is clear. For sell signals each chart
-that goes up and down names the favorable way. **Over time** is for whether the change was there all along, or only for a while:
-
-- Each signal's change over the bars followed, less the average bar's until then, is added up in
-  the order the signals came. Until then means the windows that had ended by the open of the
-  signal's own bar, so nothing that came later moves an earlier point. A signal is left out until as much of
-  the run has passed as `queries.FEW_SIGNALS` windows that do not overlap.
-- The line plots a forecast's gain over the average so far, as studies of
-  return prediction do. It keeps going one way where the difference was there all along, and one
-  steep stretch says it came from that stretch. The sign is of price: for sell signals a falling
-  line is what they want.
-- The line is not a profit: windows of nearby signals overlap, and nothing is traded or paid.
-  The line under the title is about the average difference, and not how much it adds up to.
-- The chart below it, on the same time axis, and the table have the average difference by calendar
-  month, quarter or year, in the console's time zone. A bar is dark where the difference is clear
-  and pale where it is not. The line under the title counts the periods above zero. A period with too few signals has no bar, is not
-  counted, and only says how many it has.
-- The period is the shortest of the three in which at least half of those with any signals, and two
-  or more, have `queries.FEW_SIGNALS` separate ones (`queries.calendar_periods`), so more
-  bars after a signal can make it longer. Months and quarters are used up to
-  `queries.MOST_PERIODS`. The half and that limit are the console's own choices, not conventions.
-  Where not even years qualify, there is no chart and no table by period.
+A `value` does not say which way it goes, so no change is favorable or adverse, and where every bar
+has one there is no average bar to compare it with. Its page has only what tells its values apart:
+**Average price change by value**, the slope and R² in the same place, and **Average price range by
+value**, how far the highest price on the way was above the lowest, as a share of the open. That is
+for a value that says how much price will move and not which way.
 
 Every range on the page, the shade and the bars' whiskers are a 95% confidence interval of the
-difference from the average bar. The lines and tables give the difference
-beside it, and the shade in **Time after signal** is drawn around the signals' own average, so
+difference from the average bar. The shade is drawn around the signals' own average, so
 the dashed line is outside it exactly where the difference is clear. Where every bar has a signal
 the range is of that average alone. A difference is clear, and drawn dark or filled, where all of its range
-is on one side of the average bar.
-The line under a chart's title has the range at the chosen number of bars alone; the
-shorter lengths in the table do not change it.
+is on one side of the average bar. For sell signals each chart
+that goes up and down names the favorable way.
 
 Signals closer together than a length share most of its bars, so they tell less than as many apart.
-**Time after signal** allows for that with Newey and West's (1987) standard error, the usual one for
+The ranges allow for that with Newey and West's (1987) standard error, the usual one for
 returns over windows that overlap, and Student's t. It is known to come out somewhat narrow where
 the signals are few for the bars followed; `tests/engine/signal_effect_null.py` counts how often a
-signal that means nothing is then called clear. **Over time** divides by the separate signals of
-each period instead: as many as would tell as much if no two shared a bar and all counted alike.
+signal that means nothing is then called clear. The averages by year divide by the separate signals
+of each period instead: as many as would tell as much if no two shared a bar and all counted alike.
 
-A figure is shown from `queries.FEW_SIGNALS` separate signals on (`effective` in `SignalEffect`),
+How strong a signal is, is the size of its value ([one line](../architecture/database.md#signal-inputs)).
+The page compares strengths where the chosen signals, other than exits, differ in size. Buys and
+sells are chosen apart: each may come from a rule of its own, on a scale of its own, so
+a buy is never compared with a sell. Price is not turned around either, so a sell signal that means
+something is followed by a larger fall the stronger it is. This is one market followed through time,
+so its own signals are compared with one another. Rank correlations and long-short portfolios across
+many assets (information coefficients, factor deciles) answer another question and are not used.
+
+- **By strength**, or by value: the signals sorted into fifths, or into four or three
+  groups where a fifth has fewer than `signal_effect.FEW_SIGNALS` separate ones. Equal ones stay in
+  one group, and those too alike for three groups are not compared. The figure
+  is the strongest group less the weakest, and a bar is dark where its difference from the
+  average bar is clear.
+- **Per 1 SD**: the slope of a predictive regression of the change
+  on the strength, for one a standard deviation higher, at each number of bars there is a figure
+  for.
+- **Out-of-sample R²**: at each signal the regression on the windows that had
+  ended by the open of its own bar forecasts the change, and so does their plain average. R² is the
+  share of the average's squared error that the strength takes away, and the line adds it up through
+  time, so it also shows whether the strength helped all along or only for a while. The first
+  forecast comes after a quarter of the signals and `signal_effect.FEW_SIGNALS` separate windows,
+  the console's own choice. A strength that means nothing is expected to end a little below zero, as
+  estimating a slope that is not there adds noise ([Clark and
+  West](https://www.kansascityfed.org/documents/5368/pdf-RWP05-05.pdf), 2005 working paper, section
+  2). Their adjusted statistic, a one-sided test for this, is
+  not computed: whether the strength tells anything is for the range of the slope.
+
+Nothing is shown under `signal_strength.FEWEST_SIGNALS` separate signals, enough for three groups.
+
+The range of the slope comes out somewhat narrow. In
+`tests/engine/signal_strength_null.py`, which counts how often a strength that means nothing is
+called clear, that is mostly 4 to 9% of runs rather than 5%, and about 10% at worst, over long
+windows with few separate signals. So a slope that is only just clear says little. The standard
+error is too small mainly where the strength lasts from bar to bar while the windows overlap;
+volatility that comes in clusters adds to it where the strength is made from past prices.
+
+How far price ranges stays alike for days, as calm and volatile times last, so its errors are
+weighed over a twentieth of the run (`signal_strength._PART_WEIGHED`), and its 95% range is wider
+for the few such parts there are. Weighed over 1.3 times the root of the number of bars, a value
+that means nothing was called clear in 16 to 50% of simulated runs of one to three years where it
+and the volatility last for days; now it is in 1 to 8%, and in 9 to 17% of runs of three to six
+months. The price is that a value has to say more of the range before it is clear.
+
+A figure is shown from `signal_effect.FEW_SIGNALS` separate signals on (`effective` in `SignalEffect`),
 the common rule of thumb for an average; with fewer the page says so and gives no figure or chart,
 however many signals there are. Where nearly every bar has a signal, the bars without one are the
 few that count.
 
 A signal's sign is the side of the position it opens or closes, as
 [the schema](../architecture/database.md#signal-inputs) says. A run that stores both
-signs has a button for each, such as **Entry (buy)** and **Entry (sell)**. One that
+signs has a choice for each, such as **Entry (buy)** and **Entry (sell)**. One that
 stores only 1.0 is named after the side it traded, and one that traded both sides that
 way has signals that cannot be told apart. Charts and tables always show the
 change in price: for a sell signal, a fall is what it wants.
@@ -671,25 +721,25 @@ The console holds a run of up to `queries.MOST_BARS` bars whole. A longer one st
 database, and the list and the chart read the prices of each signal's window through the index
 (`queries.SIGNAL_WINDOWS`).
 
-The newest signals are read first, so a long run's chart is drawn before the rest of the
-list. That, and what Effectiveness has to work out, is done on a thread of its own: Streamlit draws one part of
+The newest signals are read first, so a long run's price chart is there before the averages and the
+rest of the list. Those are worked out on threads of their own: Streamlit draws one part of
 a page at a time for a reader, so done by the page itself it would keep a drag waiting.
 The more signals and the more bars after each, the longer the list takes. Many windows are read a
 part at a time (`queries.WINDOW_BARS`), so that no one statement comes near the statement
-timeout; after `signals._MOST_MEASURING` seconds in all the page says that they are missing.
+timeout; after `signals._MOST_MEASURING` seconds in all the page says that they are missing. A table
+is worked out only once it is open.
 
 The page keeps what it has read of the run shown with the reader's session, so a drag or a
 click on what is loaded asks the database for nothing. A sim or live run's is read again once
 the run has recorded a bar, a signal or a trade, which the page tells from
 `queries.SIGNAL_SYMBOLS`, or after `signals._STALE_SECONDS`, as a stored bar can be corrected.
-A measurement under way goes on first. Meanwhile Effectiveness shows its last answer for the
-same signals, counts and dates included, and says that it is measuring only
-where it has none.
+A measurement under way goes on first. Meanwhile the averages are the last answer for the
+same signals, and the page says that it is measuring only where it has none.
 
-The two sections are a Streamlit fragment of their own: going from one to the other, or from one
-view to the other, reads nothing of the cards and the header, and draws what is held before it
-looks whether the run has gone on. The whole page is drawn again only where the controls change,
-or to show what was measured on the other thread.
+What is under the choices is a Streamlit fragment of its own, and so are the price and each place
+with a switch in it: another signal in the chart, or another chart in a place, draws that part alone
+and reads nothing of the rest. The whole page is drawn again only where the choices change,
+or to show what was measured on another thread.
 
 Reads that do not need one another's answer go out together (`db.at_once`), as every one that
 waits its turn adds a round trip to the database. A console opens at most

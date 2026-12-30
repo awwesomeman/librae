@@ -26,8 +26,8 @@ _BY_QUARTER = ("count", "total", "squares", "bar", "places")
 _INSERT_EFFECTS = """
     INSERT INTO signal_effects
         (run_id, symbol, signal_type, side, bars_after,
-         count, change, rises, mfe, mae, edge, change_error, edge_error, effective,
-         all_count, all_change, all_rises, all_mfe, all_mae, all_edge)
+         count, change, rises, mfe, mae, edge, change_error, rises_error, edge_error,
+         effective, all_count, all_change, all_rises, all_mfe, all_mae, all_edge)
     VALUES %s
 """
 _INSERT_DETAILS = """
@@ -41,8 +41,8 @@ _INSERT_DETAILS = """
 """
 # In one statement, so that both are of the same measurement when the run is saved again.
 _SELECT = """
-    SELECT bars_after, count, change, rises, mfe, mae, edge, change_error, edge_error, effective,
-           all_count, all_change, all_rises, all_mfe, all_mae, all_edge,
+    SELECT bars_after, count, change, rises, mfe, mae, edge, change_error, rises_error, edge_error,
+           effective, all_count, all_change, all_rises, all_mfe, all_mae, all_edge,
            first_signal_at, last_signal_at, crosses, ended, median, all_median, middle,
            range_low, range_high, range_signals, range_usual, range_beyond,
            early, quarter_starts, quarter_count, quarter_total, quarter_squares, quarter_bar,

@@ -5,13 +5,13 @@ from __future__ import annotations
 import base64
 import functools
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
-from streamlit.delta_generator import DeltaGenerator
 
 from librae.console import queries, tz
 
@@ -159,19 +159,114 @@ def section_header(
     )
 
 
-# Whether the reader has the tables below the charts open: one choice for all of them, kept while
-# another signal, strategy or run is shown.
-_TABLES_KEY = "librae_tables_open"
+@dataclass(frozen=True)
+class Headline:
+    """The main figure of a chart: its ``value``, muted where it is not ``clear``, what it is
+    ``of``, and the ``facts`` beside that, each a name and a value, its 95% range first."""
+
+    value: str
+    of: str = ""
+    facts: tuple[tuple[str, str], ...] = ()
+    clear: bool = True
 
 
-def _open_tables(key: str) -> None:
-    st.session_state[_TABLES_KEY] = st.session_state[key]
+@dataclass(frozen=True)
+class Stat:
+    """A figure of the row that sums a page up: a ``name`` and the ``headline`` of its chart."""
+
+    name: str
+    headline: Headline
+    explanation: str = ""
 
 
-def folded_table(key: str) -> DeltaGenerator:
-    """Where a table goes that only has the figures of the chart right above it."""
-    st.session_state[key] = st.session_state.get(_TABLES_KEY, False)
-    return st.expander("Table", key=key, type="compact", on_change=_open_tables, args=(key,))
+def _chart_lines(title: str, headline: Headline, explanation: str) -> tuple[str, str]:
+    """The two lines of a chart's head: its title and figure, then what the figure is of."""
+    mark = _icon(title, explanation) if explanation else ""
+    first = f'<div class="chart-title"><span class="titled"><h2>{escape(title)}</h2>{mark}</span>'
+    if headline.value:
+        first += f"{_value(headline)}"
+    facts = "".join(
+        f'<span><span class="name">{escape(name)}</span><span>{escape(fact)}</span></span>'
+        for name, fact in headline.facts
+    )
+    of = f'<span class="of">{escape(headline.of)}</span>' if headline.of else ""
+    return f"{first}</div>", f'<div class="chart-of">{of}{facts}</div>'
+
+
+def slug(title: str) -> str:
+    """A title as part of an element's key."""
+    return re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_")
+
+
+def _value(headline: Headline) -> str:
+    return (
+        f'<span class="value{"" if headline.clear else " unsure"}">{escape(headline.value)}</span>'
+    )
+
+
+def chart_head_html(title: str, headline: Headline, *, explanation: str = "", end: str = "") -> str:
+    """The head of a chart as HTML, for a page outside Streamlit that has this stylesheet.
+
+    ``end`` is HTML for the right end of the title's line, such as a switch.
+    """
+    first, second = _chart_lines(title, headline, explanation)
+    if end:
+        first = f'<div class="chart-line">{first}<div>{end}</div></div>'
+    return f"<div>{first}{second}</div>"
+
+
+def chart_head(
+    title: str,
+    headline: Headline,
+    *,
+    explanation: str = "",
+    key: str = "",
+    beside: Callable[[], None] | None = None,
+) -> None:
+    """The one head of the Signal page's charts, whose sizes and distances are all in style.css.
+
+    How to read the chart, ``explanation``, opens from the mark after the title. ``beside`` draws
+    controls at the right end of the title's line, which then needs a ``key`` of its own.
+    """
+    if beside is None:
+        st.html(chart_head_html(title, headline, explanation=explanation))
+        return
+    first, second = _chart_lines(title, headline, explanation)
+    with st.container(horizontal=True, vertical_alignment="top", key=f"librae_chart_line_{key}"):
+        st.html(first)
+        beside()
+    st.html(second)
+
+
+def stats_html(stats: list[Stat]) -> str:
+    """The row of a page's main figures as HTML: each the figure of its chart's own head, in the
+    same words."""
+
+    def cell(stat: Stat) -> str:
+        name = hint(stat.name, stat.explanation) if stat.explanation else escape(stat.name)
+        return (
+            f'<div><div class="name">{name}</div>{_value(stat.headline)}'
+            f'<div class="of">{escape(stat.headline.of)}</div></div>'
+        )
+
+    many = " many" if len(stats) > 4 else ""
+    cells = "".join(map(cell, stats))
+    return f'<div class="stats{many}">{cells}</div>'
+
+
+# What the keys of the folded tables start with.
+TABLE_KEY = "librae_table_"
+
+
+def folded_table(name: str, draw: Callable[[], None]) -> None:
+    """The figures of the chart right above, that ``draw`` puts in a table once it is open.
+
+    It stays as the reader left it, whatever its place on the page, ``name``, shows next.
+    """
+    table = st.expander("Table", key=f"{TABLE_KEY}{name}", type="compact", on_change="rerun")
+    if table.open:
+        with table:
+            draw()
 
 
 def tip(summary: str, *bullets: str) -> str:
@@ -216,9 +311,14 @@ def label_hint(label: str, explanation: str) -> str:
 
     A text marker, because Streamlit sanitizes inline SVG out of ``st.html``.
     """
+    return _icon(label, explanation, shown=True)
+
+
+def _icon(label: str, explanation: str, *, shown: bool = False) -> str:
+    """The ⓘ of tier 1, with its label or after one that is shown on its own, such as a heading."""
+    name = f"<span>{escape(label)}</span>" if shown else ""
     return (
-        f'<span class="detail-hint help-icon"><span>{escape(label)}</span>'
-        '<button type="button" class="hint-icon" '
+        f'<span class="detail-hint help-icon">{name}<button type="button" class="hint-icon" '
         f'aria-label="{escape("Help for " + label + ". " + explanation)}">ⓘ</button>'
         f'<span class="detail-tooltip" role="tooltip">{escape(explanation)}</span></span>'
     )
@@ -264,6 +364,12 @@ def status_chip(state: str, label: str, detail: str) -> str:
 def state_note(chip: str, text: str) -> None:
     """A state chip with one line beside it, for a state that holds on the page's data."""
     st.html(f'<div class="state-note">{chip}<span>{escape(text)}</span></div>')
+
+
+def plain_field(value: str, label: str = "") -> None:
+    """A control with a single choice, or a fact beside the controls of a row, as plain text."""
+    name = f'<span class="field-label">{escape(label)}</span> ' if label else ""
+    st.html(f'<span class="plain-field">{name}{escape(value)}</span>', width="content")
 
 
 def field(label: str, value: str, *, stacked: bool = False, explanation: str | None = None) -> None:
@@ -351,14 +457,14 @@ def card_notes(card: pd.Series) -> list[str]:
 LONG_NAME = 28
 
 
-def card_help(card: pd.Series, *, figures: bool = True) -> str | None:
+def card_help(card: pd.Series) -> str | None:
     """The card's hover text, on the button over it.
 
-    A sim or live card with ``figures`` always says what they cover. Otherwise there is hover
-    text only where the name may be cut, and it carries the name in full.
+    A sim or live card always says what its figures cover. Otherwise there is hover text only
+    where the name may be cut, and it carries the name in full.
     """
     name = str(card["strategy_name"])
-    if figures and card["mode"] in ("sim", "live"):
+    if card["mode"] in ("sim", "live"):
         start = card.get("deployment_start")
         since = f" {tz.local(start):%Y-%m-%d}" if start is not None and pd.notna(start) else ""
         runs = _card_runs(card)
@@ -384,16 +490,16 @@ def signed(value: float, spec: str) -> tuple[str, str]:
     return text, "up" if value > 0 else "down"
 
 
-def strategy_card(card: pd.Series, *, selected: bool, figures: bool = True) -> str:
+def strategy_card(card: pd.Series, *, selected: bool) -> str:
     """One strategy's card: name, return and equity, then a footer.
 
     ``card`` is one row of ``queries.strategy_cards``, with a sim or live card's return and
     equity over its deployment (``queries.with_deployment_returns``). The name takes the card's width
     and wraps to a second line, even inside one long word (``card_help`` carries what
     still does not fit). Total return, the only coloured figure, and Equity are labelled
-    rows, a dash where there is no equity yet; ``figures`` False leaves both out. The footer
-    holds one tag, a polling run's state or else the mode, which the list's filter names for
-    every card, then, muted, ``card_notes``, which wrap between notes.
+    rows, a dash where there is no equity yet. The footer holds one tag, a polling run's state or
+    else the mode, which the list's filter names for every card, then, muted, ``card_notes``,
+    which wrap between notes.
     """
     state = card["status"] if card["mode"] != "backtest" else None
     state = state if state in STATE_LABELS else None
@@ -426,7 +532,7 @@ def strategy_card(card: pd.Series, *, selected: bool, figures: bool = True) -> s
     return (
         f'<div class="strategy-card{" is-selected" if selected else ""}">'
         f'<div class="card-name">{name}</div>'
-        f"{rows if figures else ''}"
+        f"{rows}"
         f'<div class="card-foot">{tag}{footer}</div></div>'
     )
 

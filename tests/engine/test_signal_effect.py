@@ -68,7 +68,7 @@ def expected_rows(bars, places, changes, lengths, sells):
         measured = np.isfinite(moves[:, 0])
         ours = np.isin(np.arange(len(bars)), places) & measured
         alone = ours.sum() == measured.sum()
-        row, influence = {}, {"change": 0.0, "edge": 0.0}
+        row, influence = {}, {"change": 0.0, "rises": 0.0, "edge": 0.0}
         for name, among, sign in (("", ours, 1), ("all_", measured, -1)):
             count = among.sum()
             row[f"{name}count"] = count
@@ -80,6 +80,8 @@ def expected_rows(bars, places, changes, lengths, sells):
             if sign < 0 and alone:
                 continue  # nothing to compare with: the intervals are of the signals' averages
             influence["change"] += sign * np.where(among, moves[:, 0] - change, 0) / count
+            rose = (moves[:, 0] > 0) - row[f"{name}rises"]
+            influence["rises"] += sign * np.where(among, rose, 0) / count
             ratio = (moves[:, 1] - mfe / mae * moves[:, 2]) / mae
             influence["edge"] += sign * np.where(among, ratio, 0) / count
         reach = signal_effect._WINDOWS_WEIGHED * k
@@ -319,6 +321,10 @@ def test_the_signals_are_told_apart_by_sign_and_by_the_sides_traded() -> None:
     assert signal_sides("exit", 5, 0, long=True, short=False) == [(0, True)]
     for traded in (True, False):  # mixed, or not known
         assert signal_sides("entry", 5, 0, long=traded, short=traded) == [(0, None)]
+    # One saved on its own says which way it goes, whatever its values and without a trade.
+    alone = {"buy": False, "sell": True, "value": None}
+    for signal_type, sells in alone.items():
+        assert signal_sides(signal_type, 5, 3, long=False, short=False) == [(0, sells)]
 
 
 def test_a_run_is_measured_from_its_first_decision_on() -> None:

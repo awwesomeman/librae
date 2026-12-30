@@ -174,13 +174,10 @@ _LATEST_QUERIES = {
     queries.ACCOUNT_OVERVIEW_LATEST: (queries.ACCOUNT_OVERVIEW, queries.RUNS),
     queries.RECENT_DRAWDOWNS_LATEST: (queries.RECENT_DRAWDOWNS, queries.RUNS),
     queries.RECENT_MARKS_LATEST: (queries.RECENT_MARKS, queries.RUNS),
-    queries.ACCOUNT_OVERVIEW_SIGNALS: (queries.ACCOUNT_OVERVIEW, queries.SIGNAL_RUNS),
-    queries.RECENT_MARKS_SIGNALS: (queries.RECENT_MARKS, queries.SIGNAL_RUNS),
 }
 _OVERVIEWS = (
     queries.ACCOUNT_OVERVIEW,
     queries.ACCOUNT_OVERVIEW_LATEST,
-    queries.ACCOUNT_OVERVIEW_SIGNALS,
 )
 
 
@@ -1211,6 +1208,7 @@ def _query(sql: str, params: tuple = ()) -> pd.DataFrame:
             {
                 "signal_type": ["entry"],
                 "symbol": ["BTCUSDT"],
+                "recorded": [len(times[10::3])],
                 "positive": [len(times[10::3])],
                 "negative": [0],
                 **signal_reference.symbol_facts(

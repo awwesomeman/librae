@@ -20,7 +20,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import psycopg2
 import psycopg2.extras
@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
     from librae.core.run_config import RunConfig
 
+import numpy as np
 import pandas as pd
 
 from librae.backtest.cache import build_backtest_cache_key, normalize_backtest_revision
@@ -51,16 +52,19 @@ from librae.core.run_config import (
     version_from_settings,
 )
 from librae.core.signal_effect import (
+    STANDALONE_SIGNALS,
     SignalEffect,
     contract_changes,
     measure_run_signals,
     signal_sides,
 )
+from librae.core.signal_strength import StrengthAt, is_graded, measure_run_strength
 from librae.core.strategy import SIGNAL_INPUTS_COLUMN, validate_signal_inputs
 from librae.core.utils import to_canonical
 from librae.db import _bounded_statements, _storable_text, get_conn
 from librae.db.schema import require_current_schema
 from librae.db.signal_effects import Signals, write_signal_effects
+from librae.db.signal_strength import write_signal_strength
 from librae.live.execution_identity import ExecutionIdentity
 
 logger = logging.getLogger(__name__)
@@ -217,8 +221,11 @@ def _extract_signals(
     df: pd.DataFrame,
     symbol: str,
     signal_column: str = "entry_signal",
+    *,
+    zeros: bool = False,
 ) -> tuple[pd.DataFrame, pd.Series]:
-    """Extract symbol slice and non-zero signal values from a DataFrame.
+    """Extract symbol slice and non-zero signal values, or with ``zeros`` those too, from a
+    DataFrame.
 
     Returns (symbol_df, signal_series). Handles both MultiIndex and
     single-level DatetimeIndex inputs.
@@ -226,7 +233,8 @@ def _extract_signals(
     symbol_df = df.xs(symbol, level="symbol") if isinstance(df.index, pd.MultiIndex) else df
     raw = symbol_df[signal_column].astype(float)
     signal_series = raw.dropna()
-    signal_series = signal_series[signal_series != 0]
+    if not zeros:
+        signal_series = signal_series[signal_series != 0]
     return symbol_df, signal_series
 
 
@@ -507,7 +515,8 @@ def save_backtest_output(
             charts, one frame per run symbol. Omitted, the run keeps no bars:
             its metadata already names the exact subscriptions and range it used.
             With them, once the run is committed, what price did after its
-            signals is measured and stored in ``signal_effects``; a failure
+            signals is measured and stored in ``signal_effects``, and in
+            ``signal_strength`` where they say how strong they are; a failure
             there is logged and loses nothing of the run.
         version_settings: The config's ``version_settings``. With it, a
             ``backtest_revision`` is the run's code revision and the run gets
@@ -615,6 +624,7 @@ def save_backtest_output(
         cur.execute("DELETE FROM strategy_performance WHERE run_id = %s", (meta.run_id,))
         cur.execute("DELETE FROM run_bars WHERE run_id = %s", (meta.run_id,))
         cur.execute("DELETE FROM signal_effects WHERE run_id = %s", (meta.run_id,))
+        cur.execute("DELETE FROM signal_strength WHERE run_id = %s", (meta.run_id,))
 
         if bars_by_symbol:
             counts["run_bars"] = sum(
@@ -887,17 +897,19 @@ def _save_signal_effects(
     figures that its reader is told are missing. Nothing is stored either once the run is no
     longer the one ``saved_as``, but deleted or saved again, which measures it anew.
     ``started_at`` and ``first_valued_at``, its first equity point, tell its first decision;
-    without them it is taken to start with its bars. Returns the number of rows stored.
+    without them it is taken to start with its bars. Returns the number of ``signal_effects``
+    rows stored.
     """
     logger.info("run_id=%s is stored; measuring what its signals were followed by", run_id)
     effects: dict[Signals, SignalEffect] = {}
+    strengths: dict[Signals, dict[int, StrengthAt]] = {}
     events_of = defaultdict(list)
     for event in events:
         events_of[event.symbol].append(event)
     for subscription in subscriptions:
         symbol = subscription.symbol
         try:
-            effects |= _measure_signals(
+            found, strength = _measure_signals(
                 subscription,
                 bars_by_symbol[symbol],
                 {kind: found.get(symbol) for kind, found in signals_by_type.items()},
@@ -905,6 +917,8 @@ def _save_signal_effects(
                 started_at,
                 first_valued_at,
             )
+            effects |= found
+            strengths |= strength
         except Exception:
             logger.warning(
                 "run_id=%s is stored, but what its signals of %s were followed by could not be "
@@ -920,6 +934,17 @@ def _save_signal_effects(
             if _saved_as(cur, run_id) != saved_as:
                 logger.info("run_id=%s was saved again or deleted while it was measured", run_id)
                 return 0
+            cur.execute("SAVEPOINT signal_strength")
+            try:
+                write_signal_strength(cur, run_id, strengths)
+            except Exception:
+                # The other figures do not rest on it.
+                cur.execute("ROLLBACK TO SAVEPOINT signal_strength")
+                logger.warning(
+                    "run_id=%s: the strength of its signals is not stored, and reads as missing",
+                    run_id,
+                    exc_info=True,
+                )
             return write_signal_effects(cur, run_id, effects)
     except Exception:
         logger.warning(
@@ -937,9 +962,10 @@ def _measure_signals(
     events: Sequence[PositionEventRecord],
     started_at: datetime | None,
     first_valued_at: datetime | None,
-) -> dict[Signals, SignalEffect]:
-    """What one symbol's signals were followed by, each type and way they go apart. Without those of
-    a run that traded both ways and did not store which way they go."""
+) -> tuple[dict[Signals, SignalEffect], dict[Signals, dict[int, StrengthAt]]]:
+    """What one symbol's signals were followed by, each type and way they go apart, and the stronger
+    of those that say how strong they are. Without those of a run that traded both ways and did not
+    store which way they go."""
     # As ``write_run_bars`` stored them: it takes only times that have a zone.
     ts = pd.DatetimeIndex(pd.to_datetime(bars.get("ts", bars.index), utc=True))
     if not ts.is_monotonic_increasing:
@@ -956,7 +982,9 @@ def _measure_signals(
         rolled=any(event.contract is not None for event in events),
     )
     long, short = (any(event.side == side for event in events) for side in ("long", "short"))
-    found = {}
+    found: dict[Signals, SignalEffect] = {}
+    strengths: dict[Signals, dict[int, StrengthAt]] = {}
+    of_run = {"since": since, "contract_changes": changes, "median_held": held.median()}
     for kind, values in signals_by_type.items():
         if values is None or values.empty:
             continue
@@ -970,12 +998,23 @@ def _measure_signals(
                 signals,
                 side,
                 sells=sells,
-                since=since,
-                contract_changes=changes,
-                median_held=held.median(),
                 timeframe=subscription.timeframe,
+                **of_run,
             )
-    return found
+            if is_graded(values, kind, side):
+                try:
+                    strengths[subscription.symbol, kind, side] = measure_run_strength(
+                        bars, signals, kind, side, **of_run
+                    )
+                except Exception:
+                    # The other figures do not rest on it.
+                    logger.warning(
+                        "the strength of the signals of %s could not be measured, and reads as "
+                        "missing",
+                        subscription.symbol,
+                        exc_info=True,
+                    )
+    return found, strengths
 
 
 def _first_decided(
@@ -1720,10 +1759,21 @@ def save_signal_results(
     replace_existing: bool = False,
     backtest_revision: str | None = None,
     store_bars: bool = False,
+    signal_type: Literal["entry", "buy", "sell", "value"] = "entry",
 ) -> dict:
     """Write signal history to DB. Independent of backtest engine.
 
     Use this for signal quality analysis without running a full backtest.
+
+    ``signal_type`` says what the values of ``signal_column`` are. ``entry`` is a strategy's, by the
+    sign of the position each opens, and stores ``exit_signal`` with it. ``buy`` and ``sell`` are a
+    signal on its own: a value above zero is one, the larger the stronger, and zero or NaN none.
+    ``value`` is one that is not yet a rule to buy or to sell, such as an index or a z-score: every
+    value but NaN counts, zero and those below it too, and they are compared from low to high.
+
+    A ``run_id`` holds one signal: saved again, with any type, symbol or bars, it replaces all the
+    signals of the run and what was measured of them.
+
     When config is provided, stores its execution identity and policies.
     ``store_bars`` also keeps the input bars in ``run_bars``, which the
     console's price charts and signal outcomes read; it needs a ``run_id``.
@@ -1735,8 +1785,18 @@ def save_signal_results(
             f"save_signal_results stores backtest runs; a run_id with mode={mode!r} would "
             "clear rows an engine recorded"
         )
-    symbol_df, signal_series = _extract_signals(df, symbol, signal_column)
-    exit_signal_series = _extract_exit_signals(df, symbol)
+    if signal_type != "entry" and signal_type not in STANDALONE_SIGNALS:
+        raise ValueError(f"signal_type must be entry, buy, sell or value, not {signal_type!r}")
+    symbol_df, signal_series = _extract_signals(
+        df, symbol, signal_column, zeros=signal_type == "value"
+    )
+    exit_signal_series = pd.Series(dtype=float)
+    if signal_type == "entry":
+        exit_signal_series = _extract_exit_signals(df, symbol)
+    elif not np.isfinite(signal_series).all():
+        raise ValueError("a signal's values must be finite")
+    elif signal_type != "value" and (signal_series < 0).any():
+        raise ValueError(f"the values of a {signal_type} signal must not be below zero")
     inputs = _stored_signal_inputs(
         symbol, _extract_signal_inputs(symbol_df), signal_series, exit_signal_series
     )
@@ -1825,18 +1885,19 @@ def save_signal_results(
                     cur=cur,
                 )
 
-            # run_id may be None here (ad-hoc signal-quality analysis without
-            # a full backtest run) — "IS NOT DISTINCT FROM" matches NULL = NULL
-            # too, so that case still only clears its own prior (run_id=NULL)
-            # rows, not every run_id's.
-            cur.execute(
-                """DELETE FROM signal_events
-                   WHERE run_id IS NOT DISTINCT FROM %s
-                     AND strategy_name = %s AND symbol = %s AND mode = %s
-                     AND timeframe = %s
-                     AND ts BETWEEN %s AND %s""",
-                (run_id, strategy_name, symbol, mode, tf, _to_dt(started_at), _to_dt(ended_at)),
-            )
+            if run_id is not None:
+                # All of them, whatever their type and time: a run has one signal here.
+                cur.execute("DELETE FROM signal_events WHERE run_id = %s", (run_id,))
+            else:
+                # Ad-hoc signal-quality analysis without a run only clears its own prior rows.
+                cur.execute(
+                    """DELETE FROM signal_events
+                       WHERE run_id IS NULL
+                         AND strategy_name = %s AND symbol = %s AND mode = %s
+                         AND timeframe = %s
+                         AND ts BETWEEN %s AND %s""",
+                    (strategy_name, symbol, mode, tf, _to_dt(started_at), _to_dt(ended_at)),
+                )
             if has_entry:
                 entry_rows = [
                     (
@@ -1848,7 +1909,7 @@ def save_signal_results(
                         tf,
                         float(val),
                         None,
-                        "entry",
+                        signal_type,
                         inputs.get(ts),
                     )
                     for ts, val in signal_series.items()
@@ -1878,6 +1939,7 @@ def save_signal_results(
             if run_id is not None:
                 cur.execute("DELETE FROM run_bars WHERE run_id = %s", (run_id,))
                 cur.execute("DELETE FROM signal_effects WHERE run_id = %s", (run_id,))
+                cur.execute("DELETE FROM signal_strength WHERE run_id = %s", (run_id,))
                 if store_bars:
                     counts["run_bars"] = write_run_bars(
                         run_id, resolved_subscription, _input_bars(symbol_df), cur=cur
@@ -1891,7 +1953,7 @@ def save_signal_results(
                 saved_as,
                 (resolved_subscription,),
                 {symbol: _input_bars(symbol_df)},
-                {"entry": {symbol: signal_series}, "exit": {symbol: exit_signal_series}},
+                {signal_type: {symbol: signal_series}, "exit": {symbol: exit_signal_series}},
             )
     return counts
 

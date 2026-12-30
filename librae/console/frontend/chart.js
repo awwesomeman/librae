@@ -15,8 +15,9 @@
 //
 // The chart of a run's signals (lazy.opens) counts what is in view in bars, as a
 // datafeed's countBack does: a drag past the first bar loaded asks for that many
-// more, which a weekend must not use up. A click on a signal's mark sends its time
-// back as "pick", beside the span last asked for.
+// more, which a weekend must not use up. A click on a signal's mark, or near one where
+// the signals' values have a pane of their own, sends its time back as "pick", beside the
+// span last asked for.
 (() => {
   "use strict";
 
@@ -25,6 +26,7 @@
     candlestick: LWC.CandlestickSeries,
     line: LWC.LineSeries,
     area: LWC.AreaSeries,
+    histogram: LWC.HistogramSeries,
   };
   const GLYPHS = { arrowUp: "▲", arrowDown: "▼", circle: "●", square: "■" };
   // Below this many pixels per bar, fill markers run together and only the held ribbon is drawn.
@@ -47,7 +49,7 @@
   let handles = [];
   let ribbon = null;
   let gapBands = null;
-  let signalWindow = null;
+  let signalWindows = [];
   let fillsHidden = false;
   let markersByTime = new Map();
   // The last span asked for, so one is never asked twice in a row, and that span with the mark
@@ -102,7 +104,7 @@
     return 8;
   }
 
-  // Worked out once for a series, as every label asks for it.
+  // Worked out once for a series that does not come with it, as every label asks for it.
   function precision(series) {
     series.digits ??= digitsOf(series);
     return series.digits;
@@ -135,11 +137,18 @@
     };
   }
 
-  function rows(series) {
+  function rows(series, spec) {
     if (series.type === "candlestick") {
       return series.data.map(([time, open, high, low, close]) => ({ time, open, high, low, close }));
     }
-    return series.data.map(([time, value]) => ({ time, value }));
+    // What a click on a signal's value sends, and the chosen one's bar in the marks' darker colour.
+    const joined = spec.joined && series.type === "histogram" ? spec.joined : {};
+    return series.data.map(([time, value, pick]) => ({
+      time,
+      value,
+      ...(pick !== undefined && { pick }),
+      ...(time === joined.time && { color: joined.color }),
+    }));
   }
 
   function options(series) {
@@ -170,6 +179,7 @@
         invertFilledArea: series.invert === true,
       };
     }
+    if (series.type === "histogram") return { ...common, color: series.color };
     return { ...common, color: series.color, lineWidth: 2 };
   }
 
@@ -350,7 +360,7 @@
         shape: marker.shape,
         color: marker.color,
         size: marker.quantity !== undefined ? 0.5 : 1,
-        ...(marker.pick !== undefined && { id: String(marker.pick), size: marker.text ? 1.2 : 0.7 }),
+        ...(marker.pick !== undefined && { id: String(marker.pick), size: marker.chosen ? 1.2 : 0.7 }),
       },
       text: marker.text ?? "",
     }));
@@ -525,10 +535,13 @@
   // The stretch measured after a signal, shaded, and a dashed line where the market had been
   // closed or the contract changed, both named in the plot. A name with no room of its own is
   // left out, and so are the lines of short closures where they would crowd the plot.
-  function signalPrimitive() {
-    let shown = { window: null, breaks: [] };
+  // Each pane is drawn on by its own; below the candles the window and the lines have no names, and
+  // the ``pane`` has its own.
+  function signalPrimitive(series, pane) {
+    let shown = { window: null, breaks: [], joined: null };
     let redraw = () => {};
     const LINE = 16;
+    const NAMES = '500 12px Inter, system-ui, sans-serif';
     const MIN_BREAK_SPACING = 40;
     const view = {
       zOrder: () => "bottom",
@@ -537,7 +550,7 @@
           target.useMediaCoordinateSpace(({ context, mediaSize }) => {
             const scale = chart.timeScale();
             const half = isFinite(barSpacing()) ? barSpacing() / 2 : 0;
-            context.font = '500 12px Inter, system-ui, sans-serif';
+            context.font = NAMES;
             context.textBaseline = "alphabetic";
             if (shown.window) {
               const [a, b] = [scale.timeToCoordinate(shown.window.from), scale.timeToCoordinate(shown.window.to)];
@@ -547,7 +560,7 @@
                 context.globalAlpha = 0.08;
                 context.fillRect(left, 0, right - left, mediaSize.height);
                 context.globalAlpha = 1;
-                if (context.measureText(shown.window.label).width < right - left) {
+                if (!pane && context.measureText(shown.window.label).width < right - left) {
                   context.textAlign = "center";
                   context.fillText(shown.window.label, (left + right) / 2, LINE);
                 }
@@ -566,10 +579,11 @@
               context.setLineDash([3, 4]);
               context.beginPath();
               // From below the window's own name.
-              context.moveTo(edge, LINE + 8);
+              context.moveTo(edge, pane ? 0 : LINE + 8);
               context.lineTo(edge, mediaSize.height);
               context.stroke();
               context.setLineDash([]);
+              if (pane) continue;
               const width = context.measureText(label).width;
               // Beside its line, on the side with room.
               const start = edge + 8 + width <= mediaSize.width ? edge + 8 : edge - 8 - width;
@@ -583,13 +597,45 @@
         },
       }),
     };
+    // The pane's name and the chosen signal's dot, clear of what is drawn under them.
+    const name = {
+      zOrder: () => "top",
+      renderer: () => ({
+        draw(target) {
+          target.useMediaCoordinateSpace(({ context }) => {
+            context.font = NAMES;
+            context.fillStyle = "#ffffff";
+            context.fillRect(0, 0, context.measureText(pane).width + 6, LINE + 5);
+            context.fillStyle = "#47606d";
+            context.fillText(pane, 0, LINE);
+            if (shown.joined) dotOnValue(context);
+          });
+        },
+      }),
+    };
+    // A dot on the chosen signal's value, straight below the mark on its candle. It shows where the
+    // value is even when the bar for it is too short to see.
+    function dotOnValue(context) {
+      const x = chart.timeScale().timeToCoordinate(shown.joined.time);
+      const row = series.data.find((each) => each.time === shown.joined.time);
+      const y = row && series.api.priceToCoordinate(row.value);
+      if (x === null || y === null || y === undefined) return;
+      context.beginPath();
+      context.arc(x, y, 5, 0, 2 * Math.PI);
+      context.fillStyle = shown.joined.color;
+      context.fill();
+      context.strokeStyle = "#ffffff";
+      context.lineWidth = 2;
+      context.stroke();
+      context.lineWidth = 1;
+    }
     return {
-      paneViews: () => [view],
+      paneViews: () => (pane ? [view, name] : [view]),
       attached: ({ requestUpdate }) => {
         redraw = requestUpdate;
       },
-      set(window, breaks) {
-        shown = { window: window ?? null, breaks: breaks ?? [] };
+      set({ window, breaks, joined }) {
+        shown = { window: window ?? null, breaks: breaks ?? [], joined: joined ?? null };
         redraw();
       },
     };
@@ -754,18 +800,27 @@
     askTimer = setTimeout(askIfNeeded, ASK_DELAY_MS);
   }
 
+  // The signal whose value is nearest to a time, by its own.
+  function nearestValue(time) {
+    const data = handles[1].data;
+    if (time === undefined || !data.length) return undefined;
+    const apart = (row) => Math.abs(row.time - time);
+    return data.reduce((best, row) => (apart(row) < apart(best) ? row : best)).pick;
+  }
+
   function build(spec) {
     hideTip();
     if (chart) chart.remove();
     handles = [];
     frame.style.height = `${spec.height}px`;
+    frame.classList.toggle("bare", spec.bare === true);
     chart = LWC.createChart(plot, {
       autoSize: true,
       layout: {
         background: { type: "solid", color: "#ffffff" },
         textColor: "#47606d",
         fontFamily: 'Inter, system-ui, -apple-system, "Segoe UI", sans-serif',
-        fontSize: 12.5,
+        fontSize: 13,
         attributionLogo: true,
         panes: { separatorColor: "#e3e9ed" },
       },
@@ -795,7 +850,7 @@
     if (document.fonts && document.fonts.load) {
       const created = chart;
       document.fonts.load("500 12px Inter").then(() => {
-        if (chart === created) chart.applyOptions({ layout: { fontSize: 12.5 } });
+        if (chart === created) chart.applyOptions({ layout: { fontSize: 13 } });
       });
     }
     for (const series of spec.series) {
@@ -806,8 +861,11 @@
     handles[0].api.attachPrimitive(ribbon);
     gapBands = gapPrimitive();
     handles[0].api.attachPrimitive(gapBands);
-    signalWindow = signalPrimitive();
-    handles[0].api.attachPrimitive(signalWindow);
+    signalWindows = handles.map((handle, index) => {
+      const drawn = signalPrimitive(handle, spec.series[index].pane ? spec.series[index].name : "");
+      if (spec.breaks) handle.api.attachPrimitive(drawn);
+      return drawn;
+    });
     // The signals' chart opens around one of them, not on the newest bars, and reaches back a
     // long way: it can show the bars loaded, not all there are.
     const [latest, all] = [document.getElementById("latest"), document.getElementById("all")];
@@ -821,10 +879,11 @@
       if (countsBars() && handles[0].data.length) lastReadout();
       scheduleAsk();
     });
-    // Only signals' marks have an id.
-    chart.subscribeClick(({ hoveredObjectId }) => {
-      if (hoveredObjectId === undefined) return;
-      picked = Number(hoveredObjectId);
+    // Only signals' marks have an id. Where their values have a pane, any place is of the nearest.
+    chart.subscribeClick(({ hoveredObjectId, time }) => {
+      const pick = current.joined !== undefined && handles[1] ? nearestValue(time) : hoveredObjectId;
+      if (pick === undefined) return;
+      picked = Number(pick);
       send(asked ?? current.lazy.request ?? {});
     });
     chart.subscribeCrosshairMove((param) => {
@@ -856,14 +915,14 @@
     }
     current = spec;
     spec.series.forEach((series, index) => {
-      const data = rows(series);
+      const data = rows(series, spec);
       handles[index].api.applyOptions(options(series));
       handles[index].api.setData(data);
       handles[index].data = data;
     });
     ribbon.set(spec.held);
     gapBands.set(spec.gaps);
-    signalWindow.set(spec.window, spec.breaks);
+    for (const drawn of signalWindows) drawn.set(spec);
     setMarkers(spec.markers);
     setPosition(spec.position);
     const panes = chart.panes();

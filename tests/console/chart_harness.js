@@ -3,8 +3,8 @@
 //   node chart_harness.js chart.js < steps.json
 //
 // Each step is [name, value]: "render" a spec, "view" a logical range as the reader's own pan or
-// zoom does, "press" and "release" the pointer, "click" on the object with an id, "button" on
-// the chart's own of that id. Prints the component values sent, the logical range in view after
+// zoom does, "press" and "release" the pointer, "click" on the object with an id, "at" on the
+// candle of a time, "button" on the chart's own of that id. Prints the component values sent, the logical range in view after
 // each step, the options the chart was made with, and the legend and the readout at the end.
 const fs = require("fs");
 const vm = require("vm");
@@ -48,6 +48,7 @@ const chart = {
 const element = (id) => ({
   style: {},
   clientWidth: 800,
+  classList: { toggle() {} },
   getBoundingClientRect: () => ({ height: 340 }),
   addEventListener: (kind, call) => { listeners[`${id}:${kind}`] = call; },
 });
@@ -84,6 +85,8 @@ for (const [name, value] of JSON.parse(fs.readFileSync(0, "utf8"))) {
     listeners.pointerup();
   } else if (name === "button") {
     listeners[`${value}:click`]();
+  } else if (name === "at") {
+    clicked({ time: value });
   } else {
     clicked({ hoveredObjectId: value ?? undefined });
   }

@@ -1357,15 +1357,6 @@ _LATEST_WINDOW = """
       LIMIT %s"""
 
 
-# The same among the runs with signals, as a signal card shows: ``newest_runs`` of SIGNAL_RUNS.
-_SIGNAL_WINDOW = _LATEST_WINDOW.replace(
-    "FROM backtest_runs\n",
-    """FROM backtest_runs br
-        WHERE EXISTS (SELECT 1 FROM signal_events s WHERE s.run_id = br.run_id)
-""",
-)
-
-
 def _over(window: str, sql: str) -> str:
     """``sql`` over the runs of ``window`` instead of the recent runs."""
     if sql.count(_RECENT_WINDOW) != 1:
@@ -1376,8 +1367,6 @@ def _over(window: str, sql: str) -> str:
 ACCOUNT_OVERVIEW_LATEST = _over(_LATEST_WINDOW, ACCOUNT_OVERVIEW)
 RECENT_DRAWDOWNS_LATEST = _over(_LATEST_WINDOW, RECENT_DRAWDOWNS)
 RECENT_MARKS_LATEST = _over(_LATEST_WINDOW, RECENT_MARKS)
-ACCOUNT_OVERVIEW_SIGNALS = _over(_SIGNAL_WINDOW, ACCOUNT_OVERVIEW)
-RECENT_MARKS_SIGNALS = _over(_SIGNAL_WINDOW, RECENT_MARKS)
 
 
 # The accounts a run wrote equity for, with their currency. As in ACCOUNT_OVERVIEW, the
@@ -1799,11 +1788,13 @@ RUN_BARS_BETWEEN = """
 # What the Signal page needs to know of a run before it reads any bar, one row per symbol and type
 # of signal, all NULL or zero where the run has nothing to say.
 #
-# ``positive`` and ``negative`` count the values stored, which are the side of the position each
-# opens or closes. ``rolled``: librae rolls the symbol's series, as its fills then name their
-# contract. ``median_held`` is how many bars the run's closed trades were held, ``long`` and
-# ``short`` which sides it traded. ``bars`` counts what it stored, every version of a
-# bar, up to a limit.
+# ``recorded`` counts the values stored, and ``positive`` and ``negative`` those of each sign, which
+# are the side of the position an entry or an exit opens or closes. ``graded``, ``positive_graded``
+# and ``negative_graded`` say whether each differ in strength (``signal_strength.is_graded``), zero
+# being none but for a ``value``; NaN, which PostgreSQL holds above every number, does not count.
+# ``rolled``: librae rolls the symbol's series, as its fills then name their contract.
+# ``median_held`` is how many bars the run's closed trades were held, ``long`` and ``short`` which
+# sides it traded. ``bars`` counts what it stored, every version of a bar, up to a limit.
 #
 # ``since`` is the first bar the run decided on. An engine values the account on every bar it
 # decides and on none it only warms up on, whatever its mode, so the first equity point is that
@@ -1817,13 +1808,27 @@ RUN_BARS_BETWEEN = """
 # would be planned without knowing which run it is, and read the bars of others.
 SIGNAL_SYMBOLS = """
     WITH counted AS (
-      SELECT signal_type, symbol, COUNT(*) FILTER (WHERE signal_value > 0) AS positive,
-             COUNT(*) FILTER (WHERE signal_value < 0) AS negative
+      SELECT signal_type, symbol, COUNT(*) AS recorded,
+             COUNT(*) FILTER (WHERE signal_value > 0) AS positive,
+             COUNT(*) FILTER (WHERE signal_value < 0) AS negative,
+             COALESCE(MIN(strength) < MAX(strength) FILTER (WHERE strength <> 'NaN'), false)
+               AS graded,
+             COALESCE(MIN(signal_value) FILTER (WHERE signal_value > 0)
+                      < MAX(signal_value) FILTER (WHERE signal_value > 0
+                                                  AND signal_value <> 'NaN'), false)
+               AS positive_graded,
+             COALESCE(MIN(signal_value) FILTER (WHERE signal_value < 0)
+                      < MAX(signal_value) FILTER (WHERE signal_value < 0), false)
+               AS negative_graded
       FROM signal_events
+      CROSS JOIN LATERAL (
+        SELECT CASE WHEN signal_type = 'value' THEN signal_value
+                    ELSE NULLIF(ABS(signal_value), 0) END AS strength
+      ) sized
       WHERE run_id = %s
       GROUP BY signal_type, symbol
     )
-    SELECT c.signal_type, c.symbol, c.positive, c.negative, of_symbol.*,
+    SELECT c.*, of_symbol.*,
            CASE WHEN valued.off_grid THEN COALESCE((
              SELECT ts FROM run_bars
              WHERE run_id = %s AND symbol = s.symbol AND available_at >= valued.first
@@ -1899,6 +1904,17 @@ RUN_SIGNALS = """
     FROM signal_events
     WHERE run_id = %s AND symbol = %s AND signal_type = %s
     ORDER BY ts
+"""
+
+# What those of one sign were stored with between two times, and how a chart of a long run shows it:
+# by the last of each stretch of so many seconds.
+RUN_SIGNAL_VALUES = """
+    SELECT DISTINCT ON (1) time_bucket(make_interval(secs => %s), ts, %s::timestamptz) AS bucket,
+           ts, signal_value
+    FROM signal_events
+    WHERE run_id = %s AND symbol = %s AND signal_type = %s
+      AND (%s = 0 OR sign(signal_value) = %s) AND ts BETWEEN %s AND %s
+    ORDER BY 1, ts DESC
 """
 
 # The bars of a long run that its signals were known on, as ``signal_bars`` finds them among bars
@@ -2625,10 +2641,6 @@ def fill_markers(events: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-# Below this many separate signals an average says little, and the page says so.
-FEW_SIGNALS = 30
-
-
 def horizon_time(bars: int, timeframe: str, calendar_id: str | None) -> str:
     """How long ``bars`` bars last: clock time where the market never closes, else trading time.
 
@@ -2673,8 +2685,8 @@ class Periods:
         return self.edges[1:-1].searchsorted(pd.DatetimeIndex(ts), side="right")
 
 
-# Months or quarters past this many are not used. The console's own choice, not a convention: a year
-# of months or three of quarters, which a table shows without being read as a long list.
+# Weeks, months or quarters past this many are not used. The console's own choice, not a convention:
+# a year of months or three of quarters, which a table shows without being read as a long list.
 MOST_PERIODS = 12
 # How many of the periods with observations must have enough. The console's own choice too: with
 # fewer than half, most of what a table by period says is that there is too little to say.
@@ -2690,7 +2702,7 @@ def calendar_periods(
 ) -> Periods:
     """The periods to compare averages by, for observations made between ``first`` and ``last``.
 
-    The shortest of months, quarters and years, in the time zone ``zone``, in which at least
+    The shortest of weeks, months, quarters and years, in the time zone ``zone``, in which at least
     ``ENOUGH_PERIODS`` of those with any observation, and two or more, have ``fewest`` of them,
     and which are at most ``MOST_PERIODS``; there may be any number of years. Where not even years
     do, all is one stretch without a ``unit`` or ``labels``.
@@ -2698,6 +2710,7 @@ def calendar_periods(
     ``count`` tells how many observations each of some periods has.
     """
     for unit, freq, label in (
+        ("week", "W", "%Y-%m-%d"),  # by its Monday
         ("month", "M", "%Y-%m"),
         ("quarter", "Q", "%Y Q%q"),
         ("year", "Y", "%Y"),
@@ -2720,7 +2733,8 @@ def _calendar(
     edges = pd.period_range(periods[0], periods[-1] + 1).start_time
     first_of_two = np.ones(len(edges), dtype=bool)  # where summer time ends at midnight
     edges = edges.tz_localize(zone, ambiguous=first_of_two, nonexistent="shift_forward")
-    return Periods(unit, edges.tz_convert("UTC"), list(periods.strftime(label)))
+    names = (periods.start_time if unit == "week" else periods).strftime(label)
+    return Periods(unit, edges.tz_convert("UTC"), list(names))
 
 
 def measure_windows(

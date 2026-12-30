@@ -469,7 +469,7 @@ def test_fill_markers_are_hidden_when_bars_are_too_narrow_and_the_ribbon_stays()
     # The tooltip lists no hidden fill; the ribbon is set whatever the spacing, and as a series
     # primitive it takes no part in the price axis's fit.
     assert "found.filter((marker) => !isFill(marker))" in script
-    assert "attachPrimitive(ribbon)" in script and "HistogramSeries" not in script
+    assert "attachPrimitive(ribbon)" in script
     assert "{ autoScale: false }" in script
 
 
@@ -618,9 +618,7 @@ def test_the_fills_chart_sends_only_the_span_in_view() -> None:
 
 def _signals_spec(bars: pd.DataFrame, request: dict | None = None) -> dict:
     fired = pd.DatetimeIndex(bars["ts"].iloc[[-30, -20]])
-    spec = charts.price_and_signals(
-        bars, fired, fired[-1], "Entry signal", points="up", window=None, breaks=[]
-    )
+    spec = charts.price_and_signals(bars, fired, fired[-1], window=None, breaks=[])
     opens = (bars["ts"].iloc[-40], bars["ts"].iloc[-1])
     length = pd.Timedelta(days=1000)
     return charts.zoomable(
@@ -739,7 +737,7 @@ def test_the_lines_on_the_deployment_chart_are_in_its_legend_once() -> None:
 def test_a_click_on_a_signals_mark_sends_its_time_and_the_span_last_asked_for() -> None:
     opened = _signals_spec(_hours("2026-03-02", 100))
     other, chosen = (mark["pick"] for mark in opened["markers"])
-    assert "text" in opened["markers"][1] and "text" not in opened["markers"][0]
+    assert "chosen" in opened["markers"][1] and "chosen" not in opened["markers"][0]
 
     sent, ranges = _played(("render", opened), ("click", None), ("click", str(other)))
     assert sent == [{"pick": other}] and ranges[0] == ranges[-1]
@@ -755,20 +753,56 @@ def test_a_value_the_signal_chart_did_not_send_is_ignored(value: object) -> None
     assert charts.picked_signal(value) is None and charts.requested_length(value) is None
 
 
+def _values_spec(goes_on: bool) -> tuple[dict, pd.DataFrame]:
+    """A chart whose signals, on every tenth of its bars, have values in a pane of their own."""
+    bars = _hours("2026-03-02", 100)
+    fired = pd.DatetimeIndex(bars["ts"].iloc[::10])
+    worth = pd.Series(np.arange(10) + 0.5, fired)
+    bars["value"] = worth.reindex(bars["ts"]).to_numpy()
+    bars["value_at"] = pd.Series(fired, fired).reindex(bars["ts"]).to_numpy()
+    spec = charts.price_and_signals(
+        *(bars, fired, fired[4]),
+        window=None,
+        breaks=[],
+        values=("Value", goes_on),
+    )
+    opens = (bars["ts"].iloc[0], bars["ts"].iloc[-1])
+    return charts.zoomable(spec, "H1", BOUNDS, finer_below=None, request=None, opens=opens), bars
+
+
+@pytest.mark.parametrize(("goes_on", "kind"), [(True, "line"), (False, "histogram")])
+def test_values_have_a_pane_below_the_price_and_only_the_chosen_signal_a_mark(
+    goes_on, kind
+) -> None:
+    spec, bars = _values_spec(goes_on)
+    price, values = spec["series"]
+    assert price["pane"] == 0 and (values["type"], values["pane"]) == (kind, 1)
+    assert [row[1] for row in values["data"]] == [n + 0.5 for n in range(10)]
+    (mark,) = spec["markers"]
+    chosen = int(bars["ts"].iloc[40].timestamp())
+    assert (mark["time"], mark["pick"]) == (chosen, chosen) and mark["chosen"]
+    assert spec["joined"]["time"] == chosen
+    # The price keeps most of a height that does not change with the pane.
+    assert spec["height"] == charts.PRICE_HEIGHT and spec["pane_heights"][1] * 3 < spec["height"]
+
+
+def test_a_click_anywhere_picks_the_signal_nearest_to_it_where_values_have_a_pane() -> None:
+    spec, bars = _values_spec(goes_on=False)
+    for at, nearest in ((23, 20), (27, 30), (99, 90)):
+        sent, _ = _played(("render", spec), ("at", int(bars["ts"].iloc[at].timestamp())))
+        assert sent == [{"pick": int(bars["ts"].iloc[nearest].timestamp())}]
+    # Where they have none, only a mark is one.
+    marked = _signals_spec(bars)
+    assert _played(("render", marked), ("at", _second("2026-03-02")))[0] == []
+
+
 def test_a_candle_with_several_signals_gets_one_mark() -> None:
     bars = queries.candles(_hours("2026-03-02", 100), "H4")
     fired = pd.date_range("2026-03-03 00:00", periods=3, freq="h", tz="UTC")
-    for points, shape, place in (
-        ("up", "arrowUp", "atPriceBottom"),
-        ("down", "arrowDown", "atPriceTop"),
-        (None, "circle", "atPriceBottom"),
-    ):
-        spec = charts.price_and_signals(
-            bars, fired, fired[1], "Entry signal", points=points, window=None, breaks=[]
-        )
-        (mark,) = spec["markers"]
-        assert (mark["shape"], mark["placement"]) == (shape, place)
-        assert mark["time"] == _second("2026-03-03") and mark["pick"] == fired[1].timestamp()
+    spec = charts.price_and_signals(bars, fired, fired[1], window=None, breaks=[])
+    (mark,) = spec["markers"]
+    assert (mark["shape"], mark["placement"]) == ("arrowUp", "belowBar")
+    assert mark["time"] == _second("2026-03-03") and mark["pick"] == fired[1].timestamp()
 
 
 def test_an_average_is_drawn_in_the_form_asked_for_without_the_steps_that_have_none() -> None:
@@ -789,7 +823,7 @@ def test_an_average_is_drawn_in_the_form_asked_for_without_the_steps_that_have_n
     assert list(line.customdata[0]) == ["2 bars (2 h)", "<br>two"]
     assert list(line.customdata[3]) == ["5 bars (5 h)", "<br>five"]
     assert list(dashed.customdata[1]) == ["5 bars (5 h)", ""]
-    assert "%{y:.2f}" in line.hovertemplate and fig.layout.yaxis.tickformat == ".2~f"
+    assert "%{y:.2f}" in line.hovertemplate and fig.layout.yaxis.tickformat == ".2f"
     # The axis holds the shade and the dashed line, not zero, and every step.
     low, high = fig.layout.yaxis.range
     assert 0.5 < low < 1.0 and high > 2.6
@@ -822,49 +856,56 @@ def test_the_bars_after_a_signal_are_marked_evenly_back_from_the_last(last, tick
     assert list(fig.layout.xaxis.tickvals) == ticks
 
 
-_YEAR = (pd.Timestamp("2024-01-01", tz="UTC"), pd.Timestamp("2025-01-01", tz="UTC"))
-_ADDED_UP = pd.DataFrame(
-    {"count": np.arange(1, 5_001), "total": np.arange(5_000.0)},
-    index=pd.date_range("2024-01-10", periods=5_000, freq="h", tz="UTC"),
-)
 _QUARTERS = pd.DataFrame(
     {
-        "starts": pd.to_datetime(["2024-01-01", "2024-07-01"], utc=True),
-        "ends": pd.to_datetime(["2024-04-01", "2024-10-01"], utc=True),
-        "difference": [0.01, -0.02],
-        "error": [0.03, 0.01],
-        "count": [40, 50],
-        "clear": [False, True],
-        "likely": ["-2.000% to +4.000%", "-3.000% to -1.000%"],
+        "difference": [0.01, np.nan, -0.02],
+        "error": [0.03, np.nan, 0.01],
+        "count": [40, 3, 50],
+        "clear": [False, False, True],
+        "likely": ["-2.000% to +4.000%", "–", "-3.000% to -1.000%"],
     },
-    index=["2024 Q1", "2024 Q3"],
+    index=["2024 Q1", "2024 Q2", "2024 Q3"],
 )
 
 
-def test_a_line_over_many_signals_keeps_its_ends_and_says_how_many_it_adds_up() -> None:
-    (line,) = charts.signal_total(_ADDED_UP, _YEAR, decimals=2, height=200).data
-    assert len(line.y) == 2_000 and (line.y[0], line.y[-1]) == (0, 4_999)
-    assert (np.asarray(line.y) + 1 == line.customdata).all()
-
-
-def test_the_periods_bars_show_their_interval_under_the_same_dates_as_the_line() -> None:
-    fig = charts.signal_periods(_QUARTERS, _YEAR, decimals=3, height=200)
-    (bars,) = fig.data
-    assert list(bars.y) == [0.01, -0.02] and list(bars.error_y.array) == [0.03, 0.01]
+def test_the_periods_bars_show_their_interval_and_say_which_had_too_few() -> None:
+    fig = charts.signal_periods(_QUARTERS, decimals=3)
+    bars, edges, ranges = fig.data
+    assert list(bars.y)[::2] == [0.01, -0.02] and list(bars.x) == list(_QUARTERS.index)
+    assert list(ranges.x) == ["2024 Q1", "2024 Q3"]
+    assert list(ranges.error_y.array) == [0.03, 0.01]
+    # A dark bar has a pale edge around its thin line, which would not show on it.
+    assert list(edges.x) == ["2024 Q3"] and edges.error_y.thickness > ranges.error_y.thickness
     # What cannot be told from zero is paler than what can, and hovering gives the range.
-    pale, dark = bars.marker.color
+    pale, _, dark = bars.marker.color
     assert pale.endswith(", 0.25)") and dark.startswith("#")
-    assert [row[1] for row in bars.customdata] == list(_QUARTERS["likely"])
+    assert [row[0] for row in bars.customdata] == list(_QUARTERS["likely"])
     assert "±" not in bars.hovertemplate
-    assert pd.DatetimeIndex(bars.x).strftime("%Y-%m").tolist() == ["2024-02", "2024-08"]
+    assert [note.x for note in fig.layout.annotations if note.text == "Too few"] == ["2024 Q2"]
     low, high = fig.layout.yaxis.range
     assert low < -0.03 and high > 0.04
-    # Wide labels, such as of a large total, do not move one chart's dates from the other's.
-    above = charts.signal_total(_ADDED_UP, _YEAR, decimals=2, height=300)
-    for axis in ("xaxis", "yaxis"):
-        assert fig.layout[axis].automargin is above.layout[axis].automargin is False
-    assert fig.layout.xaxis.range == above.layout.xaxis.range
-    assert fig.layout.margin == above.layout.margin
+
+
+def test_groups_of_a_size_start_at_zero_and_have_no_plus() -> None:
+    levels = pd.DataFrame(
+        {
+            "average": [0.02, 0.03],
+            "error": [0.001, 0.002],
+            "clear": [False, True],
+            "likely": ["-0.10% to +0.10%", "+0.80% to +1.20%"],
+        },
+        index=["Lowest", "Highest"],
+    )
+    sizes = charts.strength_levels(levels, 0.02, decimals=2, signed=False)
+    assert sizes.layout.yaxis.range[0] == 0 and "%{y:.2%}" in sizes.data[0].hovertemplate
+    # A bar whose range is not known is still drawn to its height, up or down.
+    unknown = levels.assign(average=[0.09, 0.03], error=[np.nan, 0.002])
+    assert charts.strength_levels(unknown, 0.02, decimals=2).layout.yaxis.range[1] > 0.09
+    unknown["average"] *= -1
+    assert charts.strength_levels(unknown, 0.02, decimals=2).layout.yaxis.range[0] < -0.09
+    changes = charts.strength_levels(levels.assign(average=[-0.02, 0.03]), 0.02, decimals=2)
+    assert changes.layout.yaxis.range[0] < -0.021
+    assert "%{y:+.2%}" in changes.data[0].hovertemplate
 
 
 def test_a_distribution_names_its_bars_and_outline_and_marks_what_lies_beyond() -> None:
@@ -881,6 +922,9 @@ def test_a_distribution_names_its_bars_and_outline_and_marks_what_lies_beyond() 
     assert fig.layout.showlegend and fig.layout.yaxis.domain is None
     notes = [each.text for each in fig.layout.annotations]
     assert sum("or higher" in note for note in notes) == 1
+    # Wider than its bar, it stands on the taller of the last two.
+    note = next(each for each in fig.layout.annotations if "or higher" in each.text)
+    assert note.y == shares[["signals", "usual"]].iloc[-2:].max(axis=None)
     assert not any("or lower" in note for note in notes)
 
     alone = charts.signal_distribution(distribution(signals, usual[:0]), compared=False)
