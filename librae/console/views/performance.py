@@ -412,7 +412,7 @@ def _results(kpi: dict, currency: str | None, *, deployment: bool) -> None:
         # The other figures are of closed trades, so without any there is none to give.
         trade_row = trade_row[:1]
     st.html(ui.stats_html(account_row))
-    st.html(ui.stats_html(trade_row))
+    st.html(ui.stats_html(trade_row, below=True))
     if deployment and kpi.get("pnl_parts_note"):
         st.caption(kpi["pnl_parts_note"])
 
@@ -426,7 +426,7 @@ def _account_now(run_id: str, account_id: str, currency: str | None) -> None:
     positions = db.query(queries.OPEN_POSITIONS, (run_id, account_id))
     held = _stat("Open positions", f"{len(positions):,}", _OPEN_POSITIONS, "at the end")
     if positions.empty:
-        st.html(ui.stats_html([held]))
+        st.html(ui.stats_html([held], below=True))
         return
     snapshot = queries.position_snapshot(
         positions, db.query(queries.LATEST_MARKS, (run_id,)), equity
@@ -458,7 +458,7 @@ def _account_now(run_id: str, account_id: str, currency: str | None) -> None:
             f"{_fmt(margin, ',.0f')}{unit}",
         ),
     ]
-    st.html(ui.stats_html(stats))
+    st.html(ui.stats_html(stats, below=True))
     if snapshot["mtm_pnl"].isna().any() or snapshot["initial_margin"].isna().any():
         st.caption(f"Some positions lack a price or margin value; incomplete totals show {_NONE}.")
 

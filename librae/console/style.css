@@ -210,14 +210,13 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .stats .value { display: block; color: var(--text-primary); font-size: var(--fs-figure); line-height: 26px; letter-spacing: -.01em; white-space: nowrap; }
 .stats :is(.of, .value.unsure) { color: var(--text-muted); }
 .stats .of { white-space: nowrap; }
-/* The rows of figures of a strategy and of the overview stand on the same five columns. A tooltip
-   opens leftward from the last of them. */
-.st-key-librae_section_charts .stats { margin: 0; }
-:is(.st-key-librae_section_charts, .st-key-librae_overview) .stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--space-4); }
-:is(.st-key-librae_section_charts, .st-key-librae_overview) .stats > :nth-child(n+4) .detail-tooltip { left: auto; right: 0; }
-@media (max-width: 1180px) { :is(.st-key-librae_section_charts, .st-key-librae_overview) .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-@media (max-width: 640px) { :is(.st-key-librae_section_charts, .st-key-librae_overview) .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 1240px) { .stats.many { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+/* The rows of figures of a strategy and of the overview stand on the same columns, as narrow as
+   their words, so that a figure is read with its neighbours, not across the page. */
+.st-key-librae_section_charts .stats { margin: 0; }
+:is(.st-key-librae_section_charts, .st-key-librae_overview) .stats { display: grid; grid-template-columns: repeat(auto-fill, 144px); gap: var(--space-4) var(--space-6); }
+/* The next group of figures, under a line of its own. */
+:is(.st-key-librae_section_charts, .st-key-librae_overview) .stats.next { padding-top: var(--space-4); border-top: 1px solid var(--border); }
 /* The Signal page's one row for everything that says what is looked at. */
 .st-key-librae_signal_head { gap: var(--space-2); padding-bottom: var(--space-4); border-bottom: 1px solid var(--border); }
 /* The choices within the run wrap one by one with the rest of the row. */

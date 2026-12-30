@@ -194,9 +194,9 @@ def chart_head(
         st.html(second)
 
 
-def stats_html(stats: list[Stat]) -> str:
+def stats_html(stats: list[Stat], *, below: bool = False) -> str:
     """The row of a page's main figures as HTML: each the figure of its chart's own head, in the
-    same words."""
+    same words. A group ``below`` another starts with a line."""
 
     def cell(stat: Stat) -> str:
         name = hint(stat.name, stat.explanation) if stat.explanation else escape(stat.name)
@@ -206,8 +206,9 @@ def stats_html(stats: list[Stat]) -> str:
         )
 
     many = " many" if len(stats) > 4 else ""
+    following = " next" if below else ""
     cells = "".join(map(cell, stats))
-    return f'<div class="stats{many}">{cells}</div>'
+    return f'<div class="stats{many}{following}">{cells}</div>'
 
 
 # What the keys of the folded tables start with.
