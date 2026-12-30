@@ -296,7 +296,7 @@ def test_deployment_shows_equity_parts_and_margin_caption_with_one_history_read(
     with_exposure, missing_margin, monkeypatch
 ) -> None:
     from tests.console.test_monitoring import _results
-    from tests.console.test_pages import _finding, _findings
+    from tests.console.test_pages import _charts, _tips
 
     newest = Run("c", START + 8 * HOUR).fill("buy", 1, 100).bar(A=110)
     app, calls = _page(
@@ -307,7 +307,7 @@ def test_deployment_shows_equity_parts_and_margin_caption_with_one_history_read(
     )
     tiles = _results(app)
     html = "".join(item.proto.body for item in app.get("html"))
-    # Equity sits in the Deployment caption; Net P&L parts sit on one quiet line under the row.
+    # Equity is beside the Deployment's period, and the parts of Net P&L are over their chart.
     assert "1,000 → 1,294 USD" in html
     assert tiles["Net P&L (USD)"] == "+294"
     assert set(tiles) == {
@@ -316,27 +316,24 @@ def test_deployment_shows_equity_parts_and_margin_caption_with_one_history_read(
         "Max drawdown",
         "Sharpe (ann.)",
         "Sortino (ann.)",
+        "Trades",
     }
-    parts = next(line for line in _findings(app) if line.text.startswith("Net P&L:"))
-    assert parts.text == "Net P&L: open +97 · left open at redeploys +197"
-    assert "Closed:" in parts.tip
-    assert "Open:" in parts.tip
-    assert "Left open at redeploys:" in parts.tip
-    assert [line.text for line in _findings(app)].count("No closed trades") == 1
+    # Without a closed trade there is no other figure of them.
+    assert tiles["Trades"] == "0"
+    pnl = _charts(app)["Deployment P&L"]
+    assert pnl.facts == {"Open": "+97", "Left open at redeploys": "+197"}
+    assert "Left open at redeploys:" in _tips(app)["Net P&L (USD)"]
     assert ">Trade returns<" not in html
-    assert not app.metric and ">Current run<" not in html
+    assert ">Current run<" not in html
     # The P&L's chart, and the exposure's where any was recorded.
     assert len(app.get("component_instance")) == (2 if with_exposure else 1)
-    pos = _finding(app, "Exposure")
-    assert pos.text == "1 open position" and pos.clear
-    if missing_margin:
-        margin = "initial margin unavailable (a position lacks a margin value)"
-    else:
-        # Share is of the run's own 1,097, not the deployment's 1,294.
-        margin = "initial margin 22.8% (250 USD)"
-    assert pos.more == f"{margin} · this run only"
-    assert "this run's own equity, 1,097 USD" in pos.tip
-    assert "2026-01-05 09:00 UTC bar" in pos.tip
+    exposure = _charts(app)["Exposure"]
+    assert exposure.of.endswith(", this run only")
+    # The share is of the run's own 1,097, not the deployment's 1,294.
+    margin = "unavailable, the position lacks a value" if missing_margin else "22.8% (250 USD)"
+    assert exposure.facts == {"Open positions": "1", "Initial margin": margin}
+    assert "of its own equity, 1,097 USD" in exposure.about
+    assert "2026-01-05 09:00 UTC bar" in exposure.about
     # Positions are read up to the end of the bar the equity point stands for, and history once.
     reads = {sql: params for sql, params in calls}
     ends = newest.points[-1][0] + HOUR
@@ -344,22 +341,26 @@ def test_deployment_shows_equity_parts_and_margin_caption_with_one_history_read(
     assert [sql for sql, _ in calls].count(queries.DEPLOYMENT_HISTORY) == 1
 
 
-def test_pnl_parts_line_omits_when_only_one_part_is_nonzero_and_shows_all_three_when_present(
+def test_pnl_parts_are_omitted_when_only_one_part_is_nonzero_and_all_three_show_when_present(
     monkeypatch,
 ) -> None:
-    from tests.console.test_pages import _findings
+    from tests.console.test_pages import _charts
 
     single, _ = _page(monkeypatch, (_closed_run(),))
-    assert not any(line.text.startswith("Net P&L:") for line in _findings(single))
+    assert not _charts(single)["Deployment P&L"].facts
 
     newest = Run("c", START + 8 * HOUR).fill("buy", 1, 100).bar(A=110)
     all_three, _ = _page(monkeypatch, (_closed_run(), _held_run(), newest))
-    parts = next(line for line in _findings(all_three) if line.text.startswith("Net P&L:"))
-    assert parts.text == "Net P&L: closed -106 · open +97 · left open at redeploys +197"
+    assert _charts(all_three)["Deployment P&L"].facts == {
+        "Closed": "-106",
+        "Open": "+97",
+        "Left open at redeploys": "+197",
+    }
 
 
 def test_trades_say_how_many_positions_redeploys_left_open(monkeypatch) -> None:
-    from tests.console.test_monitoring import _note, _tips
+    from tests.console.test_monitoring import _note
+    from tests.console.test_pages import _tips
 
     def hedge(run_id: str, hour: int) -> Run:
         run = Run(run_id, START + hour * HOUR).fill("buy", 1, 100, "A", "g")
@@ -379,12 +380,12 @@ def test_trades_say_how_many_positions_redeploys_left_open(monkeypatch) -> None:
     assert "left open at redeploys" in _tips(app)["Trades"]
     # Without one there is nothing to say.
     closed, _ = _page(monkeypatch, (_closed_run(), newest))
-    assert _note(closed, "Trades") is None
+    assert _note(closed, "Trades") == ""
 
 
 def test_parts_that_cannot_be_explained_are_blank_with_the_reason(monkeypatch) -> None:
     from tests.console.test_monitoring import _results
-    from tests.console.test_pages import _findings
+    from tests.console.test_pages import _charts
 
     run = _closed_run()
     run.events.clear()
@@ -392,7 +393,7 @@ def test_parts_that_cannot_be_explained_are_blank_with_the_reason(monkeypatch) -
     tiles = _results(app)
     html = "".join(item.proto.body for item in app.get("html"))
     assert "1,000 → 894 USD" in html and tiles["Net P&L (USD)"] == "-106"
-    assert not any(line.text.startswith("Net P&L:") for line in _findings(app))
+    assert not _charts(app)["Deployment P&L"].facts
     assert any("closed trades do not explain" in caption.value for caption in app.caption)
 
 

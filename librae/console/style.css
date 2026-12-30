@@ -14,7 +14,7 @@
      (THEME_DEFAULTS in ui.py), which paint what Streamlit draws itself. */
   --surface-page: #ffffff; --surface-card: #ffffff; --fill: #f4f7f9;
   --border: #e3e9ed; --border-strong: #c5d2da;
-  --radius-card: 8px; --tile-pad: 12px 14px; --tile-height: 76.5px; --tag-pad: 1px 7px; --radius-tag: 4px; --shadow-pop: 0 5px 18px #152d3824;
+  --radius-card: 8px; --tag-pad: 1px 7px; --radius-tag: 4px; --shadow-pop: 0 5px 18px #152d3824;
   --control-height: 32px; --control-pad: .75rem; --control-radius: 7px;
   --state-ok: #2f8a5a; --state-wait: #8a9aa4; --state-warn: #c58a1b; --state-bad: #c0392b;
   /* Tag hues, each a tint of one hue in three tiers: a light background, a mid border, a dark
@@ -28,25 +28,23 @@
   --side-line: #314852; --side-active: #23424e; --side-text: #edf4f6; --side-muted: #9bb0ba; --side-link: #9bd3d9;
   /* Type: three levels of text (page title, section header, field label), each with one size,
      weight and line height wherever it appears, plus the body text of values and the larger
-     key figures, whose size also titles the parts of a page split in two. Every font-size in this file is one of these. */
+     key figures. Every font-size in this file is one of these. */
   --fs-title: 24px; --fw-title: 600; --lh-title: 1.25; --ls-title: -.01em;
   --fs-section: 16px; --fw-section: 600; --lh-section: 1.25;
   --fs-label: 13px; --fw-label: 500; --lh-label: 1.45;
   --fs-body: 14px; --fw-body: 400; --lh-body: 1.55;
-  --fs-figure: 20px; --fw-figure: 600; --lh-figure: 1.2;
-  /* Spacing scale: within a section 8, between sections 24. */
+  --fs-figure: 20px; --fw-figure: 600;
+  /* Spacing scale; the distances around a chart are --head-* and --chart-*, further down. */
   --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-6: 24px;
 }
 .stApp { background: var(--surface-page); font-family: var(--font); color: var(--text-primary); font-size: var(--fs-body); line-height: var(--lh-body); }
 /* Figures line up in columns; prose and dates keep the proportional hyphen. */
-.kpi-value, .card-equity, .card-return, .kv-value, [data-testid="stMetric"], [data-testid="stDataFrame"], [data-testid="stTable"] { font-variant-numeric: tabular-nums; }
+.card-equity, .card-return, .kv-value, [data-testid="stDataFrame"], [data-testid="stTable"] { font-variant-numeric: tabular-nums; }
 .stApp button, .stApp input, .stApp textarea, .stApp select { font-family: var(--font); }
-/* Streamlit stacks every element with a 1rem gap; blocks here sit 8px apart, and a section
-   starts 16px lower still (24 in all). Rules below that name a block's own gap win by order. */
+/* Streamlit stacks every element with a 1rem gap; blocks here sit 8px apart. Rules
+   below that name a block's own gap win by order. */
 [data-testid="stVerticalBlock"] { gap: var(--space-2); }
 [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]) { gap: var(--space-3); }
-/* Two sections side by side: a heading's note, at its right edge, must not run into the next heading. */
-.st-key-librae_section_pair [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]) { gap: var(--space-6); }
 [data-testid="stMainBlockContainer"] { max-width: 1560px; padding: 2.2rem 2.25rem 3rem; }
 [data-testid="stHeader"] { background: transparent; }
 h1 { font-size: var(--fs-title) !important; font-weight: var(--fw-title) !important; line-height: var(--lh-title) !important; letter-spacing: var(--ls-title) !important; padding: 0 !important; }
@@ -58,15 +56,8 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .page-topline { display: flex; justify-content: space-between; gap: 1rem; color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 .breadcrumb-slash { margin: 0 .65rem; color: var(--text-muted); }
 .page-description { color: var(--text-secondary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); margin: var(--space-4) 0 var(--space-2); }
-.section-heading { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-4); margin: var(--space-4) 0 0; }
 [data-testid="stHeading"] { margin-top: var(--space-4); }
-.section-heading.inline { margin: 0; }
-:is(.st-key-librae_fills_head, .st-key-librae_equity_head) { margin-top: var(--space-4); }
-.section-heading h2, .section-heading h3 { margin: 0; padding: 0; color: var(--text-primary); }
 .section-line { margin: var(--space-1) 0 0; color: var(--text-primary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
-/* What adds to a finding is muted, and all of one is that the figures below cannot tell. */
-.section-line.unsure, .section-line .more { color: var(--text-muted); }
-.section-line .more::before { content: " · "; }
 .measuring { animation: measuring 1.6s ease-in-out infinite alternate; }
 @keyframes measuring { to { opacity: .45; } }
 @media (prefers-reduced-motion: reduce) { .measuring { animation: none; } }
@@ -131,7 +122,7 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 /* Every choice in a control row is one height, 32px, whether it is a pill, a segmented control or a select. */
 :is([class*="st-key-librae_mode_pick"], [class*="st-key-librae_account_id"], .st-key-librae_strategies_head) button { min-height: var(--control-height); padding: 0 var(--control-pad); }
 :is([class*="st-key-librae_head_mode_"], [class*="st-key-librae_account_id"]) button p { font-size: var(--fs-label); }
-:is(.st-key-librae_run_pick, .st-key-librae_fills_head) [data-baseweb="select"] > div { min-height: var(--control-height); }
+.st-key-librae_run_pick [data-baseweb="select"] > div { min-height: var(--control-height); }
 .st-key-librae_detail_facts [data-testid="stButton"] button { min-height: 1.75rem; padding: 0 var(--space-1); }
 .description { margin: var(--space-1) 0 0; max-width: 90ch; }
 .description strong { font-weight: var(--fw-section); }
@@ -152,42 +143,9 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .kv-toggle:focus-visible ~ .kv-label { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
 .kv-close, .kv-toggle:checked ~ .kv-label .kv-open { display: none; }
 .kv-toggle:checked ~ .kv-label .kv-close { display: inline; }
-/* A figure tile, one component for the overview's counts and a run's figures; both sit on the white page or card. */
-.kpis { display: flex; flex-direction: column; gap: var(--space-3); margin: 0; }
-.kpi-row { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--space-3); }
-.kpi { min-width: 0; box-sizing: border-box; min-height: var(--tile-height); padding: var(--tile-pad); border-radius: var(--radius-card); background: var(--fill); }
-.kpi-label { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
-.kpi-label .help-icon { overflow-wrap: anywhere; }
-.kpi-label .help-icon > span:not(.detail-tooltip) { white-space: nowrap; }
-/* Five to a line where their labels and figures fit, so that the tiles of one row stand under
-   those of another, whatever their number; the strip's own width decides, not the window's, as the sidebar takes its share. Narrower, a row of five folds
-   into three and two, each line filling the width, and a row of four stays one line; on a
-   phone every row is two a line. A tooltip opens leftward from the tiles on the right. */
-.kpis { container-type: inline-size; }
-.kpi:nth-child(5n) .detail-tooltip { left: auto; right: 0; }
-@container (560px <= width < 1000px) {
-  .kpi-row { grid-auto-flow: row; grid-template-columns: repeat(6, minmax(0, 1fr)); }
-  .kpi-row > .kpi { grid-column: span 2; }
-  .kpi-row > .kpi:nth-child(n+4):nth-last-child(-n+2):nth-child(-n+5) { grid-column: span 3; }
-  .kpi-row:has(> .kpi:nth-child(4):last-child) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .kpi-row:has(> .kpi:nth-child(4):last-child) > .kpi { grid-column: auto; }
-  .kpi-row > .kpi .detail-tooltip { left: 0; right: auto; }
-  .kpi-row > .kpi:is(:nth-child(3), :nth-child(5)) .detail-tooltip,
-  .kpi-row:has(> .kpi:nth-child(4):last-child) > .kpi:nth-child(4) .detail-tooltip { left: auto; right: 0; }
-}
-@container (width < 560px) {
-  .kpi-row { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .kpi-row > .kpi:last-child:nth-child(odd) { grid-column: span 2; }
-  .kpi-row > .kpi .detail-tooltip { left: 0; right: auto; }
-  .kpi-row > .kpi:nth-child(even) .detail-tooltip { left: auto; right: 0; }
-}
-.kpi-value { margin-top: var(--space-1); color: var(--text-primary); font-size: var(--fs-figure); font-weight: var(--fw-figure); line-height: var(--lh-figure); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* The note stands beside its figure and drops below it where the tile is too narrow. */
-.kpi-noted { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); }
-.kpi-note { color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
-.kpi.up .kpi-value, .card-return.up { color: var(--gain); }
-.kpi.down .kpi-value, .card-return.down { color: var(--loss); }
 .card-return { color: var(--text-muted); font-size: var(--fs-body); font-weight: var(--fw-section); line-height: var(--lh-body); }
+.card-return.up { color: var(--gain); }
+.card-return.down { color: var(--loss); }
 /* A few rows of figures read as text. A clear difference is heavier than the rest, and the chosen
    row is washed and heavier in its label. */
 .figures { overflow-x: auto; }
@@ -209,8 +167,8 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .figures tbody tr.chosen th { color: var(--text-primary); font-weight: var(--fw-figure); }
 .few-note { margin: 0; padding: 12px 14px; border-radius: var(--radius-card); background: var(--warn-bg); color: var(--warn-text); font-size: var(--fs-body); line-height: var(--lh-body); }
 .few-note strong { font-weight: var(--fw-figure); }
-/* The head of a chart, the same on every one of the Signal page and of a report: its title and main
-   figure, then what the figure is of. Each distance is at least twice the one inside it. */
+/* The one head of every chart and table, on each page and in a report: its title and main figure,
+   then what the figure is of. Each distance is at least twice the one inside it. */
 :root { --head-line: 28px; --head-gap: 4px; --head-chart: 16px; --chart-table: 8px; --chart-next: 48px; }
 .chart-title { display: flex; flex-wrap: wrap; align-items: center; gap: 0 16px; }
 .chart-title .titled { display: flex; align-items: center; gap: 2px; min-width: 0; min-height: var(--head-line); }
@@ -225,21 +183,25 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .chart-line { display: flex; justify-content: space-between; gap: var(--space-4); }
 [class*="st-key-librae_chart_line_"] { flex-wrap: nowrap; gap: var(--space-4); }
 [class*="st-key-librae_chart_line_"] > [data-testid="stElementContainer"]:first-child { flex: 1 1 0; width: auto; min-width: 0; }
-[class*="st-key-librae_chart_line_"] :is([data-testid="stButton"] button, [role="radio"], [data-testid="stDateInputField"], [data-testid="stDateInputField"] [role="group"]) { box-sizing: border-box; height: 26px; min-height: 26px; padding-block: 0; }
+[class*="st-key-librae_chart_line_"] :is([data-testid="stButton"] button, [role="radio"], [data-testid="stSelectbox"] [role="group"], [data-testid="stDateInputField"], [data-testid="stDateInputField"] [role="group"]) { box-sizing: border-box; height: 26px; min-height: 26px; padding-block: 0; }
 [class*="st-key-librae_chart_line_"] :is([data-testid="stButton"] button, [role="radio"]) { padding-inline: 9px; }
 [class*="st-key-librae_chart_line_"] [data-testid="stDateInputField"] { padding-right: 0; }
 [class*="st-key-librae_chart_line_"] [data-testid="stDateInputField"] [role="group"] { padding-inline: 6px 0; }
-[class*="st-key-librae_chart_line_"] :is(button p, [data-testid="stDateInputField"] span) { font-size: var(--fs-label); font-weight: var(--fw-body); }
+[class*="st-key-librae_chart_line_"] :is(button p, [data-testid="stSelectbox"] input, [data-testid="stDateInputField"] span) { font-size: var(--fs-label); font-weight: var(--fw-body); }
 /* A chart with its head and its table, and one below another. */
 [class*="st-key-librae_chart_of_"] { gap: 0; min-width: 0; }
-[class*="st-key-librae_chart_of_"] > :has([data-testid="stPlotlyChart"], .few-note, iframe) { margin-top: var(--head-chart); }
-[class*="st-key-librae_chart_of_"] > :has([data-testid="stExpander"]) { margin-top: var(--chart-table); }
-[class*="st-key-librae_chart_of_"] [data-testid="stPlotlyChart"]::after { content: none; }
+[class*="st-key-librae_chart_of_"] > :has([data-testid="stPlotlyChart"], .few-note, iframe, .stats, .state-note, [data-testid="stDataFrame"], [data-testid="stMultiSelect"], [data-testid="stAlert"]) { margin-top: var(--head-chart); }
+[class*="st-key-librae_chart_of_"] > :has([data-testid="stExpander"], [data-testid="stCaptionContainer"], .data-timestamp) { margin-top: var(--chart-table); }
+[class*="st-key-librae_chart_of_"] > :first-child { margin-top: 0; }
 [class*="st-key-librae_chart_of_"] iframe { display: block; }
-.st-key-librae_signal_charts { gap: var(--chart-next); }
+/* A part of the page that refreshes on its own has a block of its own within. */
+:is(.st-key-librae_signal_charts, .st-key-librae_section_charts, .st-key-librae_section_charts [data-testid="stVerticalBlock"]:has(> * > [class*="st-key-librae_chart_of_"])) { gap: var(--chart-next); }
+.st-key-librae_section_charts { margin-top: var(--space-4); }
+.st-key-librae_chart_of_results [data-testid="stVerticalBlock"] { gap: var(--head-chart); }
 /* Two in a row, as long as a title has room beside its switch. */
 .st-key-librae_signal_pair [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]) { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)); gap: var(--chart-next) 40px; }
-.st-key-librae_signal_pair [data-testid="stColumn"] { width: auto; min-width: 0; }
+:is(.st-key-librae_signal_pair, .st-key-librae_section_pair) [data-testid="stColumn"] { width: auto; min-width: 0; }
+.st-key-librae_section_pair [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]) { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: var(--chart-next) 40px; }
 /* The main figures of a page in one low row. */
 .stats { display: flex; gap: var(--space-4); margin: 12px 0 24px; font-size: var(--fs-label); font-weight: var(--fw-body); line-height: 20px; font-variant-numeric: tabular-nums; }
 .stats > div { flex: 1 1 0; min-width: 0; }
@@ -248,6 +210,13 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .stats .value { display: block; color: var(--text-primary); font-size: var(--fs-figure); line-height: 26px; letter-spacing: -.01em; white-space: nowrap; }
 .stats :is(.of, .value.unsure) { color: var(--text-muted); }
 .stats .of { white-space: nowrap; }
+/* The rows of figures of a strategy and of the overview stand on the same five columns. A tooltip
+   opens leftward from the last of them. */
+.st-key-librae_section_charts .stats { margin: 0; }
+:is(.st-key-librae_section_charts, .st-key-librae_overview) .stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--space-4); }
+:is(.st-key-librae_section_charts, .st-key-librae_overview) .stats > :nth-child(n+4) .detail-tooltip { left: auto; right: 0; }
+@media (max-width: 1180px) { :is(.st-key-librae_section_charts, .st-key-librae_overview) .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 640px) { :is(.st-key-librae_section_charts, .st-key-librae_overview) .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 1240px) { .stats.many { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 /* The Signal page's one row for everything that says what is looked at. */
 .st-key-librae_signal_head { gap: var(--space-2); padding-bottom: var(--space-4); border-bottom: 1px solid var(--border); }
@@ -271,9 +240,6 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .st-key-librae_signal_pages { gap: var(--space-2) var(--space-3); }
 /* As tall while a jump puts another chart in place. */
 .st-key-librae_signal_chart { min-height: 440px; }
-/* A chart has the frame that a card does, but on the Signal page; the ones over time draw their own. */
-[data-testid="stPlotlyChart"] { position: relative; }
-[data-testid="stPlotlyChart"]::after { content: ""; position: absolute; inset: 0; border: 1px solid var(--border); border-radius: var(--radius-card); pointer-events: none; }
 /* The table under a chart, folded: a quiet toggle in line with the chart's edge. */
 [data-testid="stExpander"] summary, [data-testid="stExpander"] summary p { color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 [data-testid="stExpander"] summary { opacity: 1; }
@@ -289,17 +255,10 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .st-key-librae_strategy_section label:has(input:checked) p { color: var(--text-primary); }
 .st-key-librae_strategy_section label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
 [data-testid="stSidebar"] [data-testid="stCaptionContainer"], [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p { color: var(--side-muted); }
-[data-testid="stMetric"] { box-sizing: border-box; height: 100%; padding: var(--tile-pad); border-radius: var(--radius-card); background: var(--fill); }
-[data-testid="stMetricLabel"], [data-testid="stMetricLabel"] p { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
-[data-testid="stMetricValue"], [data-testid="stMetricValue"] div { color: var(--text-primary); font-size: var(--fs-figure); font-weight: var(--fw-figure); line-height: var(--lh-figure); letter-spacing: 0; }
-[data-testid="stMetricDelta"], [data-testid="stMetricDelta"] div { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); background: transparent; padding-left: 0; }
-[data-testid="stMetric"] > div { display: grid; grid-template-columns: auto 1fr; align-items: baseline; gap: var(--space-1) var(--space-2); }
-[data-testid="stMetricLabel"] { grid-column: 1 / -1; }
-/* Streamlit's own help= follows the same tiers. A metric (tier 1) and a control's own label swap its "?" for the ⓘ of a KPI tile; table headers, which are drawn on a canvas, keep the native marker. */
+/* Streamlit's own help= follows the same tiers. A control's own label swaps its "?" for the ⓘ of a title; table headers, which are drawn on a canvas, keep the native marker. */
 [data-testid="stWidgetLabel"] > div:has([data-testid="stTooltipHoverTarget"]) { flex: none; margin-left: 0.375rem; }
-:is([data-testid="stMetricLabel"], [data-testid="stWidgetLabel"]) [data-testid="stTooltipHoverTarget"] svg { display: none; }
-:is([data-testid="stMetricLabel"], [data-testid="stWidgetLabel"]) [data-testid="stTooltipHoverTarget"]::after { content: "ⓘ"; color: var(--help-icon); font-size: var(--fs-section); line-height: 1; cursor: help; }
-[data-testid="stMetricDelta"] { padding: 0; }
+[data-testid="stWidgetLabel"] [data-testid="stTooltipHoverTarget"] svg { display: none; }
+[data-testid="stWidgetLabel"] [data-testid="stTooltipHoverTarget"]::after { content: "ⓘ"; color: var(--help-icon); font-size: var(--fs-section); line-height: 1; cursor: help; }
 .st-key-librae_strategy_head { min-width: 0; gap: 0; }
 .strategy-head-main { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; min-width: 0; }
 .strategy-head h1.strategy-title { margin: 0; padding: 0 !important; }
@@ -319,7 +278,7 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .state-stopped::before { background: transparent; box-shadow: inset 0 0 0 2px var(--state-wait); }
 .detail-hint { position: relative; display: inline-flex; max-width: 100%; }
 .detail-hint > button { border: 0; padding: 2px 0; background: transparent; font: inherit; color: inherit; text-align: left; cursor: help; overflow-wrap: anywhere; }
-/* Three help tiers. help-icon: a KPI tile's ⓘ. help-label: an inline label, dotted underline. help-plain: a chip, tag or chart element, no marker. */
+/* Three help tiers. help-icon: a title's ⓘ. help-label: an inline label, dotted underline. help-plain: a chip, tag or chart element, no marker. */
 .detail-hint.help-label > button { text-decoration: underline dotted 1px; text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: 3px; }
 .detail-hint > button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 3px; }
 .help-icon { align-items: center; }
@@ -333,7 +292,6 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .field-label { color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 .field-value { display: inline-flex; align-items: center; box-sizing: border-box; min-height: var(--control-height); padding: 0 var(--control-pad); border: 1px solid var(--border); border-radius: var(--control-radius); background: var(--fill); color: var(--text-primary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); cursor: default; user-select: text; }
 .state-note { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); color: var(--text-muted); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
-[data-testid="stPlotlyChart"] { padding: 0; border: 0; border-radius: var(--radius-card); background: var(--surface-card); }
 [data-testid="stDataFrame"] { border-radius: var(--radius-card); overflow: hidden; }
 /* As the row of cards: a table wider than its place fades at its right edge until it is scrolled there. */
 @keyframes librae-table-fade { from { mask-position: -56px 0; } to { mask-position: 0 0; } }
@@ -356,13 +314,9 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
   .strategy-head-meta { gap: 0 var(--space-3); }
   .st-key-librae_detail { padding: var(--space-4) var(--space-4) var(--space-6); }
   .st-key-librae_strategy_section [role="radiogroup"] p { font-size: var(--fs-body); }
-  [data-testid="stMetric"] > div { grid-template-columns: minmax(0, 1fr); }
   .figures th, .figures td { padding-left: var(--space-1); padding-right: var(--space-1); }
   .settings-grid { grid-template-columns: 1fr; }
   .st-key-librae_run_controls > * { flex: 1 1 100%; width: 100% !important; }
   .st-key-librae_run_pick [data-testid="stSelectbox"] { flex: 1 1 160px; min-width: 0; width: auto !important; }
-  .page-topline, .section-heading { flex-direction: column; gap: .35rem; align-items: flex-start; }
-  [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stMetric"]) { flex-wrap: wrap; gap: 10px; }
-  [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stMetric"]) > [data-testid="stColumn"] { flex: 1 1 calc(50% - 10px); min-width: calc(50% - 10px); width: calc(50% - 10px); }
-  [data-testid="stMetric"] { padding: var(--tile-pad); }
+  .page-topline { flex-direction: column; gap: .35rem; align-items: flex-start; }
 }

@@ -813,7 +813,6 @@
     if (chart) chart.remove();
     handles = [];
     frame.style.height = `${spec.height}px`;
-    frame.classList.toggle("bare", spec.bare === true);
     chart = LWC.createChart(plot, {
       autoSize: true,
       layout: {

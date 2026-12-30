@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pandas as pd
 import streamlit as st
 
@@ -67,7 +69,7 @@ _TRADE_COLUMNS = {
         format="%+,.2f",
         help=ui.help_tip(
             "Profit or loss of the trade after costs",
-            "Price P&L − commission, slippage and tax",
+            "Price P&L - commission, slippage and tax",
             "Plus financing paid or received while held",
         ),
     ),
@@ -119,7 +121,7 @@ _EVENT_COLUMNS = {
     ),
     "reason": st.column_config.TextColumn("Reason"),
     "remaining_quantity": st.column_config.NumberColumn("Position after"),
-    "entry_price": st.column_config.NumberColumn("Avg entry"),
+    "entry_price": st.column_config.NumberColumn("Average entry"),
     "cash_flow": st.column_config.NumberColumn(
         "Cash flow",
         format="%+,.2f",
@@ -225,11 +227,6 @@ def render(selected: common.Selection) -> None:
     if selected.account_id is None:
         common.no_equity(selected.run)
         return
-    if selected.run["mode"] in ("sim", "live"):
-        # The results on Performance are of all the runs of its deployment.
-        ui.finding(
-            ui.Finding("This run only", "for an earlier one, choose it under Run", clear=False)
-        )
     _open_positions(selected.run, selected.account_id)
     _fills(selected)
 
@@ -245,13 +242,17 @@ def _open_positions(run: pd.Series, account_id: str) -> None:
         marks,
         float(latest["equity"].iloc[0]) if not latest.empty else None,
     )
-    ui.section_header(
-        "Open positions",
-        ui.Finding("No open position", clear=False)
-        if snapshot.empty
-        else ui.Finding("Marked to the latest stored bar"),
-    )
-    if not snapshot.empty:
+    of = "no open position" if snapshot.empty else "marked to the latest stored bar"
+    # The results on Performance are of all the runs of its deployment.
+    whose = ", this run only" if run["mode"] in ("sim", "live") else ""
+    with st.container(key="librae_chart_of_positions"):
+        ui.chart_head(
+            "Open positions",
+            ui.Headline(of=of + whose),
+            explanation=_THIS_RUN if whose else "",
+        )
+        if snapshot.empty:
+            return
         shown = _in_percent(_without_empty(snapshot, _MARGIN_COLUMNS), "weight", "mtm_return")
         st.dataframe(
             shown,
@@ -274,31 +275,52 @@ def _held(run_id: str, account_id: str, symbol: str, marks: pd.DataFrame) -> pd.
     return None if held.empty else held.iloc[0]
 
 
-_CLOSED_TRADES = "newest first · select a row to chart that trade"
+_THIS_RUN = ui.tip(
+    "Everything on this page is of the run chosen under Run",
+    "Performance: the results of its whole deployment",
+)
 _PRICE_AND_FILLS = ui.tip(
     "The run's fills on its price bars",
+    "A row selected in Closed trades: that trade; clear it for the newest bars",
     "Drag to pan, scroll to zoom: a closer view loads finer bars",
     "Bars longer than the run's own are built from them; a fill sits on the bar that holds it",
 )
 
 
-def _subject(trade: pd.Series | None, held: pd.Series | None) -> ui.Finding | str:
+def _subject(trade: pd.Series | None, held: pd.Series | None) -> ui.Headline:
     """What the price chart is of: the trade chosen in the table, else the open position."""
     if trade is not None:
         when = f"{tz.local(trade['entry_at']):%Y-%m-%d %H:%M}"
-        return ui.Finding(
-            f"{str(trade['side']).capitalize()} trade entered {when}, returned "
-            f"{trade['net_return']:+.2%}",
-            "clear its row below for the newest bars",
+        return ui.Headline(
+            f"{trade['net_return']:+.2%}", f"return of the {trade['side']} trade entered {when}"
         )
     if held is None:
-        return ""
-    return f"{str(held['side']).capitalize()} since {tz.local(held['entry_at']):%Y-%m-%d %H:%M}"
+        return ui.Headline()
+    since = f"{held['side']} since {tz.local(held['entry_at']):%Y-%m-%d %H:%M}"
+    if pd.isna(held["mtm_return"]):
+        return ui.Headline(of=since)
+    return ui.Headline(f"{held['mtm_return']:+.2%}", f"unrealized return, {since}")
 
 
 @st.fragment(run_every=common.HISTORY_REFRESH_SECONDS)
 @common.says_when_unread("The fills")
 def _fills(selected: common.Selection) -> None:
+    """The price chart, then the closed trades and the fills of the symbol chosen in its head."""
+    run_id, account_id = selected.run["run_id"], selected.account_id
+    with st.container(key="librae_chart_of_fills"):
+        symbol, table, table_key, refused = _price_and_fills(selected)
+    _closed_trades(symbol, table, table_key, refused)
+    _position_events(run_id, account_id, symbol)
+
+
+def _price_and_fills(
+    selected: common.Selection,
+) -> tuple[str | None, pd.DataFrame, str, ValueError | None]:
+    """The price chart with its fills.
+
+    Returns the symbol chosen, its closed trades, the key of their table, whose selected row the
+    chart follows, and why they cannot be built, if so.
+    """
     run_id, account_id = selected.run["run_id"], selected.account_id
     events = common.history(queries.POSITION_EVENTS, (run_id, account_id))
     financing = common.history(queries.FINANCING_CASH_FLOWS, (run_id, account_id))
@@ -320,34 +342,18 @@ def _fills(selected: common.Selection) -> None:
     # A run can fill a symbol it stored no bars for, so the events name symbols too.
     fill_symbols = events["symbol"].dropna().unique().tolist() if not events.empty else []
     symbols = sorted({*bar_symbols, *fill_symbols})
-    symbol = symbols[0] if symbols else None
-    # The symbol scopes this heading and the two tables below it, not Open positions above.
-    with st.container(
-        horizontal=True, vertical_alignment="center", gap="medium", key="librae_fills_head"
-    ):
-        ui.section_header("Price and fills", inline=True, explanation=_PRICE_AND_FILLS)
-        if len(symbols) > 1:
-            ui.control_label("Symbol")
-            symbol = st.selectbox(
-                "Symbol",
-                symbols,
-                key=f"librae_positions_symbol_{run_id}",
-                label_visibility="collapsed",
-                width=200,
-            )
-        elif symbol is not None:
-            ui.field("Symbol", symbol)
-        # A strategy that trades once a day on minute bars reads on hourly ones.
-        entries = _fills_of(events, symbol)
-        entries = entries.loc[entries["event_type"] == "open", "ts"] if not entries.empty else None
-        auto = (
-            queries.trade_resolution(timeframe, entries) if entries is not None else None
-        ) or timeframe
-        resolution = common.resolution_control(
-            f"librae_positions_bars_{run_id}",
-            queries.resolution_options(timeframe),
-            auto,
-        )
+    symbol_key = f"librae_positions_symbol_{run_id}"
+    symbol = st.session_state.get(symbol_key)
+    if symbol not in symbols:
+        symbol = symbols[0] if symbols else None
+    # A strategy that trades once a day on minute bars reads on hourly ones.
+    entries = _fills_of(events, symbol)
+    entries = entries.loc[entries["event_type"] == "open", "ts"] if not entries.empty else None
+    auto = (
+        queries.trade_resolution(timeframe, entries) if entries is not None else None
+    ) or timeframe
+    bars_key = f"librae_positions_bars_{run_id}"
+    resolution = common.chosen_resolution(bars_key, auto)
 
     own = _trades_of(trades, symbol)
     table = own.assign(costs=own["commission"] + own["slippage"] + own["tax"])[list(_TRADE_COLUMNS)]
@@ -356,94 +362,119 @@ def _fills(selected: common.Selection) -> None:
     table_key = f"librae_positions_trades_{run_id}_{account_id}_{symbol}_{len(table)}"
     trade = _chosen_trade(table_key, table)
 
-    if symbol not in bar_symbols:
+    # A chosen trade is the subject, so the open position matters only on the latest view.
+    stored = symbol in bar_symbols
+    held = _held(run_id, account_id, symbol, marks) if stored and trade is None else None
+
+    def choices() -> None:
+        # The symbol scopes this chart and the two tables below it, not Open positions above.
+        if len(symbols) > 1:
+            with st.container(
+                horizontal=True, vertical_alignment="center", gap="medium", width="content"
+            ):
+                ui.control_label("Symbol")
+                st.selectbox(
+                    "Symbol", symbols, key=symbol_key, label_visibility="collapsed", width=160
+                )
+        common.resolution_control(bars_key, queries.resolution_options(timeframe), auto)
+
+    headline = _subject(trade, held)
+    if len(symbols) == 1:
+        headline = replace(headline, facts=(("Symbol", symbol),))
+    ui.chart_head(
+        "Price and fills",
+        headline,
+        explanation=_PRICE_AND_FILLS,
+        key="fills",
+        beside=choices,
+    )
+    if not stored:
         what = "This run stored no bars" if symbol is None else f"{symbol} has no stored bars"
         st.info(f"{what}. {common.missing_bars(selected.run['mode'])}")
-    else:
-        # A chosen trade is the subject, so the open position matters only on the latest view.
-        held = None if trade is not None else _held(run_id, account_id, symbol, marks)
-        subject_line = _subject(trade, held)
-        if subject_line:
-            ui.finding(subject_line)
-        newest = marks.loc[marks["symbol"] == symbol, "ts"].max()
-        chosen = st.session_state.get(f"librae_positions_bars_{run_id}")
-        override = None if chosen in (None, common.AUTO) else chosen
-        # Reduces and the final close of one position share an entry time, so the exit is part
-        # of the key: each trade gets its own chart and is fitted to the view. One chart per
-        # Bars choice too; zooming keeps it and reads the span in view.
-        subject = "latest" if trade is None else f"{trade['entry_at']}_{trade['exit_at']}"
-        key = f"fills_{run_id}_{account_id}_{symbol}_{subject}_{chosen or common.AUTO}"
-        request = st.session_state.get(key)
-        view = charts.requested_view(request)
-        oldest = db.query(queries.FIRST_BAR, (run_id, symbol))
-        bounds = (
-            None if oldest.empty else pd.Timestamp(oldest["ts"].iloc[0]),
-            newest + interval_to_timedelta(timeframe),
+        return symbol, table, table_key, refused
+    newest = marks.loc[marks["symbol"] == symbol, "ts"].max()
+    chosen = st.session_state.get(bars_key)
+    override = None if chosen in (None, common.AUTO) else chosen
+    # Reduces and the final close of one position share an entry time, so the exit is part
+    # of the key: each trade gets its own chart and is fitted to the view. One chart per
+    # Bars choice too; zooming keeps it and reads the span in view.
+    subject = "latest" if trade is None else f"{trade['entry_at']}_{trade['exit_at']}"
+    key = f"fills_{run_id}_{account_id}_{symbol}_{subject}_{chosen or common.AUTO}"
+    request = st.session_state.get(key)
+    view = charts.requested_view(request)
+    oldest = db.query(queries.FIRST_BAR, (run_id, symbol))
+    bounds = (
+        None if oldest.empty else pd.Timestamp(oldest["ts"].iloc[0]),
+        newest + interval_to_timedelta(timeframe),
+    )
+    if view is None:
+        start, end = queries.price_window(
+            timeframe,
+            resolution,
+            newest,
+            None if trade is None else (trade["entry_at"], trade["exit_at"]),
+            None if held is None else held["entry_at"],
         )
-        if view is None:
-            start, end = queries.price_window(
-                timeframe,
-                resolution,
-                newest,
-                None if trade is None else (trade["entry_at"], trade["exit_at"]),
-                None if held is None else held["entry_at"],
-            )
-        else:
-            resolution, start, end = queries.view_window(
-                timeframe, view, override, bounds, source_bars=True
-            )
-        if resolution == timeframe:
-            bars = common.history(queries.RUN_BARS_BETWEEN, (run_id, symbol, start, end))
-        else:
-            bars = db.query(
-                queries.RUN_BARS_BUCKETS,
-                (
-                    queries.bucket_seconds(resolution),
-                    queries.BUCKET_ORIGIN,
-                    run_id,
-                    symbol,
-                    start,
-                    end,
-                ),
-            )
-        if bars.empty:
-            st.info(f"No stored bars for {symbol} in this window.")
-        else:
-            step = interval_to_timedelta(resolution)
-            fills = queries.with_carried(carried[0], events)
-            markers = queries.fill_markers(_fills_of(fills, symbol))
-            # Fills before the first bar stay: the chart drops their markers but needs them
-            # to know what was held when the window opens.
-            markers = markers[markers["ts"] < bars["ts"].max() + step]
-            line = None
-            if held is not None:
-                line = charts.open_position(
-                    held["side"],
-                    held["remaining_quantity"],
-                    held["entry_price"],
-                    held["mtm_pnl"],
-                    held["entry_at"],
-                )
-            spec = charts.candles_with_markers(
-                bars, markers, fit_all=trade is not None, position=line
-            )
-            finer = (
-                None if override else queries.finer_below(timeframe, resolution, source_bars=True)
-            )
-            charts.show(
-                charts.zoomable(spec, resolution, bounds, finer_below=finer, request=request),
-                key=key,
-            )
-
-    if refused is not None or table.empty:
-        none = "" if refused is not None else ui.Finding("No closed trades", clear=False)
-        ui.section_header("Closed trades", none)
-        if refused is not None:
-            st.error(queries.trades_refused(refused))
     else:
-        ui.section_header(
+        resolution, start, end = queries.view_window(
+            timeframe, view, override, bounds, source_bars=True
+        )
+    if resolution == timeframe:
+        bars = common.history(queries.RUN_BARS_BETWEEN, (run_id, symbol, start, end))
+    else:
+        bars = db.query(
+            queries.RUN_BARS_BUCKETS,
+            (
+                queries.bucket_seconds(resolution),
+                queries.BUCKET_ORIGIN,
+                run_id,
+                symbol,
+                start,
+                end,
+            ),
+        )
+    if bars.empty:
+        st.info(f"No stored bars for {symbol} in this window.")
+    else:
+        step = interval_to_timedelta(resolution)
+        fills = queries.with_carried(carried[0], events)
+        markers = queries.fill_markers(_fills_of(fills, symbol))
+        # Fills before the first bar stay: the chart drops their markers but needs them
+        # to know what was held when the window opens.
+        markers = markers[markers["ts"] < bars["ts"].max() + step]
+        line = None
+        if held is not None:
+            line = charts.open_position(
+                held["side"],
+                held["remaining_quantity"],
+                held["entry_price"],
+                held["mtm_pnl"],
+                held["entry_at"],
+            )
+        spec = charts.candles_with_markers(bars, markers, fit_all=trade is not None, position=line)
+        finer = None if override else queries.finer_below(timeframe, resolution, source_bars=True)
+        charts.show(
+            charts.zoomable(spec, resolution, bounds, finer_below=finer, request=request),
+            key=key,
+        )
+    return symbol, table, table_key, refused
+
+
+def _closed_trades(
+    symbol: str | None, table: pd.DataFrame, table_key: str, refused: ValueError | None
+) -> None:
+    with st.container(key="librae_chart_of_trades"):
+        if refused is not None:
+            ui.chart_head("Closed trades")
+            st.error(queries.trades_refused(refused))
+            return
+        if table.empty:
+            ui.chart_head("Closed trades", ui.Headline(of="no closed trades"))
+            return
+        ui.chart_head(
             "Closed trades",
-            ui.Finding(symbol or "", "newest first · select a row to chart that trade"),
+            ui.Headline(of=f"{symbol}, newest first" if symbol else "newest first"),
+            explanation=ui.tip("Select a row to chart that trade under Price and fills"),
         )
         st.dataframe(
             _in_percent(table, "net_return"),
@@ -455,15 +486,19 @@ def _fills(selected: common.Selection) -> None:
             selection_mode="single-row",
         )
 
+
+def _position_events(run_id: str, account_id: str, symbol: str | None) -> None:
     params = (run_id, account_id, symbol)
     total = 0
     if symbol is not None:
         total = int(db.query(queries.POSITION_EVENT_COUNT, params)["events"].iloc[0])
-    if not total:
-        ui.section_header("Position events", ui.Finding("No fills", clear=False))
-        return
-    ui.section_header("Position events", ui.Finding(symbol, "newest first"))
-    _event_page(params, total)
+    with st.container(key="librae_chart_of_events"):
+        ui.chart_head(
+            "Position events", ui.Headline(of=f"{symbol}, newest first" if total else "no fills")
+        )
+        if total:
+            with st.container(key="librae_event_page"):
+                _event_page(params, total)
 
 
 def _event_page(params: tuple[str, str, str], total: int) -> None:

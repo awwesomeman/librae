@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pandas as pd
 import streamlit as st
 
 from librae.console import common, db, queries, tz, ui
@@ -22,10 +23,14 @@ def _events(run_id: str, mode: str) -> None:
             else "No runtime events: the run has not restarted, skipped a decision or halted."
         )
         return
-    ui.section_header(
-        "Event log", ui.Finding(f"Latest {len(events):,} events", "all accounts of this run")
-    )
-    events = queries.readable_events(events)
+    with st.container(key="librae_chart_of_log"):
+        ui.chart_head(
+            "Event log", ui.Headline(of=f"latest {len(events):,} events, all accounts of this run")
+        )
+        _log(queries.readable_events(events))
+
+
+def _log(events: pd.DataFrame) -> None:
     kinds = sorted(events["event_type"].unique())
     chosen = st.multiselect("Event types", kinds, default=kinds)
     shown = events[events["event_type"].isin(chosen)]

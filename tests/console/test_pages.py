@@ -172,10 +172,10 @@ def test_strategy_sections_keep_account_data_and_charts_available(section, monke
     assert _title(app)
     assert app.dataframe or app.get("component_instance")
     if section == "Performance":
-        assert "this run's own equity, 113,200 USD" in _finding(app, "Exposure").tip
+        assert "of its own equity, 113,200 USD" in _charts(app)["Exposure"].about
         app.segmented_control(key="librae_account_id").set_value("USD-secondary").run()
         assert not app.exception
-        assert "this run's own equity, 25,000 USD" in _finding(app, "Exposure").tip
+        assert "of its own equity, 25,000 USD" in _charts(app)["Exposure"].about
 
 
 def test_each_card_describes_the_run_it_opens(monkeypatch) -> None:
@@ -532,7 +532,7 @@ def _cells(body: str) -> list[list[str]]:
 
 
 def _charts(app: AppTest) -> dict[str, SimpleNamespace]:
-    """What the head of each chart of the Signal page says, by its title in page order: the main
+    """What the head of each chart and table says, by its title in page order: the main
     figure's ``value``, whether it is ``clear``, what it is ``of`` and the ``facts`` beside that,
     and the hover ``about``; then its ``rows`` and the ``table`` as HTML, where that is open."""
     found: dict[str, SimpleNamespace] = {}
@@ -562,12 +562,17 @@ def _charts(app: AppTest) -> dict[str, SimpleNamespace]:
     return found
 
 
+def _stat_rows(app: AppTest) -> list[Element]:
+    """Each row of main figures, in page order."""
+    return [
+        fromstring(e.proto.body) for e in app.get("html") if '<div class="stats' in e.proto.body
+    ]
+
+
 def _stats(app: AppTest) -> dict[str, tuple[str, str, bool]]:
-    """The row of figures at the top of the page by name: the figure, what it is of, whether it is
-    clear."""
-    (row,) = [e.proto.body for e in app.get("html") if '<div class="stats' in e.proto.body]
+    """The rows of main figures by name: the figure, what it is of, whether it is clear."""
     found = {}
-    for cell in fromstring(row):
+    for cell in (cell for row in _stat_rows(app) for cell in row):
         name = cell.find("div[@class='name']")
         value, of = cell.find("span"), cell.find("div[@class='of']").text or ""
         label = name.find(".//button")
@@ -576,6 +581,16 @@ def _stats(app: AppTest) -> dict[str, tuple[str, str, bool]]:
             "unsure" not in value.get("class"),
         )
     return found
+
+
+def _tips(app: AppTest) -> dict[str, str]:
+    """The hover text of each main figure that has one, by its name."""
+    names = [cell.find("div[@class='name']") for row in _stat_rows(app) for cell in row]
+    return {
+        name.find(".//button").text: name.find(".//span[@role='tooltip']").text
+        for name in names
+        if name.find(".//button") is not None
+    }
 
 
 def _figure_rows(app: AppTest) -> list[list[list[str]]]:
@@ -592,44 +607,6 @@ def _plots(app: AppTest) -> dict[str, dict]:
         for name, spec in drawn.items()
         if name.endswith(f"_{ui.slug(title)}")
     }
-
-
-def _findings(app: AppTest) -> list[SimpleNamespace]:
-    """Every heading's line and every line on its own, in page order: the heading's ``title``
-    (None on its own) and its hover ``about``, then the line's ``text``, its hover ``tip``, the
-    muted ``more``, and whether it is ``clear``."""
-
-    def hovered(node: Element | None) -> tuple[str | None, str]:
-        if node is None:
-            return None, ""
-        button, tip = node.find(".//button"), node.find(".//span[@role='tooltip']")
-        return (node if button is None else button).text, "" if tip is None else tip.text
-
-    lines = []
-    for element in app.get("html"):
-        body = element.proto.body
-        if '<div class="section-heading' in body or body.startswith('<p class="section-line'):
-            tree = fromstring(body)
-            line = tree if tree.tag == "p" else tree.find("p")
-            title, about = hovered(next((n for n in tree.iter() if n.tag in ("h2", "h3")), None))
-            text, tip = hovered(line)
-            lines.append(
-                SimpleNamespace(
-                    title=title,
-                    about=about,
-                    text=text or "",
-                    tip=tip,
-                    more="" if line is None else line.findtext("span[@class='more']", ""),
-                    clear=line is not None and "unsure" not in line.get("class"),
-                )
-            )
-    return lines
-
-
-def _finding(app: AppTest, title: str) -> SimpleNamespace:
-    """The line under the heading ``title``."""
-    (line,) = [line for line in _findings(app) if line.title == title]
-    return line
 
 
 def _page_text(app: AppTest) -> str:
@@ -2563,7 +2540,7 @@ def test_run_directory_keeps_signal_only_runs(monkeypatch) -> None:
     app = _overview_app("All")
     assert not app.exception
     assert "run-signals" in _directory(app)["run_id"].tolist()
-    assert app.metric[0].value == str(len(query(queries.RUNS)))
+    assert _stats(app)["Runs"][0] == str(len(query(queries.RUNS)))
 
 
 def test_the_run_directory_runs_by_mode_then_start_and_clicks_follow_that_order(
@@ -2662,8 +2639,8 @@ def test_overview_distinguishes_missing_historical_and_delayed_equity(monkeypatc
     assert not app.dataframe[0].proto.selection_mode
     # A run waiting for its market is still running; the stalled and bankrupt need attention,
     # and a run that was stopped needs neither.
-    values = {m.label: m.value for m in app.metric}
-    assert values["Running"] == "5" and values["Needs attention"] == "3"
+    values = _stats(app)
+    assert values["Running"][0] == "5" and values["Needs attention"][0] == "3"
 
 
 def test_run_request_replaces_an_unrelated_strategy_mode_and_account(monkeypatch) -> None:
@@ -2806,7 +2783,6 @@ def test_title_line_carries_the_tag_and_one_status_chip_and_the_freshness_line_t
     assert "Updated " in meta and "Latest bar " in meta and "Signals checked on the " in meta
     assert "Resulting orders: see Positions and Runtime events" in meta
     assert meta.count("detail-hint help-label") == 3 and "help-plain" not in meta
-    assert not app.metric
 
 
 @pytest.mark.parametrize(
@@ -3288,8 +3264,6 @@ def test_strategy_cards_show_state_only_for_polling_runs_and_open_their_run(monk
 
 @pytest.mark.parametrize("mode", ["sim", "live", "backtest"])
 def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch) -> None:
-    from xml.etree.ElementTree import fromstring
-
     from librae.console import common
 
     from tests.console.sample_data import query
@@ -3299,20 +3273,12 @@ def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch)
     app.session_state[common.MODE_KEY] = mode
     app.run()
     assert not app.exception
-    bodies = [e.proto.body for e in app.get("html")]
-    others = ("Avg MAE", "Open positions")
-    strips = [b for b in bodies if 'class="kpis"' in b and not any(tile in b for tile in others)]
-    assert not any("results-grid" in b for b in bodies)
     assert app.radio(key=common.SECTION_KEY).value == "Performance"
-    assert all("kpi-group" not in strip and "kpi-group-title" not in strip for strip in strips)
-    trees = [fromstring(strip) for strip in strips]
-    labels = [
-        kpi.find(".//span[@class='detail-hint help-icon']/span").text
-        for tree in trees
-        for kpi in tree.iter("div")
-        if (kpi.get("class") or "").split()[:1] == ["kpi"]
-    ]
-    assert labels == [
+    # The account's five figures and the closed trades' four each fill a row of their own, and
+    # what a backtest still held at its end is a third.
+    assert [len(row) for row in _stat_rows(app)] == [5, 4, *([3] if mode == "backtest" else [])]
+    labels = list(_stats(app))
+    assert labels[:9] == [
         "Total return",
         "Net P&L (USD)",
         "Max drawdown",
@@ -3323,26 +3289,15 @@ def test_results_strip_tops_performance_with_each_figure_once(mode, monkeypatch)
         "Profit factor",
         "Trade Sharpe",
     ]
-    # The account's five figures and the closed trades' four each fill a row of their own.
-    sizes = [len(row) for tree in trees for row in tree.findall("./div[@class='kpi-row']")]
-    assert sizes == [5, 4]
-    icons = [icon for tree in trees for icon in tree.findall(".//button[@class='hint-icon']")]
-    assert len(icons) == len(labels)
-    for icon, label in zip(icons, labels, strict=True):
-        assert icon.text == "ⓘ" and icon.get("aria-label").startswith(f"Help for {label}. ")
-    tips = [tip for tree in trees for tip in tree.findall(".//span[@role='tooltip']")]
-    assert len(tips) == len(labels) and all(tip.text for tip in tips)
-    # What a backtest still held at its end is a row of its own; its equity is above the tiles.
-    held = [b for b in bodies if 'class="kpis"' in b and "Open positions" in b]
-    assert len(held) == (1 if mode == "backtest" else 0) and not app.metric
+    held = ["Open positions", "Unrealized P&L (USD)", "Initial margin"]
+    assert labels[9:] == (held if mode == "backtest" else [])
+    tips = _tips(app)
+    assert list(tips) == labels and all(tips.values())
     if mode != "backtest":
-        assert not any(">Current run<" in b for b in bodies)
-        line = _finding(app, "Exposure")
-        assert "initial margin" in line.more and line.tip
-    assert len(labels) == len(set(labels))
+        assert "Initial margin" in _charts(app)["Exposure"].facts
 
     app.radio(key=common.SECTION_KEY).set_value("Positions").run()
-    assert not any('class="kpis"' in e.proto.body for e in app.get("html"))
+    assert not _stat_rows(app)
 
 
 def test_run_level_things_sit_in_the_header_once_and_no_section_repeats_them(monkeypatch) -> None:
@@ -3402,7 +3357,7 @@ def test_a_description_shows_as_written_and_is_left_out_when_missing(monkeypatch
     assert "<strong>Entry:</strong> long when" in bodies[at]
     assert "\n<strong>Exit:</strong> close" in bodies[at]
     assert "&lt;b&gt;**not markup**&lt;/b&gt;" in bodies[at]
-    assert any('class="kpis"' in b for b in bodies[at + 1 :])
+    assert any('<div class="stats' in b for b in bodies[at + 1 :])
 
     app.segmented_control(key=common.STRATEGY_HEAD_MODE_KEY).set_value("backtest").run()
     assert not any('class="description"' in e.proto.body for e in app.get("html"))
@@ -3588,7 +3543,7 @@ def test_events_closed_trades_refuse_show_the_reason_and_leave_the_page_readable
         assert any("closed trades cannot be built" in info.value for info in app.info)
         # The equity and exposure charts still draw beside the refused trades.
         assert len(app.get("component_instance")) >= 2
-        assert "open position" in _finding(app, "Exposure").text
+        assert "Open positions" in _charts(app)["Exposure"].facts
     else:
         assert "event_type" in app.dataframe[-1].value.columns
 
@@ -3621,7 +3576,7 @@ def test_position_events_page_through_every_fill_newest_first(monkeypatch) -> No
     assert len(fills) > queries.HISTORY_ROWS / 10
     notes = " ".join(e.proto.body for e in app.get("html") if "field-note" in e.proto.body)
     assert f"1–100 of {len(fills):,}<" in notes
-    assert _finding(app, "Position events").more == "newest first"
+    assert _charts(app)["Position events"].of == f"{LONG_SYMBOL}, newest first"
     table = app.dataframe[-1].value
     assert list(table["ts"]) == list(fills["ts"].iloc[:100])
     pages = [(sql, p) for sql, p in reads if sql == queries.POSITION_EVENT_PAGE]
@@ -3817,11 +3772,10 @@ def test_titles_tiles_and_columns_are_named_in_sentence_case(monkeypatch) -> Non
     names = set()
     for app in apps:
         assert not app.exception
-        names |= {line.title for line in _findings(app) if line.title} | set(_charts(app))
-        names |= {tile.label for tile in app.metric}
+        names |= set(_charts(app)) | set(_stats(app))
+        names |= {name for chart in _charts(app).values() for name in chart.facts}
         names |= {each.get("label", "") for t in app.dataframe for each in _labels(t).values()}
         html = " ".join(e.proto.body for e in app.get("html"))
-        names |= set(re.findall(r'<span class="detail-hint help-icon"><span>([^<]+)<', html))
         names |= set(re.findall(r'<span class="kv-key">(?:<[^>]+>)*([^<]+)<', html))
     assert {"Run directory", "Max drawdown", "Entry price", "Needs attention"} <= names
     assert [
@@ -3951,9 +3905,7 @@ def test_a_single_symbol_run_has_no_symbol_selector_and_no_events_filter(monkeyp
     assert not [s for s in app.selectbox if s.label == "Symbol"]
     assert not [m for m in app.multiselect if m.label == "Symbols"]
     # The one symbol is still named, as plain text.
-    assert '<span class="field-label">Symbol</span><span class="field-value">BTCUSDT</span>' in (
-        "".join(e.proto.body for e in app.get("html"))
-    )
+    assert _charts(app)["Price and fills"].facts == {"Symbol": "BTCUSDT"}
 
 
 def test_a_new_closed_trade_clears_the_selection_instead_of_moving_it(monkeypatch) -> None:
@@ -4290,7 +4242,7 @@ def test_a_single_account_is_plain_text_and_several_keep_their_selector(monkeypa
         '<span class="field-label">Account</span><span class="field-value">USD-main · USD</span>'
         in "".join(e.proto.body for e in app.get("html"))
     )
-    assert "this run's own equity, 113,200 USD" in _finding(app, "Exposure").tip
+    assert "of its own equity, 113,200 USD" in _charts(app)["Exposure"].about
 
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app().run()
@@ -4394,7 +4346,6 @@ def test_text_has_three_levels_and_colour_is_limited() -> None:
 
     assert "var(--fs-title)" in heading("h1")
     assert "var(--fs-section)" in heading("h2, h3")
-    assert ".section-heading h2" in css
     # No second palette: states and the one accent are the only hues outside the greys.
     root, rest = css.split("}", 1)
     assert {"#087f8c", "#2f8a5a", "#c58a1b", "#c0392b"} <= set(re.findall(r"#[0-9a-fA-F]{6}", root))
@@ -4416,28 +4367,13 @@ def test_the_stylesheet_surfaces_match_the_theme_the_app_sets() -> None:
     assert token["--accent"] == ui.THEME_DEFAULTS["STREAMLIT_THEME_PRIMARY_COLOR"]
     # The chosen strategy's card shares the other cards' border; no accent line on its top edge.
     assert "border-top: 3px" not in css
-    # Tags and metric tiles are one component each: every tag takes its colours from a hue's
-    # three tiers, and a figure tile shares the metric's padding.
+    # Every tag takes its colours from a hue's three tiers.
     tag = re.search(r"(?m)^\.mode-badge, \.run-state \{([^}]*)\}", css).group(1)
     assert "var(--tag-bg)" in tag and "var(--tag-border)" in tag and "var(--tag-text)" in tag
-    phone = css.split("@media (max-width: 640px)", 1)[1]
-    assert "var(--tile-pad)" in phone and "padding: 14px" not in phone
-    # A phone's strip is two tiles a line; the strip's own width decides, as the sidebar
-    # takes its share of a wider window.
-    narrow = css.split("@container (width < 560px)", 1)[1].split("}\n}", 1)[0]
-    assert (
-        ".kpi-row { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }"
-        in narrow
-    )
     assert "var(--surface-page)" in css and "color: var(--text-on-accent)" in css
     # A settings card's label gives way to a long value between words, never inside one.
     assert "anywhere" not in re.search(r"(?m)^\.kv-key \{([^}]*)\}", css).group(1)
     assert ".kv-key .detail-hint > button { overflow-wrap: inherit; }" in css
-    assert re.search(r"(?m)^\.kpi \{[^}]*var\(--tile-pad\)", css)
-    assert re.search(
-        r'(?m)^\[data-testid="stMetric"\] \{[^}]*var\(--tile-pad\)',
-        css,
-    )
 
 
 def test_no_page_raises_a_warning_banner() -> None:
@@ -4782,10 +4718,6 @@ def test_the_version_hover_is_a_summary_and_bullets_and_the_image_is_cut_to_twel
         in ui.version_tag(None, None)
     )
     assert "white-space: pre-line" in ui._stylesheet()
-    # A tile's label stays on one line, its hover text does not.
-    assert ".kpi-label .help-icon > span:not(.detail-tooltip) { white-space: nowrap; }" in (
-        ui._stylesheet()
-    )
 
 
 @pytest.mark.parametrize(
@@ -4877,7 +4809,8 @@ def test_every_column_and_metric_hover_follows_the_hover_format() -> None:
         performance._MAX_DRAWDOWN,
         performance._DEPLOYMENT_RETURN,
         performance._DEPLOYMENT_PNL,
-        performance._PNL_PARTS_HELP,
+        performance._PNL_NOTE,
+        performance._EQUITY_NOTE,
         performance._DEPLOYMENT_DRAWDOWN,
         performance._BANKRUPT,
         performance._TRADES,
@@ -4912,7 +4845,7 @@ def test_every_column_and_metric_hover_follows_the_hover_format() -> None:
 
 
 def test_every_hover_the_pages_draw_follows_the_hover_format(monkeypatch) -> None:
-    """Every tip a page builds as it renders, plus each help= on its metrics and widgets."""
+    """Every tip a page builds as it renders, plus each help= on its widgets."""
     from html import unescape
 
     from librae.console import ui
@@ -4967,8 +4900,8 @@ def test_every_hover_the_pages_draw_follows_the_hover_format(monkeypatch) -> Non
 
 
 def _drawn_hovers(app: AppTest) -> list[str]:
-    """The help= of every metric, widget and caption, and every tooltip in the page's HTML."""
-    widgets = [*app.metric, *app.button, *app.selectbox, *app.segmented_control, *app.number_input]
+    """The help= of every widget and caption, and every tooltip in the page's HTML."""
+    widgets = [*app.button, *app.selectbox, *app.segmented_control, *app.number_input]
     helps = [w.help for w in widgets if getattr(w, "help", None)]
     helps += [c.proto.help for c in app.caption if c.proto.help]
     html = " ".join(e.proto.body for e in app.get("html"))
@@ -4987,18 +4920,17 @@ def test_each_help_tier_has_one_class_and_one_marker() -> None:
     ]
     assert all("help-plain" in chip and "hint-icon" not in chip for chip in chips)
     assert all("help-label" not in chip and "help-icon" not in chip for chip in chips)
-    tile = ui.label_hint("Total return", ui.tip("Return since the run started"))
-    assert 'class="detail-hint help-icon"' in tile
-    assert '<span>Total return</span><button type="button" class="hint-icon"' in tile
-    assert 'aria-label="Help for Total return. Return since the run started"' in tile
-    assert ">ⓘ</button>" in tile
+    head = ui.chart_head_html("Trade returns", explanation=ui.tip("How many trades returned what"))
+    assert '<h2>Trade returns</h2><span class="detail-hint help-icon">' in head
+    assert 'aria-label="Help for Trade returns. How many trades returned what"' in head
+    assert ">ⓘ</button>" in head
     label = ui.hint("Updated 1 min ago", ui.tip("Last report"))
     assert 'class="detail-hint help-label"' in label and "hint-icon" not in label
     assert ".detail-hint.help-label > button { text-decoration: underline dotted" in css
-    # Streamlit's own help= on a metric or a control's label is restyled as a tile's.
+    # Streamlit's own help= on a control's label is restyled as a title's.
     assert (
-        ':is([data-testid="stMetricLabel"], [data-testid="stWidgetLabel"]) '
-        '[data-testid="stTooltipHoverTarget"]::after { content: "ⓘ"' in css
+        '[data-testid="stWidgetLabel"] [data-testid="stTooltipHoverTarget"]::after { content: "ⓘ"'
+        in css
     )
     assert 'stWidgetLabel"]:has' not in css
 
@@ -5019,19 +4951,20 @@ def test_the_run_directory_shows_each_strategys_newest_run_per_mode_by_default(
     )
     assert sorted(shown["run_id"]) == sorted(newest["run_id"])
     assert "run-trend-2" not in shown["run_id"].tolist()  # an older sim run of Momentum Trend
-    assert app.metric[0].value == str(len(newest))
-    assert "newest run of each strategy and mode" in app.metric[0].help
-    line = _finding(app, "Run directory")
-    assert line.text == "Newest run of each strategy and mode"
-    assert line.more == "sim and live results cover the whole deployment"
+    assert _stats(app)["Runs"][0] == str(len(newest))
+    assert "newest run of each strategy and mode" in _tips(app)["Runs"]
+    head = _charts(app)["Run directory"]
+    assert head.of == "newest run of each strategy and mode"
+    assert "sim and live results over " in head.about
 
     every = _overview_app("All")
-    assert every.metric[0].value == str(len(runs))
-    assert f"latest {queries.RECENT_RUNS} runs recorded" in every.metric[2].help
+    assert _stats(every)["Runs"][0] == str(len(runs))
+    assert f"latest {queries.RECENT_RUNS} runs recorded" in _tips(every)["Needs attention"]
     # Only a directory that is cut at the limit says so.
-    assert _finding(every, "Run directory").text == "Every run"
+    assert _charts(every)["Run directory"].of == "every run, each run's own results"
     monkeypatch.setattr(queries, "RECENT_RUNS", len(runs))
-    assert _finding(_overview_app("All"), "Run directory").text == f"Latest {len(runs)} runs"
+    cut = _charts(_overview_app("All"))["Run directory"].of
+    assert cut == f"latest {len(runs)} runs, each run's own results"
 
 
 def test_the_overview_dates_its_newest_equity_point(monkeypatch) -> None:
