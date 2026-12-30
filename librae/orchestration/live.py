@@ -445,6 +445,8 @@ class _TimescaleCallbacks:
         # from it (Total Return, Max Drawdown, Sharpe, ...) shows "No data"
         # next to an already-live Unrealized P&L, which reads as broken.
         # A restored run registers again and must keep the KPIs it has.
+        # One that continues another opens with that one's equity instead, which
+        # its link writes (save_run_continuation).
         self._write(
             write_strategy_performance,
             critical=True,

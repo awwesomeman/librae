@@ -1457,9 +1457,10 @@ def save_run_continuation(
     The run writes again, under its own id, whatever ``continued_from`` wrote
     past the checkpoint: those fills, financing payments and equity points are
     deleted from ``continued_from``, whose last point is the equity taken over,
-    as ``run_id``'s first is. The rows and P&L of the two thus add up to the
-    account's. One transaction with the link, whose detail also keeps the
-    numbers deleted; done again, it finds nothing more to delete.
+    as ``run_id``'s first and its baseline KPIs are. The rows and P&L of the
+    two thus add up to the account's. One transaction with the link, whose
+    detail also keeps the numbers deleted; done again, it finds nothing more
+    to delete.
 
     Raises ``ValueError``, writing nothing, unless ``continued_from`` is a sim.
     """
@@ -1522,6 +1523,14 @@ def save_run_continuation(
                 "turnover": 0.0,
             }
             write_equity_curve_point(run_id=run_id, **point | opening, cur=cur)
+        # Its baseline was registered before this link, with the configured cash,
+        # and stands until its KPIs are first computed. Computed ones with no
+        # net P&L already end at the opening equity.
+        cur.execute(
+            """UPDATE strategy_performance SET final_equity = %s
+               WHERE run_id = %s AND account_id = %s AND net_pnl = 0""",
+            (opening_equity, run_id, account_id),
+        )
         write_runtime_event(
             run_id, ts, "state_recovered", None, {**detail, "removed": removed}, cur=cur
         )

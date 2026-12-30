@@ -764,7 +764,7 @@ def calc_trade_pnl(
     gross_pnl = cost_model.calc_pnl(entry_price, exit_price, quantity) * dir_mult
 
     exit_commission = cost_model.calc_commission(exit_price, quantity)
-    exit_slippage = cost_model.calc_slippage(quantity, bar_volume=exit_bar_volume)
+    exit_slippage = cost_model.calc_slippage(exit_price, quantity, bar_volume=exit_bar_volume)
     exit_tax = cost_model.calc_tax(exit_price, quantity)
 
     total_commission = entry_commission + exit_commission
@@ -1681,10 +1681,10 @@ def _size_position(
 
     linear = (
         initial_per_unit
-        + notional_per_unit * cost_model.tax_rate
+        + notional_per_unit * (cost_model.tax_rate + cost_model.slippage_rate)
         + cost_model.slippage_ticks * cost_model.tick_size * cost_model.multiplier
     )
-    if linear < EPSILON:
+    if linear <= 0:
         return 0.0
     marginal_commission = (
         notional_per_unit * cost_model.commission_rate + cost_model.commission_per_contract
@@ -1692,11 +1692,10 @@ def _size_position(
 
     # Below breakeven_qty, commission is pinned at the flat floor; above it,
     # commission scales with quantity. Solve in whichever regime the budget
-    # actually falls into.
+    # actually falls into. Zero is exact here: one unit's costs have no scale
+    # of their own, and a cheap coin's are tiny while its quantity is huge.
     breakeven_qty = (
-        cost_model.min_commission / marginal_commission
-        if marginal_commission > EPSILON
-        else float("inf")
+        cost_model.min_commission / marginal_commission if marginal_commission > 0 else float("inf")
     )
     if available_margin <= linear * breakeven_qty + cost_model.min_commission:
         qty = (available_margin - cost_model.min_commission) / linear
@@ -1742,7 +1741,7 @@ def _shrink_fill(
         price=fill.price,
         quantity=target_qty,
         commission=cost_model.calc_commission(fill.price, target_qty),
-        slippage=cost_model.calc_slippage(target_qty, bar_volume=bar_volume),
+        slippage=cost_model.calc_slippage(fill.price, target_qty, bar_volume=bar_volume),
         tax=cost_model.calc_tax(fill.price, target_qty),
     )
 
@@ -1899,7 +1898,7 @@ def simulate_fill(
         price=price,
         quantity=qty,
         commission=cost_model.calc_commission(price, qty),
-        slippage=cost_model.calc_slippage(qty, bar_volume=bar_volume),
+        slippage=cost_model.calc_slippage(price, qty, bar_volume=bar_volume),
         tax=cost_model.calc_tax(price, qty),
     )
 
@@ -4964,7 +4963,7 @@ def execute_contract_switches(
                 price=price,
                 quantity=quantity,
                 commission=cost_model.calc_commission(price, quantity),
-                slippage=cost_model.calc_slippage(quantity, bar_volume=volume),
+                slippage=cost_model.calc_slippage(price, quantity, bar_volume=volume),
                 tax=cost_model.calc_tax(price, quantity),
             ),
             ts,

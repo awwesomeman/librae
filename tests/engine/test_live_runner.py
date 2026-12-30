@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from librae import FeatureBatch
-from librae.config.market_config import get_market
+from librae.config.market_config import get_market, load_market_configs
 from librae.core.cost_model import CostModel
 from librae.core.executor import (
     REASON_DRAWDOWN_BREACH,
@@ -4449,6 +4449,30 @@ class TestLiveExecutionLifecycle:
         trader._sleep = lambda _seconds: None
         trader._on_heartbeat = lambda _run_id: trader._active_orders and trader.halt(reason)
         trader.run(max_iterations=2)
+
+    @pytest.mark.parametrize("route", ["config", "registry", "market"])
+    def test_an_all_in_crypto_order_keeps_a_reserve_in_ticks(self, route):
+        """Its size is real money's: a default charged on simulated fills does not reach it."""
+
+        class AllIn(Strategy):
+            def on_bar(self, ctx):
+                return [] if ctx.positions else [OrderIntent(action="long", symbol=ctx.symbol)]
+
+        config = _test_cfg(mode="live")
+        cost_model = {
+            "config": lambda: CostModel.from_config(config),
+            "registry": lambda: CostModel.from_config(config, markets=load_market_configs()),
+            "market": lambda: CostModel.from_market(get_market("crypto"), multiplier=1.0),
+        }[route]()
+        adapter = _mock_order_adapter()
+        trader = make_live_trader(AllIn(), adapter, config=config, cost_model=cost_model)
+        trader._sleep = lambda _seconds: None
+
+        trader.run(max_iterations=1)
+
+        sent = adapter.place_order.call_args.args[0]
+        per_unit = trader._last_prices["BTCUSDT"] * 1.001 + 2 * 0.01
+        assert sent["quantity"] == pytest.approx(100_000.0 / per_unit, rel=1e-12)
 
     def test_live_runtime_revision_is_required_before_checkpoint_or_broker_access(self):
         adapter = _mock_order_adapter()

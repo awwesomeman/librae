@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -502,6 +503,11 @@ def _grids_align(subscriptions: Sequence[MarketDataSubscription], canonical: str
 
 
 def _utc_index(values: object, *, field_name: str) -> pd.DatetimeIndex:
+    if isinstance(getattr(values, "dtype", None), pd.DatetimeTZDtype) and len(values):
+        index = pd.DatetimeIndex(values, freq=None).tz_convert("UTC").rename(None)
+        if index.hasnans:
+            raise ValueError(f"{field_name} values must not contain NaT")
+        return index
     try:
         raw_values = list(values)  # type: ignore[arg-type]
     except (TypeError, ValueError) as exc:
@@ -562,6 +568,68 @@ def completion_floor(
             f"timeframe={timeframe} start for calendar_id={subscription.calendar_id!r}"
         )
     return floor
+
+
+def completion_floors(
+    timestamps: pd.DatetimeIndex,
+    subscription: MarketDataSubscription,
+    *,
+    allow_extended_calendar_inference: bool,
+) -> pd.DatetimeIndex:
+    """``completion_floor`` of every bar of an increasing series.
+
+    A sim or live run asks this of its whole cached window several times on every poll,
+    so an intraday series asks it of the first and last bar of each trading segment only.
+    Between two bars it accepts, every bar on the same grid completes one interval after
+    it starts. The last is asked too because it is the one a segment's close can cut
+    short, and because a TAIFEX night runs past midnight: its session is looked up by
+    local date, and the calendar can end between the two. A series that does not fit
+    goes bar by bar, which names the first bar refused.
+    """
+
+    def ask(bars: Iterable[pd.Timestamp]) -> pd.DatetimeIndex:
+        return pd.DatetimeIndex(
+            [
+                completion_floor(
+                    bar,
+                    subscription,
+                    allow_extended_calendar_inference=allow_extended_calendar_inference,
+                )
+                for bar in bars
+            ]
+        )
+
+    interval = interval_to_timedelta(subscription.timeframe)
+    if interval >= pd.Timedelta(days=1) or timestamps.empty:
+        return ask(timestamps)
+
+    step = int(interval.as_unit("ns").value)
+    starts = timestamps.as_unit("ns").asi8
+    floors = starts + step
+    ends = np.array([0, len(starts) - 1])
+    fits = np.ones(len(starts), dtype=bool)
+    if bucket_geometry_is_known(
+        calendar_id=subscription.calendar_id, session_mode=subscription.session_mode
+    ):
+        closes = segment_closes(
+            timestamps,
+            subscription.timeframe,
+            subscription.calendar_id,
+            session_mode=subscription.session_mode,
+        ).asi8
+        first = np.flatnonzero(np.append(True, closes[1:] != closes[:-1]))
+        last = np.append(first[1:], len(starts)) - 1
+        ends = np.union1d(first, last)
+        on_grid = (starts - np.repeat(starts[first], last - first + 1)) % step == 0
+        fits = on_grid & (floors <= closes)  # NaT, outside every segment, is the lowest close
+        fits[ends] = True
+    if fits.all():
+        with suppress(ValueError):
+            asked = ask(timestamps[ends])
+            floors[ends] = asked.as_unit("ns").asi8
+            # The bars asked hold every resolution the whole series would.
+            return pd.DatetimeIndex(floors.view("datetime64[ns]"), tz="UTC").as_unit(asked.unit)
+    return ask(timestamps)
 
 
 def validate_bar_cadence(
@@ -727,15 +795,8 @@ def normalize_bar_times(
     if normalized_available is not None and len(normalized_available) != len(normalized_ts):
         raise ValueError("available_at must have one value per bar timestamp")
 
-    floors = pd.DatetimeIndex(
-        [
-            completion_floor(
-                timestamp,
-                subscription,
-                allow_extended_calendar_inference=provided,
-            )
-            for timestamp in normalized_ts
-        ]
+    floors = completion_floors(
+        normalized_ts, subscription, allow_extended_calendar_inference=provided
     )
     if normalized_available is None:
         normalized_available = floors

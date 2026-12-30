@@ -100,7 +100,7 @@ document scoped to layering, boundaries, and naming conventions.
 | `ExecutionReport` | normalized live state: submitted/accepted/partial/cancel_pending/filled/cancelled/rejected plus confirmed execution facts, or a placement refusal's reason; no slippage cost, since the fill price already embeds it |
 | `TradeResult` | completed trade: full entry/exit info + PnL + periods_held |
 | `TradePnL` | PnL breakdown: gross_pnl, net_pnl, commission, slippage, tax |
-| `CostModel` | cost model (frozen): multiplier, commission (commission_per_contract × qty + commission_rate × notional, floored at min_commission per trade), slippage_ticks, tick_size, tax, volume_impact_ticks (extra ticks at 100% bar participation, default 0 = off); costs only, no margin |
+| `CostModel` | cost model (frozen): multiplier, commission (commission_per_contract × qty + commission_rate × notional, floored at min_commission per trade), slippage (slippage_rate × notional + slippage_ticks × tick_size × qty × multiplier), tax, volume_impact_ticks (extra ticks at 100% bar participation, default 0 = off); costs only, no margin |
 | `MarginSpec` | an instrument's margin (frozen, `librae/core/margin.py`): basis (`rate` of mark notional or `per_contract` amount), `MarginTerms` (initial, maintenance) by `effective_at`, and for the rate basis optional notional brackets (`MarginBracket`: cap, max leverage, maintenance rate and amount); see [Account margin](../guides/engine-usage/accounts-and-margin.md#account-margin) |
 | `ExecutionPolicy` | run-wide default fill field, liquidity caps, the feature window and readiness history, and optional local live-order timeout |
 | `RiskPolicy` | optional engine-level position, exposure, drawdown, order-notional, and live limit-price controls |

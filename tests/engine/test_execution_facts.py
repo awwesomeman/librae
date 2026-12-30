@@ -174,12 +174,42 @@ def test_default_cost_share_is_none_when_nothing_traded() -> None:
     assert output.execution_facts.default_cost_share is None
 
 
+@pytest.mark.parametrize("mode", ["backtest", "sim", "live"])
+def test_a_crypto_round_trip_pays_its_default_slippage_on_traded_value(mode) -> None:
+    """A live config too: a backtest's fills are simulated whatever mode it is for."""
+    config = make_test_cfg(mode=mode, symbols=["BTCUSDT"])
+
+    output = _run(_long_then_close("BTCUSDT"), _frame(("BTCUSDT",)), config=config)
+
+    fills = output.position_events
+    assert len(fills) == 2
+    for fill in fills:
+        assert fill.slippage == pytest.approx(0.0005 * fill.price * fill.fill_quantity)
+
+
+def test_every_symbol_of_a_live_config_pays_the_simulated_default_in_a_backtest() -> None:
+    symbols = ("BTCUSDT", "ETHUSDT")
+    config = _test_cfg(
+        mode="live",
+        symbols=list(symbols),
+        symbol_cost_overrides={"ETHUSDT": {"multiplier": 1.0}},
+    )
+    strategy = _Script(
+        {HOURS[2]: [OrderIntent(action="long", symbol=each, quantity=1.0) for each in symbols]}
+    )
+
+    output = _run(strategy, _frame(symbols), config=config)
+
+    paid = {fill.symbol: fill.slippage for fill in output.position_events}
+    assert paid == pytest.approx(dict.fromkeys(symbols, 0.05))
+
+
 def test_market_default_cost_fields_follow_the_cost_resolution() -> None:
     from librae.core.cost_model import market_default_cost_fields
 
     plain = market_default_cost_fields(make_test_cfg(symbols=["BTCUSDT"]), "BTCUSDT")
     assert "multiplier" not in plain
-    assert {"commission_rate", "slippage_ticks", "tick_size", "commission_per_contract"} <= plain
+    assert {"commission_rate", "slippage_rate", "tick_size", "commission_per_contract"} <= plain
 
     one_fee = market_default_cost_fields(
         make_test_cfg(symbols=["BTCUSDT"], symbol_cost_overrides={"BTCUSDT": {"tax_rate": 0.0}}),
@@ -191,6 +221,11 @@ def test_market_default_cost_fields_follow_the_cost_resolution() -> None:
         make_test_cfg(symbols=["BTCUSDT"], cost_overrides={"tick_size": 0.1}), "BTCUSDT"
     )
     assert run_wide == plain - {"tick_size"}
+
+    own_slippage = market_default_cost_fields(
+        make_test_cfg(symbols=["BTCUSDT"], cost_overrides={"slippage_ticks": 1.0}), "BTCUSDT"
+    )
+    assert own_slippage == plain - {"slippage_ticks", "slippage_rate"}
 
     own = market_default_cost_fields(
         make_test_cfg(symbols=["BTCUSDT"], symbol_cost_overrides={"BTCUSDT": OWN_COSTS}),

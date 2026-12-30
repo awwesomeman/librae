@@ -248,8 +248,12 @@ _BAR_END = """COALESCE((
 # The account's runs come from strategy_performance, which a sim or live run seeds when it
 # starts, so no other run's equity is read. A run's first point is no older than the newest
 # bar when it started, so its seek starts a year before the start, which covers bars up to a
-# month long and a market closure: in chunks that one long backtest of the account fills,
-# the planner takes the ts index and would otherwise scan each of them for every run.
+# month long and a market closure, and leaves older chunks out.
+# Each seek states its run_id a second time, as a range: it selects the same rows and only
+# changes the planner's estimate. Where one run fills a chunk, the planner expects any run_id
+# to match most of it and walks the ts index to the first match. A run that ended before the
+# chunk began has none, so each such run would scan the whole chunk. With the range the planner
+# expects few matches and takes the index on (run_id, account_id, ts).
 DEPLOYMENT_HISTORY = f"""
     WITH deployment_runs AS MATERIALIZED (
       SELECT r.run_id, r.config_hash, r.strategy_version, r.code_revision, r.timeframe, r.symbols,
@@ -268,6 +272,7 @@ DEPLOYMENT_HISTORY = f"""
       JOIN LATERAL (
         SELECT ts, equity FROM equity_curve e
         WHERE e.run_id = d.run_id AND e.account_id = d.account_id
+          AND e.run_id BETWEEN d.run_id AND d.run_id
           AND e.ts >= d.started_at - interval '366 days'
         ORDER BY ts LIMIT 1
       ) first_point ON true
@@ -281,6 +286,7 @@ DEPLOYMENT_HISTORY = f"""
       SELECT ts, {_BAR_END.format(run="m", ts="e.ts")} AS bar_end
       FROM equity_curve e
       WHERE e.run_id = m.run_id AND e.account_id = m.account_id
+        AND e.run_id BETWEEN m.run_id AND m.run_id
       ORDER BY ts DESC LIMIT 1
     ) latest ON true
     JOIN LATERAL (
@@ -293,6 +299,7 @@ DEPLOYMENT_HISTORY = f"""
       JOIN LATERAL (
         SELECT ts, equity FROM equity_curve e
         WHERE e.run_id = m.run_id AND e.account_id = m.account_id
+          AND e.run_id BETWEEN m.run_id AND m.run_id
           AND ts < days.start_ts + interval '24 hours'
         ORDER BY ts DESC LIMIT 1
       ) sample ON true

@@ -1846,12 +1846,14 @@ class Backtest:
             self._initial_cash = config.account.initial_cash
             self._data_source = config.data_source
             resolved_name = config.strategy_name
-            resolved_cm = CostModel.from_config(config, override=cost_model)
+            # Its fills are simulated, whatever mode the config is for.
+            cost_config = replace(config, mode="backtest")
+            resolved_cm = CostModel.from_config(cost_config, override=cost_model)
             self._market_default_cost_fields: dict[str, frozenset[str]] = {
                 symbol: (
                     frozenset()
                     if cost_model is not None
-                    else market_default_cost_fields(config, symbol)
+                    else market_default_cost_fields(cost_config, symbol)
                 )
                 for symbol in self._symbols
             }
@@ -1966,7 +1968,7 @@ class Backtest:
             # config.symbol (symbols[0]) got a correct CostModel above.
             for sym in self._symbols:
                 if sym != config.symbol:
-                    self._cost_models[sym] = CostModel.from_config(config, symbol=sym)
+                    self._cost_models[sym] = CostModel.from_config(cost_config, symbol=sym)
         resolved_execution = config.execution if config else execution or ExecutionPolicy()
         self._max_bar_volume_participation_rate = (
             resolved_execution.max_bar_volume_participation_rate

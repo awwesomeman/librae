@@ -6133,8 +6133,12 @@ class LiveTrader:
             raise ValueError(f"{symbol} market data requires a ts column")
         ordered = frame.copy()
         try:
-            sort_timestamps = pd.DatetimeIndex(
-                [pd.Timestamp(value).tz_convert("UTC") for value in ordered["ts"]]
+            sort_timestamps = (
+                pd.DatetimeIndex(ordered["ts"]).tz_convert("UTC")
+                if isinstance(getattr(ordered["ts"], "dtype", None), pd.DatetimeTZDtype)
+                else pd.DatetimeIndex(
+                    [pd.Timestamp(value).tz_convert("UTC") for value in ordered["ts"]]
+                )
             )
         except (TypeError, ValueError) as exc:
             raise ValueError(f"{symbol} bar timestamp must be valid and timezone-aware") from exc

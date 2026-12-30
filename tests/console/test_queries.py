@@ -2024,6 +2024,10 @@ def test_deployment_filters_only_account_and_mode_before_limiting_and_sampling()
     assert "r.config_hash" in group and "m.config_hash" in samples
     assert "sp.initial_cash" in runs and "m.initial_cash" in samples
     assert samples.count("e.account_id = m.account_id") == 2
+    # Each seek takes the run's own index also where one run fills a chunk; the range is what
+    # has the planner do so, and continued_sql_check holds it to a real one.
+    assert first.count("AND e.run_id BETWEEN d.run_id AND d.run_id") == 1
+    assert samples.count("AND e.run_id BETWEEN m.run_id AND m.run_id") == 2
     assert "generate_series" in samples and "interval '24 hours'" in samples
     # Every day of a run, however long: a stretch left out would read as one day's change.
     days = (

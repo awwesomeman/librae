@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
-from librae.config.market_config import get_market
+from librae.config.market_config import get_market, load_market_configs
+from librae.config.symbols import get_symbol
 from librae.core.cost_model import CostModel
+from librae.core.executor import simulate_fill
+from librae.core.run_config import AccountConfig, RunConfig
+from librae.core.strategy import OrderIntent
 
 # ── Fixtures ──────────────────────────────────────────────────────────────
 
@@ -107,27 +113,136 @@ class TestCommission:
 class TestSlippage:
     def test_crypto_slippage(self, crypto_cost: CostModel) -> None:
         # 2 ticks * 0.01 * 0.5 * 1.0 = 0.01
-        slip = crypto_cost.calc_slippage(0.5)
+        slip = crypto_cost.calc_slippage(100.0, 0.5)
         assert np.isclose(slip, 0.01)
 
     def test_futures_slippage(self, tw_futures_cost: CostModel) -> None:
         # 1 tick * 1.0 * 2 contracts * 50 = 100
-        slip = tw_futures_cost.calc_slippage(2.0)
+        slip = tw_futures_cost.calc_slippage(100.0, 2.0)
         assert np.isclose(slip, 100.0)
+
+    def test_rate_is_a_share_of_notional_and_adds_to_ticks(
+        self, tw_futures_cost: CostModel
+    ) -> None:
+        cm = replace(tw_futures_cost, slippage_rate=0.0005)
+        # 20000 * 2 * 50 * 0.0005 = 1000, plus the 100 of one tick
+        assert np.isclose(cm.calc_slippage(20_000.0, 2.0), 1_100.0)
+
+    @pytest.mark.parametrize("price", [100.0, 0.0000005, 0.0000000005])
+    def test_an_all_in_buy_leaves_room_for_its_costs(self, crypto_cost, price) -> None:
+        """However little one unit costs."""
+        cm = replace(crypto_cost, slippage_ticks=0.0, slippage_rate=0.0005)
+        fill = simulate_fill(
+            OrderIntent(action="long", symbol="X"), price, 10_000.0, cm, initial_per_unit=price
+        )
+        outlay = price * fill.quantity + cm.total_cost(price, fill.quantity)
+        assert outlay == pytest.approx(10_000.0, rel=1e-12)
+
+
+class TestDefaultSlippage:
+    """What a run pays per side when its config sets some, or none, of its slippage."""
+
+    # From a large pair to one quoted in thousandths of a cent.
+    PRICES = (100_000.0, 2_000.0, 0.05, 0.00003)
+
+    @staticmethod
+    def _model(
+        symbol="BTCUSDT", market="crypto", mode="backtest", markets=None, **costs
+    ) -> CostModel:
+        info = get_symbol(symbol)
+        return CostModel.from_config(
+            RunConfig(
+                strategy_name="x",
+                symbols=[symbol],
+                timeframe="1h",
+                market=market,
+                data_source=info.data_source,
+                account=AccountConfig(currency=info.currency, initial_cash=100_000.0),
+                mode=mode,
+                **costs,
+            ),
+            markets=markets,
+        )
+
+    @staticmethod
+    def _slippage(cm: CostModel, price: float, quantity: float) -> float:
+        fees = cm.calc_commission(price, quantity) + cm.calc_tax(price, quantity)
+        return cm.total_cost(price, quantity) - fees
+
+    @pytest.mark.parametrize("mode", ["backtest", "sim"])
+    def test_crypto_pays_the_same_share_of_any_price(self, mode) -> None:
+        cm = self._model(mode=mode)
+        shares = [self._slippage(cm, price, 3.0) / (price * 3.0) for price in self.PRICES]
+        assert shares == pytest.approx([0.0005] * len(shares))
+
+    @pytest.mark.parametrize("mode", ["backtest", "sim", "live"])
+    @pytest.mark.parametrize("where", ["cost_overrides", "symbol_cost_overrides"])
+    @pytest.mark.parametrize("ticks", [0.0, 2.0, 7.0])
+    def test_ticks_a_caller_sets_are_all_it_pays(self, mode, where, ticks) -> None:
+        costs = {"slippage_ticks": ticks, "tick_size": 0.1}
+        if where == "symbol_cost_overrides":
+            costs = {"BTCUSDT": costs}
+        cm = self._model(mode=mode, **{where: costs})
+        for price in self.PRICES:
+            assert self._slippage(cm, price, 3.0) == pytest.approx(ticks * 0.1 * 3.0)
+
+    def test_a_symbols_rate_adds_to_run_wide_ticks(self) -> None:
+        cm = self._model(
+            cost_overrides={"slippage_ticks": 2.0, "tick_size": 0.1},
+            symbol_cost_overrides={"BTCUSDT": {"slippage_rate": 0.0003}},
+        )
+        assert self._slippage(cm, 1_000.0, 1.0) == pytest.approx(0.2 + 0.3)
+
+    def test_a_rate_a_caller_sets_replaces_a_markets_ticks(self) -> None:
+        cm = self._model("TXFR1", "tw_futures", cost_overrides={"slippage_rate": 0.0001})
+        assert self._slippage(cm, 20_000.0, 1.0) == pytest.approx(20_000.0 * 200.0 * 0.0001)
+
+    @pytest.mark.parametrize("mode", ["backtest", "sim", "live"])
+    @pytest.mark.parametrize(
+        ("symbol", "market", "per_unit"),
+        [("TXFR1", "tw_futures", 200.0), ("MU", "us_equity", 0.02)],
+    )
+    def test_other_markets_pay_ticks(self, mode, symbol, market, per_unit) -> None:
+        cm = self._model(symbol, market, mode)
+        for price in (100.0, 20_000.0):
+            assert self._slippage(cm, price, 1.0) == pytest.approx(per_unit)
+
+    @pytest.mark.parametrize("route", ["config", "registry", "market"])
+    def test_live_crypto_orders_are_sized_with_a_reserve_in_ticks(self, route) -> None:
+        """However the caller reaches the built-in market."""
+        if route == "market":
+            cm = CostModel.from_market(get_market("crypto"), multiplier=1.0)
+        else:
+            cm = self._model(
+                mode="live", markets=load_market_configs() if route != "config" else None
+            )
+        for price in self.PRICES:
+            assert self._slippage(cm, price, 1.0) == pytest.approx(0.02)
+
+    @pytest.mark.parametrize("mode", ["backtest", "sim", "live"])
+    def test_a_market_the_caller_changed_is_charged_as_it_says(self, mode) -> None:
+        own = replace(get_market("crypto"), slippage_ticks=3)
+        cm = self._model(mode=mode, markets={"crypto": own})
+        for price in self.PRICES:
+            assert self._slippage(cm, price, 1.0) == pytest.approx(0.03)
 
 
 class TestDynamicSlippage:
     """bar_volume/volume_impact_ticks default to disabled — every pre-existing
-    calc_slippage(qty) call site above is unaffected."""
+    calc_slippage(price, qty) call site above is unaffected."""
 
     def test_bar_volume_omitted_unaffected(self, crypto_cost: CostModel) -> None:
-        assert crypto_cost.calc_slippage(0.5) == crypto_cost.calc_slippage(0.5, bar_volume=None)
+        assert crypto_cost.calc_slippage(100.0, 0.5) == crypto_cost.calc_slippage(
+            100.0, 0.5, bar_volume=None
+        )
 
     def test_zero_volume_impact_ticks_unaffected_even_with_bar_volume(
         self, crypto_cost: CostModel
     ) -> None:
         # crypto_cost fixture has volume_impact_ticks=0.0 (dataclass default)
-        assert crypto_cost.calc_slippage(0.5) == crypto_cost.calc_slippage(0.5, bar_volume=10.0)
+        assert crypto_cost.calc_slippage(100.0, 0.5) == crypto_cost.calc_slippage(
+            100.0, 0.5, bar_volume=10.0
+        )
 
     def test_impact_scales_with_participation(self) -> None:
         cm = CostModel(
@@ -140,11 +255,11 @@ class TestDynamicSlippage:
             volume_impact_ticks=10.0,
         )
         # 10% participation (qty=10 / volume=100) -> +1 impact tick -> 2 ticks total
-        slip_10pct = cm.calc_slippage(10.0, bar_volume=100.0)
+        slip_10pct = cm.calc_slippage(100.0, 10.0, bar_volume=100.0)
         assert np.isclose(slip_10pct, 2.0 * 0.01 * 10.0 * 1.0)
 
         # 50% participation -> +5 impact ticks -> 6 ticks total, strictly worse
-        slip_50pct = cm.calc_slippage(50.0, bar_volume=100.0)
+        slip_50pct = cm.calc_slippage(100.0, 50.0, bar_volume=100.0)
         assert np.isclose(slip_50pct / 50.0, 6.0 * 0.01)
         assert slip_50pct / 50.0 > slip_10pct / 10.0  # higher participation -> worse per-unit cost
 
@@ -158,9 +273,9 @@ class TestDynamicSlippage:
             tax_rate=0.0,
             volume_impact_ticks=10.0,
         )
-        base = cm.calc_slippage(10.0)
-        assert cm.calc_slippage(10.0, bar_volume=0.0) == base
-        assert cm.calc_slippage(10.0, bar_volume=None) == base
+        base = cm.calc_slippage(100.0, 10.0)
+        assert cm.calc_slippage(100.0, 10.0, bar_volume=0.0) == base
+        assert cm.calc_slippage(100.0, 10.0, bar_volume=None) == base
 
 
 # ── Tax ───────────────────────────────────────────────────────────────────
@@ -717,6 +832,7 @@ class TestPerContractCommission:
         ("tick_size", 0.0),
         ("commission_rate", -0.001),
         ("slippage_ticks", -1.0),
+        ("slippage_rate", -0.0001),
     ],
 )
 def test_invalid_cost_inputs_fail_fast(field: str, value: float) -> None:
