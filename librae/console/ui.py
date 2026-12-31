@@ -205,10 +205,9 @@ def stats_html(stats: list[Stat], *, below: bool = False) -> str:
             f'<div class="of">{escape(stat.headline.of)}</div></div>'
         )
 
-    many = " many" if len(stats) > 4 else ""
     following = " next" if below else ""
     cells = "".join(map(cell, stats))
-    return f'<div class="stats{many}{following}">{cells}</div>'
+    return f'<div class="stats{following}">{cells}</div>'
 
 
 # What the keys of the folded tables start with.

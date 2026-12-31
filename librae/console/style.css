@@ -202,19 +202,14 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .st-key-librae_signal_pair [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]) { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)); gap: var(--chart-next) 40px; }
 :is(.st-key-librae_signal_pair, .st-key-librae_section_pair) [data-testid="stColumn"] { width: auto; min-width: 0; }
 .st-key-librae_section_pair [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]) { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: var(--chart-next) 40px; }
-/* The main figures of a page in one low row. */
-.stats { display: flex; gap: var(--space-4); margin: 12px 0 24px; font-size: var(--fs-label); font-weight: var(--fw-body); line-height: 20px; font-variant-numeric: tabular-nums; }
-.stats > div { flex: 1 1 0; min-width: 0; }
-.stats > div:last-child { flex: none; }
+/* The main figures of a page in one low row, each as wide as its words and the same space after it,
+   so that a figure is read with its neighbours, not across the page. */
+.stats { display: flex; flex-wrap: wrap; gap: var(--space-4) 40px; margin: 12px 0 24px; font-size: var(--fs-label); font-weight: var(--fw-body); line-height: 20px; font-variant-numeric: tabular-nums; }
 .stats .name { display: flex; align-items: center; height: 20px; color: var(--text-secondary); }
 .stats .value { display: block; color: var(--text-primary); font-size: var(--fs-figure); line-height: 26px; letter-spacing: -.01em; white-space: nowrap; }
 .stats :is(.of, .value.unsure) { color: var(--text-muted); }
 .stats .of { white-space: nowrap; }
-@media (max-width: 1240px) { .stats.many { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-/* The rows of figures of a strategy and of the overview stand on the same columns, as narrow as
-   their words, so that a figure is read with its neighbours, not across the page. */
 .st-key-librae_section_charts .stats { margin: 0; }
-:is(.st-key-librae_section_charts, .st-key-librae_overview) .stats { display: grid; grid-template-columns: repeat(auto-fill, 144px); gap: var(--space-4) var(--space-6); }
 /* The next group of figures, under a line of its own. */
 :is(.st-key-librae_section_charts, .st-key-librae_overview) .stats.next { padding-top: var(--space-4); border-top: 1px solid var(--border); }
 /* The Signal page's one row for everything that says what is looked at. */
