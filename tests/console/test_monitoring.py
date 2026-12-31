@@ -2,7 +2,6 @@
 
 import json
 import re
-from types import SimpleNamespace
 from xml.etree.ElementTree import fromstring
 
 import pandas as pd
@@ -11,7 +10,7 @@ from librae.console import common, db, queries
 from streamlit.testing.v1 import AppTest
 
 from tests.console.sample_data import equity_drawdowns, preview_query, query
-from tests.console.test_pages import _finding, _findings, _strategy_app
+from tests.console.test_pages import _charts, _stats, _strategy_app, _tips
 
 
 @pytest.mark.parametrize("case", ["flat", "missing_mark", "missing_margin"])
@@ -35,8 +34,7 @@ def test_account_snapshot_distinguishes_flat_from_incomplete(case, monkeypatch) 
     assert not app.exception
     tiles = _results(app)
     if case == "flat":
-        (line,) = _findings(app)
-        assert line.text == "No position was open at the end" and not line.clear and not tiles
+        assert tiles == {"Open positions": "0"} and _note(app, "Open positions") == "at the end"
         return
     assert "Latest close vs. average entry price" in _tips(app)["Unrealized P&L (USD)"]
     assert tiles["Open positions"] == "2"
@@ -50,16 +48,8 @@ def test_account_snapshot_distinguishes_flat_from_incomplete(case, monkeypatch) 
 
 
 def _results(app: AppTest) -> dict[str, str]:
-    """Every results tile's value by its label: the results strip's, then MAE / MFE's."""
-    strips = [item.proto.body for item in app.get("html") if 'class="kpis"' in item.proto.body]
-    return {
-        kpi.find(".//span[@class='detail-hint help-icon']/span").text: kpi.find(
-            ".//div[@class='kpi-value']"
-        ).text
-        for strip in strips
-        for kpi in fromstring(strip).iter("div")
-        if (kpi.get("class") or "").split()[:1] == ["kpi"]
-    }
+    """Every main figure of the page by its name."""
+    return {name: value for name, (value, _, _) in _stats(app).items()}
 
 
 @pytest.mark.parametrize("mode", ["sim", "live"])
@@ -105,53 +95,41 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
         "Win rate": "50.0%",
         "Profit factor": "2.00",
         "Trade Sharpe": f"{stats['trade_sharpe']:.2f}",
-        "Avg MAE": f"{stats['avg_mae']:.2%}",
-        "Worst MAE": f"{stats['worst_mae']:.2%}",
-        "Avg MFE": f"{stats['avg_mfe']:.2%}",
-        "Edge ratio": f"{stats['edge_ratio']:.2f}",
     }
+    excursions = _charts(app)["MAE / MFE"]
+    assert excursions.value == f"{stats['edge_ratio']:.2f}"
+    mfe, mae = f"{stats['avg_mfe']:.2%}", f"{stats['avg_mae']:.2%}"
+    assert excursions.of == f"average MFE {mfe} ÷ average MAE {mae}"
+    assert excursions.facts["Worst MAE"] == f"{stats['worst_mae']:.2%}"
+    # One of the two won and the other lost, so each is its own side's median.
+    won, lost = (
+        trades.loc[trades["net_pnl"] > 0, "mae"].item(),
+        trades.loc[trades["net_pnl"] <= 0, "mae"].item(),
+    )
+    assert excursions.facts["Median MAE"] == f"winners {won:.2%}, losers {lost:.2%}"
+    assert excursions.facts["Trades"] == "2"
     # The fresh run starts over at its own capital, which is not the deployment's equity.
-    assert not app.metric
     html = "".join(item.proto.body for item in app.get("html"))
     assert ">Deployment<" in html and ">Current run<" not in html
     own = "113,200 USD" if mode == "sim" else "105,400 USD"
     # The fresh run holds nothing and has held nothing, so its exposure needs no chart.
-    exposure = _finding(app, "Exposure")
-    assert exposure.text == "No position at the close of any bar" and not exposure.clear
-    assert exposure.more == "this run only" and own not in html
+    exposure = _charts(app)["Exposure"]
+    assert exposure.value == "–" and not exposure.clear
+    assert exposure.facts == {"Open positions": "0"}
+    assert exposure.of == "no position at the close of any bar, this run only" and own not in html
     assert len(app.get("component_instance")) == 1
     assert "2 runs since " in html and "100,000 → 105,000 USD" in html
-    parts = next(line for line in _findings(app) if line.text.startswith("Net P&L:"))
-    assert parts.text == "Net P&L: closed +3,000 · left open at redeploys +2,000"
-    assert "Closed:" in parts.tip and "Left open at redeploys:" in parts.tip
+    pnl = _charts(app)["Deployment P&L"]
+    assert pnl.value == "+5,000 USD"
+    assert pnl.facts == {"Closed": "+3,000", "Left open at redeploys": "+2,000"}
     tip = _tips(app)["Sharpe (ann.)"]
     assert "Times √365: a market open every day" in tip
     assert tip.endswith("Days used: 2")
 
 
-def _note(app: AppTest, label: str) -> str | None:
-    """The note beside a results tile's value, None where it has none."""
-    for item in app.get("html"):
-        if 'class="kpis"' not in item.proto.body:
-            continue
-        for kpi in fromstring(item.proto.body).iter("div"):
-            name = kpi.find("./div/span[@class='detail-hint help-icon']/span")
-            if name is not None and name.text == label:
-                return getattr(kpi.find(".//span[@class='kpi-note']"), "text", None)
-    raise AssertionError(f"no tile {label}")
-
-
-def _tips(app: AppTest) -> dict[str, str]:
-    """Each results tile's hover text, by its label."""
-    strips = [item.proto.body for item in app.get("html") if 'class="kpis"' in item.proto.body]
-    return {
-        kpi.find(".//span[@class='detail-hint help-icon']/span").text: kpi.find(
-            ".//span[@role='tooltip']"
-        ).text
-        for strip in strips
-        for kpi in fromstring(strip).iter("div")
-        if (kpi.get("class") or "").split()[:1] == ["kpi"]
-    }
+def _note(app: AppTest, label: str) -> str:
+    """What the main figure ``label`` says it is of."""
+    return _stats(app)[label][1]
 
 
 def _card_figure(app: AppTest, name: str, css: str) -> str:
@@ -249,7 +227,7 @@ def test_an_earlier_capital_is_its_own_deployment_chosen_from_the_run_list(monke
     assert rows["Trades"] == "1"
     html = "".join(item.proto.body for item in app.get("html"))
     assert "1 run since " in html and "1,000,000 → 1,100,000 USD" in html
-    assert not any(line.text.startswith("Net P&L:") for line in _findings(app))
+    assert not _charts(app)["Deployment P&L"].facts
     assert any("began a new one" in caption.value for caption in app.caption)
     spec = json.loads(app.get("component_instance")[0].proto.json_args)["spec"]
     assert spec["boundaries"] == []
@@ -261,22 +239,24 @@ def test_what_covers_one_run_says_so_and_the_deployment_does_not_change_with_it(
     # Both sim runs of the sample strategy are one deployment.
     monkeypatch.setattr(db, "query", query)
     app = _strategy_app().run()
-    newest, deployment = _results(app), _finding(app, "Deployment")
+    newest, deployment = _results(app), _charts(app)["Deployment"]
     assert "The same whichever of its runs you choose under Run" in deployment.about
     for run_id in ("run-trend", "run-trend-2"):
         app.selectbox(key=common.RUN_KEY).set_value(run_id).run()
         assert not app.exception
-        assert _results(app) == newest and _finding(app, "Deployment") == deployment
-        assert _finding(app, "Exposure").more.endswith("this run only")
+        assert _results(app) == newest and _charts(app)["Deployment"] == deployment
+        assert _charts(app)["Exposure"].of.endswith("this run only")
     # Everything on Positions is of one run, said once at its top.
     app.radio(key=common.SECTION_KEY).set_value("Positions").run()
-    first, *others = _findings(app)
-    assert first.title is None and first.text == "This run only"
-    assert not any("this run only" in f"{line.text} {line.more}".lower() for line in others)
+    first, *others = _charts(app).values()
+    assert first.of.endswith(", this run only")
+    assert first.about.startswith("Everything on this page is of the run chosen under Run")
+    assert not any("this run only" in head.of for head in others)
     # A backtest is one run, so there is nothing to tell apart.
     app.session_state[common.MODE_KEY] = "backtest"
     app.run()
-    assert not any("run only" in f"{line.text} {line.more}" for line in _findings(app))
+    heads = _charts(app).values()
+    assert not any("run only" in head.of or "chosen under Run" in head.about for head in heads)
 
 
 def test_the_run_list_says_why_a_deployment_can_count_fewer_runs(monkeypatch) -> None:
@@ -315,10 +295,10 @@ def test_a_run_outside_the_deployment_history_shows_no_deployment_figures(monkey
     assert 'class="card-equity none">\u2014<' in card
     assert f"Total return and Equity: blank, as {queries.NOT_IN_HISTORY}" in hover
     html = "".join(e.proto.body for e in app.get("html"))
-    assert _finding(app, "Deployment").text == "No figures for this run"
+    assert _charts(app)["Deployment"].of == "no figures for this run"
     assert any(queries.NOT_IN_HISTORY in i.value for i in app.info)
-    assert 'class="kpis"' not in html and ">Current run<" not in html
-    assert _finding(app, "Exposure").text == "No position at the close of any bar"
+    assert not _stats(app) and ">Current run<" not in html
+    assert _charts(app)["Exposure"].of.startswith("no position at the close of any bar")
     rows = _directory(_overview_app()).set_index("run_id")
     assert pd.isna(rows.loc["run-trend", "return_pct"])
     assert pd.isna(rows.loc["run-trend", "max_drawdown_pct"])
@@ -352,7 +332,7 @@ def test_deployment_trade_figures_are_left_out_rather_than_cut(monkeypatch) -> N
     html = "".join(item.proto.body for item in app.get("html"))
     assert rows["Trades"] == rows["Win rate"] == rows["Profit factor"] == "–"
     assert rows["Net P&L (USD)"] == "+5,000" and "100,000 → 105,000 USD" in html
-    assert not any(line.text.startswith("Net P&L:") for line in _findings(app))
+    assert not _charts(app)["Deployment P&L"].facts
     assert any("P&L parts are not shown" in caption.value for caption in app.caption)
     # The hover names the row cap, not a lack of trades.
     assert (
@@ -439,7 +419,7 @@ def test_backtest_results_cover_the_whole_run_whatever_resolution_the_chart_draw
     assert rows["Sharpe (ann.)"] == f"{risk['sharpe']:.2f}"
     assert rows["Sortino (ann.)"] == f"{risk['sortino']:.2f}"
     assert _tips(app)["Sharpe (ann.)"].endswith(f"Days used: {len(daily) - 1}")
-    assert _note(app, "Sharpe (ann.)") is None
+    assert _note(app, "Sharpe (ann.)") == ""
     assert list(rows) == [
         "Total return",
         "Net P&L (USD)",
@@ -453,10 +433,6 @@ def test_backtest_results_cover_the_whole_run_whatever_resolution_the_chart_draw
         "Open positions",
         "Unrealized P&L (USD)",
         "Initial margin",
-        "Avg MAE",
-        "Worst MAE",
-        "Avg MFE",
-        "Edge ratio",
     ]
     # Trade Sharpe needs each trade: every event of the run, never the newest rows.
     events = query(queries.TRADE_EVENTS, (["run-trend-backtest"], "USD-main", 0))
@@ -518,7 +494,7 @@ def test_trade_returns_cover_the_deployments_closed_trades_not_its_newest_runs(
     (scatter,) = [data for data in figures if data[0]["type"] == "scattergl"]
     # The newest run has closed none of them.
     assert _points(bars["x"]) == sum(_points(trace["x"]) for trace in scatter) == 2
-    headings = [line.title for line in _findings(app)]
+    headings = list(_charts(app))
     order = ["Deployment", "Deployment P&L", "Trade returns", "Exposure"]
     assert [heading for heading in headings if heading in order] == order
     assert "Current run" not in headings
@@ -548,16 +524,17 @@ def test_no_closed_trades_hides_trade_tiles_returns_and_excursions(mode, monkeyp
         "Max drawdown",
         "Sharpe (ann.)",
         "Sortino (ann.)",
+        "Trades",
         *(held if mode == "backtest" else []),
     ]
-    assert [line.text for line in _findings(app)].count("No closed trades") == 1
+    assert _results(app)["Trades"] == "0"
     html = "".join(item.proto.body for item in app.get("html"))
     assert ">Trade returns<" not in html and ">MAE / MFE<" not in html
     assert ">Exposure<" in html
     assert not app.get("plotly_chart")
     if mode != "backtest":
         # Equity that never moved has no curve to draw.
-        assert _finding(app, "Deployment P&L").text == "No profit or loss so far"
+        assert _charts(app)["Deployment P&L"].of == "no profit or loss so far"
 
 
 @pytest.mark.parametrize(
@@ -605,7 +582,6 @@ def test_a_run_that_earned_nothing_shows_neither_gain_nor_loss(monkeypatch) -> N
     rows = _results(app.run())
     assert rows["Total return"] == "0.00%" and rows["Net P&L (USD)"] == "0"
     html = "".join(e.proto.body for e in app.get("html"))
-    assert 'class="kpi up"' not in html and 'class="kpi down"' not in html
     assert '<span class="card-return">0.00%</span>' in html
 
 
@@ -635,9 +611,9 @@ def test_trade_excursions_chart_each_trades_mae_against_its_return_after_the_pag
     app.run()
     assert not app.exception
     # The slow read of every trade's bars comes last, so the rest of the page draws first.
-    headings = [e.proto.body for e in app.get("html") if "section-heading" in e.proto.body]
-    assert ">MAE / MFE<" in headings[-1] and "open loss and open profit" in headings[-1]
-    assert any(">Trade returns<" in h for h in headings[:-1])
+    *before, last = _charts(app).items()
+    assert last[0] == "MAE / MFE" and "Largest open loss (MAE)" in last[1].about
+    assert "Trade returns" in dict(before)
     figures = [json.loads(c.proto.spec)["data"] for c in app.get("plotly_chart")]
     (scatter,) = [data for data in figures if data[0]["type"] == "scattergl"]
     assert [trace["name"] for trace in scatter] == ["Winners", "Losers"]
@@ -646,17 +622,16 @@ def test_trade_excursions_chart_each_trades_mae_against_its_return_after_the_pag
     trades = queries.pooled_trades(events, events.iloc[:0])
     assert sum(_points(trace["x"]) for trace in scatter) == len(trades)
     assert "MFE %{customdata[0]:.2%}" in scatter[0]["hovertemplate"]
-    rows = _results(app)
-    assert rows["Avg MAE"].endswith("%") and rows["Edge ratio"] != "–"
-    edge = _tips(app)["Edge ratio"]
-    assert "; 21 trades with stored bars" in edge and "Faith's e-ratio uses ATR" in edge
+    # A minus in the hover is the one the page writes, so the return is sent as text.
+    assert "Return %{customdata[3]}" in scatter[0]["hovertemplate"]
+    assert float(last[1].value) > 0 and last[1].facts["Trades"] == "21"
+    assert "not volatility-normalized" in last[1].about
     assert "reliably above zero (t ≥ 2)" in _tips(app)["Trade Sharpe"]
 
     # Trades held for more bars than an excursion read may span leave MAE out and say so.
     monkeypatch.setattr(queries, "MAX_EXCURSION_BARS", 1)
     app.run()
-    rows = _results(app)
-    assert "Avg MAE" not in rows and rows["Trade Sharpe"] != "–"
+    assert _charts(app)["MAE / MFE"].value == "" and _results(app)["Trade Sharpe"] != "–"
     assert any(i.value == "Not shown: the trades are held for more than 1 bars." for i in app.info)
 
 
@@ -666,9 +641,10 @@ def _excursion_section(monkeypatch, mode: str, read) -> tuple[bool, list[str]]:
     app = _strategy_app()
     app.session_state[common.MODE_KEY] = mode
     app.run()
-    assert not app.exception and "Avg MAE" not in _results(app)
-    html = "".join(e.proto.body for e in app.get("html"))
-    return ">MAE / MFE<" in html, [i.value for i in app.info if i.value.startswith("Not shown")]
+    assert not app.exception
+    head = _charts(app).get("MAE / MFE")
+    assert head is None or not head.facts
+    return head is not None, [i.value for i in app.info if i.value.startswith("Not shown")]
 
 
 @pytest.mark.parametrize(
@@ -697,8 +673,8 @@ def test_a_multi_leg_strategy_says_why_it_has_no_excursions(monkeypatch) -> None
     assert _excursion_section(monkeypatch, "backtest", read) == (True, [])
     app = _strategy_app()
     app.session_state[common.MODE_KEY] = "backtest"
-    line = _finding(app.run(), "MAE / MFE")
-    assert line.text == "Not measured" and "several legs" in line.more and not line.clear
+    head = _charts(app.run())["MAE / MFE"]
+    assert head.of.startswith("not measured") and "several legs" in head.of and not head.clear
 
 
 def test_manual_history_refresh_keeps_selection_and_clears_query_cache(monkeypatch) -> None:
@@ -722,7 +698,7 @@ def test_manual_history_refresh_keeps_selection_and_clears_query_cache(monkeypat
     assert queries.DEPLOYMENT_HISTORY in calls
     assert queries.EQUITY_BUCKETS in calls
     assert app.segmented_control(key="librae_account_id").value == "USD-secondary"
-    assert "this run's own equity, 25,000 USD" in _finding(app, "Exposure").tip
+    assert "of its own equity, 25,000 USD" in _charts(app)["Exposure"].about
 
 
 def _long_app(section: str) -> AppTest:
@@ -741,12 +717,6 @@ def _specs(app: AppTest) -> list[dict]:
     import json
 
     return [json.loads(c.proto.json_args)["spec"] for c in app.get("component_instance")]
-
-
-def _equity_line(app: AppTest) -> SimpleNamespace:
-    """The line above the equity chart, which stands below the heading's row of controls."""
-    lines = _findings(app)
-    return lines[[line.title for line in lines].index("Account equity") + 1]
 
 
 def test_a_long_minute_backtest_is_drawn_whole_and_its_figures_cover_every_bar(
@@ -769,8 +739,8 @@ def test_a_long_minute_backtest_is_drawn_whole_and_its_figures_cover_every_bar(
     # Twelve years on daily bars, from the run's first point.
     assert equity[0][0] == charts._seconds(pd.Series([LONG_START])).iloc[0]
     assert len(equity) <= queries.MAX_POINTS
-    # The line under the heading's row is of the whole run.
-    assert _equity_line(app).more == ""
+    # The head is of the whole run.
+    assert "bars" not in _charts(app)["Account equity"].of
     rows = _results(app)
     # Daily returns, not per-minute ones, which read 0.00; the stored drawdown covers every bar.
     assert rows["Sharpe (ann.)"] not in ("0.00", "–") and rows["Max drawdown"] == "-22.61%"
@@ -782,7 +752,8 @@ def test_a_long_minute_backtest_is_drawn_whole_and_its_figures_cover_every_bar(
     assert not app.exception and _results(app) == rows
     minutes = _specs(app)[0]["series"][0]["data"]
     assert len(minutes) <= queries.MAX_POINTS + 1 and minutes[-1][0] == equity[-1][0]
-    assert _equity_line(app).more == f"over its latest {queries.MAX_POINTS:,} bars"
+    of = _charts(app)["Account equity"].of
+    assert of.endswith(f", over its latest {queries.MAX_POINTS:,} bars")
 
 
 @pytest.mark.parametrize("section", ["Performance", "Positions"])
@@ -814,7 +785,7 @@ def test_a_zoomed_chart_reads_finer_bars_for_its_view_and_the_bars_control_still
     assert zoomed["lazy"]["request"] == view and zoomed["lazy"]["step"] == 300
     assert times[0] <= view["from"] and times[-1] >= view["to"] and len(times) <= queries.MAX_POINTS
     name = "Account equity" if section == "Performance" else "Price and fills"
-    assert "a closer view loads finer bars" in _finding(app, name).about
+    assert "a closer view loads finer bars" in _charts(app)[name].about
     # Choosing bars opens another chart, on its own default view.
     control = next(c for c in app.segmented_control if "_bars_" in c.key)
     control.set_value("H1").run()
@@ -853,7 +824,7 @@ def test_a_strategy_trading_once_a_day_on_minute_bars_charts_hourly_bars(monkeyp
         at = pd.Timestamp(marker["at"], unit="s")
         assert marker["time"] == (at.floor("h") - pd.Timestamp(0)) // pd.Timedelta(seconds=1)
     assert "Bars longer than the run's own are built from them" in (
-        _finding(app, "Price and fills").about
+        _charts(app)["Price and fills"].about
     )
     # The run's own bars stay one click away, in a bounded window.
     control = next(c for c in app.segmented_control if c.key.startswith("librae_positions_bars_"))
@@ -870,16 +841,16 @@ def test_a_backtest_says_what_time_and_equity_its_results_cover(monkeypatch) -> 
     monkeypatch.setattr(db, "query", preview_query)
     app = _long_app("Performance").run()
     assert not app.exception
-    line = _finding(app, "Backtest")
+    head = _charts(app)["Backtest"]
     start, end = LONG_START, common.run_span(LONG_RUN, LONG_ACCOUNT)[1]
     years = (end - start).days / 365.25
-    assert line.text == f"{start:%Y-%m-%d} to {end:%Y-%m-%d} ({years:.1f} years)" and years > 12
+    assert head.of == f"{start:%Y-%m-%d} to {end:%Y-%m-%d}, {years:.1f} years" and years > 12
     first = common.first_equity(LONG_RUN, LONG_ACCOUNT)
     last = preview_query(queries.LATEST_EQUITY, (LONG_RUN, LONG_ACCOUNT))["equity"].iloc[0]
-    assert line.more == f"{first:,.0f} → {last:,.0f} TWD"
+    assert head.facts == {"Equity": f"{first:,.0f} → {last:,.0f} TWD"}
     # Its recorded start is the first bar of its data; the run is told by when it was run.
     run = query_run(LONG_RUN)
-    assert "Ran at: " in line.about
+    assert "Ran at: " in head.about
     html = "".join(e.proto.body for e in app.get("html"))
     assert f"ran {run['run_at']:%Y-%m-%d %H:%M}" in html and "started 20" not in html
 
@@ -891,17 +862,17 @@ def query_run(run_id: str) -> pd.Series:
 @pytest.mark.parametrize(
     ("equity", "expected"),
     [
-        ([100.0, 90.0, 120.0], "At its high"),
-        ([100.0, 100.0], "At its high"),
-        ([100.0, 130.0, 118.0], "Down 12 USD from its high on 2026-03-02"),
-        ([-5.0, -20.0], "Down 15 USD from its high on 2026-03-01"),
+        ([100.0, 90.0, 120.0], "at its high"),
+        ([100.0, 100.0], "at its high"),
+        ([100.0, 130.0, 118.0], "down 12 USD from its high on 2026-03-02"),
+        ([-5.0, -20.0], "down 15 USD from its high on 2026-03-01"),
     ],
 )
-def test_the_line_over_a_curve_follows_its_figures(equity, expected) -> None:
-    from librae.console.views.performance import _from_highest
+def test_the_head_of_a_curve_follows_its_figures(equity, expected) -> None:
+    from librae.console.views.performance import _against_high
 
     ts = pd.Series(pd.date_range("2026-03-01", periods=len(equity), freq="D", tz="UTC"))
-    assert _from_highest(pd.Series(equity), ts, " USD").text == expected
+    assert _against_high(pd.Series(equity), ts, " USD") == expected
 
 
 @pytest.mark.parametrize(

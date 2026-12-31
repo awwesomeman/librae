@@ -663,7 +663,6 @@ def price_and_signals(
         )
         panes = [None, _VALUE_PANE]
     spec = _spec(series, height=PRICE_HEIGHT, fit_all=False, markers=markers, pane_heights=panes)
-    spec["bare"] = True
     # The chosen signal's value, which gets a dot.
     spec["joined"] = (
         {"time": int(candles["time"].iloc[held]), "color": _ACCENT}
@@ -721,10 +720,16 @@ def excursions(trades: pd.DataFrame) -> go.Figure:
                 name=name,
                 marker={"color": color, "symbol": symbol, "size": 6, "opacity": 0.7},
                 customdata=np.column_stack(
-                    [rows["mfe"], rows["symbol"].astype(str), exits.dt.strftime("%Y-%m-%d %H:%M")]
+                    [
+                        rows["mfe"],
+                        rows["symbol"].astype(str),
+                        exits.dt.strftime("%Y-%m-%d %H:%M"),
+                        # As text: Plotly writes a longer minus.
+                        rows["net_return"].astype(float).map("{:.2%}".format),
+                    ]
                 ),
                 hovertemplate=(
-                    "MAE %{x:.2%}<br>MFE %{customdata[0]:.2%}<br>Return %{y:.2%}"
+                    "MAE %{x:.2%}<br>MFE %{customdata[0]:.2%}<br>Return %{customdata[3]}"
                     "<br>%{customdata[1]} · exit %{customdata[2]}<extra></extra>"
                 ),
             )

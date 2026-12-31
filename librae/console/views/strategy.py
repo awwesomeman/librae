@@ -21,7 +21,8 @@ def _settings(selected: common.Selection) -> None:
         st.info("No settings are recorded for this run.")
         return
     ui.settings(queries.settings_groups(row), queries.RUN_INFO_HINTS)
-    _comparison(selected.run, selected.account_id)
+    with st.container(key="librae_chart_of_comparison"):
+        _comparison(selected.run, selected.account_id)
 
 
 def _compared_label(run: pd.Series) -> str:
@@ -31,7 +32,7 @@ def _compared_label(run: pd.Series) -> str:
 
 def _comparison(run: pd.Series, account_id: str | None) -> None:
     """A folded comparison with another run of the strategy, read once the reader opens it."""
-    ui.section_header(
+    ui.chart_head(
         "Compare with another run",
         explanation=ui.tip(
             "Each run's own results, then the settings that differ",
@@ -212,4 +213,5 @@ def render() -> None:
             horizontal=True,
             label_visibility="collapsed",
         )
-        _SECTIONS[section](selected)
+        with st.container(key="librae_section_charts"):
+            _SECTIONS[section](selected)

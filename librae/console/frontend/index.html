@@ -13,10 +13,10 @@
         font-variant-numeric: tabular-nums;
         overflow: hidden;
       }
-      .frame { box-sizing: border-box; display: flex; flex-direction: column; border: 1px solid #e3e9ed; border-radius: 8px; overflow: hidden; }
-      .frame.bare { border: 0; border-radius: 0; }
-      .frame.bare .bar { padding: 0 0 4px; border-bottom: 0; }
-      .bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; min-height: 30px; padding: 4px 8px 4px 12px; border-bottom: 1px solid #edf1f4; }
+      .frame { box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden; }
+      .bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; min-height: 30px; padding: 0 0 4px; }
+      /* In half a page the readout wraps beside the buttons, which keep their place at the right. */
+      @media (min-width: 400px) and (max-width: 640px) { .bar { flex-wrap: nowrap; } .actions { flex: none; } }
       .readout { display: flex; flex-wrap: wrap; gap: 2px 12px; min-width: 0; color: #47606d; }
       .readout b { color: #172b35; font-weight: 600; }
       .readout .swatch { display: inline-block; width: 8px; height: 8px; margin-right: 5px; border-radius: 2px; vertical-align: 0; }
@@ -32,7 +32,7 @@
       .tip .mark { display: inline-block; width: 14px; text-align: center; }
       .tip .tip-note { display: block; margin-top: 4px; color: #47606d; line-height: 1.4; }
       .tip-rule { margin: 6px 0; border: 0; border-top: 1px solid #edf1f4; }
-      .legend { display: flex; flex-wrap: wrap; gap: 2px 14px; padding: 4px 12px 6px; border-top: 1px solid #edf1f4; color: #47606d; }
+      .legend { display: flex; flex-wrap: wrap; gap: 2px 14px; padding: 8px 0 0; color: #47606d; }
       .legend:empty { display: none; }
       .legend .band { display: inline-block; width: 12px; height: 5px; margin-right: 4px; vertical-align: 2px; }
       .legend .mark { display: inline-block; min-width: 12px; margin-right: 4px; text-align: center; font-weight: 600; }

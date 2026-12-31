@@ -73,34 +73,6 @@ def few_note(finding: str, detail: str) -> None:
     st.html(f'<p class="few-note"><strong>{escape(finding)}</strong> {escape(detail)}</p>')
 
 
-@dataclass(frozen=True)
-class Finding:
-    """What the figures under a heading say, on the line below it: the finding, then what adds to
-    it, ``more``, muted. All of it is muted where the figures cannot tell (``clear`` False).
-    ``explanation`` is its hover text."""
-
-    text: str
-    more: str = ""
-    clear: bool = True
-    explanation: str = ""
-
-
-def finding_line(line: str | Finding) -> str:
-    """The line itself, as HTML; a plain string is a finding with nothing to add."""
-    said = line if isinstance(line, Finding) else Finding(line)
-    if not said.text:
-        return ""
-    more = f'<span class="more">{escape(said.more)}</span>' if said.more else ""
-    unsure = "" if said.clear else " unsure"
-    text = hint(said.text, said.explanation) if said.explanation else escape(said.text)
-    return f'<p class="section-line{unsure}">{text}{more}</p>'
-
-
-def finding(line: str | Finding) -> None:
-    """The line on its own, below a heading that shares its row with a control."""
-    st.html(finding_line(line))
-
-
 def loading(text: str) -> str:
     """A box, as HTML, that holds a page's height while what goes there is read."""
     return f'<div class="loading" role="status"><p class="measuring">{escape(text)}</p></div>'
@@ -137,34 +109,14 @@ def show_chosen_card(place: str) -> None:
     st.html(_SHOW_CHOSEN % place, unsafe_allow_javascript=True)
 
 
-def section_header(
-    title: str,
-    line: str | Finding = "",
-    *,
-    inline: bool = False,
-    level: int = 2,
-    explanation: str = "",
-) -> None:
-    """A heading and, under it, one line on what is below: a chart's or a table's finding.
-
-    How to read it and what its marks mean is the title's hover text, ``explanation``, so nothing
-    is written beside or below a chart. ``inline`` sizes it to its text, for a heading that shares
-    a row with a control. ``level`` is 3 for a section within another.
-    """
-    heading = hint(title, explanation) if explanation else escape(title)
-    st.html(
-        f'<div><div class="section-heading{" inline" if inline else ""}">'
-        f"<h{level}>{heading}</h{level}></div>{finding_line(line)}</div>",
-        width="content" if inline else "stretch",
-    )
-
-
 @dataclass(frozen=True)
 class Headline:
-    """The main figure of a chart: its ``value``, muted where it is not ``clear``, what it is
-    ``of``, and the ``facts`` beside that, each a name and a value, its 95% range first."""
+    """What a head says after its title: the main ``value``, muted where it is not ``clear``, what
+    it is ``of``, and the ``facts`` beside that, each a name and a value, its 95% range first.
 
-    value: str
+    Whatever has no main figure, such as a table, leaves ``value`` out."""
+
+    value: str = ""
     of: str = ""
     facts: tuple[tuple[str, str], ...] = ()
     clear: bool = True
@@ -179,8 +131,9 @@ class Stat:
     explanation: str = ""
 
 
-def _chart_lines(title: str, headline: Headline, explanation: str) -> tuple[str, str]:
-    """The two lines of a chart's head: its title and figure, then what the figure is of."""
+def _chart_lines(title: str, headline: Headline | None, explanation: str) -> tuple[str, str]:
+    """The two lines of a head: its title and figure, then what the figure is of, if anything."""
+    headline = headline or Headline()
     mark = _icon(title, explanation) if explanation else ""
     first = f'<div class="chart-title"><span class="titled"><h2>{escape(title)}</h2>{mark}</span>'
     if headline.value:
@@ -190,7 +143,7 @@ def _chart_lines(title: str, headline: Headline, explanation: str) -> tuple[str,
         for name, fact in headline.facts
     )
     of = f'<span class="of">{escape(headline.of)}</span>' if headline.of else ""
-    return f"{first}</div>", f'<div class="chart-of">{of}{facts}</div>'
+    return f"{first}</div>", f'<div class="chart-of">{of}{facts}</div>' if of or facts else ""
 
 
 def slug(title: str) -> str:
@@ -204,7 +157,9 @@ def _value(headline: Headline) -> str:
     )
 
 
-def chart_head_html(title: str, headline: Headline, *, explanation: str = "", end: str = "") -> str:
+def chart_head_html(
+    title: str, headline: Headline | None = None, *, explanation: str = "", end: str = ""
+) -> str:
     """The head of a chart as HTML, for a page outside Streamlit that has this stylesheet.
 
     ``end`` is HTML for the right end of the title's line, such as a switch.
@@ -217,15 +172,15 @@ def chart_head_html(title: str, headline: Headline, *, explanation: str = "", en
 
 def chart_head(
     title: str,
-    headline: Headline,
+    headline: Headline | None = None,
     *,
     explanation: str = "",
     key: str = "",
     beside: Callable[[], None] | None = None,
 ) -> None:
-    """The one head of the Signal page's charts, whose sizes and distances are all in style.css.
+    """The one head of every chart and table, whose sizes and distances are all in style.css.
 
-    How to read the chart, ``explanation``, opens from the mark after the title. ``beside`` draws
+    How to read what is below, ``explanation``, opens from the mark after the title. ``beside`` draws
     controls at the right end of the title's line, which then needs a ``key`` of its own.
     """
     if beside is None:
@@ -235,12 +190,13 @@ def chart_head(
     with st.container(horizontal=True, vertical_alignment="top", key=f"librae_chart_line_{key}"):
         st.html(first)
         beside()
-    st.html(second)
+    if second:
+        st.html(second)
 
 
-def stats_html(stats: list[Stat]) -> str:
+def stats_html(stats: list[Stat], *, below: bool = False) -> str:
     """The row of a page's main figures as HTML: each the figure of its chart's own head, in the
-    same words."""
+    same words. A group ``below`` another starts with a line."""
 
     def cell(stat: Stat) -> str:
         name = hint(stat.name, stat.explanation) if stat.explanation else escape(stat.name)
@@ -249,9 +205,9 @@ def stats_html(stats: list[Stat]) -> str:
             f'<div class="of">{escape(stat.headline.of)}</div></div>'
         )
 
-    many = " many" if len(stats) > 4 else ""
+    following = " next" if below else ""
     cells = "".join(map(cell, stats))
-    return f'<div class="stats{many}">{cells}</div>'
+    return f'<div class="stats{following}">{cells}</div>'
 
 
 # What the keys of the folded tables start with.
@@ -274,10 +230,10 @@ def tip(summary: str, *bullets: str) -> str:
 
     One style for custom hovers and Streamlit ``help=`` alike (``help_tip``): a summary of
     about 60 characters or fewer, no trailing period, then at most three bullets, the most
-    important first; no paragraphs. Where the marker sits follows three tiers:
-    ``label_hint`` for a KPI tile, ``hint`` for an
+    important first; no paragraphs. Where the marker sits follows three tiers: an ⓘ after the
+    title of a chart or a table (``chart_head``), ``hint`` for an
     inline label, ``plain_hint`` for a status chip or chart element. ``style.css`` gives a
-    metric's and a widget label's ``help=`` the first tier's marker. A table header keeps
+    widget label's ``help=`` the first tier's marker. A table header keeps
     Streamlit's own, which cannot be restyled; ``figure_table``'s headers are inline labels.
     """
     return "\n".join([summary, *(f"\u2022 {bullet}" for bullet in bullets)])
@@ -306,19 +262,13 @@ def plain_hint(label: str, explanation: str) -> str:
     return _hint("help-plain", label, explanation)
 
 
-def label_hint(label: str, explanation: str) -> str:
-    """Tier 1: a KPI tile's label followed by an ⓘ that opens ``explanation``.
+def _icon(label: str, explanation: str) -> str:
+    """Tier 1: the ⓘ after a title that opens ``explanation``.
 
     A text marker, because Streamlit sanitizes inline SVG out of ``st.html``.
     """
-    return _icon(label, explanation, shown=True)
-
-
-def _icon(label: str, explanation: str, *, shown: bool = False) -> str:
-    """The ⓘ of tier 1, with its label or after one that is shown on its own, such as a heading."""
-    name = f"<span>{escape(label)}</span>" if shown else ""
     return (
-        f'<span class="detail-hint help-icon">{name}<button type="button" class="hint-icon" '
+        f'<span class="detail-hint help-icon"><button type="button" class="hint-icon" '
         f'aria-label="{escape("Help for " + label + ". " + explanation)}">ⓘ</button>'
         f'<span class="detail-tooltip" role="tooltip">{escape(explanation)}</span></span>'
     )
@@ -534,36 +484,6 @@ def strategy_card(card: pd.Series, *, selected: bool) -> str:
         f'<div class="card-name">{name}</div>'
         f"{rows}"
         f'<div class="card-foot">{tag}{footer}</div></div>'
-    )
-
-
-def _kpi_figure(value: str, note: str = "") -> str:
-    figure = f'<div class="kpi-value">{escape(value)}</div>'
-    if not note:
-        return figure
-    return f'<div class="kpi-noted">{figure}<span class="kpi-note">{escape(note)}</span></div>'
-
-
-def run_summary(rows: list[list[tuple[str, ...]]]) -> None:
-    """Headline figures, one row of tiles per group.
-
-    Each is a label, value, tone and definition, then optionally a short note beside the value:
-    what it leaves out, or why there is none.
-    """
-    st.html(
-        '<div class="kpis" aria-label="Performance summary">'
-        + "".join(
-            '<div class="kpi-row">'
-            + "".join(
-                f'<div class="kpi{" " + tone if tone else ""}"><div class="kpi-label">'
-                + label_hint(label, explanation)
-                + f"</div>{_kpi_figure(value, *note)}</div>"
-                for label, value, tone, explanation, *note in items
-            )
-            + "</div>"
-            for items in rows
-        )
-        + "</div>"
     )
 
 

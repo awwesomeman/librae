@@ -979,7 +979,13 @@ def equity_buckets(
 AUTO = "Auto"
 
 
-def resolution_control(key: str, options: list[str], auto: str) -> str:
+def chosen_resolution(key: str, auto: str) -> str:
+    """The resolution chosen in the ``resolution_control`` of ``key``, which may be drawn later."""
+    chosen = st.session_state.get(key)
+    return auto if chosen in (None, AUTO) else chosen
+
+
+def resolution_control(key: str, options: list[str], auto: str) -> None:
     """A chart's resolution: Auto, which is ``auto``, or one of ``options`` the reader picks."""
     st.session_state.setdefault(key, AUTO)
     # One item of the caller's row, so that the label wraps with its buttons.
@@ -992,14 +998,13 @@ def resolution_control(key: str, options: list[str], auto: str) -> str:
                 "Each bar spans a UTC-aligned bucket",
             ),
         )
-        chosen = st.segmented_control(
+        st.segmented_control(
             "Bars",
             [AUTO, *options],
             key=key,
             required=True,
             label_visibility="collapsed",
         )
-    return auto if chosen in (None, AUTO) else chosen
 
 
 def history(sql: str, params: tuple) -> pd.DataFrame:

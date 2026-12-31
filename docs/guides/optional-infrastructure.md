@@ -249,11 +249,11 @@ position it took over is held on and not left open, and a trade held across the
 two counts once, with its original entry and all of its costs and financing. A
 run listed on its own, under Overview's **All** or in Settings, counts its own
 P&L and exits only. Where the run it continues is no longer stored, what it took
-over is unknown: the parts line below is left out with its reason, the other
+over is unknown: the parts of Net P&L below are left out with the reason, the other
 results count from the equity it took over, and a trade it took over lacks the
 earlier run's costs and financing.
 
-The group is a five-tile results row (Total return, Net P&L, Max drawdown,
+The group is a row of five figures (Total return, Net P&L, Max drawdown,
 Sharpe (ann.), Sortino (ann.)) and a cumulative P&L chart sampled at each UTC day's
 last point over the whole of every run. Each run's
 P&L counts from its own first equity, and runs are summed, so a restart whose
@@ -264,14 +264,14 @@ bar, comes after a later run's start, two runs shared the account and the group
 shows an error instead; a run that stopped without recording its end is judged
 by its last bar alone, which misses an overlap shorter than a bar.
 
-Equity in sim and live, on the card and in the line under the Deployment heading beside
+Equity in sim and live, on the card and under the Deployment title beside
 starting capital (`capital → equity`), is the deployment's: the
 first run's starting equity plus the net P&L of every run, so Equity over
 starting capital is always one plus Total return. A run's own equity starts from
 the configured cash unless it continues another. Net P&L includes unrealized P&L
 and is split in three
-(`queries.split_net_pnl`), shown as one quiet line under the row with a single
-tooltip whenever more than one part is non-zero (zero parts are omitted):
+(`queries.split_net_pnl`), shown under the title of the P&L chart
+whenever more than one part is non-zero (zero parts are omitted):
 
 | Part | What it holds |
 |---|---|
@@ -285,7 +285,7 @@ an account being a run with those it continues.
 They need no stored bar. An account that
 held nothing must be explained by its closed trades to within rounding; where it
 is not (a fill that was never stored, say), or the trades cannot be read, the
-parts line is omitted and a caption says why. Fills and financing count up to
+parts are omitted and a caption says why. Fills and financing count up to
 the end of the bar of the run's last equity point (`queries.recorded_before`),
 so a fill of a bar still being processed waits for that bar's equity.
 When a sim is replaced while one symbol's bar is late, the old run's last point
@@ -312,9 +312,9 @@ legend, mark settings changes and version updates; hover over one for what chang
 hash, image revision and version, plus the new run's period and return. A deployment that follows a
 capital change marks its start with a line that gives the old and new
 starting capital. The selected run's open position count and initial margin at its
-last equity point are the line over the Exposure chart (which is left out where no
+last equity point are under the title of the Exposure chart (which is left out where no
 bar closed with a position), with the bar time and that the share is of that run's
-own equity — not the deployment's — in its hover: the engine sizes positions and
+own equity — not the deployment's — in the title's hover: the engine sizes positions and
 checks margin on that equity, and the weights under Positions use it too. Per-position
 unrealized P&L stays on the Positions tab. An equity point has the fills up to the end of its
 bar, and the Overview counts open positions at the same moment. That end is when the stored
@@ -322,7 +322,7 @@ bar could first be read (`run_bars.available_at`), not a timeframe's length afte
 day bar can last over a weekend and a session's last bar an hour of four. A point without
 stored bars has the fills stamped with its own time. A live fill newer than that
 shows under Positions first. A backtest has no Deployment group: its results
-row covers the whole run whatever its chart draws, under a line with the first and last
+row covers the whole run whatever its chart draws, under a title with the first and last
 date of its equity, the time between them, and the equity then and now. Return and net P&L compare
 the latest equity with the first equity point; max drawdown comes from the
 stored summary, which covers every equity point, and is blank for a run stored without one; the trade figures come from
@@ -333,8 +333,8 @@ equity, since per-bar returns of minute bars read 0.00 whatever the strategy
 earned.
 
 The trade figures sit on a row of their own below the account's. When no trade has
-closed, the trade tiles, Trade returns and MAE / MFE sections are omitted and one
-line reads "No closed trades" (for both deployments and backtests). Trade Sharpe is
+closed, that row has only Trades, at 0, and the Trade returns and MAE / MFE sections are
+omitted (for both deployments and backtests). Trade Sharpe is
 the mean over the sample standard deviation of the closed trades' net returns
 (financing included, a multi-leg order's legs as one trade), per trade and not
 annualized. Its hover gives the t-statistic, Trade Sharpe times the square root
@@ -377,8 +377,8 @@ that bar's prices are the next one's.
 A multi-leg trade, one with no stored bars for a time between two of its fills, or one held by
 several runs of which one stored none of the bars it decided on, has
 none: the section gives the reason in place of figures where every trade has several legs
-or no bar is stored. Its tiles are Avg MAE, Worst MAE, Avg MFE and Edge ratio, average MFE over average
-MAE with both in its hover; unlike Faith's e-ratio it is not normalized by
+or no bar is stored. Its main figure is the edge ratio, average MFE over average MAE, with both
+under it beside the worst MAE and the median MAE of winners and of losers; unlike Faith's e-ratio it is not normalized by
 volatility (ATR) and runs to the exit, not over a fixed number of bars. Its
 chart plots each trade's MAE against its net return, winners and losers apart,
 with MFE in the hover. It covers a backtest's whole run, or in sim and live the
@@ -404,9 +404,9 @@ aggregation is what makes runs of any timeframe comparable. A run on weekly or
 monthly bars has one equity point a week or a month, so its returns are that long and
 annualized by 52 or 12; other bars longer than a day, or a deployment whose runs changed
 between such lengths or between markets of 252 and 365 days, get no annualized ratio
-(`queries.return_period`), and the tile does not count what is missing. The hover gives the
+(`queries.return_period`), and the figure does not count what is missing. The hover gives the
 number of returns used; under `queries.MIN_RATIO_DAYS` days, or `queries.MIN_RATIO_LONGER`
-weeks or months, the tile says so instead of a ratio. Both limits are the console's own
+weeks or months, the row says so instead of a ratio. Both limits are the console's own
 choices. The Overview's Max drawdown of a backtest is the stored one
 too; a sim or live run's is its deployment's Max drawdown, the worst drop in
 equity from its highest so far, or under **All** the run's own.
@@ -502,20 +502,25 @@ chosen trade. Auto there leaves about `queries.BARS_BETWEEN_TRADES` bars between
 the typical consecutive entries, so a strategy that trades once a day on minute
 bars is drawn on hourly ones, and each fill sits on the bar that holds it.
 
-Help text follows three tiers, one CSS class each in `style.css`. A KPI tile
-marks its definition with an ⓘ (`help-icon`). An inline label with help is
+Help text follows three tiers, one CSS class each in `style.css`. A title
+has its help behind an ⓘ (`help-icon`). An inline label with help, a figure's name among them, is
 underlined with dots and has no icon (`help-label`). A status chip, tag or chart
 element shows its text on plain hover with no marker (`help-plain`).
-Streamlit's own `help=` on a metric or a control's label is restyled to the KPI tile's ⓘ. A
+Streamlit's own `help=` on a control's label is restyled to the title's ⓘ. A
 table header keeps Streamlit's native help marker and tooltip, which cannot be restyled; the page's
 own tables of figures mark a header as an inline label. A table wider than its place fades at its right edge.
 
-Titles, tiles and columns are named in sentence case. A chart or table has a bold title, whose hover says how to read it and what its marks mean, and
-at most one line under it (`ui.Finding`): its main figure, with what adds to it muted. The line
-gives figures and leaves the verdict to the reader; where there is none to give it says why, muted.
-Nothing is written below a chart. A table that only repeats the chart above it folds
+Titles, figures and columns are named in sentence case. Every chart and table, on every page, has the
+same head (`ui.chart_head`): a bold title, whose hover says how to read it and what its marks mean, the
+main figure beside it, any control at the right end, and under them what the figure is of and the facts
+that go with it, its 95% range first. A figure is dark, and muted where its range includes zero or there
+is none to give. A table or a list, which has no one figure, leaves it out. The head gives figures and
+leaves the verdict to the reader. A page's main figures are a row at its top (`ui.stats_html`), named as
+in the heads. Nothing is written below a chart. A table that only repeats the chart above it folds
 behind **Table** (`ui.folded_table`), which stays as the reader left it through
-another signal, strategy or run, each on its own. Text sizes are the five of `style.css`, in charts too.
+another signal, strategy or run, each on its own. Text sizes are the five of `style.css`, in charts too,
+and the sizes and distances of a head are its `--head-*` variables and one group of rules there. A page
+outside Streamlit that includes this stylesheet gets the same head from `ui.chart_head_html`.
 
 **Signal** shows one run with recorded signals on one page. Its choices are in one row at the top:
 the strategy, the signal, how many bars after it to look at, the symbol where there are several, and
@@ -532,12 +537,7 @@ own, and `"value"` one that does not say which way it goes, such as a volatility
 under it replaces the first, so give each signal a run of its own.
 
 From the top, the page has a row of the main figures, the price around one signal, and the averages
-over all signals. The heads of its charts are all drawn by `ui.chart_head`: the title with its
-hover and the main figure beside it, any switch at the right end, and under them what the figure is
-of and its 95% range. The row at the top (`ui.stats_html`) has the same figures in the same words. A figure
-is dark where its range is off zero and muted where it is not. Their sizes and distances are
-the `--head-*` variables and one group of rules in `style.css`. A page outside Streamlit that includes this
-stylesheet gets the same head from `ui.chart_head_html`.
+over all signals.
 
 **After** lists the numbers of bars there is all to know about, from `signal_effect.lengths_after()`.
 It starts at the median holding time of the run's closed trades, or `signal_effect.DEFAULT_BARS_AFTER`

@@ -38,7 +38,7 @@ _COLUMNS = {
             "Return, as Total return on the Strategy page",
             f"Sim and live: {_DEPLOYMENT}",
             f"Sim and live blank: {_NO_DEPLOYMENT}",
-            "Backtest: latest equity ÷ initial cash − 1",
+            "Backtest: latest equity ÷ initial cash - 1",
         ),
     ),
     "max_drawdown_pct": st.column_config.NumberColumn(
@@ -121,7 +121,7 @@ _RUN_COLUMNS = _COLUMNS | {
         format="%+.2f%%",
         help=ui.help_tip(
             "This run's own return",
-            "Latest equity ÷ the run's first equity − 1",
+            "Latest equity ÷ the run's first equity - 1",
             _RUN_ALONE,
         ),
     ),
@@ -160,7 +160,8 @@ def render() -> None:
         "Overview",
         "Where each strategy stands. Click its name to open it.",
     )
-    _overview()
+    with st.container(key="librae_overview"):
+        _overview()
 
 
 @st.fragment(run_every=common.REFRESH_SECONDS)
@@ -184,74 +185,41 @@ def _overview() -> None:
     if overview.empty:
         st.info("No runs recorded yet. Saved strategy runs and signal analyses appear here.")
         return
-    counted = _LATEST_SET if latest else _ALL_SET
     table = queries.with_health(overview, marks, common.read_at(overview))
-    cols = st.columns(4)
-    cols[0].metric(
-        "Runs",
-        table["run_id"].nunique(),
-        help=ui.help_tip(
-            f"Runs shown: {counted}",
-            "Includes runs with no account data yet",
-        ),
-    )
-    cols[1].metric(
-        "Running",
-        table.loc[table["status"].isin(["running", "closed"]), "run_id"].nunique(),
-        help=ui.help_tip(
+    attention = table["status"].isin(["stalled", "halted", "bankrupt"]) | table["behind"]
+    counts = [
+        ("Runs", table["run_id"], "Runs shown", "Includes runs with no account data yet"),
+        (
+            "Running",
+            table.loc[table["status"].isin(["running", "closed"]), "run_id"],
             "Runs reporting on time",
             "Includes runs waiting for the market to open",
-            f"Of: {counted}",
         ),
-    )
-    attention = table["status"].isin(["stalled", "halted", "bankrupt"]) | table["behind"]
-    cols[2].metric(
-        "Needs attention",
-        table.loc[attention, "run_id"].nunique(),
-        help=ui.help_tip(
+        (
+            "Needs attention",
+            table.loc[attention, "run_id"],
             "Runs to check now",
             "Stalled, Halted or Bankrupt, or price data late",
-            f"Of: {counted}",
         ),
-    )
-    cols[3].metric(
-        "Accounts",
-        table["account_id"].nunique(),
-        help=ui.help_tip(
+        (
+            "Accounts",
+            table["account_id"],
             "Distinct accounts across the runs shown",
             "Balances are never added together",
-            f"Of: {counted}",
         ),
+    ]
+    st.html(
+        ui.stats_html(
+            [
+                ui.Stat(
+                    name,
+                    ui.Headline(f"{counted.nunique():,}"),
+                    ui.tip(what, detail, f"Of: {_LATEST_SET if latest else _ALL_SET}"),
+                )
+                for name, counted, what, detail in counts
+            ]
+        )
     )
-    if latest:
-        shown = ui.Finding(
-            "Newest run of each strategy and mode",
-            "sim and live results cover the whole deployment",
-        )
-    else:
-        full = table["run_id"].nunique() >= queries.RECENT_RUNS
-        shown = ui.Finding(
-            f"Latest {queries.RECENT_RUNS} runs" if full else "Every run",
-            "results are each run's own",
-        )
-    ui.section_header("Run directory", shown)
-    with st.container(horizontal=True, vertical_alignment="center", gap="small", width="content"):
-        ui.control_label(
-            "Show",
-            ui.tip(
-                "Which runs the table and the counts include",
-                f"{LATEST}: {_LATEST_SET}; sim and live results over {_DEPLOYMENT}",
-                f"{ALL}: {_ALL_SET}; each one's own results",
-            ),
-        )
-        st.segmented_control(
-            "Show",
-            [LATEST, ALL],
-            default=LATEST,
-            key=_SCOPE_KEY,
-            required=True,
-            label_visibility="collapsed",
-        )
     histories = common.deployment_histories(table)
     polling = common.equity_drawdowns(table, histories, by_deployment=latest)
     table = directory_rows(
@@ -264,32 +232,60 @@ def _overview() -> None:
     st.session_state[_ACCOUNTS_KEY] = (
         table["account_id"].where(table["account_id"].notna(), None).tolist()
     )
-    st.dataframe(
-        table[list(_COLUMNS)],
-        column_config={
-            **(_COLUMNS if latest else _RUN_COLUMNS),
-            "strategy_name": st.column_config.ButtonColumn(
-                "Strategy",
-                type="tertiary",
-                alignment="left",
-                width=216,
-                pinned=True,
-                help=ui.help_tip(
-                    "Opens the run and account on the Strategy page",
-                    "Run ID: in the strategy title's hover there",
-                    "Several accounts: one row each, account after the name",
-                ),
-                on_click=_apply_click,
-                key=_CLICK_KEY,
+    of = "newest run of each strategy and mode"
+    if not latest:
+        full = len(set(table["run_id"])) >= queries.RECENT_RUNS
+        of = f"latest {queries.RECENT_RUNS} runs" if full else "every run"
+        of += ", each run's own results"
+    with st.container(key="librae_chart_of_runs"):
+        ui.chart_head(
+            "Run directory",
+            ui.Headline(of=of),
+            explanation=ui.tip(
+                "Which runs the table and the counts include",
+                f"{LATEST}: {_LATEST_SET}; sim and live results over {_DEPLOYMENT}",
+                f"{ALL}: {_ALL_SET}; each one's own results",
             ),
-        },
-        hide_index=True,
-        placeholder="",
-        key="librae_run_directory",
-    )
+            key="runs",
+            beside=_scope_control,
+        )
+        st.dataframe(
+            table[list(_COLUMNS)],
+            column_config={
+                **(_COLUMNS if latest else _RUN_COLUMNS),
+                "strategy_name": st.column_config.ButtonColumn(
+                    "Strategy",
+                    type="tertiary",
+                    alignment="left",
+                    width=216,
+                    pinned=True,
+                    help=ui.help_tip(
+                        "Opens the run and account on the Strategy page",
+                        "Run ID: in the strategy title's hover there",
+                        "Several accounts: one row each, account after the name",
+                    ),
+                    on_click=_apply_click,
+                    key=_CLICK_KEY,
+                ),
+            },
+            hide_index=True,
+            placeholder="",
+            key="librae_run_directory",
+        )
+        common.as_of(overview["last_equity_at"].max())
     if common.run_requested():
         st.rerun()  # inside a fragment this reruns the whole app, so the sidebar redraws
-    common.as_of(overview["last_equity_at"].max())
+
+
+def _scope_control() -> None:
+    st.segmented_control(
+        "Show",
+        [LATEST, ALL],
+        default=LATEST,
+        key=_SCOPE_KEY,
+        required=True,
+        label_visibility="collapsed",
+    )
 
 
 def directory_rows(
