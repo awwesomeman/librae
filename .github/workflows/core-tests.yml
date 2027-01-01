@@ -24,8 +24,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A pull request that changes only documentation runs the tests that read it
+  # instead of the whole suite. Anything else, or anything this job cannot
+  # classify, runs everything; so do pushes to main and the weekly run.
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          # On a pull request HEAD is the merge commit; its first parent is the base.
+          fetch-depth: 2
+
+      - name: Detect docs-only change
+        id: scope
+        env:
+          DOCS: '^docs/|^[^/]+\.md$'
+        run: |
+          code=true
+          if [ "${GITHUB_EVENT_NAME}" = pull_request ] \
+            && git rev-parse -q --verify 'HEAD^2' >/dev/null \
+            && changed="$(git -c core.quotePath=false diff --no-renames --name-only HEAD^1 HEAD)" \
+            && [ -n "${changed}" ]; then
+            # Exit 1 means no path is outside DOCS; 2 is an error and keeps code=true.
+            rc=0
+            grep -qvE "${DOCS}" <<<"${changed}" || rc=$?
+            if [ "${rc}" -eq 1 ]; then code=false; fi
+          fi
+          echo "code=${code}" >> "${GITHUB_OUTPUT}"
+          echo "code changed: ${code}"
+
   core:
-    name: pytest (py${{ matrix.python }})
+    name: pytest (py${{ matrix.python }}, ${{ matrix.tests }})
+    needs: scope
+    # A failed scope job must not skip the tests.
+    if: ${{ !cancelled() && needs.scope.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -33,6 +69,10 @@ jobs:
         # Pull requests run 3.12, the deployed image's version; main and the weekly
         # run add 3.13 and 3.14 so a compatibility break shows without slowing PRs.
         python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.12", "3.13", "3.14"]') }}
+        # Pull requests split the suite over two runners. tests/engine is about half
+        # of its time; the other part is defined as the rest, so a new directory
+        # cannot fall between them.
+        tests: ${{ fromJSON(github.event_name == 'pull_request' && '["tests/engine", "tests --ignore=tests/engine"]' || '["tests"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -46,4 +86,47 @@ jobs:
         run: uv sync --frozen --python ${{ matrix.python }} --extra test --extra db --extra console
 
       - name: Run offline tests
-        run: uv run --python ${{ matrix.python }} pytest -q -n auto -m "not sdk_contract" tests/
+        run: uv run --python ${{ matrix.python }} pytest -q -n auto -m "not sdk_contract" ${{ matrix.tests }}
+
+  # The check main requires, by this name. It always reports on a pull request:
+  # a skipped job would count as passed.
+  required:
+    name: pytest (py3.12)
+    needs: [scope, core]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      DOCS_ONLY: ${{ needs.scope.outputs.code == 'false' }}
+    steps:
+      - name: Require the test jobs to have passed
+        if: env.DOCS_ONLY != 'true'
+        env:
+          RESULT: ${{ needs.core.result }}
+        run: |
+          echo "test jobs: ${RESULT}"
+          [ "${RESULT}" = success ]
+
+      - name: Checkout
+        if: env.DOCS_ONLY == 'true'
+        uses: actions/checkout@v5
+
+      - name: Install uv
+        if: env.DOCS_ONLY == 'true'
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install core + test dependencies
+        if: env.DOCS_ONLY == 'true'
+        run: uv sync --frozen --python 3.12 --extra test --extra db --extra console
+
+      # Every test that reads a file matched by DOCS above; add new ones here.
+      - name: Run the tests that read documentation
+        if: env.DOCS_ONLY == 'true'
+        run: >-
+          uv run --python 3.12 pytest -q
+          tests/test_check_docs.py
+          tests/test_decision_references.py
+          tests/deploy/test_deploy_docs.py
+          tests/deploy/test_deploy_contract.py::test_the_halt_file_runbook_row_exists
