@@ -922,9 +922,10 @@ def test_a_distribution_names_its_bars_and_outline_and_marks_what_lies_beyond() 
     assert fig.layout.showlegend and fig.layout.yaxis.domain is None
     notes = [each.text for each in fig.layout.annotations]
     assert sum("or higher" in note for note in notes) == 1
-    # Wider than its bar, it stands on the taller of the last two.
+    # Wider than its bar, it stands on the tallest of the last quarter.
     note = next(each for each in fig.layout.annotations if "or higher" in each.text)
-    assert note.y == shares[["signals", "usual"]].iloc[-2:].max(axis=None)
+    assert len(shares) == 15
+    assert note.y == shares[["signals", "usual"]].iloc[-4:].max(axis=None)
     assert not any("or lower" in note for note in notes)
 
     alone = charts.signal_distribution(distribution(signals, usual[:0]), compared=False)

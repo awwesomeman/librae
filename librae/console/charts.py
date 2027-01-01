@@ -1161,16 +1161,18 @@ def signal_distribution(shares: pd.DataFrame, *, compared: bool) -> go.Figure:
     at_edge = [f"{edge:+.{places}%}" for edge in edges]
     names = [f"{low} to {high}" for low, high in pairwise(at_edge)]
     ends = {
-        0: (f"{at_edge[1]} or lower", "left"),
-        len(shares) - 1: (f"{at_edge[-2]} or higher", "right"),
+        0: (at_edge[1], "or lower", "left"),
+        len(shares) - 1: (at_edge[-2], "or higher", "right"),
     }
-    for at, (name, side) in ends.items():
+    # A note is wider than its bar, so it stands clear of the next ones too.
+    beside = -(-len(shares) // 4)
+    for at, (edge, beyond, side) in ends.items():
         if shares["beyond"].iloc[at]:
-            names[at] = name
-            # It is wider than its bar, so it stands clear of the next one too.
-            near = slice(0, 2) if side == "left" else slice(-2, None)
+            names[at] = f"{edge} {beyond}"
+            near = slice(0, beside) if side == "left" else slice(-beside, None)
             fig.add_annotation(
-                text=name,
+                text=f"{edge}<br>{beyond}",
+                align=side,
                 x=edges[0] if side == "left" else edges[-1],
                 y=shares[["signals", "usual"]].iloc[near].max(axis=None),
                 xanchor=side,
