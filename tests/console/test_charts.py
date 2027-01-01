@@ -884,6 +884,11 @@ def test_the_periods_bars_show_their_interval_and_say_which_had_too_few() -> Non
     assert [note.x for note in fig.layout.annotations if note.text == "Too few"] == ["2024 Q2"]
     low, high = fig.layout.yaxis.range
     assert low < -0.03 and high > 0.04
+    assert list(fig.layout.xaxis.tickvals) == list(_QUARTERS.index)
+    # Where there are many, some are named, evenly and from the first.
+    years = _QUARTERS.iloc[[0] * 29].set_axis([str(year) for year in range(1998, 2027)])
+    named = charts.signal_periods(years, decimals=3).layout.xaxis.tickvals
+    assert list(named) == ["1998", "2002", "2006", "2010", "2014", "2018", "2022", "2026"]
 
 
 def test_groups_of_a_size_start_at_zero_and_have_no_plus() -> None:

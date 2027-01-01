@@ -199,7 +199,7 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 [class*="st-key-librae_chart_of_"] > :first-child { margin-top: 0; }
 [class*="st-key-librae_chart_of_"] iframe { display: block; }
 /* A part of the page that refreshes on its own has a block of its own within. */
-:is(.st-key-librae_signal_charts, .st-key-librae_section_charts, .st-key-librae_section_charts [data-testid="stVerticalBlock"]:has(> * > [class*="st-key-librae_chart_of_"])) { gap: var(--chart-next); }
+:is(.st-key-librae_signal_charts, .st-key-librae_signal_pair, .st-key-librae_section_charts, .st-key-librae_section_charts [data-testid="stVerticalBlock"]:has(> * > [class*="st-key-librae_chart_of_"])) { gap: var(--chart-next); }
 .st-key-librae_section_charts { margin-top: var(--space-4); }
 .st-key-librae_chart_of_results [data-testid="stVerticalBlock"] { gap: var(--head-chart); }
 /* Two in a row, as long as a title has room beside its switch. */

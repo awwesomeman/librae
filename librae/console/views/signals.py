@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future, wait
 from dataclasses import dataclass, field, replace
-from itertools import pairwise
+from itertools import batched, pairwise
 from typing import Literal
 
 import numpy as np
@@ -1287,8 +1287,8 @@ def _averages(reading: _Reading, stats: DeltaGenerator) -> None:
 
 
 def _all(reading: _Reading, known: dict[str, object], figures: _Figures, waits: bool) -> None:
-    """The charts of the averages: the change, what else is known of it two in a row, then the
-    parts of the run."""
+    """The charts of the averages, two in a row. Beside the change is what tells most of it: how it
+    goes with the signals' measure or, where they have none, the parts of the run."""
     works = {work.__name__ for work in _works(reading).values()}
     effect, by_bars = known.get(_effect.__name__), known.get(_strengths.__name__)
     wait = f"Measuring {_recorded(reading):,} signals. The first time takes longest"
@@ -1296,38 +1296,39 @@ def _all(reading: _Reading, known: dict[str, object], figures: _Figures, waits: 
         lengths = list(effect.at if by_bars is None else by_bars)
         if (nearest := _nearest(reading, lengths)) != reading.horizon:
             _nearest_note(nearest, reading.horizon, lengths)
-    if "change" in figures:
-        _box("change", {"": "change"}, figures, reading)
-    elif effect is not None:
+    if "change" not in figures and effect is not None:
         nearest = _nearest(reading, effect.at)
         of, chosen = replace(reading, horizon=nearest), effect.by_bars.loc[nearest]
         ui.few_note("Too few to judge:", _too_few(of, chosen, effect.at[nearest]))
-    elif waits:
+    elif "change" not in figures and waits:
         st.html(ui.loading(wait))
-    boxes: list[Callable[[], None]] = []
-    after = {"MFE ÷ MAE": "ratio", "Distribution": "spread"}
-    if "ratio" in figures and reading.choice.graded:
-        boxes.append(lambda: _box("after", after, figures, reading))
-    elif "ratio" in figures:
-        boxes += [
-            functools.partial(_box, name, {"": name}, figures, reading) for name in after.values()
+
+    def drawn(*names: str) -> list[Callable[[], None]]:
+        return [
+            functools.partial(_box, name, {"": name}, figures, reading)
+            for name in names
+            if name in figures
         ]
+
+    after, by = drawn("ratio", "spread"), []
+    if "ratio" in figures and reading.choice.graded:
+        either = {"MFE ÷ MAE": "ratio", "Distribution": "spread"}
+        after = [lambda: _box("after", either, figures, reading)]
     if "levels" in figures:
-        by = {"Group": "levels", "1 SD": "slopes", "R²": "forecasts"}
-        boxes.append(lambda: _box("by", by, figures, reading))
+        measures = {"Group": "levels", "1 SD": "slopes", "R²": "forecasts"}
+        by = [lambda: _box("by", measures, figures, reading)]
     elif by_bars is not None and (effect is None or "change" in figures):
-        boxes.append(lambda: _too_few_box(reading, by_bars[_nearest(reading, by_bars)]))
+        by = [lambda: _too_few_box(reading, by_bars[_nearest(reading, by_bars)])]
     elif by_bars is None and effect is not None and waits and _strengths.__name__ in works:
-        boxes.append(lambda: st.html(ui.loading(wait)))
-    if "ranges" in figures:
-        boxes.append(lambda: _box("ranges", {"": "ranges"}, figures, reading))
+        by = [lambda: st.html(ui.loading(wait))]
+    change, periods = drawn("change"), drawn("periods")
+    boxes = change + (by + after + periods if by else periods + after) + drawn("ranges")
     if boxes:
         with st.container(key="librae_signal_pair"):
-            for column, box in zip(st.columns(2), boxes, strict=False):
-                with column:
-                    box()
-    if "periods" in figures:
-        _box("periods", {"": "periods"}, figures, reading)
+            for pair in batched(boxes, 2):
+                for column, box in zip(st.columns(2), pair, strict=False):
+                    with column:
+                        box()
 
 
 def _too_few_box(reading: _Reading, found: StrengthAt) -> None:
@@ -1565,7 +1566,6 @@ class _Average:
         reading: _Reading,
         form: str,
         favorable: Literal["up", "down"] | None,
-        height: int = charts.SIGNAL_HEIGHT,
     ) -> go.Figure:
         ours, error = self.rows[self.name], self.rows[f"{self.name}_error"]
         bars = self.rows.index
@@ -1578,7 +1578,6 @@ class _Average:
             more=[self._hover(n) for n in bars],
             clear=None if self.alone else self.clear(bars[-1]),
             favorable=favorable,
-            height=height,
         )
 
 
@@ -1651,9 +1650,7 @@ def _change(reading: _Reading, rows: pd.DataFrame, alone: bool) -> _Figure:
             _DARK,
             "Judge by the right end: the more lengths you compare, the likelier one is off by luck",
         ),
-        chart=lambda: average.chart(
-            reading, f".{decimals}%", "down" if sells else None, charts.MAIN_HEIGHT
-        ),
+        chart=lambda: average.chart(reading, f".{decimals}%", "down" if sells else None),
         columns=_COLUMNS,
         rows=(table := average.table(reading)),
         chosen=len(table) - 1,

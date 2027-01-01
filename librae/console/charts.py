@@ -751,16 +751,12 @@ def excursions(trades: pd.DataFrame) -> go.Figure:
 _USUAL = "#5a6d7b"
 # A bar whose difference from zero is not clear, beside the accent of one that is.
 _PALE = "rgba(8, 127, 140, 0.25)"
-# The heights of the Signal page's first average and of the charts after it.
-MAIN_HEIGHT, SIGNAL_HEIGHT = 300, 240
 
 
-def _signal_figure(
-    low: float, high: float, tickformat: str, height: int = SIGNAL_HEIGHT
-) -> go.Figure:
+def _signal_figure(low: float, high: float, tickformat: str) -> go.Figure:
     """An empty chart for a signal's figures, with room on the right for the lines' names."""
     fig = go.Figure()
-    _plain(fig, height=height)
+    _plain(fig, height=240)
     pad = 0.08 * ((high - low) or abs(high) or 1.0)
     fig.update_layout(showlegend=False, margin={"l": 56, "r": 104, "t": 12, "b": 44})
     fig.update_xaxes(showgrid=False, zeroline=False, fixedrange=True)
@@ -819,7 +815,6 @@ def signal_path(
     more: list[str],
     clear: bool | None = None,
     favorable: Literal["up", "down"] | None = None,
-    height: int = SIGNAL_HEIGHT,
 ) -> go.Figure:
     """An average after the signals bar by bar, with its 95% range shaded, against all bars'.
 
@@ -839,9 +834,7 @@ def signal_path(
         at = stretch.index
         x += [*at, *at[::-1], None]
         y += [*high[at], *low[at][::-1], None]
-    fig = _signal_figure(
-        edges.min(), edges.max(), f"{form[:-1]}~%" if form.endswith("%") else form, height
-    )
+    fig = _signal_figure(edges.min(), edges.max(), f"{form[:-1]}~%" if form.endswith("%") else form)
     fig.add_trace(
         go.Scatter(
             x=x[:-1],
@@ -965,7 +958,11 @@ def signal_periods(
         )
     fig.add_hline(y=0.0, line={"color": _USUAL, "width": 1.5})
     _name_at_end(fig, "Average bar", 0.0, _USUAL)
-    fig.update_xaxes(type="category", range=[-0.5, len(periods) - 0.5])
+    # As many names as fit level where the chart is half a page wide; hovering tells the others.
+    every = math.ceil(len(periods) * (len(periods.index[0]) + 2.5) / 55)
+    fig.update_xaxes(
+        type="category", range=[-0.5, len(periods) - 0.5], tickvals=periods.index[::every]
+    )
     fig.update_layout(margin_b=36)
     _name_favorable(fig, favorable)
     return fig

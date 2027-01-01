@@ -98,16 +98,15 @@ def test_deployment_results_survive_a_fresh_run(mode, monkeypatch) -> None:
     }
     excursions = _charts(app)["MAE / MFE"]
     assert excursions.value == f"{stats['edge_ratio']:.2f}"
-    mfe, mae = f"{stats['avg_mfe']:.2%}", f"{stats['avg_mae']:.2%}"
-    assert excursions.of == f"average MFE {mfe} ÷ average MAE {mae}"
-    assert excursions.facts["Worst MAE"] == f"{stats['worst_mae']:.2%}"
+    assert excursions.of == "average MFE ÷ average MAE"
+    sizes = f"{stats['avg_mfe']:.2%} ÷ {stats['avg_mae']:.2%}"
+    assert f"Here {sizes}, over 2 trades" in excursions.about
     # One of the two won and the other lost, so each is its own side's median.
     won, lost = (
         trades.loc[trades["net_pnl"] > 0, "mae"].item(),
         trades.loc[trades["net_pnl"] <= 0, "mae"].item(),
     )
     assert excursions.facts["Median MAE"] == f"winners {won:.2%}, losers {lost:.2%}"
-    assert excursions.facts["Trades"] == "2"
     # The fresh run starts over at its own capital, which is not the deployment's equity.
     html = "".join(item.proto.body for item in app.get("html"))
     assert ">Deployment<" in html and ">Current run<" not in html
@@ -470,7 +469,7 @@ def _points(values: list | dict) -> int:
 def test_trade_returns_cover_the_deployments_closed_trades_not_its_newest_runs(
     monkeypatch,
 ) -> None:
-    """The same trades as Trades, Win rate and MAE / MFE, drawn with the deployment's results."""
+    """The same trades as Trades, Win rate and MAE / MFE, which they are drawn beside."""
     reads = []
 
     def read(sql, params=()):
@@ -495,7 +494,7 @@ def test_trade_returns_cover_the_deployments_closed_trades_not_its_newest_runs(
     # The newest run has closed none of them.
     assert _points(bars["x"]) == sum(_points(trace["x"]) for trace in scatter) == 2
     headings = list(_charts(app))
-    order = ["Deployment", "Deployment P&L", "Trade returns", "Exposure"]
+    order = ["Deployment", "Deployment P&L", "Exposure", "Trade returns", "MAE / MFE"]
     assert [heading for heading in headings if heading in order] == order
     assert "Current run" not in headings
     # One bounded read of the deployment's fills serves them all.
@@ -624,7 +623,7 @@ def test_trade_excursions_chart_each_trades_mae_against_its_return_after_the_pag
     assert "MFE %{customdata[0]:.2%}" in scatter[0]["hovertemplate"]
     # A minus in the hover is the one the page writes, so the return is sent as text.
     assert "Return %{customdata[3]}" in scatter[0]["hovertemplate"]
-    assert float(last[1].value) > 0 and last[1].facts["Trades"] == "21"
+    assert float(last[1].value) > 0 and "over 21 trades" in last[1].about
     assert "not volatility-normalized" in last[1].about
     assert "reliably above zero (t ≥ 2)" in _tips(app)["Trade Sharpe"]
 
