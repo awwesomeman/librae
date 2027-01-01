@@ -916,13 +916,13 @@ def test_the_signal_page_has_its_choices_then_figures_then_the_price_then_averag
         f"<h2>{CHANGE}</h2>",
         "Shaded: 95% range of the difference, drawn around the signals’ line",
         "• Dark: the 95% range is off zero, by luck in about 1 of 20. Pale: it holds zero",
+        f"<h2>{WHOLE}</h2>",
         f"<h2>{RATIO}</h2>",
         f"<h2>{SPREAD}</h2>",
-        f"<h2>{WHOLE}</h2>",
     ]
     assert all(part in text for part in parts), [part for part in parts if part not in text]
     assert [text.find(part) for part in parts] == sorted(text.find(part) for part in parts)
-    assert list(_plots(app)) == [CHANGE, RATIO, SPREAD, WHOLE]
+    assert list(_plots(app)) == [CHANGE, WHOLE, RATIO, SPREAD]
     assert "before costs" in _charts(app)[CHANGE].about
     # The strategies are in a list, without the figures of an account.
     assert "Total return" not in text and "Equity" not in text and "strategy-card" not in text
@@ -3535,12 +3535,11 @@ def test_events_closed_trades_refuse_show_the_reason_and_leave_the_page_readable
     app = _strategy_app(section).run()
 
     assert not app.exception
-    # Performance builds trades twice: for its results, and for MAE / MFE.
-    assert len(app.error) == (2 if section == "Performance" else 1)
-    for error in app.error:
-        assert queries.TRADES_UNREADABLE in error.value and "entry_at" in error.value
+    (error,) = app.error
+    assert queries.TRADES_UNREADABLE in error.value and "entry_at" in error.value
     if section == "Performance":
-        assert any("closed trades cannot be built" in info.value for info in app.info)
+        # The charts of the trades refer to what the results say.
+        assert sum("closed trades cannot be built" in info.value for info in app.info) == 2
         # The equity and exposure charts still draw beside the refused trades.
         assert len(app.get("component_instance")) >= 2
         assert "Open positions" in _charts(app)["Exposure"].facts
@@ -5026,6 +5025,12 @@ def _strength_of(run_id: str, side: int, kind: str = "entry") -> dict:
 def _moved(change: float) -> str:
     text = f"{change:+.2%}"
     return "0.00%" if text[1:] == "0.00%" else text
+
+
+def test_what_a_signals_strength_tells_stands_beside_the_average_change(monkeypatch) -> None:
+    shown = list(_plots(_signal_page(monkeypatch, "run-signal-graded")))
+    assert shown[:3] == [CHANGE, STRENGTH_TITLES[0], RATIO]
+    assert len(shown) == 4 and re.fullmatch(f"{CHANGE} by (week|month|quarter|year)", shown[3])
 
 
 def test_signals_that_do_not_say_how_strong_they_are_have_no_strength(monkeypatch) -> None:

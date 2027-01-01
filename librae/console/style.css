@@ -147,16 +147,20 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 .card-return.up { color: var(--gain); }
 .card-return.down { color: var(--loss); }
 /* A few rows of figures read as text. A clear difference is heavier than the rest, and the chosen
-   row is washed and heavier in its label. */
+   row is washed and heavier in its label. A table is as wide as its words, with the space between
+   the main figures between its columns. */
 .figures { overflow-x: auto; }
-/* A header's help opens over the figures, and leftwards, as its column can be the last. Scrolling
-   would cut it off, and a table with help is narrow enough not to need it on a wider screen. */
+/* A header's help opens over the figures, and leftwards from the third column on, as that can be
+   the last. Scrolling would cut it off, and a table with help is narrow enough not to need it on a
+   wider screen. */
 @media (min-width: 641px) { .figures:has(.detail-hint) { overflow-x: visible; } }
-.figures .detail-tooltip { left: auto; right: 0; text-align: left; }
-.figures table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-.figures th, .figures td { padding: 9px var(--space-2); border: 0; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+.figures .detail-tooltip { text-align: left; }
+.figures th:nth-child(n + 3) .detail-tooltip { left: auto; right: 0; }
+.figures table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.figures th, .figures td { padding: 9px 0 9px 40px; border: 0; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
 .figures tbody tr:last-child :is(th, td) { border-bottom: 0; }
-.figures :is(th, td):first-child { text-align: left; }
+.figures :is(th, td):first-child { padding-left: var(--space-2); text-align: left; }
+.figures :is(th, td):last-child { padding-right: var(--space-2); }
 .figures thead th { color: var(--text-secondary); font-size: var(--fs-label); font-weight: var(--fw-label); line-height: var(--lh-label); }
 .figures tbody :is(th, td) { color: var(--text-secondary); font-size: var(--fs-body); font-weight: var(--fw-body); line-height: var(--lh-body); }
 .figures tbody td.clear { color: var(--text-primary); font-weight: var(--fw-figure); }
@@ -195,7 +199,7 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
 [class*="st-key-librae_chart_of_"] > :first-child { margin-top: 0; }
 [class*="st-key-librae_chart_of_"] iframe { display: block; }
 /* A part of the page that refreshes on its own has a block of its own within. */
-:is(.st-key-librae_signal_charts, .st-key-librae_section_charts, .st-key-librae_section_charts [data-testid="stVerticalBlock"]:has(> * > [class*="st-key-librae_chart_of_"])) { gap: var(--chart-next); }
+:is(.st-key-librae_signal_charts, .st-key-librae_signal_pair, .st-key-librae_section_charts, .st-key-librae_section_charts [data-testid="stVerticalBlock"]:has(> * > [class*="st-key-librae_chart_of_"])) { gap: var(--chart-next); }
 .st-key-librae_section_charts { margin-top: var(--space-4); }
 .st-key-librae_chart_of_results [data-testid="stVerticalBlock"] { gap: var(--head-chart); }
 /* Two in a row, as long as a title has room beside its switch. */
@@ -308,7 +312,7 @@ h2, h3 { font-size: var(--fs-section) !important; font-weight: var(--fw-section)
   .strategy-head-meta { gap: 0 var(--space-3); }
   .st-key-librae_detail { padding: var(--space-4) var(--space-4) var(--space-6); }
   .st-key-librae_strategy_section [role="radiogroup"] p { font-size: var(--fs-body); }
-  .figures th, .figures td { padding-left: var(--space-1); padding-right: var(--space-1); }
+  .figures :is(th, td):not(:first-child) { padding-left: var(--space-4); }
   .settings-grid { grid-template-columns: 1fr; }
   .st-key-librae_run_controls > * { flex: 1 1 100%; width: 100% !important; }
   .st-key-librae_run_pick [data-testid="stSelectbox"] { flex: 1 1 160px; min-width: 0; width: auto !important; }
